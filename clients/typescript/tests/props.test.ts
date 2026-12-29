@@ -375,7 +375,7 @@ test("props: a start at a time skips nothing logged since and reads nothing olde
   assert.equal(of(startAt([{ at: c(50), gaps: c(0), taken: c() }, { at: c(55), gaps: c(), taken: c() }])), 55);
 });
 
-test("props: frames round-trip their header; acks of both layouts split back, one an append", () => {
+test("props: frames round-trip their header; acks split back, one an append", () => {
   fc.assert(
     fc.property(fc.integer({ min: 0, max: 255 }), fc.integer({ min: 0, max: Number.MAX_SAFE_INTEGER }), bytes(100), (kind, id, body) => {
       const f = encodeFrame(kind, id, body);
@@ -384,13 +384,13 @@ test("props: frames round-trip their header; acks of both layouts split back, on
     params,
   );
   fc.assert(
-    fc.property(fc.array(fc.tuple(fc.nat(4), fc.boolean(), fc.uniqueArray(fc.nat(0xffffffff), { maxLength: 9 })), { maxLength: 9 }), fc.integer({ min: 1, max: 7 }), (acks, more) => {
-      const each = acks.map(([status, byId, ids]) => {
-        const b = new Uint8Array(byId ? 8 + 4 * ids.length : 10);
-        b[0] = byId ? 0x80 | status : status;
+    fc.property(fc.array(fc.tuple(fc.nat(4), fc.uniqueArray(fc.nat(0xffffffff), { maxLength: 9 })), { maxLength: 9 }), fc.integer({ min: 1, max: 7 }), (acks, more) => {
+      const each = acks.map(([status, ids]) => {
+        const b = new Uint8Array(8 + 4 * ids.length);
+        b[0] = 0x80 | status;
         const v = new DataView(b.buffer);
-        if (byId) v.setUint16(6, ids.length, true);
-        if (byId) ids.sort((x, y) => x - y).forEach((id, i) => v.setUint32(8 + 4 * i, id, true));
+        v.setUint16(6, ids.length, true);
+        ids.sort((x, y) => x - y).forEach((id, i) => v.setUint32(8 + 4 * i, id, true));
         return b;
       });
       const all = new Uint8Array(Buffer.concat(each));

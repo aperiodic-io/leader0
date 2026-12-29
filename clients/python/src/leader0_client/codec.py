@@ -459,21 +459,18 @@ def append_many_body(appends: Iterable[bytes]) -> bytes:
     return b"".join(struct.pack("<I", len(a)) + a for a in appends)
 
 
-#: set in the first byte of an ack that names its nodes by id (peer protocol 12); the rest of
+#: set in the first byte of an ack, which names its nodes by id (peer protocol 12); the rest of
 #: that byte is its status
 ACK_BY_ID = 0x80
 
 
 def ack_len(b: bytes, at: int = 0) -> int:
     """The length of the ack at ``at``, or -1 if none is there (the node's ``ack_len``): u8
-    status | u8 copies, then from a node before peer protocol 12 a bit for each node below 32 and
-    the batch's CRC (10 bytes in all), else the CRC, a u16 count and as many u32 node ids, in
+    ACK_BY_ID | status, u8 copies, the batch's CRC, a u16 count and as many u32 node ids, in
     ascending order."""
     left = len(b) - at
-    if left < 8 or b[at] & ~ACK_BY_ID > 4:
+    if left < 8 or not b[at] & ACK_BY_ID or b[at] & ~ACK_BY_ID > 4:
         return -1
-    if not b[at] & ACK_BY_ID:
-        return 10 if left >= 10 else -1
     n = int.from_bytes(b[at + 6 : at + 8], "little")
     if left < 8 + 4 * n:
         return -1
@@ -482,7 +479,7 @@ def ack_len(b: bytes, at: int = 0) -> int:
 
 
 def split_acks(body: bytes, n: int) -> list[bytes]:
-    """An AppendMany's answer: its n acks, of either layout."""
+    """An AppendMany's answer: its n acks."""
     acks: list[bytes] = []
     at = 0
     while len(acks) < n and (size := ack_len(body, at)) > 0:

@@ -19,13 +19,8 @@ Handler = Callable[["FakeNode", int, bytes], Reply | Awaitable[Reply]]
 
 
 def ack(status: int = 0, copies: int = 2) -> tuple[int, bytes]:
-    """An ack as a node of peer protocol 12 sends it: held by nodes 1 and 40."""
+    """An ack, held by nodes 1 and 40."""
     return codec.K_ACK, struct.pack("<BBIHII", 0x80 | status, copies, 0, 2, 1, 40)
-
-
-def old_ack(status: int = 0, copies: int = 2) -> tuple[int, bytes]:
-    """An ack as a node before peer protocol 12 sends it: held by nodes 0 and 1."""
-    return codec.K_ACK, bytes([status, copies, 3]) + bytes(7)
 
 
 def ctl(v: Any) -> tuple[int, bytes]:

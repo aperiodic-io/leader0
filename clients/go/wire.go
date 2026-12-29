@@ -107,22 +107,16 @@ func encodeAppendMany(appends [][]byte) []byte {
 	return b
 }
 
-// ackByID is set in the first byte of an ack that names its nodes by id (peer protocol 12); the
+// ackByID is set in the first byte of an ack, which names its nodes by id (peer protocol 12); the
 // rest of that byte is its status.
 const ackByID = 0x80
 
 // ackLen is the length of the ack b begins with, or -1 if it begins with none (leader0's
-// ack_len). u8 status | u8 copies, then from a node before peer protocol 12 a bit for each node
-// below 32 and the batch's CRC (10 bytes in all), else the CRC, a u16 count and as many u32 node
+// ack_len): u8 ackByID | status, u8 copies, the batch's CRC, a u16 count and as many u32 node
 // ids, in ascending order.
 func ackLen(b []byte) int {
-	switch {
-	case len(b) == 0 || b[0]&^ackByID > 4:
+	if len(b) < 8 || b[0]&ackByID == 0 || b[0]&^ackByID > 4 {
 		return -1
-	case b[0]&ackByID == 0 && len(b) < 10 || b[0]&ackByID != 0 && len(b) < 8:
-		return -1
-	case b[0]&ackByID == 0:
-		return 10
 	}
 	end := 8 + 4*int(binary.LittleEndian.Uint16(b[6:]))
 	if end > len(b) {

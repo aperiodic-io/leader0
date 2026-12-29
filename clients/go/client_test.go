@@ -310,7 +310,7 @@ func TestTimeoutsAreTheClientsToSet(t *testing.T) {
 func TestATimeoutOfZeroIsTheDefault(t *testing.T) {
 	addr, _ := frameServer(t, func(kind byte, _ []byte) (byte, []byte, bool) {
 		if kind == kindAppend {
-			return kindAck, []byte{0, 2, 0, 0, 0, 0, 0, 0, 0, 0}, true
+			return kindAck, []byte{ackByID, 2, 0, 0, 0, 0, 0, 0}, true
 		}
 		return kindControlResp, []byte(`{"op":"latest","entries":[]}`), true
 	})
@@ -498,9 +498,9 @@ func TestWritersSpreadAcrossHoldersWithoutDedupAndPinWithDedup(t *testing.T) {
 				}
 				if kind == kindAppend || kind == kindAppendMany {
 					hits[idx].Add(1)
-					ack := make([]byte, 10)
-					ack[0] = 0 // ok
-					ack[1] = 2 // copies
+					ack := make([]byte, 8)
+					ack[0] = ackByID // ok
+					ack[1] = 2       // copies
 					return kindAck, ack, true
 				}
 				return 0, nil, false

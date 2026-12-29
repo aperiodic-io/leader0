@@ -233,8 +233,8 @@ static bool answers(link_ *l, uint8_t kind, uint64_t id, const uint8_t *body, si
         if (f->slow_seq < 0 || (uint64_t)f->slow_seq == b.first_seq) due += f->slow;
         l0_batch_free(&b);
         rkind = says == ERRS ? K_ERROR : K_ACK;
-        uint8_t ack[10] = {(uint8_t)says, 2, 3};
-        if (says != ERRS) buf_put(&out, ack, says == DAMAGED ? 3 : 10);
+        uint8_t ack[8] = {(uint8_t)(ACK_BY_ID | (unsigned)says), 2};
+        if (says != ERRS) buf_put(&out, ack, says == DAMAGED ? 3 : 8);
         if (says <= 1) of = f->n - 1;
         open = says != CLOSES;
         if (says == HANGS) due += LONG;

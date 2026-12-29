@@ -59,7 +59,7 @@ func TestAnUnknownOutcomeIsSentAgainInItsPlaceAndNoAckAfterItIsTold(t *testing.T
 func TestADuplicateIsAStoredBatch(t *testing.T) {
 	for _, before := range []bool{false, true} {
 		tr := &tries{attempt: 2, unknown: before}
-		done, err := tr.settle(frame{kind: kindAck, body: []byte{1, 2, 3, 0, 0, 0, 0, 0, 0, 0}}, nil)
+		done, err := tr.settle(frame{kind: kindAck, body: []byte{ackByID | 1, 2, 0, 0, 0, 0, 0, 0}}, nil)
 		if !done || err != nil {
 			t.Fatalf("settled %v, %v (an attempt before unknown: %v); want stored", done, err, before)
 		}
@@ -73,9 +73,9 @@ func TestARefusalAfterAnAttemptOfUnknownOutcomeIsTheOutcomeUnknown(t *testing.T)
 	var n atomic.Int32
 	addr, _ := frameServer(t, func(kind byte, _ []byte) (byte, []byte, bool) {
 		if n.Add(1) == 1 {
-			return kindAck, []byte{3, 1, 0, 0, 0, 0, 0, 0, 0, 0}, true // Unknown: 1 copy of 2
+			return kindAck, []byte{ackByID | 3, 1, 0, 0, 0, 0, 0, 0}, true // Unknown: 1 copy of 2
 		}
-		return kindAck, []byte{4, 0, 0, 0, 0, 0, 0, 0, 0, 0}, true // Rejected
+		return kindAck, []byte{ackByID | 4, 0, 0, 0, 0, 0, 0, 0}, true // Rejected
 	})
 	cl, err := Connect([]string{addr}, "tok")
 	if err != nil {
@@ -140,7 +140,7 @@ func TestAnAppendEveryNodeAnswersUnknownBacksOffBetweenRounds(t *testing.T) {
 	var n atomic.Int32
 	addr, _ := frameServer(t, func(kind byte, _ []byte) (byte, []byte, bool) {
 		n.Add(1)
-		return kindAck, []byte{3, 1, 0, 0, 0, 0, 0, 0, 0, 0}, true
+		return kindAck, []byte{ackByID | 3, 1, 0, 0, 0, 0, 0, 0}, true
 	})
 	cl, err := Connect([]string{addr}, "tok")
 	if err != nil {

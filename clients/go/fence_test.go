@@ -20,7 +20,7 @@ func fenceNode(t *testing.T, status byte, newest map[string]uint64, also ...stri
 	addr, _ := frameServer(t, func(kind byte, body []byte) (byte, []byte, bool) {
 		switch {
 		case kind == kindAppend:
-			return kindAck, []byte{status, 0, 0, 0, 0, 0, 0, 0, 0, 0}, true
+			return kindAck, []byte{ackByID | status, 0, 0, 0, 0, 0, 0, 0}, true
 		case kind != kindControl:
 			return kindError, []byte(fmt.Sprintf("kind %d", kind)), true
 		case newest == nil:
@@ -131,7 +131,7 @@ func fenceNodeBy(t *testing.T, acks []byte, wait time.Duration, newest map[strin
 		switch {
 		case kind == kindAppend:
 			s := acks[min(int(n.Add(1))-1, len(acks)-1)]
-			return kindAck, []byte{s, 1, 0, 0, 0, 0, 0, 0, 0, 0}, true
+			return kindAck, []byte{ackByID | s, 1, 0, 0, 0, 0, 0, 0}, true
 		case kind == kindControl && strings.Contains(string(body), `"nodes"`):
 			return kindControlResp, []byte(`{"op":"nodes","nodes":[{"id":0,"domain":"","addr":""}]}`), true
 		case kind == kindControl && strings.Contains(string(body), `"ends"`):

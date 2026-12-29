@@ -39,7 +39,7 @@ func TestAWritersBatchesReachTheNodeInSequenceOrder(t *testing.T) {
 				mu.Lock()
 				got = append(got, b.first)
 				mu.Unlock()
-				acks = append(acks, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+				acks = append(acks, ackByID, 1, 0, 0, 0, 0, 0, 0)
 			}
 			return kindAck, acks, true
 		}

@@ -143,7 +143,9 @@ class Node:
                     if self.says == -2:
                         self._write(w, 0, codec.K_ERROR, rid, b"no")
                         continue
-                    self._write(w, self.slow, codec.K_ACK, rid, bytes([self.says, 2]) + bytes(8), batch)
+                    self._write(
+                        w, self.slow, codec.K_ACK, rid, bytes([codec.ACK_BY_ID | self.says, 2]) + bytes(6), batch
+                    )
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
@@ -159,8 +161,8 @@ class Node:
                 assert isinstance(lp, _Loop)
                 lp.clock.now += self.stalls.pop(kind, 0)
                 if batch is not None:
-                    self.outcome.append((batch, body[0]))
-                if batch is not None and body[0] in (0, 1):
+                    self.outcome.append((batch, body[0] & ~codec.ACK_BY_ID))
+                if batch is not None and body[0] & ~codec.ACK_BY_ID in (0, 1):
                     self.k.stored.setdefault(batch, now())
 
         if late:

@@ -126,12 +126,12 @@ l0_status start_at(const start_said *said, size_t n, l0_cursor *out);
  * `skip` past each batch; *batches their number. */
 l0_status batches_take(const uint8_t *body, size_t n, bool timed, l0_cursor *skip, l0_events *out,
                        size_t *batches);
-/* set in the first byte of an ack that names its nodes by id (peer protocol 12); the rest of that
+/* set in the first byte of an ack, which names its nodes by id (peer protocol 12); the rest of that
  * byte is its status */
 #define ACK_BY_ID 0x80u
-/* The length of the ack b begins with, 0 if it begins with none (leader0's `ack_len`): u8 status |
- * u8 copies, then from a node before peer protocol 12 a bit for each node below 32 and the batch's
- * CRC (10 bytes in all), else the CRC, a u16 count and as many u32 node ids, in ascending order. */
+/* The length of the ack b begins with, 0 if it begins with none (leader0's `ack_len`): u8
+ * ACK_BY_ID | status, u8 copies, the batch's CRC, a u16 count and as many u32 node ids, in
+ * ascending order. */
 size_t ack_len(const uint8_t *b, size_t n);
 /* Whether an AppendMany's answer is n acks, one after another, and no more. */
 bool acks_split(const uint8_t *body, size_t len, size_t n);

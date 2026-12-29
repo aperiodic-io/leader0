@@ -174,15 +174,10 @@ static fake *fake_new(handler on) {
 
 /* (the listener stays open till the process ends: a node's accept thread holds it) */
 
-/* An ack as a node of peer protocol 12 sends it, held by nodes 1 and 40; as one before it sends it,
- * held by nodes 0 and 1. */
+/* An ack, held by nodes 1 and 40. */
 static void ack(buf *out, uint8_t status) {
     uint8_t a[16] = {0x80 | status, 2, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 40, 0, 0, 0};
     buf_put(out, a, 16);
-}
-static void old_ack(buf *out, uint8_t status) {
-    uint8_t a[10] = {status, 2, 3, 0, 0, 0, 0, 0, 0, 0};
-    buf_put(out, a, 10);
 }
 
 static action acks_ok(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
@@ -205,20 +200,6 @@ static action acks_ok(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t
 static action acks_named(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
     if (kind != K_CONTROL) return acks_ok(f, kind, b, n, rk, out);
     buf_str(out, f->json);
-    return REPLY;
-}
-/* (one ack in each layout) */
-static action acks_old_then_ok(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
-    if (kind == K_CONTROL) return acks_ok(f, kind, b, n, rk, out);
-    *rk = K_ACK;
-    old_ack(out, 0);
-    if (kind == K_APPEND_MANY) ack(out, 1);
-    return REPLY;
-}
-static action acks_old_conflict(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
-    (void)f, (void)kind, (void)b, (void)n;
-    *rk = K_ACK;
-    old_ack(out, 2);
     return REPLY;
 }
 static action acks_unknown(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
@@ -450,21 +431,6 @@ static void append_many(void) {
     l0_batch_in zs[2] = {{s0, "z", 1, 0, &EV, 1, L0_OK}, {s0, "a", 1, 5, &EV, 1, L0_OK}};
     CHECK(l0_append_many(c, zs, 2, L0_CODEC_NONE, 0) == L0_OUTCOME_UNKNOWN);
     CHECK(zs[0].status == L0_OK && zs[1].status == L0_OUTCOME_UNKNOWN);
-    l0_close(c);
-
-    /* the acks of a node before peer protocol 12, and of one of it, in one frame and alone */
-    fake *old[1] = {fake_new(acks_old_then_ok)};
-    c = client_of(old, 1, 500, 5000);
-    CHECK(l0_append_many(c, two, 2, L0_CODEC_NONE, 0) == L0_OK && old[0]->appends == 1);
-    CHECK(l0_append(c, s0, "w", 9, 0, &EV, 1, L0_CODEC_NONE, 0) == L0_OK && old[0]->appends == 2);
-    l0_producer *p;
-    CHECK(l0_producer_new(c, s0, "p", &p) == L0_OK && l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
-    CHECK(l0_producer_sync(p) == L0_OK && old[0]->appends == 3);
-    l0_producer_free(p);
-    l0_close(c);
-    fake *no[1] = {fake_new(acks_old_conflict)};
-    c = client_of(no, 1, 500, 5000);
-    CHECK(l0_append(c, s0, "w", 9, 0, &EV, 1, L0_CODEC_NONE, 0) == L0_REFUSED && no[0]->appends == 1);
     l0_close(c);
 }
 

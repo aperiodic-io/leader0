@@ -327,7 +327,12 @@ func (f *follower) answer(kind byte, body []byte) (byte, []byte, time.Duration) 
 		var w uint64
 		fmt.Sscanf(b.log.Writer, "w%d", &w)
 		f.sent = append(f.sent, [2]uint64{w, b.first})
-		acks = append(acks, f.says, 2, 0, 0, 0, 0, 0, 0, 0, 0)
+		switch {
+		case f.says&ackByID != 0: // (an id it claims is not there: no ack)
+			acks = append(acks, f.says, 2, 0, 0, 0, 0, 1, 0)
+		default:
+			acks = append(acks, ackByID|f.says, 2, 0, 0, 0, 0, 0, 0)
+		}
 	}
 	return kindAck, acks, f.slow
 }
@@ -1613,15 +1618,15 @@ func TestPropsABatchThatMayBeStoredIsNeverToldRefused(t *testing.T) {
 						switch {
 						case what < 7:
 						case what < 9:
-							body, may = []byte{3, 1}, true
+							body, may = []byte{ackByID | 3, 1}, true
 						case what == 9:
 							body, may = nil, true // (damaged)
 						case what == 10:
-							body, may = []byte{0, 1}, true
+							body, may = []byte{ackByID, 1}, true
 						default:
 							continue
 						}
-						body = append(body, make([]byte, max(0, 10-len(body)))[:min(8, 4*len(body))]...)
+						body = append(body, make([]byte, 6)[:min(6, 3*len(body))]...)
 						did = append(did, fmt.Sprintf("%d answers %v", i, body))
 						c := conns[i]
 						c.heard.Add(1)
@@ -1669,7 +1674,7 @@ func TestModelAnAppendCostsTheSameHoweverManyWait(t *testing.T) {
 			return g.out[len(g.out)-1]
 		}
 		stored := func(o *outgoing) {
-			o.take(answer{f: frame{kindAck, make([]byte, 10)}}, g.count)
+			o.take(answer{f: frame{kindAck, []byte{ackByID, 0, 0, 0, 0, 0, 0, 0}}}, g.count)
 		}
 		var out []*outgoing
 		for range waiting {
