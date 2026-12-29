@@ -20,6 +20,8 @@ Feature: A node's config holds what the cell serves, and a setting it does not i
       | node_key                   | "k"   | not built yet |
       | repair_interval_ms         | 60000 | the mesh's    |
       | retention_hourz            | 1     | not a setting |
+      | archive                    | {"url": "file:///nowhere"} | dropped: object_store took its place |
+      | tls                        | {"cert": "c", "key": "k", "cas": "a"} | unknown field `cas` |
 
   Scenario: A node whose class of streams is compacted refuses to start, saying compacted streams are dropped
     Given a 1-node cluster with 1 MiB segments
