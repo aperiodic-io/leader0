@@ -1616,10 +1616,9 @@ fn an_edition_hears_of_each_batch_the_log_takes_once() {
     let [b0, b1, b2] = [0, 1, 2].map(|n| batch("s", "w", 1, n * 2, 2, 0));
     let len = |b: &bytes::Bytes| b.len() as u64;
     assert_eq!(put(&mut t, 1, Kind::Append, client, &b0), Done::Stored(0));
-    assert!(!matches!(
-        put(&mut t, 2, Kind::Append, client, &b0),
-        Done::Stored(_)
-    ));
+    // (a retry: the same batch, of the same identity)
+    let again = sent(&mut t, 2, 1, Kind::Append, client, &b0);
+    assert_eq!(again, Done::Duplicate);
     assert_eq!(of(&t, "s"), (2, len(&b0)));
     // (one past a gap waits, and is counted with the one that fills it)
     put(&mut t, 3, Kind::Append, client, &b2);

@@ -552,7 +552,7 @@ writer. What it is told, and when, is the engine's; what it makes of it is the e
 | Promise | Check |
 |---|---|
 | `stored`: each client's batch the log takes is heard of once, on every node alike, as its entry is applied: one that waited at a gap with the one that fills it, never a retry (a duplicate, or an owner's batch stored already), never the cell's own | `table::model_table::an_edition_hears_of_each_batch_the_log_takes_once` |
-| `wrote`: the cell's own batch is told as it was stored | the same |
+| `wrote`: the cell's own batch is told as the log took it: stored, waiting at a gap, or a duplicate of one it took | the same |
 | `due`: asked with the clock its leader's tick was given and the cell's writer | `core::model_cell::an_edition_is_asked_for_the_cell_s_batch_with_the_leader_s_clock_and_the_cell_s_writer` |
 | `writer`: the same on each of a cell's nodes, whatever the order of its Raft ids, and another for another cell's | `edition::model::each_cell_writes_its_own_batches_under_a_writer_of_its_own` |
 
