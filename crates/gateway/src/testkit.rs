@@ -8,7 +8,7 @@ use crate::admit::{self, testing::Counted};
 use crate::frames::Shared;
 use crate::http::{Http, Key, Products, Tenant};
 use anyhow::Result;
-pub use leader0_testkit::{Node, Seen, node as one_node, seen_by};
+pub use leader0_testkit::{Node, Seen, Sent, node as one_node, seen_by, sent_by};
 use leader0_wire::proto::{Kind, encode_append, parse_frame_ack};
 use std::net::SocketAddr;
 use std::sync::Arc;

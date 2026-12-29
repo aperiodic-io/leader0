@@ -1147,6 +1147,12 @@ async fn store(
     mut plan: impl FnMut(&Ds) -> Plan,
 ) -> Result<u64, Response<Body>> {
     let (mut again, mut plain, t) = (false, false, request_time());
+    // (a stream held under another's client, a reader's or another token's, is taken over
+    // again as the writer's: its appends reach the nodes with the writer's token, which they
+    // count and limit, under `forward_tokens`)
+    if g.as_ref().is_some_and(|ds| !ds.owner.is_of(nodes)) {
+        *g = None;
+    }
     loop {
         match create {
             true => creatable(nodes, stream, g).await?,
@@ -6089,5 +6095,52 @@ mod model {
             *seen.lock().unwrap(),
             ["acme", "tok"].map(String::from).into_iter().collect()
         );
+    }
+
+    /// Why: a stream a reader's request took over, as the door's own, is the door's until a
+    /// writer's: with `forward_tokens` a tenant's appends to it reach the nodes with the
+    /// tenant's token, so the nodes count and limit the tenant whoever came first, and never
+    /// the door for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_writer_after_a_reader_reaches_the_nodes_with_its_own_token() {
+        let tokens = serde_json::json!([{"token": "acme", "prefixes": ["acme/"]}]);
+        let node = one_node()
+            .set("tokens", tokens)
+            .set("peer_token", "peers")
+            .start()
+            .await;
+        let (nodes, _, sent) = leader0_gateway::testkit::sent_by(node.addr()).await;
+        let cfg = serde_json::json!({
+            "nodes": [nodes], "node_token": "tok", "forward_tokens": true,
+            "tokens": [{"token": "acme", "prefixes": ["acme/"]},
+                       {"token": "reader", "prefixes": ["acme/"], "write": false}],
+        });
+        let cfg = serde_json::from_value(cfg).unwrap();
+        let open = async || {
+            let (http, _) = leader0_gateway::testkit::open_counted(&cfg, PRODUCTS).unwrap();
+            let at = http.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+            (http, at.unwrap())
+        };
+        let ((_http, at), (_other, fresh)) = (open().await, open().await);
+        let text = "content-type: text/plain\r\n";
+        let put = ask(at, "PUT", "/v1/stream/x", text, "").await;
+        assert_eq!(put.status / 100, 2, "{put:?}");
+        let read = ask_as(fresh, "reader", "GET", "/v1/stream/x?offset=-1", "", "").await;
+        assert_eq!(read.status, 200, "{read:?}");
+        let of = |t: &str| sent.lock().unwrap().get(t).copied().unwrap_or(0);
+        let before = (of("acme"), of("tok"));
+        // (bytes that do not compress, as the client may before it sends them)
+        let body: String = (0..1024)
+            .map(|_| format!("{:016x}", rand::random::<u64>()))
+            .collect();
+        let post = ask(fresh, "POST", "/v1/stream/x", text, &body).await;
+        assert_eq!(post.status / 100, 2, "{post:?}");
+        let (acme, tok) = (of("acme") - before.0, of("tok") - before.1);
+        assert!(
+            acme > 16 << 10 && tok < 16 << 10,
+            "acme sent {acme}, the door {tok}"
+        );
+        let read = ask_as(fresh, "reader", "GET", "/v1/stream/x?offset=-1", "", "").await;
+        assert_eq!((read.status, read.body.len()), (200, body.len()));
     }
 }
