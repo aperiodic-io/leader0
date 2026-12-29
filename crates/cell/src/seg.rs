@@ -1410,9 +1410,9 @@ mod model {
         /// Why: a build before this one says less in the same places. Its files are refused by name,
         /// and not read as others, nor called damaged.
         #[test]
-        fn files_of_an_older_build_are_refused_by_name(of in 0usize..3, more in prop::collection::vec(any::<u8>(), 200..300)) {
+        fn files_of_an_older_build_are_refused_by_name(of in 0usize..4, more in prop::collection::vec(any::<u8>(), 200..300)) {
             let dir = tempfile::tempdir().unwrap();
-            let (kind, magic) = [("snap", b"L0CSNP17"), ("idx", b"L0CIDX02"), ("old", b"L0COLD01")][of];
+            let (kind, magic) = [("snap", b"L0CSNP17"), ("snap", b"L0CSNP21"), ("idx", b"L0CIDX02"), ("old", b"L0COLD01")][of];
             let p = name(dir.path(), kind, 1);
             let mut b = more;
             // (that of what is kept has its head at its end)
