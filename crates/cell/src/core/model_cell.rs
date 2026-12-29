@@ -7077,3 +7077,101 @@ fn a_node_not_yet_formed_drops_a_raft_message() {
     c.heard(from, Peer::Raft(Box::new(m), 0, 0), out).unwrap();
     assert!(c.raft.is_none() && !c.formed());
 }
+
+/// Why: the oldest entry that the archive has not is how far behind the archive is said to be. Once
+/// read, it is that entry's time till the archive has it, though the entry stops reading: one that
+/// rots after it was counted makes the archive no less behind. (And each entry is read once.)
+#[test]
+fn what_the_archive_lacks_is_counted_from_an_entry_that_rotted_after_it_was_read() {
+    let mut s = Sim::new(0);
+    s.in_order = true;
+    for i in 0..300 {
+        s.append(i % N);
+        turn(&mut s);
+    }
+    let c = s.core(0);
+    let time = |c: &Core<Req>, i| {
+        let b = c.wal.store.entry(i).unwrap()?;
+        clients(&b).then(|| u64_at(&b, 0)).flatten()
+    };
+    let of: Vec<(u64, u64)> = (1..c.applied / 2)
+        .filter_map(|i| Some((i, time(c, i)?)))
+        .collect();
+    // (one whose next has another time: else what comes after it would say the same)
+    let at = of.windows(2).find(|w| w[0].1 != w[1].1).unwrap()[0];
+    c.table.left.stored = at.0 - 1;
+    assert_eq!(c.unstored(), Some(at));
+    rot(&s, 0, at.0);
+    assert_eq!(s.core(0).unstored(), Some(at));
+}
+
+/// Why: a leader's op joins the group that it fits in: one of its own is another entry, and a sync on
+/// every disk, for the time that it says. One that does not fit has a group of its own, or the entry
+/// would be past what a node takes.
+#[test]
+fn the_time_that_a_leader_says_joins_the_group_it_fits_in() {
+    use crate::edition::model::Names;
+    let mut s = Sim::new(0);
+    let c = s.core(0);
+    let keep = ("keep:s:100".to_string(), 1, 0, 1);
+    c.table.edition = Box::new(Names(vec![keep], Default::default()));
+    c.table.newest_ms = 1;
+    let now = 10_000;
+    let said = c
+        .table
+        .edition
+        .ages(now, 1, c.cfg.retention_interval_ms)
+        .unwrap();
+    let (most, op) = (GROUP.min(c.most() / 2), op::OP_HEAD + said.len());
+    for room in 0..2 * op {
+        let mut g = u64::MAX.to_le_bytes().to_vec();
+        let body = vec![0; most - room - g.len() - op::OP_HEAD];
+        op::put(&mut g, Kind::Command, 1, 1, &[&body]);
+        c.queue = vec![g];
+        c.age(now);
+        let fits = room >= op;
+        assert_eq!(c.queue.len(), if fits { 1 } else { 2 }, "{room} bytes left");
+        assert!(c.queue.iter().all(|g| g.len() <= most), "{room}");
+    }
+}
+
+/// Why: the cell's own batches are numbered by its own writer, the same on each of its nodes and on
+/// no other cell's (`edition::writer`), and one may be due by the leader's clock: an edition is
+/// asked for its next with both.
+#[test]
+fn an_edition_is_asked_for_the_cell_s_batch_with_the_leader_s_clock_and_the_cell_s_writer() {
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<(u64, String)>>>;
+    struct Asks(Asked);
+    impl crate::edition::State for Asks {
+        fn apply(&mut self, _: &[u8], _: (u64, u64)) -> anyhow::Result<Result<(), String>> {
+            Ok(Ok(()))
+        }
+        fn save(&self) -> Vec<u8> {
+            vec![]
+        }
+        fn any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn due(&self, _: &dyn Fn(&str) -> bool, now_ms: u64, writer: &str) -> Option<Bytes> {
+            self.0.lock().unwrap().push((now_ms, writer.into()));
+            None
+        }
+    }
+    let (mut s, l, _) = Sim::led(0);
+    let asked = Asked::default();
+    s.core(l).table.edition = Box::new(Asks(asked.clone()));
+    let from = s.now;
+    (0..200).for_each(|_| s.beat(&[0, 1, 2]));
+    let asked = asked.lock().unwrap().clone();
+    let writer = crate::edition::writer(&s.core(l).disk.formed);
+    assert!(
+        !writer.is_empty() && asked.iter().all(|(_, w)| *w == writer),
+        "{asked:?}"
+    );
+    // (the clock its tick was given)
+    let clock = asked.iter().map(|a| a.0);
+    assert!(
+        !asked.is_empty() && clock.into_iter().all(|ms| ms > from && ms <= s.now),
+        "{asked:?}"
+    );
+}

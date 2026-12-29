@@ -39,6 +39,7 @@ pub mod owned;
 pub mod panics;
 #[cfg(feature = "export")]
 pub mod parquet;
+pub mod procs;
 pub mod suspend;
 pub mod tiered;
 
@@ -179,6 +180,12 @@ pub struct Mesh {
     pub dir: Option<tempfile::TempDir>,
     pub n: usize,
     pub procs: Arc<Mutex<Vec<Option<Child>>>>,
+    /// The threads killing and starting nodes while a step runs (`killer`): the World's drop
+    /// stops them before it kills the nodes.
+    pub killers: procs::Killers,
+    /// The node a step stopped as a stream's first, second or third node, by stream and which:
+    /// the node a later step of that stream's node means while it is down (`its_node`).
+    pub its_down: HashMap<(String, String), usize>,
     pub client: Option<Arc<MeshClient>>,
     /// What stands in front of the nodes for its clients (features/leader.feature).
     pub relays: Arc<leader::Relays>,
@@ -332,6 +339,8 @@ impl std::fmt::Debug for Mesh {
 
 impl Drop for Mesh {
     fn drop(&mut self) {
+        // (first: a killer may be starting a node again, which then is in its slot)
+        let _ = self.killers.stop();
         for s in &self.subs {
             s.1.store(true, Ordering::Release);
         }
@@ -339,7 +348,8 @@ impl Drop for Mesh {
             stop.store(true, Ordering::Release);
         }
         let mut gateway = self.gateway.lock().unwrap();
-        for c in (self.procs.lock().unwrap().iter_mut().flatten())
+        let mut procs = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+        for c in (procs.iter_mut().flatten())
             .chain(gateway.iter_mut())
             .chain(self.more_gateways.iter_mut().map(|g| &mut g.0))
         {
@@ -382,7 +392,7 @@ impl Mesh {
         if let Some(at) = self.panic_at.get(&i) {
             cmd.env("LEADER0_PANIC_AT", at).env("RUST_BACKTRACE", "0");
         }
-        self.procs.lock().unwrap()[i] = Some(serve(cmd, self.root(), i));
+        procs::put(&self.procs, i, || serve(cmd, self.root(), i));
     }
 
     /// The power goes at node `i`: the process dies, and so does what its disk was not told
@@ -1062,10 +1072,9 @@ pub async fn append_with_kills(
     kills: u32,
 ) {
     let i = new_writer(w, size, copies);
-    let (stop, killer) = killer(w, node, kills);
+    killer(w, node, kills);
     w.append(i, n).await;
-    stop.store(true, Ordering::Release);
-    killer.join().unwrap();
+    w.killers.stop().unwrap();
     w.wait_ready(node).await;
 }
 
@@ -1081,19 +1090,32 @@ pub async fn append_many_with_kills(
     node: usize,
     kills: u32,
 ) {
-    let (stop, killer) = killer(w, node, kills);
+    killer(w, node, kills);
     append_many(w, k, n, size, copies, String::new(), String::new()).await;
-    stop.store(true, Ordering::Release);
-    killer.join().unwrap();
+    w.killers.stop().unwrap();
     w.wait_ready(node).await;
 }
 
-/// Node `node` killed `kills` times, spread over a run, until `stop` is set.
-pub fn killer(w: &Mesh, node: usize, kills: u32) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
-    let stop = Arc::new(AtomicBool::new(false));
-    let (procs, root, stop2) = (w.procs.clone(), w.root().to_path_buf(), stop.clone());
+/// Node `node` killed `kills` times, spread over a run, until the World's killers are stopped
+/// (`Mesh::killers`: by the step, or by the World's drop if the step panicked).
+pub fn killer(w: &Mesh, node: usize, kills: u32) {
+    let root = w.root().to_path_buf();
     // (on the binary it runs: a Community node's is not the Enterprise one)
     let bin = w.bin(node);
+    killer_with(w, node, kills, move || {
+        serve(Command::new(&bin), &root, node)
+    })
+}
+
+/// `killer`, starting the node again with `start`.
+pub fn killer_with(
+    w: &Mesh,
+    node: usize,
+    kills: u32,
+    mut start: impl FnMut() -> Child + Send + 'static,
+) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (procs, stop2) = (w.procs.clone(), stop.clone());
     // the killer: SIGKILL, restart, wait, repeat, spread over the run
     let killer = std::thread::spawn(move || {
         for _ in 0..kills {
@@ -1108,10 +1130,10 @@ pub fn killer(w: &Mesh, node: usize, kills: u32) -> (Arc<AtomicBool>, std::threa
             }
             // (the fault: the node stays down a moment before its restart)
             std::thread::sleep(Duration::from_millis(100));
-            procs.lock().unwrap()[node] = Some(serve(Command::new(&bin), &root, node));
+            procs::put(&procs, node, &mut start);
         }
     });
-    (stop, killer)
+    w.killers.add(stop, killer);
 }
 
 /// A node took its clients' appends in frames of several (`Kind::AppendMany`): more appends
@@ -1576,8 +1598,15 @@ pub async fn keyed_twice(w: &mut Mesh, a: String, b: String, key: String, stream
     }
 }
 
-/// The stream's first, second or third node, as the cluster says where the stream is.
+/// The stream's first, second or third node, as the cluster says where the stream is; while
+/// a node a step stopped as that node is down, that node (the cluster may name another its
+/// `k`th node then, which a step starting it again would start a second time).
 pub async fn its_node(w: &Mesh, stream: &str, k: &str) -> usize {
+    if let Some(&i) = w.its_down.get(&(stream.to_string(), k.to_string()))
+        && !w.is_up(i)
+    {
+        return i;
+    }
     let nodes = w.client().nodes_of(stream, 0).await.unwrap();
     nodes[["first", "second", "third"]
         .iter()
@@ -1592,7 +1621,10 @@ pub async fn its_node(w: &Mesh, stream: &str, k: &str) -> usize {
 pub async fn its_node_is(w: &mut Mesh, k: String, stream: String, how: String) {
     let i = its_node(w, &stream, &k).await;
     match how.as_str() {
-        "stopped" => stop(w, i).await,
+        "stopped" => {
+            stop(w, i).await;
+            w.its_down.insert((stream, k), i);
+        }
         "started" => start(w, i).await,
         // (a node with peers acknowledges nothing till enough answered it, `restart_looks`)
         "started and has heard its peers" => {
@@ -6398,6 +6430,51 @@ pub async fn gateway(w: &mut Mesh, tenant: String, prefix: String) {
     w.tenants.insert(tenant, Arc::new(t));
 }
 
+/// Two Community gateways' HTTP doors before the nodes, each with `tenant`'s token for
+/// `prefix`, forwarding the token a tenant presents to the nodes (`forward_tokens`), as an
+/// operator writes their configs.
+#[given(
+    regex = r#"^two gateways before the nodes, each forwarding the token tenant "(\w+)" presents for "([\w/]+)"$"#
+)]
+pub async fn forwarding_gateways(w: &mut Mesh, tenant: String, prefix: String) {
+    w.community_gateway = true;
+    for (i, name) in ["gateway", "gateway-2"].into_iter().enumerate() {
+        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+        let cfg = serde_json::json!({
+            "listen_http": format!("127.0.0.1:{port}"),
+            "nodes": w.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "node_token": w.token,
+            "forward_tokens": true,
+            "tokens": [{"token": format!("tok-{tenant}"), "prefixes": [prefix]}],
+        });
+        let file = w.root().join(format!("{name}.json"));
+        std::fs::write(&file, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        if i == 0 {
+            w.http_port = Some(port);
+            w.start_gateway().await;
+            continue;
+        }
+        let log = std::fs::File::create(w.root().join(format!("{name}.log"))).unwrap();
+        let child = Command::new(community_gateway_bin())
+            .arg("--config")
+            .arg(file)
+            .env("RUST_LOG", "warn")
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .expect("spawn the second gateway");
+        w.more_gateways.push((child, port));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "the second gateway is not up");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 #[then(regex = r#"^the gateway's log warns that token prefix "([^"]+)" reaches past its name$"#)]
 pub async fn gateway_warns_prefix(w: &mut Mesh, prefix: String) {
     let log = std::fs::read_to_string(w.root().join("gateway.log")).unwrap();
@@ -6413,8 +6490,6 @@ pub async fn post_through_both(w: &mut Mesh, tenant: String, secs: u64) {
         .chain(w.more_gateways.iter().map(|g| g.1))
         .collect();
     assert_eq!(ports.len(), 2);
-    let file = w.root().join("event.bin");
-    std::fs::write(&file, vec![7u8; 1024]).unwrap();
     let end = Instant::now() + Duration::from_secs(secs);
     let acked = Arc::new(std::sync::atomic::AtomicU64::new(0));
     // four clients a gateway, each posting back to back to a stream of its own
@@ -6422,11 +6497,16 @@ pub async fn post_through_both(w: &mut Mesh, tenant: String, secs: u64) {
         (ports.iter().enumerate()).flat_map(|(g, port)| (0..4).map(move |c| (g, c, *port)));
     let threads: Vec<_> = posting
         .map(|(g, c, port)| {
+            let file = w.root().join(format!("event-{g}-{c}.bin"));
             let (acked, data) = (acked.clone(), format!("@{}", file.display()));
             let auth = format!("Authorization: Bearer tok-{tenant}");
             let url = format!("http://127.0.0.1:{port}/v1/streams/{tenant}/g{g}-c{c}/events");
             std::thread::spawn(move || {
                 while Instant::now() < end {
+                    // (bytes of its own each, which do not compress: a node counts a token's
+                    // rate in the bytes it stores)
+                    let event: Vec<u8> = (0..1024).map(|_| rand::random::<u8>()).collect();
+                    std::fs::write(&file, event).unwrap();
                     let out = Command::new("curl")
                         .args(["-sS", "-o", "/dev/null", "-w", "%{http_code}"])
                         .args(["--max-time", "10", "-H", &auth, "-X", "POST"])
@@ -8138,76 +8218,133 @@ pub async fn append_with_power_cuts(
         true => (0..w.n).collect(),
         false => node.split(" and ").map(|k| k.parse().unwrap()).collect(),
     };
-    let lose = w.lossy.expect("a filesystem that loses unsynced writes");
-    let (procs, root, nodes2) = (w.procs.clone(), w.root().to_path_buf(), nodes.clone());
+    assert!(w.lossy.is_some(), "a filesystem that loses unsynced writes");
     let addrs: Vec<String> = (w.addrs.iter())
         .map(|a| a.to_string().trim_start_matches("tcp://").to_string())
         .collect();
-    let killer = std::thread::spawn(move || {
-        let mut lost = (0, 0);
-        for _ in 0..cuts {
-            // a cut lands under load: after the nodes are back and taking writes again
-            for &k in &nodes2 {
-                while std::net::TcpStream::connect(&addrs[k]).is_err() {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
-            // (the fault's timing, not a wait: when in the load the cut lands)
-            std::thread::sleep(Duration::from_millis(300 + rand::random::<u64>() % 700));
-            // the cut lands while a disk holds writes it was not told to keep: the processes
-            // stopped, then their journals read (a stopped process syncs nothing more)
-            let pids: Vec<i32> = (nodes2.iter())
-                .map(|&k| procs.lock().unwrap()[k].as_ref().unwrap().id() as i32)
-                .collect();
-            loop {
-                for &pid in &pids {
-                    let mut status = 0;
-                    // SAFETY: a signal to, and a wait for, a child process this test started
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
-                        assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
-                    }
-                }
-                if (nodes2.iter()).any(|k| lostwrites::unsynced(&root.join(format!("n{k}")))) {
-                    break;
-                }
-                for &pid in &pids {
-                    // SAFETY: a signal to a child process this test started
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        libc::kill(pid, libc::SIGCONT)
-                    };
-                }
-                // (the fault: the processes run on a moment before the next stop, not a wait)
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            // every process first, then what their disks had not been told to keep
-            for &k in &nodes2 {
-                if let Some(mut c) = procs.lock().unwrap()[k].take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-            }
-            for &k in &nodes2 {
-                let dir = root.join(format!("n{k}"));
-                let (writes, entries) = lostwrites::cut(&dir, lose);
-                lost = (lost.0 + writes, lost.1 + entries);
-                let mut cmd = Command::new(node_bin());
-                lostwrites::preload(&mut cmd, &dir);
-                procs.lock().unwrap()[k] = Some(serve(cmd, &root, k));
-            }
-        }
-        lost
+    let root = w.root().to_path_buf();
+    let (done, lost) = power_cuts(w, nodes.clone(), cuts, addrs, move |k| {
+        let mut cmd = Command::new(node_bin());
+        lostwrites::preload(&mut cmd, &root.join(format!("n{k}")));
+        serve(cmd, &root, k)
     });
     // at least `n` batches, and on until the last cut: every cut lands under load
-    while w.writers[i].acked < n || !killer.is_finished() {
+    while w.writers[i].acked < n || !done.load(Ordering::Acquire) {
         w.append(i, 10).await;
     }
-    let lost = killer.join().unwrap();
+    w.killers.stop().unwrap();
+    let lost = *lost.lock().unwrap();
     w.lost = (w.lost.0 + lost.0, w.lost.1 + lost.1);
     for k in nodes {
         w.wait_ready(k).await;
+    }
+}
+
+/// The cuts of `append_with_power_cuts`, in a thread of the World's killers (`Mesh::killers`):
+/// `cuts` times, once every node of `nodes` answers at its address in `addrs`, they lose power
+/// together (`Mesh::lossy`), and `start` starts each again. Returns what is set as the thread
+/// ends (its cuts made, or stopped), and the writes and directory entries the cuts took back.
+#[allow(clippy::type_complexity)]
+pub fn power_cuts(
+    w: &Mesh,
+    nodes: Vec<usize>,
+    cuts: u32,
+    addrs: Vec<String>,
+    mut start: impl FnMut(usize) -> Child + Send + 'static,
+) -> (Arc<AtomicBool>, Arc<Mutex<(usize, usize)>>) {
+    let lose = w.lossy.unwrap_or(lostwrites::Lose::All);
+    let root = w
+        .dir
+        .as_ref()
+        .map(|d| d.path().to_path_buf())
+        .unwrap_or_default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let lost = Arc::new(Mutex::new((0, 0)));
+    let (procs, stop2, done2, lost2) = (w.procs.clone(), stop.clone(), done.clone(), lost.clone());
+    let killer = std::thread::spawn(move || {
+        let stopped = || stop2.load(Ordering::Acquire);
+        cut_loop(
+            &procs, &root, &nodes, cuts, &addrs, lose, &mut start, &lost2, &stopped,
+        );
+        done2.store(true, Ordering::Release);
+    });
+    w.killers.add(stop, killer);
+    (done, lost)
+}
+
+/// `power_cuts`' thread: it returns early once `stopped`, but never between a cut's kill and
+/// its nodes' start (the step waits for them after it).
+#[allow(clippy::too_many_arguments)]
+fn cut_loop(
+    procs: &Mutex<Vec<Option<Child>>>,
+    root: &Path,
+    nodes: &[usize],
+    cuts: u32,
+    addrs: &[String],
+    lose: lostwrites::Lose,
+    start: &mut impl FnMut(usize) -> Child,
+    lost: &Mutex<(usize, usize)>,
+    stopped: &impl Fn() -> bool,
+) {
+    for _ in 0..cuts {
+        // a cut lands under load: after the nodes are back and taking writes again
+        for &k in nodes {
+            while std::net::TcpStream::connect(&addrs[k]).is_err() {
+                // (stopped: the World is going, and with it maybe the node)
+                if stopped() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        // (the fault's timing, not a wait: when in the load the cut lands)
+        std::thread::sleep(Duration::from_millis(300 + rand::random::<u64>() % 700));
+        // the cut lands while a disk holds writes it was not told to keep: the processes
+        // stopped, then their journals read (a stopped process syncs nothing more)
+        let pids: Vec<i32> = (nodes.iter())
+            .map(|&k| procs.lock().unwrap()[k].as_ref().unwrap().id() as i32)
+            .collect();
+        loop {
+            for &pid in &pids {
+                let mut status = 0;
+                // SAFETY: a signal to, and a wait for, a child process this test started
+                #[allow(unsafe_code)]
+                unsafe {
+                    assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+                    assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+                }
+            }
+            if (nodes.iter()).any(|k| lostwrites::unsynced(&root.join(format!("n{k}")))) {
+                break;
+            }
+            for &pid in &pids {
+                // SAFETY: a signal to a child process this test started
+                #[allow(unsafe_code)]
+                unsafe {
+                    libc::kill(pid, libc::SIGCONT)
+                };
+            }
+            if stopped() {
+                return;
+            }
+            // (the fault: the processes run on a moment before the next stop, not a wait)
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // every process first, then what their disks had not been told to keep
+        for &k in nodes {
+            if let Some(mut c) = procs.lock().unwrap()[k].take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        for &k in nodes {
+            let (writes, entries) = lostwrites::cut(&root.join(format!("n{k}")), lose);
+            let mut lost = lost.lock().unwrap();
+            *lost = (lost.0 + writes, lost.1 + entries);
+            drop(lost);
+            procs::put(procs, k, || start(k));
+        }
     }
 }
 

@@ -23,7 +23,7 @@ fuzz_target!(|entries: Vec<(Num, Vec<One>)>| {
             }
         }
         // (`Core::note`)
-        if let Some(due) = t.edition.due(&|s| t.marks.writes(s)) {
+        if let Some(due) = t.edition.due(&|s| t.marks.writes(s), 0, "cell-f") {
             op::put(&mut b, op::Kind::Append, 0, 0, &[&due]);
         }
         // (one this build does not serve is refused, loudly: a node of it stops there)

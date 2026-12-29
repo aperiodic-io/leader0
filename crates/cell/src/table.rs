@@ -954,12 +954,19 @@ impl Table {
                     upto: 0,
                     prev: (0, 0),
                 };
-                match op.kind {
+                // (each batch the log takes, as it shows it, on every node alike: one that waited at a
+                // gap with the one that fills it, a retry never: `State::stored`)
+                let (mut events, mut bytes) = (0u64, 0u64);
+                let show = &mut |at: u32, r: &Rec| {
+                    (events, bytes) = (events + r.count as u64, bytes + r.len as u64);
+                    show(at, r)
+                };
+                let done = match op.kind {
                     Kind::Append => {
                         let done = self.plain(h, rec, no, show);
                         match done {
                             Done::Stored(_) | Done::Waits | Done::Duplicate if cell => {
-                                self.edition.wrote(h.stream, h.first);
+                                self.edition.wrote(h.stream, h.first, &body[skip..]);
                             }
                             Done::Taken if cell => {
                                 let l = self.get(h.stream);
@@ -975,7 +982,11 @@ impl Table {
                         let how = (u64_at(body, 0).unwrap_or(0), body[8] != 0);
                         self.own(h, rec, how, no, show)
                     }
+                };
+                if events > 0 && !cell {
+                    self.edition.stored(h.stream, events, bytes, accept_ms);
                 }
+                done
             }
             Kind::Delete | Kind::Claim => match (u64_at(body, 0), name) {
                 (_, Some(name)) if !self.marks.writes(name) => Done::Refused(Refusal::Moving),

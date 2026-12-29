@@ -153,6 +153,9 @@ pub struct Tenant {
     pub(crate) expires_s: Option<u64>,
     /// `TENANT_TAILS`: a token's own, or the one of a key's tenant (`Http::places`).
     pub tails: Arc<Semaphore>,
+    /// What its requests reach the nodes with: the token's or key's own client with
+    /// `Config::forward_tokens` (`Shared::client_of`), a share link's `Shared::shares`.
+    pub client: Client,
 }
 
 impl Tenant {
@@ -333,11 +336,12 @@ impl Http {
         };
         for (t, held) in door.shared.tenants.clone() {
             let tenant = Tenant {
-                cfg: t,
                 held,
                 key: None,
                 expires_s: None,
                 tails: Arc::new(Semaphore::new(TENANT_TAILS)),
+                client: door.shared.client_of(&t.token),
+                cfg: t,
             };
             door.tenants.push(Arc::new(tenant));
         }
@@ -503,6 +507,7 @@ impl Http {
                     key: Some(Key::Token(token.into())),
                     expires_s: None,
                     tails,
+                    client: self.shared.client_of(token),
                 }))
             }
             Ok(None) => unknown(),
@@ -637,6 +642,7 @@ impl Http {
             key,
             expires_s: Some(claims.e),
             tails: links,
+            client: self.shared.shares.clone(),
         });
         t.meter(Use::Requests, 1);
         Ok(t)
@@ -773,7 +779,7 @@ impl Http {
                     // a position names only writer logs the stream has, as a node checks a key's
                     // commit (the door commits under the nodes' token)
                     if !cursor.is_empty() {
-                        let end = match self.client.end_unsettled(stream).await {
+                        let end = match tenant.client.end_unsettled(stream).await {
                             Ok(end) => end,
                             Err(e) => return unknown(e),
                         };
@@ -790,12 +796,12 @@ impl Http {
                     // first: another door's rewind is this door's to follow, and a commit
                     // behind the group's moves nothing, the Resume model's rule A)
                     let committed = match q.get("rewind").map(|r| r.as_str()) {
-                        Some("true") => self.client.rewind(group, stream, &cursor).await,
+                        Some("true") => tenant.client.rewind(group, stream, &cursor).await,
                         Some(_) => {
                             return refuse(StatusCode::BAD_REQUEST, "?rewind= is true or absent");
                         }
-                        None => match self.client.position(group, stream).await {
-                            Ok(_) => self.client.commit(group, stream, &cursor).await,
+                        None => match tenant.client.position(group, stream).await {
+                            Ok(_) => tenant.client.commit(group, stream, &cursor).await,
                             Err(e) => Err(e),
                         },
                     };
@@ -807,7 +813,7 @@ impl Http {
                         Err(e) => unknown(e),
                     };
                 }
-                let (at, _, generation, _) = match self.client.position(group, stream).await {
+                let (at, _, generation, _) = match tenant.client.position(group, stream).await {
                     Ok(p) => p,
                     Err(e) => return unknown(e),
                 };
@@ -855,7 +861,7 @@ impl Http {
                 scoped(tenant.cfg.writes(&stream), &stream)?;
                 // (its writer's arena is of the deleted stream: the next append starts anew)
                 self.writers.lock().remove(&stream);
-                match self.client.delete(&stream).await {
+                match tenant.client.delete(&stream).await {
                     Ok(epoch) => Ok(json(
                         StatusCode::OK,
                         serde_json::json!({ "deleted_below": epoch }),
@@ -885,7 +891,7 @@ impl Http {
                 };
                 let max = q.get("max_bytes").and_then(|m| m.parse().ok());
                 let max = max.unwrap_or(READ_BYTES).clamp(1, MAX_READ_BYTES);
-                let read = self.owned_read(&stream, epoch, from.unwrap_or(0), max);
+                let read = self.owned_read(tenant, &stream, epoch, from.unwrap_or(0), max);
                 let (page, bytes) = read.await?;
                 tenant.meter(Use::ReadBytes, bytes);
                 Ok(json(StatusCode::OK, page))
@@ -928,10 +934,11 @@ impl Http {
                         "from_ms and to_ms are milliseconds",
                     );
                 };
-                let consumer = self.reader(&stream, q.get("cursor").map_or("", String::as_str))?;
+                let cursor = q.get("cursor").map_or("", String::as_str);
+                let consumer = self.reader(tenant, &stream, cursor)?;
                 // (to where the stream ends now: it ends however fast a writer appends; and a
                 // cluster that cannot say is a status, not a body cut short)
-                let end = match self.client.end(&stream).await {
+                let end = match tenant.client.end(&stream).await {
                     Ok(end) => end,
                     Err(e) => return refuse(StatusCode::BAD_GATEWAY, format!("{e:#}")),
                 };

@@ -2154,7 +2154,9 @@ dependencies = [
 name = "leader0-testkit"
 version = "0.9.0"
 dependencies = [
+ "bytes",
  "leader0-client",
+ "leader0-wire",
  "libc",
  "serde_json",
  "tempfile",

@@ -88,16 +88,23 @@ pub trait State: Send {
     }
     /// The next batch that the cell itself is to write, of a stream that is written `here`: the
     /// same bytes whoever asks, till `wrote` hears of it, and `MOST_DUE` at most, which `apply` sees to. The
-    /// leader has it logged, one at a time.
-    fn due(&self, _here: &dyn Fn(&str) -> bool) -> Option<Bytes> {
+    /// leader has it logged, one at a time. `now_ms`: the leader's clock, which may say when one is
+    /// due, never what it holds; `writer`: the cell's own (`writer`), for a batch numbered by this
+    /// state.
+    fn due(&self, _here: &dyn Fn(&str) -> bool, _now_ms: u64, _writer: &str) -> Option<Bytes> {
         None
     }
     /// How many are due.
     fn owes(&self) -> usize {
         0
     }
-    /// The batch of `due` that begins at `first` is in `stream`. (Said once more, it changes nothing.)
-    fn wrote(&mut self, _stream: &str, _first: u64) {}
+    /// The batch of `due` that begins at `first` is in `stream`, as `batch`. (Said once more, it
+    /// changes nothing.)
+    fn wrote(&mut self, _stream: &str, _first: u64, _batch: &[u8]) {}
+    /// A batch of a client's, of `events` in `bytes`, that the log took for `stream`, accepted at
+    /// `ms`: heard once each, on every node alike, as its entry is applied, and one that waited at
+    /// a gap with the one that fills it. Never a retry, nor the cell's own.
+    fn stored(&mut self, _stream: &str, _events: u64, _bytes: u64, _ms: u64) {}
     /// It is not: `stream` has others there, up to `next`. It is due again, from there on.
     fn taken(&mut self, _stream: &str, _first: u64, _next: u64) {}
 
@@ -174,6 +181,17 @@ impl Local for () {}
 pub struct Floor {
     pub ms: u64,
     pub sure: u64,
+}
+
+/// The writer of the cell's own batches (`State::due`): the same on each of its nodes, and on none of
+/// another cell's, as it is of the Raft ids its members were formed with, which are drawn.
+pub fn writer(formed: &[u64]) -> String {
+    let mut ids = formed.to_vec();
+    ids.sort_unstable();
+    let ids: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+    let d = leader0_wire::keys::digest(&ids);
+    let hex: String = d[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("cell-{hex}")
 }
 
 /// Whether a floor is due to rise, of streams that keep what is no older than `age`: in steps of `every`,
@@ -535,11 +553,11 @@ pub mod model {
         fn goes(&self) -> usize {
             self.0.iter().filter(|n| n.0.starts_with("shut:")).count()
         }
-        fn due(&self, here: &dyn Fn(&str) -> bool) -> Option<Bytes> {
+        fn due(&self, here: &dyn Fn(&str) -> bool, _: u64, _: &str) -> Option<Bytes> {
             let s = self.notes().find(|s| self.owed(s) && here(s))?;
             Some(note(s, self.wrote_to(s)))
         }
-        fn wrote(&mut self, stream: &str, first: u64) {
+        fn wrote(&mut self, stream: &str, first: u64, _: &[u8]) {
             if self.owed(stream) && first == self.wrote_to(stream) {
                 *self.1.entry(stream.into()).or_default() += 1;
             }
@@ -640,7 +658,8 @@ pub mod model {
         assert!(e.contains("does not serve"), "{e}");
         let k = Presented::of("t", "k", [0; 32]).unwrap();
         assert!(none.opens(&k, 1).is_none() && none.answer(&Control::Tenants, 1).is_none());
-        assert!(none.due(&|_| true).is_none() && none.owes() == 0 && none.hides("s").is_none());
+        let due = none.due(&|_| true, 0, "");
+        assert!(due.is_none() && none.owes() == 0 && none.hides("s").is_none());
         let c = Command::CreateTenant { id: "a".into() };
         let cfg = NodeConfig::single(0, "", "d".into(), "own".into());
         assert_eq!(none.takes(c.clone(), &cfg, 1).unwrap(), c);
@@ -680,5 +699,17 @@ pub mod model {
         }
         // (with no steps at all, one that would not rise is not due)
         assert!(!moves(100, 10, 110, 500, 0));
+    }
+
+    /// Why: two cells' own batches of one stream meet when one cell's streams are copied into the
+    /// other: under one writer they would be the same numbers, and the second cell's refused for good.
+    #[test]
+    fn each_cell_writes_its_own_batches_under_a_writer_of_its_own() {
+        let one = super::writer(&[7, 3, 5]);
+        assert!(one.starts_with("cell-") && one.len() <= 32, "{one}");
+        assert_eq!(super::writer(&[5, 7, 3]), one);
+        for other in [&[7, 3, 6][..], &[7, 3], &[3, 5, 7, 9]] {
+            assert_ne!(super::writer(other), one);
+        }
     }
 }

@@ -102,6 +102,8 @@ mod model {
             tls: None,
             nodes: vec![format!("tcp://{through}")],
             node_token: "tok".into(),
+            forward_tokens: false,
+            node_tokens: Default::default(),
             tokens: vec![
                 tenant("acme", "acme/", true),
                 tenant("acme-reads", "acme/", false),
@@ -2335,6 +2337,8 @@ mod model {
             tls: None,
             nodes: vec!["tcp://127.0.0.1:1".into()],
             node_token: "tok".into(),
+            forward_tokens: false,
+            node_tokens: Default::default(),
             tokens: vec![tenant(token, "acme/", true)],
             inflight_bytes: 1 << 20,
             rpc_timeout_ms: 100,

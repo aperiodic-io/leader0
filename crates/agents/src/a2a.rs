@@ -642,10 +642,19 @@ impl Follow {
                 self.woke = false;
                 return Some(out);
             }
-            let from = self.door.reader(&self.stream, &self.cursor).ok()?;
+            let from = self
+                .door
+                .reader(&self.tenant, &self.stream, &self.cursor)
+                .ok()?;
             let (door, wait) = (&self.door, self.door.keep_alive);
-            if let Some(comment) =
-                (door.wait_live(&self.stream, from.cursor(), wait, &mut self.woke)).await
+            if let Some(comment) = (door.wait_live(
+                &self.tenant,
+                &self.stream,
+                from.cursor(),
+                wait,
+                &mut self.woke,
+            ))
+            .await
             {
                 return Some(comment);
             }
@@ -848,7 +857,9 @@ impl crate::AgentDoor {
     ) -> Result<(Option<Value>, u64), Refusal> {
         let (mut task, mut from) = (None, 0);
         loop {
-            let (page, bytes) = self.owned_read(stream, epoch, from, READ_BYTES).await?;
+            let (page, bytes) = self
+                .owned_read(tenant, stream, epoch, from, READ_BYTES)
+                .await?;
             tenant.meter(Use::ReadBytes, bytes);
             let next = page["next_seq"].as_u64().unwrap_or_default();
             let events = page["events"].as_array().cloned().unwrap_or_default();
