@@ -138,16 +138,18 @@ AGENTS.md. The last column of the summary says what holds them once the code is 
 
 | # | What goes | Lines removed | Risk | PRs | Depends on |
 |---|---|---:|---|---:|---|
-| 1 | **The old engine, `crates/node`, less what the cell keeps** (section 4) | ~68,000 | high, staged | 12–15 | section 4's steps |
+| 1 | **The old engine, `crates/node`, less what the cell keeps** (section 4) | ~65,000 | high, staged | 12–15 | section 4's steps |
 | 2 | **Old-engine models** | 8,368 | low, once #1 lands | 1 | 1 |
 | 3 | **`crates/node-agents`**, ported to the cell (section 4, E3) | ~4,000 net | medium | (in 1) | E1 |
-| 4 | **The Iceberg export** (`export/iceberg.rs`, fuzz `iceberg_manifest` and `iceberg_metadata`, model `export_iceberg`, the `apache-avro` and `miniz_oxide` deps) | ~5,500 | low | 1 | none |
-| 5 | **`crates/router`**: no shipped binary links it (models `router`, `router_lease`; `router.feature` and its steps; `docs/TRACE-ROUTER.md`) | ~4,700 | low | 1 | none |
-| 6 | **Models of things never built or already dead** (`db_log`, `archive_pack`, `traces_reader`, `manifest_chain`, `emptiest`) | 3,615 | none | 1 | #311 for `emptiest`; #216 for `db_log` |
-| 7 | **The SDKs' mesh layer** (quorum reads, hash routing, hedging, `missed`) in all five SDKs | ~4,000 (estimate) | medium | 5 (one a SDK) | wire v2's `NotLeader` (section 5), or the cell's forwarding as it is |
-| 8 | **Mesh-era docs**: `docs/ARCHITECTURE.md` rewritten for the cell alone; `spec/OWNED.md` and `OWNED-CONFIG.md` shrunk to the cell's owned streams; finished proposals (`cell.md`, `one-node-binary.md`, `scale-out.md`, `dependency-rewrites.md`) moved to `docs/proposals/done/` or deleted | ~3,000 (estimate) | none | 2 | 1 |
-| 9 | **The cell's own config**: a `CellConfig` with only what the cell serves, `deny_unknown_fields`, and no `unserved()` list | ~700 | low | 1 | E1 |
-| 10 | Dead dependencies (above) | ~10 | none | 1 | none |
+| 4 | **Models of things never built or already dead** (`db_log`, `archive_pack`, `traces_reader`, `manifest_chain`, `emptiest`) | 3,615 | none | 1 | #311 for `emptiest`; #216 for `db_log` |
+| 5 | **The SDKs' mesh layer** (quorum reads, hash routing, hedging, `missed`) in all five SDKs | ~4,000 (estimate) | medium | 5 (one a SDK) | wire v2's `NotLeader` (section 5), or the cell's forwarding as it is |
+| 6 | **Mesh-era docs**: `docs/ARCHITECTURE.md` rewritten for the cell alone; `spec/OWNED.md` and `OWNED-CONFIG.md` shrunk to the cell's owned streams; finished proposals (`cell.md`, `one-node-binary.md`, `scale-out.md`, `dependency-rewrites.md`) moved to `docs/proposals/done/` or deleted | ~3,000 (estimate) | none | 2 | 1 |
+| 7 | **The cell's own config**: a `CellConfig` with only what the cell serves, `deny_unknown_fields`, and no `unserved()` list | ~700 | low | 1 | E1 |
+| 8 | Dead dependencies (above) | ~10 | none | 1 | none |
+
+**Kept by the owner's decision**, and so not in this list: the Kafka listener (adapted to the cell,
+step K), the Iceberg export (it moves with the export in E1), `crates/router` (no shipped binary
+links it today; revisit later), and the C and C++ SDKs.
 
 ### 1–3. The old engine
 
@@ -161,9 +163,10 @@ and `leader0-node-single-agents` go too. With them go the old engine's shuttle t
 run against `leader0-node-single`, and the test hooks of the `test-util` feature.
 
 **What stays:** a crate named `leader0-export`, or a module of the cell. It holds `export*`
-without Iceberg (~12.9k), `archive` and `obj` (~1.7k), `ObjectStoreConfig`, `digests` and the
+with Iceberg (~17.6k), `archive` and `obj` (~1.7k), `ObjectStoreConfig`, `digests` and the
 utilities (~0.6k). The export's model tests stay as they are, and so do the archive's and the
-export's Kani proofs and fuzz targets. `leader0-export-compactor` stays.
+export's Kani proofs and fuzz targets, Iceberg's (`export_iceberg`, `iceberg_manifest`,
+`iceberg_metadata`) included. `leader0-export-compactor` stays.
 
 **The invariants after the deletion:**
 
@@ -180,30 +183,9 @@ on `leader0-node-single` becomes a one-node cell: `leader0-node init --nodes 1`,
 old data directory is refused by name, as it already is. A Community install has no
 `leader0-node-single` command. Its admin commands are `leader0-node`'s (`status`, `streams`,
 `read`, …). The settings in the cell's "Not built yet" list that section 4 drops are refused by
-name, or unknown once item 9 lands.
+name, or unknown once item 7 lands.
 
-### 4. Iceberg
-
-**What goes:** `export/iceberg.rs` (4,686 lines), the `export_iceberg` model (378), the fuzz
-targets `iceberg_manifest` and `iceberg_metadata`, the `apache-avro` and `miniz_oxide`
-dependencies, the Iceberg scenarios of `export.feature`, and the Iceberg half of
-`docs/EXPORT-FORMATS.md`.
-
-**What stays:** Parquet with the Delta log.
-
-**What an operator sees change:** an export that names the Iceberg format is refused by name.
-
-### 5. Router
-
-**What goes:** `crates/router` is not linked by `leader0-gateway-community`, `leader0-node` or the
-CLI. Only `crates/acceptance-agents` links it, as a dev-dependency that starts it from a test.
-Delete it, together with `router.feature` and its steps, the `router` and `router_lease` models,
-and `docs/TRACE-ROUTER.md`. An edition outside this repository that starts the router moves the
-crate in with it.
-
-**What a client sees change:** nothing that a shipped binary does today.
-
-### 6. Models of nothing
+### 4. Models of nothing
 
 **What goes:** `db_log`, `archive_pack` and `traces_reader` are modelled before being built, and
 nothing builds them. `db_log` is the model of #216's store: it goes only if #216 does not land. `manifest_chain`
@@ -212,7 +194,7 @@ their configs in `pr` and `nightly`, and their rows in `spec/README.md`.
 
 **What stays:** a proposal that is built later brings its model back with its first PR, as AGENTS.md asks.
 
-### 7. The SDKs on a cell
+### 5. The SDKs on a cell
 
 **What goes, in every SDK:** stream hashing to a node, the hedging of an append across a stream's
 nodes, quorum reads (`ask_quorum`, and the quorum in `start_at` and in a consumer's resume), and a
@@ -232,10 +214,10 @@ round-trips. A client still lists the cell's nodes, but only to find one that is
 Before wire v2 the SDKs can lean on the cell's forwarding as it is. With wire v2 they get
 `NotLeader` inline (section 5).
 
-### 9. The cell's config
+### 7. The cell's config
 
 The cell reads the old engine's 75-field `NodeConfig`. It ignores the mesh's settings (repair,
-summaries, the control plane's timings, `copy_ratio`, `dormant_after_ms`, …) and refuses about 15
+summaries, the control plane's timings, `dormant_after_ms`, …) and refuses about 15
 others one by one (`node.rs::unserved`). Replace it with a `CellConfig` that holds the fields the
 cell serves, and refuse unknown fields. The refusal tests become one property: a config with an
 unknown field is refused by name. The example configs under `docs/` lose their dead
@@ -249,11 +231,11 @@ is deleted. Here is what blocks it, item by item, in order:
 | Step | What | Blocks | PRs |
 |---|---|---|---:|
 | **E1** | Move what the cell uses from `leader0-node` (the table in section 1) into `leader0-export` or the cell. Cut the export's `LocalNode` dependency down to its `Host` trait, which the cell implements. | everything below | 2–3 |
-| **E2** | The cell's own config (item 9). | E5, T | 1 |
+| **E2** | The cell's own config (item 7). It refuses `compacted`, `compacted_stream_bytes_max` and `copy_ratio` by name, where today it reads and ignores the last two. | E5, T | 1 |
 | **E3** | The agents' features on the cell: context extents (a class's rules applied at the leader, as an op), forks of owned streams (an op of the log), the extents event read, and the traces export (an `Exporter` type, which the export already takes). The cell's edition hook (`edition.rs`) has the shape for this. The `NOT_IN_BUILD` refusals in `serve.rs` go. Each step gets a model first (`cell_fork`, `cell_extents`), as AGENTS.md asks. | E4, and every scenario of `acceptance-agents` | 3–4 |
 | **E4** | `testkit`, `dev` (`gateway-community/src/dev.rs`) and the tests of the gateway's crates start `leader0-node` as a one-node cell, not `leader0-node-single-agents`. `testkit`'s config gains `retention_ms`, because the cell refuses a stream with no age limit. | E6, K | 1–2 |
 | **K** | The Kafka listener on the cell (measured below). Its door answers the cell's refusal of an oversized batch as `MESSAGE_TOO_LARGE`, its tests' node gets segments large enough for the batches they send, and a `@cluster` scenario kills the leader during a produce. | E7 | 1–2 |
-| **T** | Tiered streams on the cell, on the archive's object-store path (below). | E7 (so `object_store.feature`'s tiered scenarios move rather than go) | 4–5 |
+| **T** | Tiered streams on the cell, with split packs and the upload limit, on the archive's object-store path (below). | E7 (so `object_store.feature`'s tiered scenarios move rather than go) | 5–6 |
 | **E5** | The `node` suite runs against a one-node cell. Each of the 148 old-engine-only scenarios is either **kept** (it passes on the cell, perhaps after a step change), **ported** (a feature the cell keeps; see the list below), or **deleted** with the name of a feature section 4 drops. Do it file by file, `storage`, `single-node`, `export` and `object_store` first. | E6 | 3–4 |
 | **E6** | `release.yml` ships `leader0-node` alone, and the Community install docs say `init --nodes 1`. | E7 | 1 |
 | **E7** | Delete `crates/node` (less E1's crate) and `crates/node-agents`, the old engine's models (item 2) and, once T has its own, `tiered`, its CI jobs (shuttle, Kani, the `node` suite against `leader0-node-single`, the perf-gate rows of `leader0-node-single`), and the old engine's sections of AGENTS.md, `spec/README.md` and `docs/`. | — | 2 |
@@ -279,7 +261,8 @@ through `leader0-client` (`Client` and `Owner`), and the cell serves every owner
 
 So adapting Kafka is K's 1 or 2 PRs, done with E4, and no change of the listener's design.
 
-**Tiered streams on the cell (T).** The owner keeps this feature. Port it, model first. There is one
+**Tiered streams on the cell (T), with split packs and the upload limit.** The owner keeps all three
+and wants them built as one: port them, model first. There is one
 object-store path, the cell's archive (`bucket.rs`, `archive.rs`, the `CellBucket` model). The leader
 already puts every entry in the bucket before retention may take it off the disks (rule
 `stored_first`, `op::Kind::Stored`). A tiered stream is then a stream whose batches the archive
@@ -288,8 +271,9 @@ keeps past the disk's age limit, until `remote_retention_ms`:
 1. **Model first:** `cell_tier` in `crates/models`, from the old `tiered` model's promises. A cold
    read returns the batches as they were taken, byte for byte. A batch leaves the disk only once
    the archive has it. A read from the start begins at the remote floor. A delete is refused,
-   to be tried again, while the store does not answer. Each rule gets a switch and a config that
-   fails without it. About 500 lines.
+   to be tried again, while the store does not answer. A busy stream's age limit leaves the other
+   streams' packs whole. The upload cap never holds an append past its ack. Each rule gets a
+   switch and a config that fails without it. About 600 lines.
 2. **An index of what the archive holds of a tiered stream** (stream → run, pack, range). It is
    kept in a run's `State`, so a node replaced empty finds it in the bucket. About 1 PR.
 3. **The cold read:** a cursor read below the disk's floor is served by a ranged GET of the pack.
@@ -298,11 +282,17 @@ keeps past the disk's age limit, until `remote_retention_ms`:
    tiered stream, and past the disk's limit for any other. A delete is a mark in the run's state.
    1 PR, plus the scenarios that come back: the 7 of `docs/ARCHITECTURE.md`'s list and
    `tiered.feature`'s 3.
+5. **A busy stream's own packs (`split_stream_bytes`) and the upload cap (`upload_bytes_per_sec`)**,
+   in the archive's pass itself, not beside it. A stream past the split size goes to packs of its
+   own, so its retention and compaction rewrite no other stream's pack. The cap paces the pass,
+   which runs off the append path, so it delays the archive and never an ack. The archive's lag
+   (and so retention, by `stored_first`) waits for it. 1 PR, and the 2 scenarios of
+   `docs/ARCHITECTURE.md`'s list come back.
 
 Restore then reads the same objects, so a restored cell keeps its tiered history. There is no
 `REMOTE` table, no second uploader and no second pack format: the old engine's `tier.rs` (4,838
 lines) and its packer go in E7, and the archive's format that E1 keeps is the only one. The size
-is 4 to 5 PRs, adding an estimated 4,000 to 5,000 lines with their property tests.
+is 5 to 6 PRs, adding an estimated 5,000 to 6,000 lines with their property tests.
 
 **What the cell does not have, and what to do with each** (from `docs/ARCHITECTURE.md`, "Not
 built yet"). With no backward compatibility, nothing has to come back for a user who has data:
@@ -314,10 +304,17 @@ built yet"). With no backward compatibility, nothing has to come back for a user
 | A cap on a stream's writer logs | **Port**. It is a small bound on memory that one client can otherwise grow. |
 | Idle streams leaving memory | **Defer** to the 500k-streams work. Don't port the old engine's `dormant` code. |
 | A panicking request failing alone | **Defer**. The node restarts and recovers. |
-| Tiered streams (`tier`, `remote_retention_ms`) | **Port** (T, above). The owner's decision. |
-| Write caching (`flush_delay_ms`) | **Port later**, after one engine and T, at a lower priority (below). |
-| `copy` into a cell | **Don't build** (below). |
-| Compacted streams, the one-node file backup, fair group filling, `delete_within_ms`, per-node keys, split packs and the upload limit, `copy_ratio` | **Owner's call.** Their old-engine code, models and docs go with E7 either way. A feature that is kept comes back on the cell, with its model first. |
+| Tiered streams (`tier`, `remote_retention_ms`), split packs (`split_stream_bytes`) and the upload limit (`upload_bytes_per_sec`) | **Port, as one step** (T, above). The owner's decision. |
+| Write caching (`flush_delay_ms`) | **Port later**, after one engine and T (W, below). |
+| Fair group filling between prefixes | **Port at low priority**, after W (L, below). |
+| `delete_within_ms` | **Port at low priority**, after W (L, below). |
+| Per-node keys (`node_key`, `require_node_keys`) | **Port at low priority**, after W, under security (L, below). |
+| `copy` into a cell | **Dropped** (below). |
+| Compacted streams (`compacted`, `compacted_stream_bytes_max`) | **Dropped before 1.0.** E2 refuses both by name. Their old-engine code, models and docs go with E7. They come back, if ever, on the cell, model first. |
+| `copy_ratio` | **Dropped.** The cell keeps what streams retain in its kept file (`old.rs`), bounded to half the cap, and copies nothing forward in the log. E2 refuses it by name. The old engine's code, model configs and docs for it go with E7. |
+| The one-node file backup (`backup`) and its restore | **Dropped.** The cell's archive to an object store covers it, a directory (`file:///dir`) included, with `leader0-node restore`. The docs say so now. `backup.rs` (794 lines) and its scenarios go with E7. |
+
+Every row is decided.
 
 **Write caching (W), after one engine and T.** The model (`cell_cache`) must cover the one exception
 AGENTS.md makes to "Ack means durable":
@@ -335,18 +332,35 @@ AGENTS.md makes to "Ack means durable":
 - The 10 scenarios that `docs/ARCHITECTURE.md` lists come back. AGENTS.md's exception names the
   cell in place of `LocalNode::open_as`.
 
-**`copy` (moving 0.10 data into a cell) is not needed.** There is no 0.10 data to move, and an old
-data directory is already refused by name. Don't build it. Delete the old engine's `import`
-(`node/import.rs`, 741 lines) and the `import` model (405) with E7, and the "`copy` into a cell"
-entry of the docs now. Keep what the cell's mover and `restore` use of `leader0-wire`'s `import`.
+**Low priority, after W (L), each model first:**
+
+- **Fair group filling.** The model checks that a small writer under one prefix is not held behind
+  another prefix's backlog: each prefix with a write waiting gets a share of the next group, so
+  its wait is bounded by a few groups whatever the other's backlog. The scenario of
+  `docs/ARCHITECTURE.md`'s list comes back.
+- **`delete_within_ms`.** The model checks that deleted or expired bytes are gone from the disk
+  and from the store within the bound, across a restart and a leader change, and that no
+  acknowledged byte still retained is removed. It extends `cell_bucket` for the store's side. The
+  4 scenarios of the list come back.
+- **Per-node keys (security).** The model checks that a node whose key is taken out of the list
+  is refused by the others, on peer and Raft traffic, while they go on, and that no request is
+  accepted from a peer that is not authenticated (AGENTS.md's invariant). The scenario of the list
+  comes back.
+
+**`copy` into a cell is dropped (the owner's decision): not built.** There is no 0.10 data to move,
+and an old data directory is already refused by name. The old engine's `import`
+(`node/import.rs`, 741 lines) and the `import` model (405) go with E7. This PR takes the
+"`copy` into a cell" entry out of the "Not built yet" lists of `docs/ARCHITECTURE.md` and
+`docs/proposals/cell.md`. What the cell's mover and `restore` use of `leader0-wire`'s `import`
+stays. The parked branch `claude/cell-copy-receive` (`b94a89a`) will not be merged.
 
 **`serve --single`:** no such flag. A one-node cell is `init --nodes 1`, the same engine and the
 same commands.
 
-The size of E1 to E7 with K: **13 to 17 PRs, removing about 80,000 lines.** T adds 4 to 5 PRs
-and an estimated 4,000 to 5,000 lines. W comes later. That is
-`crates/node` less ~15k kept, node-agents less what E3 ports, the old engine's models, and the
-old-engine steps of `crates/acceptance`.
+The size of E1 to E7 with K: **13 to 17 PRs, removing about 77,000 lines.** That is `crates/node`
+less the ~20k kept, node-agents less what E3 ports, the old engine's models, and the old-engine
+steps of `crates/acceptance`. T adds 5 to 6 PRs and an estimated 5,000 to 6,000 lines. W and L
+come later.
 
 ## 5. Wire v2
 
@@ -355,7 +369,7 @@ in the same train. Each part removes code. Take only the parts that do:
 
 | Part | What it deletes | Keep? |
 |---|---|---|
-| `NotLeader` inline, with the leader's address | the clients' hashing and hedging (item 7), and the cell's forwarding hop | yes |
+| `NotLeader` inline, with the leader's address | the clients' hashing and hedging (item 5), and the cell's forwarding hop | yes |
 | No gap holding | `gap_held_ms`, `max_held_batches_per_feed`, the feeds' held queues on both sides | yes |
 | One kind of stream (owned and plain unified: an owner is a producer that expects a number and holds an epoch) | `wire/src/owned.rs`, the `Owner` frame, and each SDK's owner layer (`owned.go` 425, `owned.rs` 827, `owner.py`, `owner.ts`) | yes, the largest client cut |
 | A fixed-size `Ack` | the variable ack codecs in six languages | yes |
@@ -373,7 +387,7 @@ the server, plus one per SDK. Old peers and clients are refused by name at the h
 - **Hold #223** (a Parquet writer of our own) and **#280** (an S3 store of our own) until E7. Each
   adds ~3k lines to replace a dependency that works. Take them only with a measured reason (build
   time, a bug, size), and then delete the dependency in the same PR.
-- **Hold #222** (klaw search in the models). It rewrites 36 model files that items 2 and 6
+- **Hold #222** (klaw search in the models). It rewrites 36 model files that items 2 and 4
   then delete. Rebase it onto what remains after E7.
 
 #199 (the S3 client proof of concept) stays open: the owner keeps it. #216 and #218 are handled
@@ -383,19 +397,20 @@ outside this plan. #320 is merging.
 because `restore` uses it, but wire nothing to it), cross-cell placement, archive packing across
 logs, the traces reader, a new SDK language, and new framework adapters in the SDKs.
 
-**SDK surface to drop before 1.0**, in every SDK: the mesh options (item 7), the owner as a
+**SDK surface to drop before 1.0**, in every SDK: the mesh options (item 5), the owner as a
 separate type (at wire v2), and the reader's record of what it missed. Every SDK stays, C and
 C++ included, through wire v2.
 
 ## 7. Order
 
-1. **Now, in parallel, each 1 PR:** items 10 (dead deps), 6 (dead models), 5 (router) and 4 (Iceberg).
-2. **Owner decisions:** the rows of section 4 marked "owner's call".
-3. **One engine:** E1 → E2 → E3, and T (after E1 and E2) → E4 with K, and E5, in parallel →
-   E6 → E7, with items 2, 3 and 8 in E7.
-4. **The SDKs:** item 7, one PR per SDK, once E4 has every SDK's integration tests on a cell.
-5. **Wire v2** (section 5), then the owner-layer cut in every SDK.
-6. **Write caching** (W), at a lower priority.
+1. **Now, in parallel, each 1 PR:** items 8 (dead deps) and 4 (dead models).
+2. **One engine** (every owner decision is in):
+   E1 → E2 → E3, and T (after E1 and E2) → E4 with K, and E5, in parallel → E6 → E7, with items
+   2, 3 and 6 in E7.
+3. **The SDKs:** item 5, one PR per SDK, once E4 has every SDK's integration tests on a cell.
+4. **Wire v2** (section 5), then the owner-layer cut in every SDK.
+5. **Write caching** (W).
+6. **Low priority** (L): fair group filling, `delete_within_ms`, per-node keys.
 
 Every PR in this plan says which test failed first, or, for a deletion, which scenarios and
 formal checks still hold the promise. Every PR runs `scripts/ci-local.sh` and the formal gate
