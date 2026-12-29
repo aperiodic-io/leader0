@@ -343,7 +343,8 @@ pub struct Count {
 
 impl Count {
     /// As a snapshot had it, by the shares of now. (What a tenant wrote before it had one counts as it
-    /// did, till it is dropped.)
+    /// did, till it is dropped. A log that had no shares counted nothing, so the first time shares
+    /// come on only what the log takes after this node's snapshot is counted.)
     pub fn read(self, shares: Arc<Shares>) -> Count {
         let mut sum = Bytes::new();
         let all = self.pieces.iter().flat_map(|p| &*p.1);
