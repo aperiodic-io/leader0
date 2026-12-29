@@ -1148,6 +1148,36 @@ mod props {
         assert_eq!(rows_of(file.into()).unwrap(), rows);
     }
 
+    /// Why: the compactor beside the nodes has its node behind an `Arc`: what it is told of the
+    /// node's logs, batches, holes and times is what the node itself says.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shared_node_says_what_the_node_says() {
+        use super::super::Host;
+        let (node, _data, _table, _url) = node("delta", 2).await;
+        append(&node, 0).await;
+        append(&node, 1).await;
+        let (one, both) = (&*node, &node);
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        assert_eq!(Host::compacts(both, "s"), Host::compacts(one, "s"));
+        let of = |f: Vec<crate::proto::Frontier>| f.into_iter().map(|f| f.log).collect::<Vec<_>>();
+        let logs = of(Host::logs_of(both, "s").unwrap());
+        assert_eq!(logs, of(Host::logs_of(one, "s").unwrap()));
+        assert_eq!(logs, [log.clone()]);
+        let got = Host::batches(both, &log, 0, 1 << 20).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got, Host::batches(one, &log, 0, 1 << 20).unwrap());
+        assert_eq!(
+            Host::past_gone(both, &log, 0),
+            Host::past_gone(one, &log, 0)
+        );
+        let at = Host::cursor_at(both, "s", 0).unwrap();
+        assert_eq!(at, Host::cursor_at(one, "s", 0).unwrap());
+    }
+
     /// Why: an error says which file, or an operator of a table of thousands finds it by hand.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_file_is_named() {
