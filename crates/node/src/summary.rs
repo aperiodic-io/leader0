@@ -1575,6 +1575,25 @@ mod props {
             prop_assert_eq!(decode_stream(&encode_stream(&s)), None);
         }
 
+        /// Why: a log's word no longer used is written 0, and one that is not is damage, not a
+        /// word to read past: a summary holding one is refused.
+        #[test]
+        fn a_summary_whose_unused_word_is_not_0_is_refused(word in 1u64.., top: u64) {
+            let l = LogSum { writer: "w".into(), top, ..Default::default() };
+            let s = StreamSum { logs: vec![l], ..Default::default() };
+            let b = encode_stream(&s);
+            let body = &b[..b.len() - 4];
+            // (the log's last: the word, its top, its newest, its cold and gone counts)
+            let mut tail = W(vec![]);
+            [0, top, 0, 0, 0].into_iter().for_each(|x| tail.u64(x));
+            let at = body.len() - tail.0.len();
+            prop_assert_eq!(&body[at..], &tail.0[..]);
+            let mut w = W(body[..at].to_vec());
+            [word, top, 0, 0, 0].into_iter().for_each(|x| w.u64(x));
+            prop_assert_eq!(decode_stream(&b), Some(s));
+            prop_assert_eq!(decode_stream(&w.done()), None);
+        }
+
         /// Why: this release reads only the summaries, the checkpoint and the object store's
         /// rows it writes (`VERSION`): one of any version before it (a release before wrote it)
         /// or after is refused, loudly, naming its format and what the operator does, never
