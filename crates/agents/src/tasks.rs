@@ -347,9 +347,13 @@ impl crate::AgentDoor {
         // a cancel, a re-drive, an end past the TTL: the newest claim's, read as it stands
         // (the model's `Cancel` and `Redrive`): a claim of a task that has not ended takes it
         // over or ends it, never leaves it (`redrive_takes_over`: it fenced the driver)
-        // (the re-driver's: a claim here takes the task over from its driver, `Config::node_tokens`)
-        let redrive = &self.shared.redrive;
-        let mut owner = (self.task_claim(tenant, redrive, &stream).await).map_err(internal)?;
+        // (a get of a task whose driver went takes it over with the re-driver's token,
+        // `node_tokens`; a tenant's own cancel, and an end past the TTL, with the tenant's)
+        let nodes = match op == TaskOp::Get && t.redrive(now) {
+            true => &self.shared.redrive,
+            false => self.client_for(tenant, &stream),
+        };
+        let mut owner = (self.task_claim(tenant, nodes, &stream).await).map_err(internal)?;
         let held = owner.read(0, RECORDS_BYTES).await;
         let held = held.map_err(|e| internal(owner_refusal(&e)))?;
         let mut all: Vec<Vec<u8>> = held.into_iter().map(|(_, b)| b.to_vec()).collect();
@@ -1010,10 +1014,31 @@ mod model {
         let at = at.unwrap();
         let id = waits(at, "acme/t", 200).await;
         assert_eq!(ended(at, &id).await["status"], "completed");
+        // a tenant's own cancel, and its end past the TTL, are the tenant's
+        let id = waits(at, "acme/c", 5_000).await;
+        let (status, said) = ask(at, "acme", "tasks/cancel", json!({"taskId": id})).await;
+        assert_eq!(status, 200, "{said}");
+        assert_eq!(get(at, "acme", &id).await["result"]["status"], "cancelled");
+        let old = "00000000000000000000000000000003";
+        let now = leader0_client::now_ms();
+        let rec = Record::Created {
+            tool: "wait".into(),
+            arguments: json!({"stream": "acme/r", "timeout_ms": 200}),
+            at_ms: now - TTL_MS - 10,
+            ttl_ms: TTL_MS,
+            until_ms: now,
+        };
+        let mut o = client(&node)
+            .own(&stream_of("acme/", old).unwrap())
+            .await
+            .unwrap();
+        o.append(&[(0, &rec.to_json())]).await.unwrap();
+        o.told().await;
+        assert_eq!(get(at, "acme", old).await["result"]["status"], "failed");
         assert_eq!(
             *seen.lock().unwrap(),
             ["acme".to_string()].into(),
-            "created and read"
+            "created, read, cancelled and expired"
         );
         // a task left as a driver that went leaves it, written past the door
         let gone = "00000000000000000000000000000001";
@@ -1040,6 +1065,47 @@ mod model {
             p.sync().await.is_err(),
             "the re-driver's token wrote past the tasks"
         );
+    }
+
+    /// Why: the re-driver acts with its own token alone, so what the nodes give that token is all
+    /// it can do (hostile: one the operator scoped away from the tasks' streams takes no task
+    /// over, and the task stays as its driver left it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_re_driver_the_nodes_keep_from_the_tasks_takes_none_over() {
+        let tokens = json!([{"token": "acme", "prefixes": ["acme/"]},
+                            {"token": "redrive", "prefixes": ["elsewhere/"]}]);
+        let node = leader0_gateway::testkit::one_node()
+            .set("tokens", tokens)
+            .set("peer_token", "peers")
+            .start()
+            .await;
+        let cfg = json!({
+            "nodes": [format!("tcp://{}", node.addr())], "node_token": "tok",
+            "forward_tokens": true, "node_tokens": {"redrive": "redrive"},
+            "tokens": [{"token": "acme", "prefixes": ["acme/"]}],
+        });
+        let cfg = serde_json::from_value(cfg).unwrap();
+        let (http, _) = leader0_gateway::testkit::open_counted(&cfg, crate::PRODUCTS).unwrap();
+        let at = http.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+        let at = at.unwrap();
+        let gone = "00000000000000000000000000000001";
+        let now = leader0_client::now_ms();
+        let rec = Record::Created {
+            tool: "wait".into(),
+            arguments: json!({"stream": "acme/r", "timeout_ms": 200}),
+            at_ms: now - 10,
+            ttl_ms: TTL_MS,
+            until_ms: now - 9,
+        };
+        let mut o = client(&node)
+            .own(&stream_of("acme/", gone).unwrap())
+            .await
+            .unwrap();
+        o.append(&[(0, &rec.to_json())]).await.unwrap();
+        o.told().await;
+        let (_, said) = ask(at, "acme", "tasks/get", json!({"taskId": gone})).await;
+        assert!(said.get("error").is_some(), "driven again: {said}");
+        assert_eq!(records(at, gone).await.len(), 1, "as its driver left it");
     }
 
     /// Why: a token that may not write its tasks' streams claims none (a
