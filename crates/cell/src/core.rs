@@ -2571,7 +2571,6 @@ impl<R> Core<R> {
         }
         // (small entries take a few times their bytes of a share, and no age frees what is in the open segment)
         let takes = self.count.add(idx, &e.data);
-        let takes = if self.cfg.shares.none() { 0 } else { takes };
         self.filled += takes.max(e.data.len() as u64);
         let (watched, store) = (&self.watched, &self.wal.store);
         let (waiting, with, node) = (&mut self.waiting, &mut self.with, self.cfg.node);
