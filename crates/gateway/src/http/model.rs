@@ -293,7 +293,7 @@ async fn a_stream_exports_as_its_events_a_row_each_within_the_reader_s_rules() {
         _permit: http.tail_place(&tenant).unwrap(),
         tenant,
         door: http.clone(),
-        consumer: http.reader("acme/s", "").unwrap(),
+        consumer: http.reader(&tenant_of(&http, 0), "acme/s", "").unwrap(),
         calls: None,
         window: (0, u64::MAX),
         end: Cursor::new(),
@@ -363,6 +363,7 @@ async fn a_tail_ends_when_its_key_is_revoked_or_its_link_expired() {
         key: None,
         expires_s: Some(1),
         tails: t.tails.clone(),
+        client: t.client.clone(),
     });
     for (tenant, why) in [(revoked(&http, 0), "not taken"), (expired, "expired")] {
         let place = http.tail_place(&tenant).unwrap();
@@ -903,7 +904,7 @@ async fn a_writer_lets_go_when_idle_and_the_writers_are_held_to_their_limits() {
     .await;
     // a writer that holds `bytes`, as an append leaves it
     let holds = |name: &str, bytes: usize| {
-        let w = door.writer(name).unwrap();
+        let w = door.writer(&door.client, name).unwrap();
         let mut g = w.try_lock().unwrap();
         g.held.fetch_add(bytes, Ordering::Relaxed);
         g.bytes += bytes;
@@ -929,22 +930,22 @@ async fn a_writer_lets_go_when_idle_and_the_writers_are_held_to_their_limits() {
     assert!(!door.writers.lock().contains("acme/a"));
     // every writer busy: no third, and none put out (one more a stream)
     let (b, c) = (
-        door.writer("acme/b").unwrap(),
-        door.writer("acme/c").unwrap(),
+        door.writer(&door.client, "acme/b").unwrap(),
+        door.writer(&door.client, "acme/c").unwrap(),
     );
     let busy = (b.try_lock().unwrap(), c.try_lock().unwrap());
-    assert!(door.writer("acme/d").is_none());
+    assert!(door.writer(&door.client, "acme/d").is_none());
     assert_eq!(door.writers.lock().len(), 2);
     // a request for one more waits for a writer to come free, and is not refused
     let wait = Duration::from_secs(5);
     assert!(
-        tokio::time::timeout(wait, door.free_writer("acme/d"))
+        tokio::time::timeout(wait, door.free_writer(&door.client, "acme/d"))
             .await
             .is_err()
     );
     let d = tokio::spawn({
         let door = door.clone();
-        async move { door.free_writer("acme/d").await }
+        async move { door.free_writer(&door.client, "acme/d").await }
     });
     tokio::time::sleep(wait).await;
     drop(busy);
@@ -2239,21 +2240,30 @@ async fn a_stream_has_an_owner_once_one_claimed_it_and_not_otherwise() {
             "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}]}}"#
     );
     let http = open(&serde_json::from_str(&config).unwrap()).unwrap();
-    assert!(!http.has_owner("acme/none").await, "no such stream");
+    assert!(
+        !http.has_owner(&http.client, "acme/none").await,
+        "no such stream"
+    );
     let mut p = http.client.producer("acme/plain", "w");
     p.send(0, &[], b"x");
     p.sync().await.unwrap();
-    assert!(!http.has_owner("acme/plain").await, "a writer's");
+    assert!(
+        !http.has_owner(&http.client, "acme/plain").await,
+        "a writer's"
+    );
 
     let mut owner = http.client.own("acme/owned").await.unwrap();
-    assert!(http.has_owner("acme/owned").await);
+    assert!(http.has_owner(&http.client, "acme/owned").await);
     let kept = owner.append(&[(0, b"y")]).await;
     assert_eq!(kept.unwrap(), 0, "asked, and not fenced");
-    assert!(http.has_owner("acme/owned").await);
+    assert!(http.has_owner(&http.client, "acme/owned").await);
     http.client.delete("acme/owned").await.unwrap();
-    assert!(!http.has_owner("acme/owned").await, "deleted");
+    assert!(!http.has_owner(&http.client, "acme/owned").await, "deleted");
     let _again = http.client.own("acme/owned").await.unwrap();
-    assert!(http.has_owner("acme/owned").await, "claimed anew");
+    assert!(
+        http.has_owner(&http.client, "acme/owned").await,
+        "claimed anew"
+    );
 
     // (a node that takes the call and never answers)
     let deaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2264,7 +2274,7 @@ async fn a_stream_has_an_owner_once_one_claimed_it_and_not_otherwise() {
     let http = open(&serde_json::from_str(&config).unwrap()).unwrap();
     let asked = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        http.has_owner("acme/owned"),
+        http.has_owner(&http.client, "acme/owned"),
     );
     assert_eq!(asked.await, Ok(false), "said within its two seconds");
     drop(node);
@@ -2377,6 +2387,7 @@ async fn a_list_asks_which_prefix_of_a_tenant_of_several_and_no_node_is_unavaila
         key: None,
         expires_s: None,
         tails: Arc::new(Semaphore::new(1)),
+        client: door.client.clone(),
     };
     let Err(Refusal(status, body)) = door.list_as(&two, None, "", 10).await else {
         panic!("a list of no prefix answered for a tenant of two")
@@ -2406,6 +2417,7 @@ async fn a_tenant_at_its_quota_claims_no_more() {
         key: None,
         expires_s: None,
         tails: Arc::new(Semaphore::new(1)),
+        client: door.client.clone(),
     };
     let one = tenant(Room::Streams(1));
     assert!(door.claim_as(&one, "acme/a").await.is_ok());
@@ -2799,6 +2811,7 @@ async fn a_tenant_s_appends_and_reads_on_its_behalf_keep_the_door_s_rules() {
         key: None,
         expires_s: None,
         tails: Arc::new(Semaphore::new(1)),
+        client: door.client.clone(),
     };
     fn refused<T>(r: Result<T, Refusal>) -> (u16, String) {
         match r {
@@ -2872,15 +2885,12 @@ async fn a_tenant_s_appends_and_reads_on_its_behalf_keep_the_door_s_rules() {
     }
     // a wait past the end: for as long as it said, or until the next append
     let past = parse_cursor(&cursor, "acme/s").unwrap();
-    let quiet = door
-        .wait_past("acme/s", &past, Duration::from_millis(100))
-        .await;
+    let quiet = Http::wait_past(&door.client, "acme/s", &past, Duration::from_millis(100)).await;
     assert_eq!(quiet, Waited::Nothing);
     let waiting = {
         let (door, past) = (door.clone(), past.clone());
         tokio::spawn(async move {
-            door.wait_past("acme/s", &past, Duration::from_secs(20))
-                .await
+            Http::wait_past(&door.client, "acme/s", &past, Duration::from_secs(20)).await
         })
     };
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2891,9 +2901,7 @@ async fn a_tenant_s_appends_and_reads_on_its_behalf_keep_the_door_s_rules() {
     let config = r#"{"nodes": ["tcp://127.0.0.1:1"], "node_token": "tok",
             "append_deadline_ms": 200, "tokens": [{"token": "acme", "prefixes": ["acme/"]}]}"#;
     let gone = open_unsaid(&serde_json::from_str(config).unwrap());
-    let none = gone
-        .wait_past("acme/s", &past, Duration::from_secs(30))
-        .await;
+    let none = Http::wait_past(&gone.client, "acme/s", &past, Duration::from_secs(30)).await;
     assert_eq!(none, Waited::NoNode);
     // a stream deleted under its writer takes nothing of it: the event goes once more,
     // by a new writer
@@ -3518,11 +3526,10 @@ async fn an_append_between_a_wait_s_read_and_its_feed_ends_the_wait() {
         let (_, next) = http.read_as(&tenant, stream, "", READ_BYTES).await.unwrap();
         // (the append, between the read and the wait's feed)
         assert_eq!(ask(at, "POST", &path, "acme", b"between").await.0, 200);
-        let from = http.reader(stream, &next).unwrap();
+        let from = http.reader(&tenant, stream, &next).unwrap();
         let started = crate::clock::now();
-        let waited = http
-            .wait_past(stream, from.cursor(), Duration::from_secs(5))
-            .await;
+        let waited =
+            Http::wait_past(&http.client, stream, from.cursor(), Duration::from_secs(5)).await;
         let took = crate::clock::elapsed(started);
         assert!(
             matches!(waited, Waited::More) && took < Duration::from_secs(2),
@@ -3754,7 +3761,9 @@ async fn the_door_s_own_append_is_stored_and_metered_to_no_tenant() {
     door.append_own("_route/acme/0", Bytes::from_static(b"\x0a\x01x"))
         .await
         .unwrap();
-    let mut c = door.reader("_route/acme/0", "").unwrap();
+    let mut c = door
+        .reader(&tenant_of(&door, 0), "_route/acme/0", "")
+        .unwrap();
     let got: Vec<Vec<u8>> = (c.poll(1 << 20).await.unwrap().iter())
         .map(|e| e.payload.to_vec())
         .collect();

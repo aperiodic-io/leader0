@@ -58,6 +58,29 @@ pub async fn service_gateway_of(w: &mut Mesh, tokens: serde_json::Value, how: &s
     w.start_gateway().await;
 }
 
+/// A token the operator adds to every node's config, read-only and scoped to `prefix` alone:
+/// the nodes are restarted to take it, as an operator restarts them.
+#[given(regex = r#"^the nodes also take token "([\w-]+)", which reads "([\w/]+)" alone$"#)]
+pub async fn nodes_take_token(w: &mut Mesh, token: String, prefix: String) {
+    for i in 0..w.n {
+        let p = w.root().join(format!("node-{i}.json"));
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        let t = serde_json::json!({"token": token, "prefixes": [prefix], "write": false});
+        match v["tokens"].as_array_mut() {
+            Some(tokens) => tokens.push(t),
+            None => v["tokens"] = serde_json::json!([t]),
+        }
+        // (a node of scoped tokens has a peers' token of its own)
+        if v["peer_token"].is_null() {
+            v["peer_token"] = "peers-only".into();
+        }
+        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        w.kill(i);
+        w.start(i);
+        w.wait_ready(i).await;
+    }
+}
+
 #[when(
     regex = r#"^a client with no SDK posts a session of (\d+) requests to stream "([\w/-]+)" as tenant "(\w+)"$"#
 )]

@@ -50,6 +50,19 @@ Feature: A cell's log is archived off-site, and an empty cell is restored from t
 
   @core
   @cluster
+  Scenario: The lead moved: the node that archives now is killed as it puts new batches, and a restore holds each once
+    Given a 3-node cluster with 1 MiB segments, archived every second to a directory
+    When a writer appends 200 batches of 4000 bytes with 2 copies
+    Then within 30 seconds every node's metrics say the archive holds all it is to archive
+    When the node that archives the writer's stream is frozen
+    And 5 seconds pass
+    And the frozen nodes run again
+    And the writer appends 1000 more batches, and the node that archives its stream is killed as it archives them
+    Then within 30 seconds the archive holds every acknowledged batch
+    And an empty cell restored from the archive holds every acknowledged batch once
+
+  @core
+  @cluster
   Scenario: The node that archives is frozen: another goes on, and a restore holds each batch once after the frozen one runs again
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     When a writer appends 200 batches of 4000 bytes with 2 copies

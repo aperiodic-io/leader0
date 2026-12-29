@@ -2683,7 +2683,9 @@ without `object_store`, and the node's own `retention_ms` beside a tier class. `
   `leader0_archive_ids_dropped_total`.
 - **What an operator reads** (the design notes), each by `destination`:
   `leader0_archive_lag_seconds` (how long ago the oldest batch was logged that this node is
-  to archive there and has not), `leader0_archive_failures_total`,
+  to archive there and has not, rounded up: 0 only when there is none, however new),
+  `leader0_archive_owed_entries` (a cell's node: the entries from the oldest it owes the archive
+  to the newest it applied, 0 only when it owes none), `leader0_archive_failures_total`,
   `leader0_archive_skipped_total`, `leader0_archive_unknown_starts_total`,
   `leader0_archive_late_copies_total`, `leader0_archive_ids_dropped_total`,
   `leader0_archive_takeovers_total`, chunks and bytes; the

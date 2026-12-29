@@ -1589,7 +1589,7 @@ impl<R> Core<R> {
             *left > 0
         });
         if self.leads() && !self.yields() {
-            self.note();
+            self.note(now_ms);
         }
         if self.leads() && self.ticks.is_multiple_of(10) {
             self.swap();
@@ -1830,7 +1830,7 @@ impl<R> Core<R> {
     /// stream from taking it, no other waits for it.
     // ponytail: one a tick, so 100 a second, and the others wait `NOTE` for each stream that takes
     // none; several in an entry if an edition ever has more to say
-    fn note(&mut self) {
+    fn note(&mut self, now_ms: u64) {
         let (applied, term, n) = (self.applied, self.term(), &mut self.noting);
         if self.led.1 != term {
             self.led = (self.led.0 + 1, term);
@@ -1847,7 +1847,9 @@ impl<R> Core<R> {
         }
         let (n, t) = (&self.noting, &self.table);
         let here = |s: &str| t.marks.writes(s) && !n.passed.iter().any(|p| p == s);
-        let b = t.edition.due(&here);
+        let b = t
+            .edition
+            .due(&here, now_ms, &crate::edition::writer(&self.disk.formed));
         let named = |b: &Bytes| Some((op::ident(b), op::Head::of(b)?.stream.to_string()));
         let out = b.as_ref().and_then(named);
         let sent = !late && (n.term, &n.out) == (term, &out);
@@ -1890,8 +1892,9 @@ impl<R> Core<R> {
         self.alone(Kind::Stored, &[&b[0], &b[1]]);
     }
 
-    /// Since when there is something that the archive has not. (Each entry is read once.)
-    pub fn unstored(&mut self) -> Option<u64> {
+    /// The oldest entry of a client's that the archive has not, and since when (ms). (Each entry is
+    /// read once.)
+    pub fn unstored(&mut self) -> Option<(u64, u64)> {
         let next = self.table.left.stored + 1;
         if self.owed.0 < next {
             self.owed = (next, None);
@@ -1902,7 +1905,7 @@ impl<R> Core<R> {
             self.owed.1 = b.filter(|b| clients(b)).and_then(|b| u64_at(&b, 0));
             self.owed.0 += self.owed.1.is_none() as u64;
         }
-        self.owed.1
+        self.owed.1.map(|ms| (self.owed.0, ms))
     }
 
     /// The connection to `node` ended: what it was given may be lost.

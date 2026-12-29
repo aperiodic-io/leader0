@@ -8,7 +8,7 @@ use crate::admit::{self, testing::Counted};
 use crate::frames::Shared;
 use crate::http::{Http, Key, Products, Tenant};
 use anyhow::Result;
-pub use leader0_testkit::{Node, node as one_node};
+pub use leader0_testkit::{Node, Seen, Sent, node as one_node, seen_by, sent_by};
 use leader0_wire::proto::{Kind, encode_append, parse_frame_ack};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -45,6 +45,7 @@ pub fn tenant_held(door: &Http, i: usize, held: Arc<dyn admit::Held>) -> Tenant 
         key: None,
         expires_s: None,
         tails: t.tails.clone(),
+        client: t.client.clone(),
     }
 }
 
@@ -58,6 +59,7 @@ pub fn revoked(door: &Http, i: usize) -> Arc<Tenant> {
         key: Some(Key::Token("pk_acme_k1_s3cret".into())),
         expires_s: None,
         tails: t.tails.clone(),
+        client: t.client.clone(),
     })
 }
 

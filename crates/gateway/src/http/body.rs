@@ -132,22 +132,34 @@ impl Http {
             let why = "an agent stream's event is raw: these bytes begin as an encoded event's";
             return refuse(StatusCode::BAD_REQUEST, why);
         }
-        let at = self.put_unmetered(stream, dedup, body).await?;
+        let at = (self.put_unmetered(self.client_for(tenant, stream), stream, dedup, body)).await?;
         metered(tenant, body.len(), body.len());
         Ok(at)
+    }
+
+    /// The client a write of `tenant`'s to `stream` reaches the nodes with: the tenant's own
+    /// (`Tenant::client`) where its token writes the stream, else the door's (a write the door
+    /// makes for it outside its scope: A2A's inbox, `append_for`; a reader's request that takes
+    /// a stream over to answer it, Durable Streams').
+    pub fn client_for<'a>(&'a self, tenant: &'a Tenant, stream: &str) -> &'a Client {
+        match tenant.cfg.writes(stream) {
+            true => &tenant.client,
+            false => &self.client,
+        }
     }
 
     /// `put`, metered to no tenant.
     pub(super) async fn put_unmetered(
         &self,
+        client: &Client,
         stream: &str,
         dedup: Option<&[u8]>,
         body: &[u8],
     ) -> Result<serde_json::Value, Refusal> {
         let now_us = leader0_client::now_ms() * 1000;
-        let mut stored = self.store(stream, now_us, dedup, body).await;
+        let mut stored = self.store(client, stream, now_us, dedup, body).await;
         if matches!(&stored, Err(e) if e.downcast_ref::<Refused>().is_some()) {
-            stored = self.store(stream, now_us, dedup, body).await;
+            stored = self.store(client, stream, now_us, dedup, body).await;
         }
         stored.or_else(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")))
     }
