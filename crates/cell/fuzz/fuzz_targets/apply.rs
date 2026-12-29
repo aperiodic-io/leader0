@@ -1,20 +1,17 @@
 //! The table takes any ops that read, whatever their numbers are: what `group`'s bytes seldom come
 //! to, for most bodies are JSON or a batch. No entry may end the process, for every node would come
-//! to it at every start; and what a table says of its streams afterwards is one that reads. Tenants are
-//! served: after each entry comes the audit record that is due, as a leader has it, and what they are
-//! afterwards reads back the same.
+//! to it at every start; and what a table says of its streams afterwards is one that reads. After each
+//! entry comes the audit record that is due, as a leader has it, and what the edition is afterwards
+//! reads back the same.
 #![no_main]
 mod any;
 use any::{Num, One, body};
 use leader0_cell::mv::{Pull, Row};
 use leader0_cell::table::Table;
-use leader0_cell::{edition, op, seg, tenants};
+use leader0_cell::{edition, op, seg};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|entries: Vec<(Num, Vec<One>)>| {
-    if !edition::is_set() {
-        tenants::serve();
-    }
     let mut t = Table::new(1);
     for (idx, (accept_ms, ops)) in (1..).zip(entries) {
         let mut b = accept_ms.n().to_le_bytes().to_vec();

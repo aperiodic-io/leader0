@@ -3,7 +3,7 @@
 #![no_main]
 mod any;
 use any::{One, Say, body};
-use leader0_cell::{edition, seg, tenants};
+use leader0_cell::{edition, seg};
 use libfuzzer_sys::fuzz_target;
 use std::sync::Once;
 
@@ -102,7 +102,6 @@ fuzz_target!(|input: In| {
     // (the target still seals as the product reads, or it checks nothing)
     static KNOWN: Once = Once::new();
     KNOWN.call_once(|| {
-        tenants::serve();
         let one = Row {
             name: "s".into(),
             nums: [0; 4],

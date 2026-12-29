@@ -3,7 +3,7 @@
 #![no_main]
 use bytes::Bytes;
 use leader0_cell::op::{self, Head, Kind};
-use leader0_cell::{edition, seg, table::Table, tenants};
+use leader0_cell::{seg, table::Table};
 use libfuzzer_sys::fuzz_target;
 
 const KINDS: [Kind; 12] = [
@@ -22,9 +22,6 @@ const KINDS: [Kind; 12] = [
 ];
 
 fuzz_target!(|entries: Vec<(bool, Vec<(u8, Vec<u8>)>)>| {
-    if !edition::is_set() {
-        tenants::serve();
-    }
     let mut t = Table::new(1);
     for (idx, (raw, ops)) in entries.into_iter().enumerate() {
         let mut b = 7u64.to_le_bytes().to_vec();

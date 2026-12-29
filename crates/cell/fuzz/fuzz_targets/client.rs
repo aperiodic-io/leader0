@@ -8,7 +8,7 @@ use arbitrary::Arbitrary;
 use bytes::{Bytes, BytesMut};
 use leader0_cell::mv::Move;
 use leader0_cell::node::{Stop, run};
-use leader0_cell::{op, tenants};
+use leader0_cell::op;
 use leader0_wire::keys::digest;
 use leader0_node::node::NodeConfig;
 use leader0_wire::proto::{
@@ -287,7 +287,6 @@ static NODE: LazyLock<SocketAddr> = LazyLock::new(|| {
         .unwrap();
     let mut c = NodeConfig::single(0, "d", dir, OWN.into());
     c.audit = true;
-    tenants::serve();
     c.listen_tcp = Some(at);
     (c.target_copies, c.segment_size) = (1, 1 << 20);
     (c.retention_bytes, c.retention_ms) = (Some(8 << 20), Some(604_800_000));

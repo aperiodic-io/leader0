@@ -19,10 +19,10 @@ serde_json = "1"
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 leader0-cell = { path = ".." }
-leader0-storage = { git = "https://github.com/aperiodic-io/leader0", rev = "71274adba3b80cf5acf62c278550f608e8a00eae" }
+leader0-storage = { path = "../../storage" }
 bytes = "1"
-leader0-node = { git = "https://github.com/aperiodic-io/leader0", rev = "71274adba3b80cf5acf62c278550f608e8a00eae" }
-leader0-wire = { git = "https://github.com/aperiodic-io/leader0", rev = "71274adba3b80cf5acf62c278550f608e8a00eae", default-features = false, features = ["serve"] }
+leader0-node = { path = "../../node" }
+leader0-wire = { path = "../../wire", default-features = false, features = ["serve"] }
 crc32c = "0.6"
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
 tempfile = "3"
