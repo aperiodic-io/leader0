@@ -347,6 +347,8 @@ type outgoing struct {
 	refused error
 	// of its attempts that go on by themselves (alone): how many began, and what ends them
 	alones uint64
+	// the node that the one alone was last sent to, and its count, if it was the home then
+	homeAt attempt
 	ctx    context.Context
 	stop   context.CancelFunc
 }
@@ -399,6 +401,9 @@ type moves struct {
 
 // wait adds o to those whose outcome is waited for, and has the gate watched.
 func (g *gate) wait(o *outgoing) {
+	if g.head == len(g.out) {
+		g.stored.begins(o.start)
+	}
 	g.busy++
 	g.out = append(g.out, o)
 	// (looked after late where no node named a leader lately: sooner once one does)
@@ -456,6 +461,7 @@ func (g *gate) move(to int) {
 	g.at, g.conn, g.dials, g.rest, g.old = to, nil, false, 0, 0
 	g.count++
 	g.since = time.Now()
+	g.stored.moved()
 	g.sent = g.head
 	for _, o := range g.out[g.head:] {
 		o.due = o.refused == nil && !o.done
@@ -562,10 +568,16 @@ func (o *outgoing) take(a answer, home uint64) {
 		g.next(o.cl)
 		defer g.flush(o.cl)
 	}
+	// (the home's own: sent to the node that was the home then, and is still; where none leads, the
+	// node it was sent to)
+	byHome := newest && (home != 0 || o.at == g.at)
 	switch {
+	case o.done && settled && err == nil && byHome: // (another node told it first)
+		now := time.Now()
+		g.stored.store(true, now, now)
 	case o.done:
 	case settled && err == nil:
-		g.finish(o, nil, newest && home != 0)
+		g.finish(o, nil, byHome)
 	case settled:
 		o.refuse(err)
 	// (whatever older one is still out, at a silent home; an older one's end sends nothing)
@@ -603,6 +615,7 @@ func (o *outgoing) alone(first *answer) {
 	o.alones++
 	me, at := o.alones, o.at
 	o.flies(attempt{me, true, at})
+	o.homeAt = o.g.homeOf(at)
 	go func() {
 		var t tries
 		err := o.cl.appendQueued(o.ctx, o.start, o.node, at, o.body[1:], o.body[0], first, func(node int) (bool, error) {
@@ -619,7 +632,7 @@ func (o *outgoing) alone(first *answer) {
 		case errors.Is(err, ErrRefused), errors.Is(err, ErrOldProtocol):
 			o.refuse(err)
 		default: // (stored; or its deadline, or the client's end)
-			o.g.finish(o, err, false)
+			o.g.finish(o, err, err == nil && t.node == o.homeAt.node && o.homeAt.home == o.g.count)
 		}
 	}()
 }
@@ -640,7 +653,16 @@ func (o *outgoing) free(me uint64, node int) (bool, error) {
 		}
 	}
 	o.flying[mine].node = node
+	o.homeAt = o.g.homeOf(node)
 	return true, nil
+}
+
+// homeOf is node `node` as the home it is now (node -1: it is not the home).
+func (g *gate) homeOf(node int) attempt {
+	if node != g.at {
+		node = -1
+	}
+	return attempt{home: g.count, node: node}
 }
 
 // finish tells o's outcome, and lets go of it; byHome: the home's attempt had it stored.
@@ -696,15 +718,19 @@ func (g *gate) forget() {
 // of conformance/follow.json): from the oldest that waits, or the oldest that another node took
 // since the home last stored one, whichever is older; and from no earlier than that store. One that
 // another node took was not stored by the home: counted so, appends that other nodes took never
-// waited lateAfter, and a frozen home was never left. Zero: none.
-type stores struct{ home, elsewhere time.Time }
+// waited lateAfter, and a frozen home was never left. Those another node took are forgotten when
+// the home moves, and when an append begins with none waiting (begins). Zero: none.
+type stores struct{ home, elsewhere, took time.Time }
 
 // store notes an append that waited since `since`, stored at `now` by the home or another node.
 func (s *stores) store(byHome bool, since, now time.Time) {
-	if byHome {
-		s.home, s.elsewhere = now, time.Time{}
-	} else if s.elsewhere.IsZero() || since.Before(s.elsewhere) {
-		s.elsewhere = since
+	switch {
+	case byHome:
+		s.home, s.elsewhere, s.took = now, time.Time{}, time.Time{}
+	case s.elsewhere.IsZero() || since.Before(s.elsewhere):
+		s.elsewhere, s.took = since, now
+	default:
+		s.took = now
 	}
 }
 
@@ -718,6 +744,17 @@ func (s *stores) from(oldest time.Time) time.Time {
 	}
 	return oldest
 }
+
+// begins notes an append that begins at `now`, none waiting: those another node took are forgotten
+// once none was taken in the lateAfter before (kept, the first append after a pause was late at once).
+func (s *stores) begins(now time.Time) {
+	if !s.took.IsZero() && !now.Before(s.took.Add(lateAfter)) {
+		s.moved()
+	}
+}
+
+// moved notes that the home moved: those another node took are forgotten.
+func (s *stores) moved() { s.elsewhere, s.took = time.Time{}, time.Time{} }
 
 // ever is whether one was stored, by the home or another node.
 func (s *stores) ever() bool { return !s.home.IsZero() || !s.elsewhere.IsZero() }

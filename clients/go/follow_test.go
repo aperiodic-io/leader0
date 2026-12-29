@@ -34,6 +34,7 @@ func TestModelStoresCountTheHomesOwnAsEverySDKDoes(t *testing.T) {
 			Steps []struct {
 				At     int64
 				Stored []json.RawMessage
+				Does   string
 				Waits  *int64
 				From   *int64
 			}
@@ -57,6 +58,15 @@ func TestModelStoresCountTheHomesOwnAsEverySDKDoes(t *testing.T) {
 				}
 				s.store(by == "home", ms(since), ms(step.At))
 			}
+			switch step.Does {
+			case "begins":
+				s.begins(ms(step.At))
+			case "moves":
+				s.moved()
+			case "":
+			default:
+				t.Fatalf("%s: does %s", run.Name, step.Does)
+			}
 			if step.Waits == nil {
 				continue // (null: none waits, which a gate does not ask of its stores)
 			}
@@ -67,6 +77,110 @@ func TestModelStoresCountTheHomesOwnAsEverySDKDoes(t *testing.T) {
 				t.Fatalf("%s, at %d: from %d, want %d", run.Name, step.At, got.UnixMilli(), *step.From)
 			}
 		}
+	}
+}
+
+// storedNow is when g's home last stored an append, and since when those another node took waited.
+func (g *gate) storedNow() stores {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.stored
+}
+
+// Why: an append that another node took is not the home's, nor one that the home answered without
+// an outcome and that went on alone, and one the home stores is: counted as the home's, appends at
+// a home whose every append went elsewhere were never late, and it was never left.
+func TestModelOnlyTheHomesOwnAttemptIsItsStore(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	k.say(0, 3)
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil || len(k.nodes[1].got()) != 1 {
+		t.Fatalf("%v, node 1 got %v", r.err, k.nodes[1].got())
+	}
+	if s := g.storedNow(); !s.home.IsZero() || s.elsewhere.IsZero() {
+		t.Fatalf("stored %+v: by the home", s)
+	}
+	k.say(0, 0)
+	if r := <-sends(t, cl, g, 0, 0, 1); r.err != nil {
+		t.Fatal(r.err)
+	}
+	if s := g.storedNow(); s.home.IsZero() || !s.elsewhere.IsZero() {
+		t.Fatalf("stored %+v: not by the home", s)
+	}
+	// (one that goes on alone, round the nodes and back to the home, is the home's)
+	k = newFollowers(t, 3)
+	cl, g = k.connect(), &gate{}
+	k.nodes[0].set(func(f *follower) { f.says, f.saysOnce = 3, true })
+	k.nodes[1].kill()
+	k.nodes[2].kill()
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil || len(k.nodes[0].got()) != 2 {
+		t.Fatalf("%v, node 0 got %v", r.err, k.nodes[0].got())
+	}
+	if s := g.storedNow(); s.home.IsZero() {
+		t.Fatalf("stored %+v: not by the home", s)
+	}
+}
+
+// Why: an ack of the home left, after the move, is not the new home's, and the new home's own
+// ack of the same append, after it, is: counted the other way round, a new home that works would
+// be late, and one that does not would not.
+func TestModelTheHomeLeftAcksForAnotherNodeAndTheNewHomeAfterItForItself(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	k.freeze(0)
+	k.slow(1, 300*time.Millisecond)
+	k.elect(1, 2, 1, 2)
+	one := sends(t, cl, g, 0, 0, 0)
+	eventually(t, "not moved", func() bool { return len(k.nodes[1].got()) == 1 })
+	k.unfreeze(0)
+	if r := <-one; r.err != nil {
+		t.Fatal(r.err)
+	}
+	if s := g.storedNow(); !s.home.IsZero() {
+		t.Fatalf("stored %+v: by the home", s)
+	}
+	eventually(t, "the new home's ack not counted", func() bool { return !g.storedNow().home.IsZero() })
+}
+
+// Why: where no node names a leader, the node an append is sent to first is its home, and what
+// that node stores is the home's: counted as another node's, its appends were late at once.
+func TestModelAHomeWhereNoneLeadsStoresItsOwn(t *testing.T) {
+	k := newFollowers(t, 2)
+	for _, f := range k.nodes {
+		f.set(func(f *follower) { f.follows = nil })
+	}
+	cl, g := k.connect(), &gate{}
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil || cl.leads() {
+		t.Fatalf("%v, leads %v", r.err, cl.leads())
+	}
+	if s := g.storedNow(); s.home.IsZero() {
+		t.Fatalf("stored %+v: not by the home", s)
+	}
+}
+
+// Why: what another node took before the home moved says nothing of the new home, nor one long
+// before an append that begins with none waiting: kept, those appends were late at once.
+func TestModelAMoveOrAPauseForgetsWhatAnotherNodeTook(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	k.say(0, 3)
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil {
+		t.Fatal(r.err)
+	}
+	k.say(0, 0)
+	time.Sleep(lateAfter)
+	k.slow(0, time.Minute)
+	sends(t, cl, g, 0, 0, 1)
+	if s := g.storedNow(); !s.elsewhere.IsZero() {
+		t.Fatalf("stored %+v after a pause", s)
+	}
+	g.mu.Lock()
+	g.stored.store(false, time.Now(), time.Now())
+	g.move(1)
+	s := g.stored
+	g.mu.Unlock()
+	if !s.elsewhere.IsZero() {
+		t.Fatalf("stored %+v after a move", s)
 	}
 }
 
@@ -216,6 +330,8 @@ type follower struct {
 	// it answers an append this much later, and with this
 	slow time.Duration
 	says byte
+	// that only to the next append
+	saysOnce bool
 	// and a question this much later
 	slowReads time.Duration
 	// the (writer, first sequence) of each batch it was sent, and how often it was asked
@@ -382,6 +498,9 @@ func (f *follower) answer(kind byte, body []byte) (byte, []byte, time.Duration) 
 			acks = append(acks, f.says, 2, 0, 0, 0, 0, 1, 0)
 		default:
 			acks = append(acks, ackByID|f.says, 2, 0, 0, 0, 0, 0, 0)
+		}
+		if f.saysOnce {
+			f.says, f.saysOnce = 0, false
 		}
 	}
 	return kindAck, acks, f.slow

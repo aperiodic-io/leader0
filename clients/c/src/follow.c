@@ -38,9 +38,10 @@ void asking_said(asking *a, size_t i, int64_t asked, int64_t now, follow_said s)
 void stores_stored(follow_stores *s, bool by_home, int64_t since, int64_t now) {
     if (by_home) {
         s->homed = true, s->away = false, s->home = now;
-    } else if (!s->away || since < s->away_since) {
-        s->away = true, s->away_since = since;
+        return;
     }
+    if (!s->away || since < s->away_since) s->away_since = since;
+    s->away = true, s->took = now;
 }
 
 /* Since when the appends waited, the oldest that waits since `oldest`. */
@@ -48,6 +49,15 @@ int64_t stores_from(const follow_stores *s, int64_t oldest) {
     if (s->away && s->away_since < oldest) oldest = s->away_since;
     return s->homed && s->home > oldest ? s->home : oldest;
 }
+
+/* An append begins at `now`, and none waits: those another node took are forgotten once none was
+ * taken in the LATE_MS before (kept, the first append after a pause was late at once). */
+void stores_begins(follow_stores *s, int64_t now) {
+    if (s->away && s->took + LATE_MS <= now) stores_moved(s);
+}
+
+/* The home moves: those another node took are forgotten. */
+void stores_moved(follow_stores *s) { s->away = false; }
 
 /* Whether one was stored, by the home or another node. */
 bool stores_ever(const follow_stores *s) { return s->homed || s->away; }

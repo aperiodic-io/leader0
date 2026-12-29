@@ -90,13 +90,17 @@ impl Asking {
 /// oldest that another node took since the home last stored one, whichever is older; and from no
 /// earlier than that store. One that another node took was not stored by the home: counted as
 /// stored, producers whose appends a frozen home's hedges took elsewhere never waited `LATE`, and
-/// the home was never left (mesh.feature's frozen node, 262 ms a hedge each).
+/// the home was never left (mesh.feature's frozen node, 262 ms a hedge each). Those another node
+/// took are forgotten when the home moves, and when an append begins with none waiting and none
+/// taken in the `LATE` before: kept, the first append after a pause was late at once.
 #[derive(Clone, Copy, Debug)]
 struct Stores<T> {
     /// When the home last stored one.
     home: Option<T>,
     /// Since when those that another node took waited, since then.
     elsewhere: Option<T>,
+    /// When another node last took one.
+    took: Option<T>,
 }
 
 impl<T: Copy + Ord> Stores<T> {
@@ -104,15 +108,35 @@ impl<T: Copy + Ord> Stores<T> {
         Stores {
             home,
             elsewhere: None,
+            took: None,
         }
     }
 
     /// An append that waited since `since` was stored at `now`, by the home or by another node.
     fn stored(&mut self, by_home: bool, since: T, now: T) {
         match by_home {
-            true => (self.home, self.elsewhere) = (Some(now), None),
-            false => self.elsewhere = Some(self.elsewhere.map_or(since, |t| t.min(since))),
+            true => (self.home, self.elsewhere, self.took) = (Some(now), None, None),
+            false => {
+                self.elsewhere = Some(self.elsewhere.map_or(since, |t| t.min(since)));
+                self.took = Some(now);
+            }
         }
+    }
+
+    /// An append begins at `now`, and none waits: those another node took are forgotten once
+    /// none was taken in the `quiet` before.
+    fn begins<D>(&mut self, now: T, quiet: D)
+    where
+        T: std::ops::Add<D, Output = T>,
+    {
+        if self.took.is_some_and(|t| t + quiet <= now) {
+            self.moved();
+        }
+    }
+
+    /// The home moves: those another node took are forgotten.
+    fn moved(&mut self) {
+        (self.elsewhere, self.took) = (None, None);
     }
 
     /// Since when the appends waited, the oldest that waits since `oldest` (None: none waits).
@@ -171,6 +195,7 @@ impl Now {
         self.since = crate::clock::tokio_now();
         self.out.values_mut().for_each(|o| o.due = true);
         self.due = 0;
+        self.stored.moved();
     }
 
     /// When its appends have waited `LATE`, none stored by it in that time, and it may be asked for.
@@ -353,10 +378,14 @@ impl Follower {
         let mut g = home.0.lock();
         let id = g.next;
         g.next += 1;
+        let now = crate::clock::tokio_now();
+        if g.out.is_empty() {
+            g.stored.begins(now, LATE);
+        }
         let out = Out {
             desk: desk.clone(),
             body,
-            since: crate::clock::tokio_now(),
+            since: now,
             due,
         };
         g.out.insert(id, out);
@@ -463,10 +492,14 @@ impl Follower {
             Ok(Ok(ack)) => {
                 g.failed = 0;
                 if ack.is_success() {
-                    // (the home's own, if it was sent there and is the home still)
+                    // (the home's own: sent to the node that was the home then, and is still; it
+                    // stored the append though a twin was quicker, and the append is gone)
                     let home = count.is_some_and(|c| c == g.count);
-                    if let Some(o) = g.out.remove(&id) {
-                        g.stored.stored(home, o.since, crate::clock::tokio_now());
+                    let now = crate::clock::tokio_now();
+                    match g.out.remove(&id) {
+                        Some(o) => g.stored.stored(home, o.since, now),
+                        None if home => g.stored.stored(true, now, now),
+                        None => {}
                     }
                 }
             }
@@ -760,6 +793,12 @@ mod model_follow {
                 if let Some(stored) = s.get("stored") {
                     let by_home = stored[1] == "home";
                     st.stored(by_home, stored[0].as_i64().unwrap(), at);
+                }
+                match s["does"].as_str() {
+                    Some("begins") => st.begins(at, LATE.as_millis() as i64),
+                    Some("moves") => st.moved(),
+                    Some(d) => panic!("{name}: does {d}"),
+                    None => {}
                 }
                 if let Some(waits) = s.get("waits") {
                     assert_eq!(st.from(ms(waits)), ms(&s["from"]), "{name} at {at}");
@@ -1301,6 +1340,79 @@ mod model_follow {
                 assert_eq!(late, vec![], "appends that waited for the frozen home");
             }
             assert_eq!(home.node(), 1);
+        });
+    }
+
+    /// A client that hedges after 25 ms and has asked no node whom it follows (it hedges, as one
+    /// does that has not), linked to every node.
+    async fn hedging_unasked(k: &Cluster) -> Arc<MeshClient> {
+        let mut c = MeshClient::new(k.addrs.clone(), String::new()).unwrap();
+        Arc::get_mut(&mut c).unwrap().hedge_after = Duration::from_millis(25);
+        for i in 0..k.nodes.len() {
+            let _ = c.link(i).await;
+        }
+        c
+    }
+
+    /// Why: an append another node took long before, and none since, says nothing of the home
+    /// now: kept, the first append after a pause was late at once, the nodes were asked, and a
+    /// home that works but answered that ask in more than 25 ms was left.
+    #[test]
+    fn an_append_after_a_pause_is_not_late_for_one_another_node_took_before_it() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = hedging_unasked(&k).await;
+            let home = c.home(0);
+            // (the home answers it without an outcome, after the twin another node stored)
+            *k.nodes[0].says.lock() = Some(AckStatus::Unknown);
+            k.nodes[0].slow.store(40, Ordering::Relaxed);
+            let (_, r) = start(&c, &home, 0, 0).await.await.unwrap();
+            assert_eq!(r.unwrap().node, 1);
+            *k.nodes[0].says.lock() = None;
+            k.nodes[0].slow.store(30, Ordering::Relaxed);
+            ms(60_000).await;
+            let asked = k.asked();
+            let (_, r) = start(&c, &home, 0, 1).await.await.unwrap();
+            r.unwrap();
+            ms(100).await;
+            assert_eq!((k.asked() - asked, home.node()), (0, 0), "asked, or left");
+        });
+    }
+
+    /// Why: a home whose appends a hedge's twin stores first, and which acks each of them after,
+    /// stores them: counted as none stored, its appends were late every 50 ms, and it was asked
+    /// whom it follows (and left, had it answered in more than 25 ms) though it works.
+    #[test]
+    fn a_home_that_acks_after_a_twin_has_stored_the_append() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = hedging_unasked(&k).await;
+            let home = c.home(0);
+            k.nodes[0].slow.store(40, Ordering::Relaxed);
+            let asked = k.asked();
+            for seq in 0..10 {
+                let (_, r) = start(&c, &home, 0, seq).await.await.unwrap();
+                r.unwrap();
+                ms(1).await;
+            }
+            ms(100).await;
+            assert_eq!((k.asked() - asked, home.node()), (0, 0), "asked, or left");
+        });
+    }
+
+    /// Why: what another node took while the appends were at the home before says nothing of the
+    /// new one: kept, the new home's appends were late from before it was their home.
+    #[test]
+    fn a_move_forgets_what_another_node_took() {
+        paused().block_on(async {
+            let k = Cluster::start(2).await;
+            let c = k.client().await;
+            let home = c.new_home(0);
+            let mut g = home.0.lock();
+            let now = crate::clock::tokio_now();
+            g.stored.stored(false, now, now);
+            g.go(1, c.links.read()[1].clone());
+            assert_eq!(g.stored.elsewhere, None);
         });
     }
 

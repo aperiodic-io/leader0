@@ -59,18 +59,31 @@ class Stores:
     conformance/follow.json): from the oldest that waits, or the oldest that another node took since
     the home last stored one, whichever is older; and from no earlier than that store. One that
     another node took was not stored by the home: counted so, appends that other nodes took never
-    waited ``LATE``, and a frozen home was never left."""
+    waited ``LATE``, and a frozen home was never left. Those another node took are forgotten when the
+    home moves, and when an append begins with none waiting (``begins``)."""
 
     def __init__(self) -> None:
         self.home = -math.inf  # when the home last stored one
         self.elsewhere = math.inf  # since when those another node took since then waited
+        self.took = math.inf  # when another node last took one
 
     def stored(self, by_home: bool, since: float, now: float) -> None:
         """An append that waited since ``since`` was stored at ``now``, by the home or another node."""
         if by_home:
-            self.home, self.elsewhere = now, math.inf
+            self.home, self.elsewhere, self.took = now, math.inf, math.inf
         else:
-            self.elsewhere = min(self.elsewhere, since)
+            self.elsewhere, self.took = min(self.elsewhere, since), now
+
+    def begins(self, now: float, quiet: float) -> None:
+        """An append begins at ``now``, and none waits: those another node took are forgotten once
+        none was taken in the ``quiet`` before (kept, the first append after a pause was late at
+        once)."""
+        if self.took + quiet <= now:
+            self.moved()
+
+    def moved(self) -> None:
+        """The home moves: those another node took are forgotten."""
+        self.elsewhere = self.took = math.inf
 
     def since(self, oldest: float | None) -> float | None:
         """Since when the appends waited, the oldest that waits since ``oldest`` (None: none waits)."""
@@ -354,6 +367,7 @@ class Home:
         self.at, self._link, self._dials, self._rest = to, None, False, rest
         self.count += 1
         self.since = asyncio.get_running_loop().time()
+        self._stored.moved()
         self._due = OrderedDict.fromkeys(o for o in self.out if o.refused is None)
         self._flush()
 
@@ -372,6 +386,8 @@ class Home:
         already, on the link the home began with, for ``answer``. ``more`` follow at once: nothing is
         sent, and no home left, till the last is given."""
         o = Out(body, tries)
+        if not self.out:
+            self._stored.begins(o.since, LATE)
         self.out[o] = None
         self._c._follow.homes.add(self)
         if answer is not None:
@@ -490,10 +506,15 @@ class Home:
         err: Leader0Error | None,
         kind: int = 0,
         ack: bytes = b"",
+        own: int | None = None,
     ) -> None:
         """Attempt ``k`` of ``o``, at ``node``, the home counted ``count`` (-1: none), ended;
         ``gone``: with its connection, and the home, if it is that still, is left. An append whose
-        newest attempt ends without an outcome goes on at once, whatever older ones wait for."""
+        newest attempt ends without an outcome goes on at once, whatever older ones wait for.
+        ``own``: the home it was sent to, counted, if not ``count`` (-1: none)."""
+        own = count if own is None else own
+        # (the home's own: sent to the node that was the home then, and is still)
+        by_home = own != -1 and own == self.count
         o.flying -= 1
         if err is None and kind == codec.K_ACK:
             self._failed = 0
@@ -506,7 +527,7 @@ class Home:
                 o.refused = out  # (no attempt begins)
                 self._due.pop(o, None)
             if settled and out is None:
-                self._tell(o, None, count != -1 and count == self.count)
+                self._tell(o, None, by_home)
             elif o.refused is not None:
                 if not o.flying:
                     self._tell(o, o.refused)
@@ -514,6 +535,9 @@ class Home:
                 t = self._c._spawn(self._alone(o, k, node))
                 o.alone.add(t)
                 t.add_done_callback(o.alone.discard)
+        elif by_home and self._c._settle(o.tries, err, kind, ack) == (True, None):
+            now = asyncio.get_running_loop().time()  # (another node's ack told it first)
+            self._stored.stored(True, now, now)
         if left:
             self._next()
 
@@ -530,12 +554,13 @@ class Home:
         if self._dropped():
             return
         k, node = o.attempt(), (node + 1) % n
+        own = self.count if node == self.at else -1
         try:
             kind, ack = await c._call(node, codec.K_APPEND, o.body)
         except Leader0Error as e:
-            self._ended(o, k, node, -1, False, e)
+            self._ended(o, k, node, -1, False, e, own=own)
         else:
-            self._ended(o, k, node, -1, False, None, kind, ack)
+            self._ended(o, k, node, -1, False, None, kind, ack, own)
 
     def _tell(self, o: Out, out: Leader0Error | None, by_home: bool = False) -> None:
         """``o`` is told its outcome, and let go of; ``by_home``: the home's attempt stored it."""

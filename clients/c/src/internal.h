@@ -189,14 +189,20 @@ void asking_init(asking *a, size_t home);
  * conformance/follow.json): from the oldest that waits, or the oldest that another node took since
  * the home last stored one, whichever is older; and from no earlier than that store. One that another
  * node took was not stored by the home: counted so, appends that other nodes took never waited
- * LATE_MS, and a frozen home was never left. All zero: none stored. */
+ * LATE_MS, and a frozen home was never left. Those other nodes took are forgotten when the home
+ * moves, and when an append begins with none waiting (stores_begins). All zero: none stored. */
 typedef struct follow_stores {
     bool homed, away;   /* the home stored one; another node took one since */
     int64_t home, away_since; /* when the home last stored one; since when those others took waited */
+    int64_t took;             /* when another node last took one */
 } follow_stores;
 void stores_stored(follow_stores *s, bool by_home, int64_t since, int64_t now);
 int64_t stores_from(const follow_stores *s, int64_t oldest);
 bool stores_ever(const follow_stores *s);
+void stores_begins(follow_stores *s, int64_t now);
+void stores_moved(follow_stores *s);
+/* what a producer's home stored, and what other nodes took (its tests') */
+follow_stores producer_stores(const l0_producer *p);
 size_t next_of(size_t last, size_t but, size_t n);
 size_t asking_ask(asking *a, int64_t now, size_t n);
 void asking_said(asking *a, size_t i, int64_t asked, int64_t now, follow_said s);

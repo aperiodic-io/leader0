@@ -535,6 +535,10 @@ static void stores_runs(void) {
                 const char *by = json_str(&stored->kids[1]);
                 stores_stored(&st, by && !strcmp(by, "home"), whole(&stored->kids[0]), at);
             }
+            const char *does = json_str(json_get(s, "does"));
+            if (does && !strcmp(does, "begins")) stores_begins(&st, at);
+            else if (does && !strcmp(does, "moves")) stores_moved(&st);
+            else CHECK(!does);
             /* (null: none waits, which a producer does not ask of its stores) */
             bool ok = !waits || waits->t == J_NULL || stores_from(&st, whole(waits)) == whole(json_get(s, "from"));
             if (!ok) fprintf(stderr, "%s, step %zu\n", json_str(json_get(run, "name")), k);

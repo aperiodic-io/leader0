@@ -79,7 +79,7 @@
    {"at": 102, "said": [0, 100, null, 1], "to": 2}
   ]}
  ],
- "late_what": "Since when a home's appends have waited, none stored by the home (R21: they are late 50 ms after). The home has stored none at first. Steps, at the ms `at`: stored, [since, by], an append that waited since `since` stored then by the home (\"home\") or by another node (\"other\"); waits, since when the oldest append still waiting at the home waits (null: none waits), and from, since when the appends waited (null: none waits).",
+ "late_what": "Since when a home's appends have waited, none stored by the home (R21: they are late 50 ms after). The home has stored none at first. The home's own store is an ack of an attempt sent to the node that was the home when it was sent, the appends not moved since; an ack of the home's own after another node took the same append counts too. Steps, at the ms `at`: stored, [since, by], an append that waited since `since` stored then by the home (\"home\") or by another node (\"other\"); does, \"begins\": an append begins and none waits (those another node took are forgotten once none was taken in the 50 ms before), or \"moves\": the home moves (those another node took are forgotten); waits, since when the oldest append still waiting at the home waits (null: none waits), and from, since when the appends waited (null: none waits).",
  "late": [
   {"name": "an append another node took was not stored by the home", "steps": [
    {"at": 26, "stored": [0, "other"]},
@@ -110,6 +110,30 @@
   {"name": "none waits: none is late, whatever another node took", "steps": [
    {"at": 26, "stored": [0, "other"]},
    {"at": 27, "waits": null, "from": null}
+  ]},
+  {"name": "idle, then append: those another node took 50 ms before or more are forgotten", "steps": [
+   {"at": 26, "stored": [0, "other"]},
+   {"at": 76, "does": "begins"},
+   {"at": 77, "waits": 76, "from": 76}
+  ]},
+  {"name": "idle less than 50 ms, then append: those another node took still count", "steps": [
+   {"at": 26, "stored": [0, "other"]},
+   {"at": 75, "does": "begins"},
+   {"at": 77, "waits": 75, "from": 0}
+  ]},
+  {"name": "one that begins while others wait forgets nothing", "steps": [
+   {"at": 26, "stored": [0, "other"]},
+   {"at": 90, "waits": 30, "from": 0}
+  ]},
+  {"name": "home moves: those another node took are forgotten", "steps": [
+   {"at": 26, "stored": [0, "other"]},
+   {"at": 30, "does": "moves"},
+   {"at": 31, "waits": 20, "from": 20}
+  ]},
+  {"name": "a twin acks, then the home acks the same append: the home stored it", "steps": [
+   {"at": 26, "stored": [0, "other"]},
+   {"at": 30, "stored": [0, "home"]},
+   {"at": 31, "waits": 28, "from": 30}
   ]}
  ]
 }
