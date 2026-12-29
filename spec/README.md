@@ -293,6 +293,14 @@ is not declared under `cfg(test)` by its own parent, so the gate counts its line
   the recovery's report of how far it is, and a scrub's races with retention (`scrub.rs`: an
   entry or a kept batch that retention took, or that waits at a gap in the log, between the look
   and the restore).
+- **Paths no test reaches yet**: a move whose source holds suspensions to carry, and a target
+  that refuses them as full (`mover.rs`: the table's side is `mv::model_mv`'s
+  `suspensions_go_along_and_a_target_that_holds_no_more_takes_none`), a source's suspension of a
+  shorter prefix than the tenant's (`moves.rs`), an export read of a log whose start retention
+  took (`export.rs`), an event read twice in one read by time (`read.rs`), a restore's part
+  that the cell has already, or that it refuses (`restore.rs`), a suspension or a scrub that ends
+  in an error (`serve.rs`), a stream summary whose retired word is not 0 (`summary.rs`), and a
+  segment's index rebuilt from records that do not scan (`storage/src/log.rs`).
 
 ### The C and C++ SDKs (`clients/c`, `clients/cpp`)
 
