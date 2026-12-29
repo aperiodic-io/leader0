@@ -148,6 +148,19 @@ class Node:
                     )
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
+        except errors.ProtocolError as e:
+            # (bytes that are not a frame: a foreign writer on a port this node bound, issue #325.
+            # Name the connection, so the test fails saying where the bytes came from, and retrieve
+            # the error: no unretrieved task exception in some later test)
+            asyncio.get_running_loop().call_exception_handler(
+                {
+                    "message": (
+                        f"leader0: node {self.i} at {self.addr} read bytes that are not a frame, "
+                        f"from {w.get_extra_info('peername')}: {e}"
+                    ),
+                    "exception": e,
+                }
+            )
         finally:
             w.close()
 
@@ -1496,6 +1509,37 @@ async def test_model_a_dial_that_fails_after_its_producer_closed_moves_nothing(k
     assert home(p) == 0
     assert await k.told(p, await k.put(p)) <= 0.05
     assert home(p) == 0
+
+
+@test(1)
+async def test_a_node_that_reads_bytes_that_are_not_a_frame_fails_with_the_connection_named(k: Nodes) -> None:
+    """Why: a foreign writer on a port a stand-in node has bound — a thread a test left trying
+    again, dialing a port a later test reused (issue #325: an HTTP tail's GET read as a frame of
+    542393671 bytes) — must fail the test saying which connection the bytes came on, and must not
+    surface later as an unretrieved task exception in whatever test the collector runs in."""
+    x = k[0]
+    said: list[dict[str, Any]] = []
+    loop = asyncio.get_running_loop()
+    real = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, what: said.append(what))
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", x.port)
+        peer = w.get_extra_info("sockname")
+        w.write(b"GET /v1/streams/acme/s/tail?cursor=")  # (the bytes of CI run 52584804101)
+        await w.drain()
+        for _ in range(1000):  # (the node's reader runs between yields; no wait on the clock)
+            if said:
+                break
+            await asyncio.sleep(0)
+        w.close()
+        await r.read()  # (the node closes a connection it cannot read in step)
+    finally:
+        loop.set_exception_handler(real)
+    assert said, "the node said nothing of bytes that are not a frame"
+    what = said[0]
+    assert f"node {x.i} at {x.addr}" in what["message"] and str(peer[1]) in what["message"], what
+    assert isinstance(what["exception"], errors.ProtocolError), what
+    assert "542393671" in str(what["exception"]), what
 
 
 @test(3)
