@@ -125,12 +125,9 @@ async fn step(x: &Exporter, cell: &Cell, led: &mut Option<u64>) {
     let Ok((term, deletes, routes)) = asked else {
         return;
     };
-    if let (Some(of), Some((routes, gone))) = (&cell.routes, routes) {
+    // (a deleted scope's dedup ids go at the pass that empties its table, by its removes)
+    if let (Some(of), Some(routes)) = (&cell.routes, routes) {
         *of.lock() = routes;
-        // (a scope deleted: its streams' dedup ids go, as a deleted stream's do)
-        if std::mem::replace(&mut *cell.scopes_gone.lock(), gone) < gone {
-            x.deleted();
-        }
     }
     if term != *led {
         // (what was read under another lead is another's by now)
@@ -155,30 +152,27 @@ async fn step(x: &Exporter, cell: &Cell, led: &mut Option<u64>) {
 type Routes = HashMap<String, (String, bool)>;
 
 /// Where each stream of an export class is exported to (`Exporter::route`), on the node that exports:
-/// its scope's table, and whether the scope was deleted, its table then emptied; `_`, of none. With
-/// how many scopes were deleted.
+/// its scope's table, and whether the scope was deleted, its table then emptied; `_`, of none.
 // ponytail: each stream at each pass, a map of them all; kept as streams are made if that is slow
-fn routes(n: &Node) -> (Routes, usize) {
+fn routes(n: &Node) -> Routes {
+    if n.exports_in().is_none() {
+        return Routes::new();
+    }
     let e = &n.core.table.edition;
     let gone: std::collections::HashSet<String> = e.deleted().into_iter().collect();
-    if n.exports_in().is_none() {
-        return (Routes::new(), gone.len());
-    }
     let exports = |s: &&crate::table::Stream| n.cfg.stream(&s.name).is_some_and(|c| c.1.export);
     let route = |s: &str| {
         let t = e.tenant(s);
         let deleted = t.is_some_and(|t| gone.contains(t));
         (s.to_string(), (t.unwrap_or("_").to_string(), deleted))
     };
-    let all = n
-        .core
+    n.core
         .table
         .streams
         .iter()
         .filter(exports)
         .map(|s| route(&s.name))
-        .collect();
-    (all, gone.len())
+        .collect()
 }
 
 /// `export::Host` of a cell's node.
@@ -191,8 +185,6 @@ struct Cell {
     deletes: Mutex<u64>,
     /// Where each stream goes (`routes`), where the export keeps a table a scope.
     routes: Option<Arc<Mutex<Routes>>>,
-    /// How many scopes were deleted, when it last looked.
-    scopes_gone: Mutex<usize>,
 }
 
 /// A cell's host, which asks its node by `send`.
@@ -231,7 +223,6 @@ impl Cell {
             seen: Default::default(),
             deletes: Default::default(),
             routes: None,
-            scopes_gone: Default::default(),
         }
     }
 
