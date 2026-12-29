@@ -1,7 +1,9 @@
 //! Whole nodes, each with its loop and its threads on real files, asked over TCP by a client that
 //! goes by today's wire protocol alone: every answer is that of a plain reference, whichever node
 //! gives it and whichever node was killed before.
+#[cfg(test)]
 mod model_export;
+#[cfg(test)]
 mod model_power;
 
 use super::*;
@@ -18,8 +20,11 @@ use std::net::TcpStream as Tcp;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::thread::JoinHandle;
 
+#[cfg(test)]
 mod model_lease;
+#[cfg(test)]
 mod model_move;
+#[cfg(test)]
 mod model_sim;
 
 type Ended = Result<Option<anyhow::Error>>;

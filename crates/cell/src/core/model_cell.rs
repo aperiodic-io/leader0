@@ -2,6 +2,7 @@
 //! drives: messages wait, links break and lose them, nodes stop between sending and syncing,
 //! a disk is lost. The invariants are the protocol model's (crates/models/src/cell_log.rs):
 //! `OneOrder`, `NoLostAck`, `Copies`, `OneContent`, `NoHole`, `ReadsAcked`.
+#[cfg(test)]
 mod model_power;
 
 use super::*;
