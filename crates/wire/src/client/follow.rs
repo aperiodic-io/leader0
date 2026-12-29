@@ -1178,6 +1178,24 @@ mod model_follow {
         });
     }
 
+    /// Why: a twin of an append that another node takes only reaches the same leader, which logs
+    /// the batch once more: a client that hedges by default would double what a slow leader is
+    /// sent, and slow it further (the perf gate's 16 single-record producers fell from 159k msg/s
+    /// to 8k). Where the nodes name a leader, an append is not hedged; it moves off a home that
+    /// fails or is silent as the Follow model has it.
+    #[test]
+    fn a_hedging_client_sends_a_slow_leader_s_batch_to_it_alone() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client_hedging(Duration::from_millis(25)).await;
+            k.nodes[0].slow.store(400, Ordering::Relaxed);
+            let home = c.new_home(0);
+            let (_, r) = start(&c, &home, 0, 0).await.await.unwrap();
+            assert_eq!(r.unwrap().node, 0);
+            assert_eq!((k.sent(1), k.sent(2)), (vec![], vec![]), "hedged");
+        });
+    }
+
     /// Why (Once): another node that is down answers nothing at once, and that must not keep the
     /// home's own answer from being heard: a home that works would be left.
     #[test]
@@ -1354,11 +1372,13 @@ mod model_follow {
     }
 
     /// Why: a client that hedges goes on after `hedge_after` whatever a node answered: a round
-    /// without an outcome is no reason to wait longer than that while a node is silent.
+    /// without an outcome is no reason to wait longer than that while a node is silent. (Nodes
+    /// that name no leader: where they name one, an append is not hedged.)
     #[test]
     fn a_client_that_hedges_waits_no_longer_than_a_hedge_between_rounds() {
         paused().block_on(async {
             let k = Cluster::start(3).await;
+            k.nodes.iter().for_each(|n| *n.follows.lock() = (None, 0));
             let c = k.client_hedging(Duration::from_millis(25)).await;
             set(&k.nodes[0].frozen);
             for i in [1, 2] {
@@ -1376,7 +1396,8 @@ mod model_follow {
     }
 
     /// Why: the nodes a batch may go on to may all be passed over just then: they are tried
-    /// again once they are back, not once the silent node's timeout is over.
+    /// again once they are back and one of them leads, not once the silent node's timeout is
+    /// over.
     #[test]
     fn an_append_with_every_other_node_down_goes_on_once_one_is_back() {
         paused().block_on(async {
@@ -1392,6 +1413,7 @@ mod model_follow {
             for i in [1, 2] {
                 k.nodes[i].dead.store(false, Ordering::Relaxed);
             }
+            k.elect(&[1, 2], 1, 2);
             let (took, r) = one.await.unwrap();
             r.unwrap();
             assert!(took < Duration::from_millis(800), "{took:?}");

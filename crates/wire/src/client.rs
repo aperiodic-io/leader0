@@ -456,7 +456,8 @@ pub struct MeshClient {
     pub append_deadline: Duration,
     /// An append not answered within this, or four times its node's round trip if longer, is
     /// sent to the next node too (`append`). One whose node has not answered the dial goes on
-    /// after `DIALLED`, 50 ms, if that is sooner.
+    /// after `DIALLED`, 50 ms, if that is sooner. Not a producer's append where the nodes name
+    /// a leader (`append_started`): a twin another node takes reaches that leader too.
     pub hedge_after: Duration,
     /// `Kind::AppendMany` frames a node may have unanswered: the appends waiting for it
     /// meanwhile go together in the next (`Link::append`). 0: each append alone, as an
@@ -989,7 +990,14 @@ impl MeshClient {
         // one is known to be)
         let third = crate::rpc::deadline(self.rpc_timeout / 3, body.len());
         let most = if once_each { third } else { Duration::MAX };
-        let hedge_of = |link: &Link| link.hedge(self.hedge_after, body.len()).min(most);
+        // (where the nodes name a leader a producer's append is not hedged: a twin that another
+        // node takes reaches that leader too, and a slow one would log the batch twice. It moves
+        // off a home that fails or is silent, `Follower::watch`)
+        let hedges = once_each || !self.leads();
+        let hedge_of = |link: &Link| match hedges {
+            true => link.hedge(self.hedge_after, body.len()).min(most),
+            false => deadline,
+        };
         let start = crate::clock::tokio_now();
         let mut next = 0;
         let mut attempts = 0;
