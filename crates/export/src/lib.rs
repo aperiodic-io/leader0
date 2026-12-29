@@ -9,3 +9,4 @@ pub mod metrics;
 pub mod obj;
 pub use leader0_wire::proto;
 pub mod sigterm;
+pub mod summary;

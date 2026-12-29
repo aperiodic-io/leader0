@@ -12,10 +12,43 @@
 //! Values are this module's own format (versioned, CRC-32C), not redb's: a newer node refuses an
 //! older one loudly instead of misreading it.
 
-use crate::store::{Age, Cold, ColdStream};
 use leader0_storage::Lsn;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::sync::{Arc, Mutex};
+
+/// A log's batches in one sealed segment: their sequences lie in `lo..hi`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cold {
+    pub base: Lsn,
+    pub lo: u64,
+    pub hi: u64,
+}
+
+/// A stream's batches still retained in one absorbed segment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColdStream {
+    pub end: Lsn,
+    pub batches: u64,
+    pub events: u64,
+    pub bytes: u64,
+    pub max_time: u64,
+    /// At most the age of its oldest batch (exact when absorbed).
+    pub min: Age,
+}
+
+/// The order a stream trims in, oldest first: (append time, first sequence, LSN). A copy forward
+/// keeps its time and sequence; append times tie (milliseconds), and the sequence then keeps a
+/// log's batches in order where the copy's later LSN would not. The LSN only orders other logs.
+pub type Age = (u64, u64, Lsn);
+
+/// The node's copies of its owned streams (leader0-node's `owned`).
+pub const OWNED: TableDefinition<&str, &[u8]> = TableDefinition::new("owned");
+/// The export's ids (leader0-node's `export::ids`): by the table's scope, the first sequence of its batch,
+/// its log's key and its sequence; the dedup key itself (`proto::id_digest`'s seed is a
+/// process's own).
+pub const IDS: TableDefinition<(&str, u64, &[u8], u64), &[u8]> = TableDefinition::new("export_ids");
+/// How far `IDS` holds all a log's ids: by the table's scope and the log's key.
+pub const MARKS: TableDefinition<(&str, &[u8]), u64> = TableDefinition::new("export_marks");
 
 const STREAMS: TableDefinition<&str, &[u8]> = TableDefinition::new("streams");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -532,13 +565,11 @@ static OPEN: Registry<Shared> = Registry(parking_lot::Mutex::new(vec![]));
 /// restart) shares the one a node still closing holds (its last tasks keep it), as its segment
 /// log does, since redb locks the file against a second open. The summaries' `Db` and the
 /// owned streams' `Copies` keep one each.
-pub(crate) struct Registry<T>(
-    pub(crate) parking_lot::Mutex<Vec<(std::path::PathBuf, std::sync::Weak<T>)>>,
-);
+pub struct Registry<T>(pub parking_lot::Mutex<Vec<(std::path::PathBuf, std::sync::Weak<T>)>>);
 
 impl<T> Registry<T> {
     /// The database open at `path`, or `create`'s, kept for the next open.
-    pub(crate) fn open<E>(
+    pub fn open<E>(
         &self,
         path: &std::path::Path,
         create: impl FnOnce() -> std::result::Result<T, E>,
@@ -560,7 +591,7 @@ impl<T> Registry<T> {
     /// Drops a handle under the lock of the opens: the last one closes the database before an
     /// open can look, which then finds the file free, never still locked by a close on another
     /// thread (CI on an earlier change: a node opened again right after its shutdown).
-    pub(crate) fn close(&self, handle: Option<Arc<T>>) {
+    pub fn close(&self, handle: Option<Arc<T>>) {
         let _open = self.0.lock();
         drop(handle);
     }
@@ -568,7 +599,7 @@ impl<T> Registry<T> {
 
 /// A write of `db` whose commit takes the allocator's state with it: a kill costs the next
 /// open no walk of the whole file (redb's quick repair).
-pub(crate) fn write(
+pub fn write(
     db: &redb::Database,
 ) -> std::result::Result<redb::WriteTransaction, redb::TransactionError> {
     let mut tx = db.begin_write()?;
@@ -633,12 +664,12 @@ impl Db {
         tx.open_table(RETIRED).map_err(err)?;
         tx.open_table(REMOTE).map_err(err)?;
         tx.open_table(PACK_NAMES).map_err(err)?;
-        tx.open_table(crate::owned::TABLE).map_err(err)?;
+        tx.open_table(OWNED).map_err(err)?;
         tx.open_table(COMPACT).map_err(err)?;
         #[cfg(feature = "export")]
         {
-            tx.open_table(crate::export::ids::IDS).map_err(err)?;
-            tx.open_table(crate::export::ids::MARKS).map_err(err)?;
+            tx.open_table(IDS).map_err(err)?;
+            tx.open_table(MARKS).map_err(err)?;
         }
         tx.commit().map_err(err)?;
         let (freed, fail_at, reads, fence) = Default::default();
@@ -661,17 +692,14 @@ impl Db {
 
     /// A database in RAM, kept as the one open at `path` (a node started there shares it,
     /// `Registry`), whose fsyncs fail while `fail` is set, as a disk's would (tests).
-    #[cfg(test)]
-    pub(crate) fn open_failing(
-        path: &std::path::Path,
-        fail: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Db {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn open_failing(path: &std::path::Path, fail: Arc<std::sync::atomic::AtomicBool>) -> Db {
         Db::open_counting(path, fail, Default::default())
     }
 
     /// `open_failing`, counting in `syncs` the fsyncs the database asks for (tests).
-    #[cfg(test)]
-    pub(crate) fn open_counting(
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn open_counting(
         path: &std::path::Path,
         fail: Arc<std::sync::atomic::AtomicBool>,
         syncs: Arc<std::sync::atomic::AtomicU64>,
@@ -730,7 +758,7 @@ impl Db {
         self
     }
 
-    pub(crate) fn fault(&self, at: &'static str) -> Result<()> {
+    pub fn fault(&self, at: &'static str) -> Result<()> {
         match *lock(&self.s().fail_at) == Some(at) {
             true => Err(err(format!("failpoint {at}"))),
             false => Ok(()),
@@ -747,7 +775,7 @@ impl Db {
 
     /// Fences the node now: a failed write of the database stops it answering, as an fsync
     /// failure of its log does (`Ack means durable`).
-    pub(crate) fn fence_now(&self) {
+    pub fn fence_now(&self) {
         if let Some(f) = &*lock(&self.s().fence) {
             f.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -763,9 +791,7 @@ impl Db {
     }
 
     /// A write of the database (`write`); a storage failure fences the node (`fence_with`).
-    pub(crate) fn write(
-        &self,
-    ) -> std::result::Result<redb::WriteTransaction, redb::TransactionError> {
+    pub fn write(&self) -> std::result::Result<redb::WriteTransaction, redb::TransactionError> {
         let r = write(self.redb());
         match r {
             Err(redb::TransactionError::Storage(_)) => self.fenced(r),
@@ -774,7 +800,7 @@ impl Db {
     }
 
     /// `tx` committed, durably; a failure fences the node (`fence_with`).
-    pub(crate) fn durable(
+    pub fn durable(
         &self,
         tx: redb::WriteTransaction,
     ) -> std::result::Result<(), redb::CommitError> {
@@ -790,7 +816,7 @@ impl Db {
     /// after the other are written side by side, in fewer. What it keeps is the pages of `RUN`
     /// commits, each of up to a group of streams' records: any other write (`durable`) lets
     /// them go.
-    pub(crate) fn durable_in_runs(
+    pub fn durable_in_runs(
         &self,
         tx: redb::WriteTransaction,
     ) -> std::result::Result<(), redb::CommitError> {
@@ -808,7 +834,7 @@ impl Db {
     }
 
     /// The database itself (the owned streams' copies, `owned::Copies`, share it).
-    pub(crate) fn redb(&self) -> &redb::Database {
+    pub fn redb(&self) -> &redb::Database {
         &self.s().db
     }
 
@@ -1172,8 +1198,8 @@ impl Db {
     }
 
     /// A row's bytes and a pack name's as they are (a test's: of another format).
-    #[cfg(test)]
-    pub(crate) fn remote_put_raw(&self, log: &crate::proto::LogId, to: u64, b: &[u8]) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn remote_put_raw(&self, log: &crate::proto::LogId, to: u64, b: &[u8]) {
         let tx = write(&self.s().db).unwrap();
         {
             let mut t = tx.open_table(REMOTE).unwrap();

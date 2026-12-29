@@ -1228,6 +1228,7 @@ dependencies = [
  "leader0-wire",
  "libc",
  "parking_lot 0.12.5",
+ "redb",
  "tokio",
  "tracing",
 ]

@@ -1888,6 +1888,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "proptest",
+ "redb",
  "tempfile",
  "tokio",
  "tracing",

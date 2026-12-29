@@ -36,6 +36,7 @@ use crate::smallmap::SmallMap;
 use crate::summary::{Checkpoint, Db, LogSum, StreamSum, encode_checkpoint};
 use crate::timed::Timed;
 use anyhow::Context;
+pub use leader0_export::summary::{Age, Cold, ColdStream};
 use leader0_storage::record::Meta;
 use leader0_storage::{Lsn, Reader};
 #[cfg(all(test, shuttle))]
@@ -91,14 +92,6 @@ struct Rec {
     first: u64,
     e: Entry,
     time: u64,
-}
-
-/// A log's batches in one sealed segment: their sequences lie in `lo..hi`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Cold {
-    pub base: Lsn,
-    pub lo: u64,
-    pub hi: u64,
 }
 
 /// One writer log. Its frontier outlives its batches: once it holds nothing it leaves RAM for a
@@ -536,23 +529,6 @@ pub struct News {
     mark: u64,
     behind: Vec<LogId>,
 }
-
-/// A stream's batches still retained in one absorbed segment.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ColdStream {
-    pub end: Lsn,
-    pub batches: u64,
-    pub events: u64,
-    pub bytes: u64,
-    pub max_time: u64,
-    /// At most the age of its oldest batch (exact when absorbed).
-    pub min: Age,
-}
-
-/// The order a stream trims in, oldest first: (append time, first sequence, LSN). A copy forward
-/// keeps its time and sequence; append times tie (milliseconds), and the sequence then keeps a
-/// log's batches in order where the copy's later LSN would not. The LSN only orders other logs.
-pub type Age = (u64, u64, Lsn);
 
 /// A stream's own floors: its retention's, the epoch it is deleted below, and the LSN it was
 /// given up below (`StreamLog`).
