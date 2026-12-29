@@ -911,7 +911,7 @@ impl Client {
                     return Ok(now);
                 }
                 // (never sent: nothing to be unknown; sent and not answered: it may apply, and
-                // is `outcome_unknown`, as Go's ErrOutcomeUnknown and C's L0_OUTCOME_UNKNOWN)
+                // is `outcome_unknown`, as Go's ErrOutcomeUnknown)
                 if e.downcast_ref::<mesh::NotSent>().is_some() {
                     return Err(e);
                 }
@@ -3584,7 +3584,7 @@ mod props {
             e.contains("outcome unknown") && e.contains("deleted_below"),
             "{e}"
         );
-        // (as the Go and C SDKs say it: ErrOutcomeUnknown, L0_OUTCOME_UNKNOWN)
+        // (as the Go SDK says it: ErrOutcomeUnknown)
         assert!(err.outcome_unknown(), "{e}");
         // nor lower
         let c = sdk(delete_nodes(None, 2, 3, 1).await);

@@ -1,5 +1,5 @@
-// Real leader0-node processes on loopback for the acceptance scenarios, as the C client's
-// test_acceptance.c and the Go SDK's integration tests run them: `leader0-node init`, each node's
+// Real leader0-node processes on loopback for the acceptance scenarios, as the Go SDK's
+// integration tests run them: `leader0-node init`, each node's
 // config with the overrides the scenarios need, `serve`, killed, stopped and restarted.
 //
 // The node binary: $LEADER0_NODE (CI sets it, and a run without one there fails), else
@@ -35,7 +35,7 @@ function portFree(port: number): Promise<boolean> {
   });
 }
 
-/** n free ports in a row, below the kernel's ephemeral range, clear of the C tests' (10200..12000). */
+/** n free ports in a row, below the kernel's ephemeral range, clear of 10200..12000. */
 async function freeBase(n: number): Promise<number> {
   for (let k = 0; k < 200; k++) {
     const base = 20000 + 3 * Math.floor(Math.random() * 3500);

@@ -1,4 +1,4 @@
-// A producer (Go's Producer, the C client's l0_producer): one writer log of a stream, numbering
+// A producer (Go's Producer): one writer log of a stream, numbering
 // its events. A flush sends the events buffered as one batch without waiting for its ack: up to
 // 128 batches (8 MiB) wait for theirs at once, and past that a flush waits for the oldest. sync
 // waits for every one, oldest first, each retried with its very bytes on the next node.
