@@ -1023,6 +1023,29 @@ static void model_an_ack_from_before_the_home_was_left_and_came_back_to_is_not_i
     SHUT();
 }
 
+/* Why: an ack that the home left sends late, of a batch the new home stored already, is not the
+ * new home's: counted as its own, a new home whose appends go elsewhere would never be late. */
+static void model_a_late_ack_of_the_home_left_is_not_the_new_homes_own(void) {
+    OPEN(3, 3, 1500, 30000);
+    puts_one(p);
+    SET(k, 0, frozen = true);
+    elects(k, 1, 2, 6);
+    CHECK(put(p) == L0_OK && l0_producer_sync(p) == L0_OK);
+    follow_stores was = producer_stores(p);
+    CHECK(got(k, 1) == 1 && was.homed && !was.away);
+    /* (the next goes on alone from node 1 to node 2, slowly; node 0 thaws meanwhile and stores the
+     * one before, sent to it while it was the home) */
+    SET(k, 1, says = 3);
+    SET(k, 2, slow = 300);
+    later l;
+    does_later(&l, k, 100, thaws_0);
+    CHECK(put(p) == L0_OK && l0_producer_sync(p) == L0_OK);
+    since(&l);
+    follow_stores st = producer_stores(p);
+    CHECK(got(k, 0) == 2 && got(k, 2) == 1 && st.home == was.home && st.away);
+    SHUT();
+}
+
 /* Why: what another node took before the home moved says nothing of the new home, nor one long
  * before an append that begins with none waiting: kept, those appends were late at once. */
 static void model_a_move_or_a_pause_forgets_what_another_node_took(void) {
@@ -1305,6 +1328,27 @@ static void model_a_caller_that_waits_in_short_steps_goes_round_all_nodes(void) 
         CHECK(st == L0_OK && got(k, (at + 3) % 4) == 1);
         SHUT();
     }
+}
+
+/* Why: a batch that a caller's short waits take round the nodes, stored by one that is not the
+ * home, is not the home's own: the home stored none of it, and it waited (every SDK: R21). */
+static void model_a_batch_taken_round_the_nodes_is_not_the_homes_own(void) {
+    OPEN(4, 4, 200, 60);
+    elects(k, NOTHING, 1, 15);
+    puts_one(p);
+    size_t at = 0;
+    while (at < 3 && !got(k, at)) at++;
+    follow_stores was = producer_stores(p);
+    for (size_t i = 0; i < 4; i++) SET(k, i, frozen = i != (at + 3) % 4);
+    CHECK(put(p) == L0_OK);
+    uint64_t from = ms_now();
+    l0_status st;
+    while ((st = l0_producer_sync(p)) == L0_OUTCOME_UNKNOWN && ms_now() - from < 5000)
+        CHECK(l0_producer_in_flight(p) == 1);
+    follow_stores now = producer_stores(p);
+    CHECK(st == L0_OK && got(k, (at + 3) % 4) == 1);
+    CHECK(now.away && now.home == was.home);
+    SHUT();
 }
 
 /* Why: "for ever" as a deadline must not wrap to one that is past. */
@@ -1821,6 +1865,7 @@ int main(int argc, char **argv) {
         T(model_only_the_homes_own_attempt_is_its_store),
         T(model_the_home_left_acks_for_another_node_and_the_new_home_after_it_for_itself),
         T(model_a_move_or_a_pause_forgets_what_another_node_took),
+        T(model_a_late_ack_of_the_home_left_is_not_the_new_homes_own),
         T(model_an_ack_from_before_the_home_was_left_and_came_back_to_is_not_its_own),
         T(model_a_home_that_is_heard_is_not_left_for_a_batch_that_timed_out),
         T(model_what_came_while_the_caller_was_away_came_in_time),
@@ -1832,6 +1877,7 @@ int main(int argc, char **argv) {
         T(model_an_older_attempt_that_ends_sends_nothing),
         T(model_an_old_node_is_passed_over_unless_all_are_old),
         T(model_a_caller_that_waits_in_short_steps_goes_round_all_nodes),
+        T(model_a_batch_taken_round_the_nodes_is_not_the_homes_own),
         T(model_a_deadline_of_for_ever),
         T(model_a_refused_epoch_does_not_move),
         T(model_the_oldest_batch_told_unknown_moves_first),

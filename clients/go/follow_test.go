@@ -142,6 +142,29 @@ func TestModelTheHomeLeftAcksForAnotherNodeAndTheNewHomeAfterItForItself(t *test
 	eventually(t, "the new home's ack not counted", func() bool { return !g.storedNow().home.IsZero() })
 }
 
+// Why: an ack that the home left sends late, of an append the new home stored already, is not the
+// new home's: counted as its own, a new home whose appends go elsewhere would never be late.
+func TestModelALateAckOfTheHomeLeftIsNotTheNewHomesOwn(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	k.freeze(0)
+	k.elect(1, 2, 1, 2)
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil {
+		t.Fatal(r.err)
+	}
+	was := g.storedNow()
+	if was.home.IsZero() || len(k.nodes[1].got()) != 1 {
+		t.Fatalf("stored %+v: not by the new home", was)
+	}
+	k.unfreeze(0)
+	eventually(t, "the home left stored nothing", func() bool { return len(k.nodes[0].got()) == 1 })
+	for end := time.Now().Add(100 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if s := g.storedNow(); !s.home.Equal(was.home) {
+			t.Fatalf("stored %+v, was %+v: the late ack counted as the new home's", s, was)
+		}
+	}
+}
+
 // Why: where no node names a leader, the node an append is sent to first is its home, and what
 // that node stores is the home's: counted as another node's, its appends were late at once.
 func TestModelAHomeWhereNoneLeadsStoresItsOwn(t *testing.T) {

@@ -366,6 +366,25 @@ async def test_model_the_home_left_acks_for_another_node_and_the_new_home_after_
 
 
 @test(3)
+async def test_model_a_late_ack_of_the_home_left_is_not_the_new_homes_own(k: Nodes) -> None:
+    """Why: an ack that the home left sends late, of an append the new home stored already, is not
+    the new home's: counted as its own, a new home whose appends go elsewhere would never be late."""
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    st = p._moves._stored
+    k[0].runs.clear()
+    k.elect(1, 2, 1, 2)
+    await k.put(p)
+    await p.sync()
+    was = st.home
+    assert k[1].sent == seqs(0, 0) and was > -math.inf, vars(st)
+    await asyncio.sleep(0.01)
+    k[0].runs.set()
+    await asyncio.sleep(0.2)
+    assert k[0].sent == seqs(0, 0) and st.home == was, (k[0].sent, vars(st))
+
+
+@test(3)
 async def test_model_a_move_or_a_pause_forgets_what_another_node_took(k: Nodes) -> None:
     """Why: what another node took before the home moved says nothing of the new home, nor one long
     before an append that begins with none waiting: kept, those appends were late at once."""

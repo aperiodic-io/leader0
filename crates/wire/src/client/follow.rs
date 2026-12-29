@@ -1400,6 +1400,33 @@ mod model_follow {
         });
     }
 
+    /// Why: an ack that the home left sends late, of an append the new home stored already, is
+    /// not the new home's: counted as its own, a new home whose appends go elsewhere would never
+    /// be late.
+    #[test]
+    fn a_late_ack_of_the_home_left_is_not_the_new_home_s_own() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            let home = c.home(0);
+            set(&k.nodes[0].frozen);
+            k.elect(&[1, 2], 1, 2);
+            let (_, r) = start(&c, &home, 0, 0).await.await.unwrap();
+            assert_eq!((r.unwrap().node, home.node()), (1, 1));
+            let was = home.0.lock().stored.home;
+            assert!(was.is_some());
+            ms(10).await;
+            k.nodes[0].frozen.store(false, Ordering::Relaxed);
+            ms(200).await;
+            assert_eq!(k.sent(0), vec![(0, 0)]);
+            assert_eq!(
+                home.0.lock().stored.home,
+                was,
+                "the late ack counted as the home's"
+            );
+        });
+    }
+
     /// Why: what another node took while the appends were at the home before says nothing of the
     /// new one: kept, the new home's appends were late from before it was their home.
     #[test]

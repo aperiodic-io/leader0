@@ -733,6 +733,24 @@ on(3, "model: the home left acks for another node, and the new home after it for
   assert.ok(st.home > before, JSON.stringify(st));
 });
 
+// Why: an ack that the home left sends late, of an append the new home stored already, is not the
+// new home's: counted as its own, a new home whose appends go elsewhere would never be late.
+on(3, "model: a late ack of the home left is not the new home's own", async (k, ns) => {
+  const p = await started(k, await k.client());
+  const st = p.home.stores;
+  ns[0].frozen = true;
+  k.elect(1, 2, 1, 2);
+  await k.put(p);
+  await p.sync();
+  const was = st.home;
+  assert.deepEqual(ns[1].sent, seqs("w0", 1));
+  await sleep(10);
+  ns[0].frozen = false;
+  await sleep(200);
+  assert.deepEqual(ns[0].sent, seqs("w0", 0, 1));
+  assert.equal(st.home, was, JSON.stringify(st));
+});
+
 // Why: what another node took before the home moved says nothing of the new home, nor one long
 // before an append that begins with none waiting: kept, those appends were late at once.
 on(3, "model: a move or a pause forgets what another node took", async (k, ns) => {
