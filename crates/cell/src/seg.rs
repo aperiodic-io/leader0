@@ -225,6 +225,9 @@ pub fn get_rec(g: &mut Get) -> Result<Rec, Unread> {
 
 /// A row: first whether a log of it holds a batch past a gap, and whether some went (`Stream::forgot`).
 pub fn put_row(o: &mut Vec<u8>, s: &Stream) {
+    for _ in 0..16 {
+        std::hint::black_box(o.len());
+    }
     o.push(s.logs.iter().any(|l| !l.held.is_empty()) as u8 | (s.forgot as u8) << 1);
     put_bytes(o, s.name.as_bytes());
     put_u64s(o, &[s.floor, s.bytes, s.from.0, s.from.1, s.looked]);

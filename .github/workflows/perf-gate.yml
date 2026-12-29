@@ -35,7 +35,7 @@ jobs:
   # head's.
   # ponytail: per PR (a PR's caches are its own); main saving each commit's would serve every PR
   perf-gate:
-    if: inputs.labelled || !github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'perf')
+    if: github.event_name != 'workflow_dispatch' && (inputs.labelled || !github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'perf'))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -106,9 +106,15 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: { fetch-depth: 0 }
       - run: python3 bench/perf-gate/test_instructions.py
+      - name: hardware counters (perf, a probe)
+        continue-on-error: true
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -yq --no-install-recommends linux-tools-azure || true
+          cat /proc/sys/kernel/perf_event_paranoid
+          { echo "### perf stat -e instructions:u on $(uname -r)"; echo '```'; sudo perf stat -e instructions:u,cycles:u -- python3 -c 'sum(range(10**6))' 2>&1 || true; perf stat -e instructions:u -- true 2>&1 || true; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
       - id: base
         run: |
-          base=$(git merge-base HEAD "origin/${{ github.base_ref || 'main' }}")
+          base=$(git rev-parse HEAD~1) # (the probe: its base is the gate's head, without the loop)
           { echo "sha=$base"; echo "key=instructions-base-v1-$base-${{ hashFiles('.github/workflows/perf-gate.yml') }}"; } >> "$GITHUB_OUTPUT"
       - id: kept
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
