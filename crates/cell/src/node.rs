@@ -1350,7 +1350,7 @@ impl Node {
             .map(|x| {
                 let (tx, waker) = (back.0.clone(), waker.clone());
                 let post = move |a| tx.send(Back::Ask(a)).is_ok() && waker.wake().is_ok();
-                crate::export::Export::start(x, cfg.clone(), Box::new(post))
+                crate::export::Export::start(x, cfg.clone(), Box::new(post), local.tables())
             })
             .transpose()?;
         Ok(Node {
