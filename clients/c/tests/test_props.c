@@ -511,6 +511,43 @@ static void asking_runs(void) {
     json_free(&d);
 }
 
+/* Why: an append another node took was not stored by the home: counted so, appends that other
+ * nodes took never waited LATE_MS, and a frozen home was never left. Every SDK takes these runs
+ * (clients/conformance/follow.json's `late`). */
+static void stores_runs(void) {
+    static char text[1 << 16];
+    FILE *file = fopen(L0_FIXTURES "/../conformance/follow.json", "rb");
+    REQUIRE(file);
+    size_t n = fread(text, 1, sizeof text, file);
+    fclose(file);
+    jdoc d;
+    REQUIRE(n < sizeof text && json_parse(text, n, &d));
+    const jval *runs = json_get(&d.root, "late");
+    REQUIRE(runs && runs->n > 0);
+    for (size_t r = 0; r < runs->n; r++) {
+        const jval *run = &runs->kids[r], *steps = json_get(run, "steps");
+        follow_stores st = {0};
+        REQUIRE(steps && steps->n > 0);
+        for (size_t k = 0; k < steps->n; k++) {
+            const jval *s = &steps->kids[k], *stored = json_get(s, "stored"), *waits = json_get(s, "waits");
+            int64_t at = whole(json_get(s, "at"));
+            if (stored) {
+                const char *by = json_str(&stored->kids[1]);
+                stores_stored(&st, by && !strcmp(by, "home"), whole(&stored->kids[0]), at);
+            }
+            const char *does = json_str(json_get(s, "does"));
+            if (does && !strcmp(does, "begins")) stores_begins(&st, at);
+            else if (does && !strcmp(does, "moves")) stores_moved(&st);
+            else CHECK(!does);
+            /* (null: none waits, which a producer does not ask of its stores) */
+            bool ok = !waits || waits->t == J_NULL || stores_from(&st, whole(waits)) == whole(json_get(s, "from"));
+            if (!ok) fprintf(stderr, "%s, step %zu\n", json_str(json_get(run, "name")), k);
+            CHECK(ok);
+        }
+    }
+    json_free(&d);
+}
+
 /* Why: whatever is asked and answered, in any order, an asking decides as the rules read when they
  * are applied to all that happened: a home that works is never left, one that does not is. */
 static void asking_model(int rounds) {
@@ -578,6 +615,7 @@ int main(void) {
     start_model(20000);
     epoch_after_refusal(20000);
     asking_runs();
+    stores_runs();
     asking_model(20000);
     if (check_failed) return 1;
     printf("test_props: ok\n");

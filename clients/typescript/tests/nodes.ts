@@ -108,6 +108,8 @@ export class Node {
   /** it does not answer an owner */
   silent = false;
   says: number | "error" | "close" | "short" = 0;
+  /** that to the next append only */
+  saysOnce = false;
   /** the batches it was sent, `writer first-sequence` */
   sent: string[] = [];
   /** what its answers to appends said, once written */
@@ -193,6 +195,7 @@ export class Node {
       this.#first = id;
     }
     const says = this.says;
+    if (this.saysOnce) [this.says, this.saysOnce] = [0, false];
     if (says === "close") return void s.destroy();
     const what = says === "error" ? "no" : says === "short" ? Uint8Array.of(1) : ack(says);
     answer(this.slow, says === "error" ? K.Error : K.Ack, what, () => {
