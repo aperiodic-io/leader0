@@ -1495,6 +1495,40 @@ fn a_cell_is_restored_whole_and_is_then_as_any() {
     assert_eq!(append(&mut to, "v", 0), Done::Stored(0));
 }
 
+/// Why: what an operator suspended of a tenant stays suspended in the cell it moves to, and of a
+/// cell in the one it is restored to. A target whose state holds no more says so, and takes none
+/// of them: a prefix carried in part would have its clients back while the rest wait.
+#[test]
+fn suspensions_go_along_and_a_target_that_holds_no_more_takes_none() {
+    let held = |from: usize, n: usize| -> Vec<(String, Suspension)> {
+        let s = Suspension {
+            token: 1,
+            level: Some(leader0_wire::control::Level::Writes),
+        };
+        (from..from + n).map(|i| (format!("p{i}/"), s)).collect()
+    };
+    // (the other tests of this process may have set theirs)
+    let core = || crate::edition::core_state(b"").unwrap();
+    let mut c = Cell::new();
+    c.t.edition = core();
+    c.step(1, HOLD).unwrap();
+    c.step(1, Step::Held(held(0, 2))).unwrap();
+    assert!(c.t.edition.suspension("p1/").is_some());
+    assert_eq!(c.step(1, Step::Held(held(2, 1 << 12))), Err(Why::Full));
+    assert!(c.t.edition.suspension("p2/").is_none());
+    let mut w = Cell::new();
+    w.t.edition = core();
+    whole(&mut w, 1, Step::Hold { src: (7, 5) }).unwrap();
+    restores(&Cell::new(), &mut w, 1);
+    let open = |held| Step::OpenBut(vec![], held);
+    assert_eq!(whole(&mut w, 1, open(held(0, 1 << 13))), Err(Why::Full));
+    assert!(w.t.edition.suspended().is_empty());
+    // (the restored cell's stay is the archive that filled it)
+    let m = whole(&mut w, 1, open(held(0, 1))).unwrap();
+    assert!(matches!(m.phase, Phase::Serves { born: 5 }), "{m:?}");
+    assert!(w.t.edition.suspension("p0/").is_some());
+}
+
 /// Why: a feed that a node had before the restore came to it goes on by its stay alone. A move of one
 /// tenant that is begun and given up in the restored cell is no other stay: the feed would go on past
 /// all that was restored, and those opened since would be cut off for nothing.
