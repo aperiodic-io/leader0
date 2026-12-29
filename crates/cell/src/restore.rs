@@ -1296,6 +1296,21 @@ mod props {
             ..State::default()
         };
         assert!(has_of(&state, "a") && !has_of(&state, "c"));
+        // (a stream of its routes, or a reader's position of one of its streams, is the tenant's too)
+        let row = |name: &str| Row {
+            name: name.into(),
+            aged: Default::default(),
+            floor: 0,
+            newest: (0, 0),
+            logs: vec![],
+            own: None,
+        };
+        let mut streams = State::default();
+        streams.page.rows = vec![row("_route/c/x"), row("cc/x")];
+        let kept = Default::default();
+        streams.page.positions = vec![(("g".into(), "d/y".into()), (kept, 0))];
+        assert!(has_of(&streams, "c") && has_of(&streams, "d"));
+        assert!(!has_of(&streams, "x") && !has_of(&streams, "route"));
         let left = [String::from("a")];
         assert_eq!(marked(&state, &left, &[]), ["a"]);
         let (state, ..) = bucket::restorable(state, vec![], &left, &[]).unwrap();
