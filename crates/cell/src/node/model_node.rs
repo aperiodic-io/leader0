@@ -5208,6 +5208,16 @@ fn a_read_that_panics_is_answered_and_the_next_is_read() {
     assert_eq!(to.frame().unwrap().req_id, 99);
 }
 
+/// Why: the bytes held for clients are what an operator reads to see who reads nothing. A page of the metrics
+/// had its own request among them, so a node with no client said it held some.
+#[test]
+fn a_page_of_the_metrics_is_not_among_what_clients_hold() {
+    let cell = Cell::new(1, |_| {});
+    for _ in 0..3 {
+        assert_eq!(cell.metric(0, "leader0_unsent_bytes"), 0);
+    }
+}
+
 /// Why: with one token's connections all that the node takes, the others' clients have none. And what a
 /// client sent of a frame counts for it: thousands with all but the last byte of 16 MiB are its memory.
 #[test]
