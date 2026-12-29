@@ -23,7 +23,7 @@ import pytest
 
 from leader0_client import Client, codec, connection, errors, follow, mesh, producer
 from leader0_client.codec import EventIn
-from leader0_client.follow import ANSWERS, LATE, LEADERLESS, Asking, Said
+from leader0_client.follow import ANSWERS, LATE, LEADERLESS, Asking, Said, Stores
 from leader0_client.producer import Producer
 
 RUNS = Path(__file__).parents[2] / "conformance" / "follow.json"
@@ -291,6 +291,21 @@ def test_model_asking_takes_the_steps_every_sdk_takes() -> None:
                 a.said(i, asked, at, Said(*said) if said else None)
             if "to" in s:
                 assert a.to(at, r["since"]) == s["to"], name
+
+
+def test_model_stores_count_the_homes_own_as_every_sdk_does() -> None:
+    """Why: an append another node took was not stored by the home: counted so, appends that other
+    nodes took never waited LATE, and a frozen home was never left. Every SDK takes these runs."""
+    runs = json.loads(RUNS.read_text())["late"]
+    assert runs
+    for r in runs:
+        st = Stores()
+        for s in r["steps"]:
+            if "stored" in s:
+                since, by = s["stored"]
+                st.stored(by == "home", since, s["at"])
+            if "waits" in s:
+                assert st.since(s["waits"]) == s["from"], f"{r['name']}: {s}"
 
 
 def test_props_asking_decides_as_the_rules_read() -> None:

@@ -390,8 +390,8 @@ type moves struct {
 	// how many homes in a row failed them (next), none answering an append, and the last of those
 	// they then went to; how many in a row, up to this one, turned out to be of an old protocol
 	failed, turn, old int
-	// when one was last stored
-	stored time.Time
+	// when the home last stored one, and since when those another node took waited
+	stored stores
 	// what looks after them (watch), and when it does so next (zero: not while none waits)
 	timer *time.Timer
 	looks time.Time
@@ -431,7 +431,7 @@ func (g *gate) give(o *outgoing) {
 	g.wait(o)
 	switch {
 	case g.count == 0:
-		if first && g.stored.IsZero() {
+		if first && !g.stored.ever() {
 			g.at = o.node
 		}
 		g.count, g.turn, g.since = 1, g.at, o.start
@@ -444,7 +444,7 @@ func (g *gate) give(o *outgoing) {
 // start makes `home` the first home: the node that a node's answer lists first. One that stored an
 // append stays (R21, rule 6).
 func (g *gate) start(cl *Client, home int) {
-	if g.stored.IsZero() && (g.count == 0 || g.at != home) {
+	if !g.stored.ever() && (g.count == 0 || g.at != home) {
 		g.move(home)
 		g.turn = home
 		g.flush(cl)
@@ -565,7 +565,7 @@ func (o *outgoing) take(a answer, home uint64) {
 	switch {
 	case o.done:
 	case settled && err == nil:
-		g.finish(o, nil)
+		g.finish(o, nil, newest && home != 0)
 	case settled:
 		o.refuse(err)
 	// (whatever older one is still out, at a silent home; an older one's end sends nothing)
@@ -587,7 +587,7 @@ func (o *outgoing) refuse(err error) {
 	if len(o.flying) > 0 {
 		return
 	}
-	o.g.finish(o, o.told(err))
+	o.g.finish(o, o.told(err), false)
 }
 
 // errGoneOn is the end of an attempt that went on alone, and is to go no further: a later one does,
@@ -619,7 +619,7 @@ func (o *outgoing) alone(first *answer) {
 		case errors.Is(err, ErrRefused), errors.Is(err, ErrOldProtocol):
 			o.refuse(err)
 		default: // (stored; or its deadline, or the client's end)
-			o.g.finish(o, err)
+			o.g.finish(o, err, false)
 		}
 	}()
 }
@@ -643,8 +643,8 @@ func (o *outgoing) free(me uint64, node int) (bool, error) {
 	return true, nil
 }
 
-// finish tells o's outcome, and lets go of it.
-func (g *gate) finish(o *outgoing, err error) {
+// finish tells o's outcome, and lets go of it; byHome: the home's attempt had it stored.
+func (g *gate) finish(o *outgoing, err error, byHome bool) {
 	o.done, o.due = true, false
 	if o.stop != nil {
 		o.stop()
@@ -659,7 +659,7 @@ func (g *gate) finish(o *outgoing, err error) {
 		g.head, g.sent = 0, g.sent-g.head
 	}
 	if err == nil {
-		g.stored = time.Now()
+		g.stored.store(byHome, o.start, time.Now())
 	} else if home := o.node % len(o.cl.addrs); o.refused == nil && !o.cl.leads() && o.cl.from(home) == o.at {
 		// (unsettled at its deadline: sent again, it goes to the next node)
 		g.at = (o.at + 1) % len(o.cl.addrs)
@@ -692,7 +692,37 @@ func (g *gate) forget() {
 	g.out, g.head, g.sent = nil, 0, 0
 }
 
-// late is when the appends have waited lateAfter, none stored in that time (zero: none waits); one
+// stores is since when a home's appends have waited, none stored by the home (R21; the `late` runs
+// of conformance/follow.json): from the oldest that waits, or the oldest that another node took
+// since the home last stored one, whichever is older; and from no earlier than that store. One that
+// another node took was not stored by the home: counted so, appends that other nodes took never
+// waited lateAfter, and a frozen home was never left. Zero: none.
+type stores struct{ home, elsewhere time.Time }
+
+// store notes an append that waited since `since`, stored at `now` by the home or another node.
+func (s *stores) store(byHome bool, since, now time.Time) {
+	if byHome {
+		s.home, s.elsewhere = now, time.Time{}
+	} else if s.elsewhere.IsZero() || since.Before(s.elsewhere) {
+		s.elsewhere = since
+	}
+}
+
+// from is since when the appends waited, the oldest that waits since `oldest`.
+func (s *stores) from(oldest time.Time) time.Time {
+	if !s.elsewhere.IsZero() && s.elsewhere.Before(oldest) {
+		oldest = s.elsewhere
+	}
+	if s.home.After(oldest) {
+		return s.home
+	}
+	return oldest
+}
+
+// ever is whether one was stored, by the home or another node.
+func (s *stores) ever() bool { return !s.home.IsZero() || !s.elsewhere.IsZero() }
+
+// late is when the appends have waited lateAfter, none stored by the home in that time (zero: none waits); one
 // past its deadline is told so.
 func (g *gate) late(cl *Client, now time.Time) time.Time {
 	for len(g.out) > 0 && !now.Before(g.out[g.head].start.Add(cl.appendDeadline())) {
@@ -700,16 +730,12 @@ func (g *gate) late(cl *Client, now time.Time) time.Time {
 		if o.last == nil {
 			o.last = errNoAnswer
 		}
-		g.finish(o, fmt.Errorf("leader0: append outcome unknown after %d attempts: %w", o.attempt, o.last))
+		g.finish(o, fmt.Errorf("leader0: append outcome unknown after %d attempts: %w", o.attempt, o.last), false)
 	}
 	if len(g.out) == 0 {
 		return time.Time{}
 	}
-	from := g.out[g.head].start
-	if g.stored.After(from) {
-		from = g.stored
-	}
-	return from.Add(lateAfter)
+	return g.stored.from(g.out[g.head].start).Add(lateAfter)
 }
 
 // watch has the nodes asked whom they follow once the gate's appends are late: a timer a gate, not

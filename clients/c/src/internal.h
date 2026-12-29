@@ -185,6 +185,18 @@ typedef struct asking {
     int64_t its_at, named_at;
 } asking;
 void asking_init(asking *a, size_t home);
+/* Since when a home's appends have waited, none stored by the home (R21; the `late` runs of
+ * conformance/follow.json): from the oldest that waits, or the oldest that another node took since
+ * the home last stored one, whichever is older; and from no earlier than that store. One that another
+ * node took was not stored by the home: counted so, appends that other nodes took never waited
+ * LATE_MS, and a frozen home was never left. All zero: none stored. */
+typedef struct follow_stores {
+    bool homed, away;   /* the home stored one; another node took one since */
+    int64_t home, away_since; /* when the home last stored one; since when those others took waited */
+} follow_stores;
+void stores_stored(follow_stores *s, bool by_home, int64_t since, int64_t now);
+int64_t stores_from(const follow_stores *s, int64_t oldest);
+bool stores_ever(const follow_stores *s);
 size_t next_of(size_t last, size_t but, size_t n);
 size_t asking_ask(asking *a, int64_t now, size_t n);
 void asking_said(asking *a, size_t i, int64_t asked, int64_t now, follow_said s);

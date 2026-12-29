@@ -54,6 +54,29 @@ def _turn(last: int, but: int, n: int) -> int:
     return (to + 1) % n if to == but else to
 
 
+class Stores:
+    """Since when a home's appends have waited, none stored by the home (R21; the ``late`` runs of
+    conformance/follow.json): from the oldest that waits, or the oldest that another node took since
+    the home last stored one, whichever is older; and from no earlier than that store. One that
+    another node took was not stored by the home: counted so, appends that other nodes took never
+    waited ``LATE``, and a frozen home was never left."""
+
+    def __init__(self) -> None:
+        self.home = -math.inf  # when the home last stored one
+        self.elsewhere = math.inf  # since when those another node took since then waited
+
+    def stored(self, by_home: bool, since: float, now: float) -> None:
+        """An append that waited since ``since`` was stored at ``now``, by the home or another node."""
+        if by_home:
+            self.home, self.elsewhere = now, math.inf
+        else:
+            self.elsewhere = min(self.elsewhere, since)
+
+    def since(self, oldest: float | None) -> float | None:
+        """Since when the appends waited, the oldest that waits since ``oldest`` (None: none waits)."""
+        return None if oldest is None else max(self.home, min(oldest, self.elsewhere))
+
+
 class Asking:
     """What the asks of one home gave, with no clock and no connection of its own: whom to ask next,
     and where its appends go. Times are ms on any one clock. Every SDK has it, held to
@@ -313,7 +336,8 @@ class Home:
         self.out: OrderedDict[Out, None] = OrderedDict()
         self._due: OrderedDict[Out, None] = OrderedDict()  # those to be sent to it, once it is reached
         self.count = 0  # which home this is, counted
-        self.since = self._stored = -math.inf  # since when it is, and when an append was last stored
+        self.since = -math.inf  # since when it is
+        self._stored = Stores()  # when it last stored an append, and what other nodes took
         self._failed = 0  # how many homes in a row failed the appends, none answering one
         self._watched = False
         self.begin(at)
@@ -482,7 +506,7 @@ class Home:
                 o.refused = out  # (no attempt begins)
                 self._due.pop(o, None)
             if settled and out is None:
-                self._tell(o, None)
+                self._tell(o, None, count != -1 and count == self.count)
             elif o.refused is not None:
                 if not o.flying:
                     self._tell(o, o.refused)
@@ -513,23 +537,25 @@ class Home:
         else:
             self._ended(o, k, node, -1, False, None, kind, ack)
 
-    def _tell(self, o: Out, out: Leader0Error | None) -> None:
-        """``o`` is told its outcome, and let go of."""
+    def _tell(self, o: Out, out: Leader0Error | None, by_home: bool = False) -> None:
+        """``o`` is told its outcome, and let go of; ``by_home``: the home's attempt stored it."""
         del self.out[o]
         self._due.pop(o, None)
         for t in list(o.alone):
             t.cancel()
         if out is None:
-            self._stored = asyncio.get_running_loop().time()
+            self._stored.stored(by_home, o.since, asyncio.get_running_loop().time())
         elif o.tries.unknown and not isinstance(out, OutcomeUnknown):
             reason = out.reason if isinstance(out, Refused) else ""
             out = OutcomeUnknown(f"{out}, after an attempt whose outcome was unknown", reason)
         o.told.set_result(out)
 
     def _late(self) -> float | None:
-        """When the appends have waited ``LATE``, none stored in that time (None: none waits)."""
+        """When the appends have waited ``LATE``, none stored by the home in that time (None: none
+        waits)."""
         first = next(iter(self.out), None)
-        return None if first is None else max(first.since, self._stored) + LATE
+        since = self._stored.since(None if first is None else first.since)
+        return None if since is None else since + LATE
 
     def is_late(self) -> bool:
         late = self._late()

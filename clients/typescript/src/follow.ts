@@ -37,6 +37,25 @@ const later = (ms: number, f: () => void): void => void setTimeout(f, Math.max(m
  * where its appends go. Times are ms on any one clock. Every SDK has it, held to the runs of
  * conformance/follow.json.
  */
+/** Since when a home's appends have waited, none stored by the home (R21; the `late` runs of conformance/follow.json): from the oldest that waits, or the oldest that another node took since the home last stored one, whichever is older; and from no earlier than that store. One that another node took was not stored by the home: counted so, appends that other nodes took never waited LATE, and a frozen home was never left. */
+export class Stores {
+  /** when the home last stored one */
+  home = -Infinity;
+  /** since when those another node took since then waited */
+  elsewhere = Infinity;
+
+  /** An append that waited since `since` was stored at `now`, by the home or by another node. */
+  stored(byHome: boolean, since: number, now: number): void {
+    if (byHome) [this.home, this.elsewhere] = [now, Infinity];
+    else this.elsewhere = Math.min(this.elsewhere, since);
+  }
+
+  /** Since when the appends waited, the oldest that waits since `oldest` (undefined: none waits). */
+  since(oldest: number | undefined): number | undefined {
+    return oldest === undefined ? undefined : Math.max(this.home, Math.min(oldest, this.elsewhere));
+  }
+}
+
 export class Asking {
   readonly #home: number;
   #other: number;
@@ -314,7 +333,7 @@ export class Home {
   calm = -Infinity;
   readonly out = new Set<Out>();
   /** when one was last stored */
-  #stored = -Infinity;
+  #stored = new Stores();
   /** the connection they go out on, once one did */
   #conn: Conn | undefined;
   /** how many homes in a row failed them, none answering one, and the last that `#next` chose */
@@ -420,7 +439,7 @@ export class Home {
     if (!o.done) {
       const out = settle(o.t, f, err);
       if (out) o.refused = out; // (no attempt begins)
-      if (out === null) this.#tell(o, null);
+      if (out === null) this.#tell(o, null, count !== 0 && count === this.count);
       else if (o.refused) {
         if (!o.flying) this.#tell(o, o.refused);
       } else if (k === o.t.attempt && !left) void this.#alone(o, k, node);
@@ -436,10 +455,10 @@ export class Home {
     if (!o.done && !o.refused && k === o.t.attempt && !this.#owes) this.#attempt(o, (node + 1) % n, 0);
   }
 
-  #tell(o: Out, out: Leader0Error | null): void {
+  #tell(o: Out, out: Leader0Error | null, byHome = false): void {
     this.out.delete(o);
     o.done = true;
-    if (!out) this.#stored = performance.now();
+    if (!out) this.#stored.stored(byHome, o.since, performance.now());
     else if (o.t.unknown && !(out instanceof OutcomeUnknownError)) {
       out = new OutcomeUnknownError(`${out.message}, after an attempt whose outcome was unknown`, { cause: out, refused: out instanceof RefusedError ? out.reason : undefined });
     }
@@ -449,7 +468,8 @@ export class Home {
   /** When its appends have waited LATE, none stored in that time, and it may be asked for (undefined: none waits). */
   late(): number | undefined {
     const [first] = this.out;
-    return first && Math.max(first.since + LATE, this.#stored + LATE, this.calm);
+    const since = this.#stored.since(first?.since);
+    return since === undefined ? undefined : Math.max(since + LATE, this.calm);
   }
 
   /** Has the nodes asked whom they follow once its appends are late. */

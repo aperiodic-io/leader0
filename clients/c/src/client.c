@@ -1280,7 +1280,8 @@ struct l0_producer {
     /* the node its appends go to, since when, and whether the nodes name their leader (led): then it
      * is their home (R21), else the one of from_node */
     size_t at;
-    uint64_t since, stored; /* stored: when a batch last was (0: none) */
+    uint64_t since;
+    follow_stores stored; /* when the home last stored a batch, and what other nodes took */
     uint64_t unasked;       /* till when no asks move its home again: they did twice within LATE_MS */
     bool led;
     /* the homes that failed in a row, the last that the appends then went to, how many in a row were
@@ -1469,11 +1470,14 @@ static struct flight *oldest_due(l0_producer *p) {
     return p->due < p->tail ? nth(p, p->due) : NULL;
 }
 
-static void finish(l0_producer *p, struct flight *f, l0_status st, uint64_t now) {
+/* by_home: the home's attempt had it stored */
+static void finish_by(l0_producer *p, struct flight *f, l0_status st, uint64_t now, bool by_home) {
     turns_to(p, f, DONE);
     f->outcome = st;
-    if (!st) p->stored = now;
+    if (!st) stores_stored(&p->stored, by_home, (int64_t)f->start, (int64_t)now);
 }
+
+static void finish(l0_producer *p, struct flight *f, l0_status st, uint64_t now) { finish_by(p, f, st, now, false); }
 
 /* a refusal settles once no attempt is out: as an outcome unknown if one that ended may have stored
  * the batch */
@@ -1656,7 +1660,7 @@ static void takes(l0_producer *p, way *w, uint8_t kind, uint64_t id, uint64_t no
     bool reads = kind == K_ACK && b->len && ack_len(b->p, b->len) == b->len;
     uint8_t status = reads ? b->p[0] & (uint8_t)~ACK_BY_ID : 3;
     if (status <= 1) { /* (Ok or Duplicate; that of an attempt given up on too) */
-        finish(p, f, L0_OK, now);
+        finish_by(p, f, L0_OK, now, w->node == p->at);
     } else if (out && (status == 2 || status == 4)) {
         f->t.refusal = status;
         held(p, f, now);
@@ -1754,7 +1758,9 @@ static void leads_now(l0_producer *p) {
 }
 
 /* From when on f, the oldest waiting, has waited, none stored since. */
-static uint64_t waits_from(const l0_producer *p, const struct flight *f) { return max64(f->start, p->stored); }
+static uint64_t waits_from(const l0_producer *p, const struct flight *f) {
+    return (uint64_t)stores_from(&p->stored, (int64_t)f->start);
+}
 
 /* Once the appends are late: moves them by what the asks of their home gave, or asks it and another
  * node whom they follow. Whether it did either. */
@@ -1949,7 +1955,7 @@ static void starts(l0_producer *p, const jdoc *d, size_t by) {
     follow_said s;
     int64_t first;
     leads_now(p);
-    if (!whom(p->c, by, d, &s, &first) || first < 0 || !p->led || p->stored) return;
+    if (!whom(p->c, by, d, &s, &first) || first < 0 || !p->led || stores_ever(&p->stored)) return;
     if ((size_t)first != p->at) home_to(p, (size_t)first, now_ms());
     p->turn = p->at;
 }

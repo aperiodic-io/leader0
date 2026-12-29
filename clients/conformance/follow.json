@@ -78,5 +78,38 @@
    {"at": 101, "said": [2, 100, 2, 2], "to": null},
    {"at": 102, "said": [0, 100, null, 1], "to": 2}
   ]}
+ ],
+ "late_what": "Since when a home's appends have waited, none stored by the home (R21: they are late 50 ms after). The home has stored none at first. Steps, at the ms `at`: stored, [since, by], an append that waited since `since` stored then by the home (\"home\") or by another node (\"other\"); waits, since when the oldest append still waiting at the home waits (null: none waits), and from, since when the appends waited (null: none waits).",
+ "late": [
+  {"name": "an append another node took was not stored by the home", "steps": [
+   {"at": 26, "stored": [0, "other"]},
+   {"at": 27, "waits": 26, "from": 0}
+  ]},
+  {"name": "the home's own store counts from when it stored", "steps": [
+   {"at": 26, "stored": [0, "home"]},
+   {"at": 27, "waits": 20, "from": 26}
+  ]},
+  {"name": "the oldest that waits counts while none was stored", "steps": [
+   {"at": 27, "waits": 20, "from": 20}
+  ]},
+  {"name": "a store by the home forgets those another node took before it", "steps": [
+   {"at": 26, "stored": [0, "other"]},
+   {"at": 30, "stored": [10, "home"]},
+   {"at": 31, "waits": 28, "from": 30}
+  ]},
+  {"name": "of those another node took, the oldest counts", "steps": [
+   {"at": 26, "stored": [5, "other"]},
+   {"at": 27, "stored": [0, "other"]},
+   {"at": 28, "waits": 20, "from": 0}
+  ]},
+  {"name": "one another node took after the home stored waited from no earlier than that store", "steps": [
+   {"at": 40, "stored": [0, "home"]},
+   {"at": 45, "stored": [10, "other"]},
+   {"at": 46, "waits": 30, "from": 40}
+  ]},
+  {"name": "none waits: none is late, whatever another node took", "steps": [
+   {"at": 26, "stored": [0, "other"]},
+   {"at": 27, "waits": null, "from": null}
+  ]}
  ]
 }

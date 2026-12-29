@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 
 import { appendBody, newTries } from "../src/client.ts";
-import { ANSWERS, Asking, Following, LATE, LEADERLESS, type Said } from "../src/follow.ts";
+import { ANSWERS, Asking, Following, LATE, LEADERLESS, type Said, Stores } from "../src/follow.ts";
 import { Client, ClosedError, Codec, OutcomeUnknownError, type Producer, RefusedError, RemoteError, StillInFlightError, TimeoutError, encodeBatch } from "../src/index.ts";
 import { parseJson } from "../src/json.ts";
 import { Owner } from "../src/owner.ts";
@@ -61,6 +61,20 @@ test("model: asking takes the steps every SDK takes", () => {
       if (s.ask !== undefined) assert.equal(a.ask(s.at, r.nodes), s.ask, name);
       if (s.said) a.said(s.said[0], s.said[1], s.at, s.said.length > 2 ? said(s.said[2]!, s.said[3]!) : undefined);
       if (s.to !== undefined) assert.equal(a.to(s.at, r.since) ?? null, s.to, name);
+    }
+  }
+});
+
+// Why: an append another node took was not stored by the home: counted so, appends that other nodes took never waited LATE, and a frozen home was never left. Every SDK takes these runs.
+test("model: stores count the home's own as every SDK does", () => {
+  interface Step { at: number; stored?: [number, "home" | "other"]; waits?: number | null; from?: number | null }
+  const { late } = JSON.parse(readFileSync(new URL("conformance/follow.json", clientsDir), "utf8")) as { late: { name: string; steps: Step[] }[] };
+  assert.ok(late.length > 0);
+  for (const r of late) {
+    const st = new Stores();
+    for (const s of r.steps) {
+      if (s.stored) st.stored(s.stored[1] === "home", s.stored[0], s.at);
+      if (s.waits !== undefined) assert.equal(st.since(s.waits ?? undefined) ?? null, s.from, `${r.name}: ${JSON.stringify(s)}`);
     }
   }
 });

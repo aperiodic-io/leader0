@@ -20,6 +20,56 @@ import (
 	"time"
 )
 
+// Why: an append that another node took was not stored by the home, and every SDK counts so, on
+// the shared runs: counted as the home's, appends that other nodes took never waited lateAfter,
+// and a frozen home was never left.
+func TestModelStoresCountTheHomesOwnAsEverySDKDoes(t *testing.T) {
+	b, err := os.ReadFile("../conformance/follow.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Late []struct {
+			Name  string
+			Steps []struct {
+				At     int64
+				Stored []json.RawMessage
+				Waits  *int64
+				From   *int64
+			}
+		}
+	}
+	if err := json.Unmarshal(b, &file); err != nil {
+		t.Fatal(err)
+	}
+	if len(file.Late) == 0 {
+		t.Fatal("no runs")
+	}
+	ms := func(t int64) time.Time { return time.UnixMilli(t) }
+	for _, run := range file.Late {
+		var s stores
+		for _, step := range run.Steps {
+			if step.Stored != nil {
+				var since int64
+				var by string
+				if json.Unmarshal(step.Stored[0], &since) != nil || json.Unmarshal(step.Stored[1], &by) != nil {
+					t.Fatalf("%s: %s", run.Name, step.Stored)
+				}
+				s.store(by == "home", ms(since), ms(step.At))
+			}
+			if step.Waits == nil {
+				continue // (null: none waits, which a gate does not ask of its stores)
+			}
+			if step.From == nil {
+				t.Fatalf("%s, at %d: none from, though one waits", run.Name, step.At)
+			}
+			if got := s.from(ms(*step.Waits)); !got.Equal(ms(*step.From)) {
+				t.Fatalf("%s, at %d: from %d, want %d", run.Name, step.At, got.UnixMilli(), *step.From)
+			}
+		}
+	}
+}
+
 // Why: which moves are safe is the Follow model's to say (crates/models/src/follow.rs), and every
 // SDK takes the same steps: whom it asks and where its appends go, on the shared runs.
 func TestModelAskingTakesTheStepsEverySDKTakes(t *testing.T) {
@@ -2145,7 +2195,7 @@ func TestPropsAGateSendsWhatAPlainListWould(t *testing.T) {
 				if r.IntN(2) == 0 {
 					k = 0
 				}
-				g.finish(live[k].o, nil)
+				g.finish(live[k].o, nil, true)
 				live = slices.Delete(live, k, k+1)
 			case op == 9:
 				held = r.IntN(2) == 0

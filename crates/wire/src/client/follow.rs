@@ -10,7 +10,7 @@ use super::*;
 use std::collections::{BTreeMap, HashMap};
 use tokio::time::Instant;
 
-/// How long a home's appends wait, none of them stored, before it and another node are asked whom
+/// How long a home's appends wait, none of them stored by it, before it and another node are asked whom
 /// they follow; and how long after each ask the next.
 const LATE: Duration = Duration::from_millis(50);
 /// How long (ms) the home is given to answer an ask, before it is taken for silent.
@@ -85,6 +85,44 @@ impl Asking {
     }
 }
 
+/// Since when a home's appends have waited, none stored by the home (R21; the `late` runs of
+/// clients/conformance/follow.json, which every SDK takes): from the oldest that waits, or the
+/// oldest that another node took since the home last stored one, whichever is older; and from no
+/// earlier than that store. One that another node took was not stored by the home: counted as
+/// stored, producers whose appends a frozen home's hedges took elsewhere never waited `LATE`, and
+/// the home was never left (mesh.feature's frozen node, 262 ms a hedge each).
+#[derive(Clone, Copy, Debug)]
+struct Stores<T> {
+    /// When the home last stored one.
+    home: Option<T>,
+    /// Since when those that another node took waited, since then.
+    elsewhere: Option<T>,
+}
+
+impl<T: Copy + Ord> Stores<T> {
+    fn new(home: Option<T>) -> Stores<T> {
+        Stores {
+            home,
+            elsewhere: None,
+        }
+    }
+
+    /// An append that waited since `since` was stored at `now`, by the home or by another node.
+    fn stored(&mut self, by_home: bool, since: T, now: T) {
+        match by_home {
+            true => (self.home, self.elsewhere) = (Some(now), None),
+            false => self.elsewhere = Some(self.elsewhere.map_or(since, |t| t.min(since))),
+        }
+    }
+
+    /// Since when the appends waited, the oldest that waits since `oldest` (None: none waits).
+    fn from(&self, oldest: Option<T>) -> Option<T> {
+        let oldest = oldest?;
+        let from = self.elsewhere.map_or(oldest, |t| t.min(oldest));
+        Some(self.home.map_or(from, |h| h.max(from)))
+    }
+}
+
 /// An append of a home whose outcome is waited for.
 struct Out {
     desk: Arc<Desk>,
@@ -119,8 +157,8 @@ struct Now {
     out: BTreeMap<u64, Out>,
     /// No append before this one is due: thousands may wait, and each new one is sent.
     due: u64,
-    /// When one of its appends was last stored.
-    stored: Instant,
+    /// When it last stored one of its appends, and since when those another node took waited.
+    stored: Stores<Instant>,
     watched: bool,
 }
 
@@ -135,10 +173,12 @@ impl Now {
         self.due = 0;
     }
 
-    /// When its appends have waited `LATE`, none stored in that time, and it may be asked for.
+    /// When its appends have waited `LATE`, none stored by it in that time, and it may be asked for.
     fn late(&self) -> Option<Instant> {
-        let first = self.out.values().next()?.since;
-        Some((first.max(self.stored) + LATE).max(self.calm))
+        let from = self
+            .stored
+            .from(self.out.values().next().map(|o| o.since))?;
+        Some((from + LATE).max(self.calm))
     }
 }
 
@@ -159,7 +199,7 @@ impl Home {
             next: 0,
             out: BTreeMap::new(),
             due: 0,
-            stored: now,
+            stored: Stores::new(Some(now)),
             watched: false,
         })))
     }
@@ -423,8 +463,11 @@ impl Follower {
             Ok(Ok(ack)) => {
                 g.failed = 0;
                 if ack.is_success() {
-                    g.stored = crate::clock::tokio_now();
-                    g.out.remove(&id);
+                    // (the home's own, if it was sent there and is the home still)
+                    let home = count.is_some_and(|c| c == g.count);
+                    if let Some(o) = g.out.remove(&id) {
+                        g.stored.stored(home, o.since, crate::clock::tokio_now());
+                    }
                 }
             }
             // (it refused the dial, its connection closed, or it said nothing at all to the end of
@@ -700,6 +743,26 @@ mod model_follow {
                 if let Some(to) = s.get("to") {
                     let to = to.as_u64().map(|t| t as usize);
                     assert_eq!(a.to(at, since), to, "{name} at {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stores_count_the_home_s_own_as_every_sdk_does() {
+        let runs = include_str!("../../../../clients/conformance/follow.json");
+        let runs: serde_json::Value = serde_json::from_str(runs).unwrap();
+        let ms = |v: &serde_json::Value| v.as_i64();
+        for run in runs["late"].as_array().unwrap() {
+            let (name, mut st) = (&run["name"], Stores::new(None));
+            for s in run["steps"].as_array().unwrap() {
+                let at = s["at"].as_i64().unwrap();
+                if let Some(stored) = s.get("stored") {
+                    let by_home = stored[1] == "home";
+                    st.stored(by_home, stored[0].as_i64().unwrap(), at);
+                }
+                if let Some(waits) = s.get("waits") {
+                    assert_eq!(st.from(ms(waits)), ms(&s["from"]), "{name} at {at}");
                 }
             }
         }
@@ -1193,6 +1256,51 @@ mod model_follow {
             let (_, r) = start(&c, &home, 0, 0).await.await.unwrap();
             assert_eq!(r.unwrap().node, 0);
             assert_eq!((k.sent(1), k.sent(2)), (vec![], vec![]), "hedged");
+        });
+    }
+
+    /// Why: producers that share a frozen home, each append hedged and taken by another node,
+    /// stored nothing at the home: counted as stored there, none ever waited `LATE` with none
+    /// stored, the home was never asked and never left, and every append waited out the frozen
+    /// node's hedge (four of its round trips: 262 ms on a loaded CI runner, mesh.feature's 99th
+    /// percentile). A client that has asked no node whom it follows hedges, as these do.
+    #[test]
+    fn producers_whose_appends_another_node_takes_leave_their_frozen_home() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            k.elect(&[1, 2], 1, 2);
+            let mut c = MeshClient::new(k.addrs.clone(), String::new()).unwrap();
+            Arc::get_mut(&mut c).unwrap().hedge_after = Duration::from_millis(25);
+            for i in 0..3 {
+                let _ = c.link(i).await;
+            }
+            set(&k.nodes[0].frozen);
+            let home = c.home(0);
+            let end = crate::clock::tokio_now() + Duration::from_millis(1000);
+            let mut producers = vec![];
+            for p in 0..8 {
+                let (c, home) = (c.clone(), home.clone());
+                producers.push(tokio::spawn(async move {
+                    let (mut seq, mut late) = (0, vec![]);
+                    while crate::clock::tokio_now() < end {
+                        let at = crate::clock::tokio_now() - (end - Duration::from_millis(1000));
+                        let (took, r) = start(&c, &home, p, seq).await.await.unwrap();
+                        r.unwrap();
+                        if at > Duration::from_millis(300) && took > Duration::from_millis(10) {
+                            late.push((at, took));
+                        }
+                        seq += 1;
+                        ms(1).await; // (a paused clock moves only while all wait)
+                    }
+                    late
+                }));
+                ms(3).await;
+            }
+            for p in producers {
+                let late = p.await.unwrap();
+                assert_eq!(late, vec![], "appends that waited for the frozen home");
+            }
+            assert_eq!(home.node(), 1);
         });
     }
 
