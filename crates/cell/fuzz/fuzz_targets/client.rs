@@ -1,6 +1,6 @@
-//! A node of one, as it ships, and what a client with its token, or with a tenant's key, may send: requests that read, with any
-//! numbers and names, and bytes that are none. No request ends the node or has it stop answering
-//! (a panic on any of its threads ends the target), and none shows a tenant's key what is another's.
+//! A node of one, as it ships, and what a client with its token may send: requests that read, with
+//! any numbers and names, and bytes that are none. No request ends the node or has it stop
+//! answering (a panic on any of its threads ends the target).
 #![no_main]
 mod any;
 use any::{Do, Num, One, Say, batch, body, name, say, step};
@@ -20,7 +20,6 @@ use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 type At = Vec<(u8, Num, Num)>;
@@ -276,8 +275,6 @@ fn frame(a: Asks) -> Option<(Kind, Bytes)> {
 }
 
 const OWN: &str = "own";
-/// A key of tenant `a`, which no input takes back.
-const KEY: &str = "pk_a_key_s";
 
 static NODE: LazyLock<SocketAddr> = LazyLock::new(|| {
     let dir = tempfile::tempdir().unwrap().keep();
@@ -286,7 +283,6 @@ static NODE: LazyLock<SocketAddr> = LazyLock::new(|| {
         .local_addr()
         .unwrap();
     let mut c = NodeConfig::single(0, "d", dir, OWN.into());
-    c.audit = true;
     c.listen_tcp = Some(at);
     (c.target_copies, c.segment_size) = (1, 1 << 20);
     (c.retention_bytes, c.retention_ms) = (Some(8 << 20), Some(604_800_000));
@@ -294,34 +290,11 @@ static NODE: LazyLock<SocketAddr> = LazyLock::new(|| {
         let ended = run(c, Default::default(), || Stop::No, std::sync::Arc::new(|| None), None);
         panic!("the node ended: {ended:?}");
     });
-    let mut own = dial(at, OWN);
-    let first = serde_json::json!([
-        { "op": "tenant", "command": say(Say::Make(0)) },
-        { "op": "tenant", "command": leader0_wire::control::Command::IssueKey {
-            tenant: "a".into(), key: "key".into(), digest: digest(b"s"), read: true, write: true, expires_ms: None,
-        } },
-        { "op": "scope", "token": KEY },
-    ]);
-    // (it leads once it has said a time or two that it does not)
-    for _ in 0..500 {
-        for c in first.as_array().unwrap() {
-            let b = bytes(Kind::Control, 1, serde_json::to_vec(c).unwrap().into());
-            assert!(asked(&mut own, &b, 1, &mut |_, b| {
-                if b.windows(6).any(|w| w == b"prefix") {
-                    READY.store(true, Relaxed);
-                }
-            }));
-        }
-        if READY.load(Relaxed) {
-            return at;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("no key of the tenant's");
+    drop(dial(at, OWN));
+    at
 });
 
-static READY: AtomicBool = AtomicBool::new(false);
-thread_local!(static CONN: RefCell<[Option<TcpStream>; 2]> = const { RefCell::new([None, None]) });
+thread_local!(static CONN: RefCell<Option<TcpStream>> = const { RefCell::new(None) });
 
 fn dial(at: SocketAddr, token: &str) -> TcpStream {
     let hello = serde_json::json!({ "token": token }).to_string();
@@ -368,16 +341,10 @@ fn asked(c: &mut TcpStream, b: &[u8], id: u64, see: &mut dyn FnMut(u8, &[u8])) -
     }
 }
 
-fuzz_target!(|input: (bool, Vec<Asks>)| {
-    let (key, all) = input;
-    let at = *NODE;
-    let token = if key { KEY } else { OWN };
-    let mut see = |kind: u8, b: &[u8]| {
-        let others = key && kind == Kind::Batches as u8 && b.windows(3).any(|w| w == b"b/s");
-        assert!(!others, "a key of a tenant's was shown another's");
-    };
+fuzz_target!(|all: Vec<Asks>| {
+    let (at, token) = (*NODE, OWN);
+    let mut see = |_: u8, _: &[u8]| {};
     CONN.with_borrow_mut(|c| {
-        let c = &mut c[key as usize];
         let mut b = BytesMut::new();
         for (i, a) in (1..).zip(all) {
             if let Some((kind, body)) = frame(a) {

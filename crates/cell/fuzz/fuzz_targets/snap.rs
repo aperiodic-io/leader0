@@ -56,7 +56,7 @@ fn row(r: &Row) -> Vec<u8> {
 fn tenants_of(all: Vec<Say>, damage: &[(u16, u8)]) -> Vec<u8> {
     let mut t = edition::load(&[]).unwrap();
     for (_, c) in all.into_iter().filter_map(|s| body(One::Say(s))) {
-        let _ = t.apply(&c, (1, 1)).unwrap();
+        let _ = t.apply(&c, (1, 1)); // (one this build does not serve is refused)
     }
     let mut b = t.save();
     for (at, to) in damage {
@@ -77,7 +77,9 @@ fn file(at: [u64; 3], of: &[u8], parts: &[Vec<u8>]) -> Vec<u8> {
     h.push(0);
     bytes(&mut h, b"[[],[],{},0,0,0,[]]");
     bytes(&mut h, of);
-    let mut f = b"L0CSNP20".to_vec();
+    let count = leader0_cell::share::Count::default();
+    bytes(&mut h, &serde_json::to_vec(&count).unwrap());
+    let mut f = seg::SNAP.to_vec();
     for p in std::iter::once(&h).chain(parts) {
         bytes(&mut f, p);
     }

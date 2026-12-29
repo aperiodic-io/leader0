@@ -26,7 +26,11 @@ fuzz_target!(|entries: Vec<(Num, Vec<One>)>| {
         if let Some(due) = t.edition.due(&|s| t.marks.writes(s)) {
             op::put(&mut b, op::Kind::Append, 0, 0, &[&due]);
         }
-        seg::apply(&mut t, idx, &b.into(), &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+        // (one this build does not serve is refused, loudly: a node of it stops there)
+        if let Err(e) = seg::apply(&mut t, idx, &b.into(), &mut |_, _| {}, |_, _, _, _| {}) {
+            assert!(e.to_string().contains("does not serve"), "{e:#}");
+            return;
+        }
         t.sweep(1);
     }
     for (i, s) in t.streams.iter().enumerate() {
