@@ -179,6 +179,13 @@ pub const JSON: usize = 16;
 /// What a request takes that waits, past its own bytes and its view's.
 pub const HELD: usize = 512;
 
+impl Parked {
+    /// It waits for a barrier, or did.
+    pub fn asks(&self) -> bool {
+        !self.own && !matches!(self.ask, Ask::Early(_) | Ask::Nodes(_))
+    }
+}
+
 impl Got {
     pub fn len(&self) -> usize {
         match self {

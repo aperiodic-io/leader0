@@ -6,6 +6,7 @@ use crate::clock::Clocks;
 use crate::copy;
 use crate::core::{Config, Core, Heir, LIST, LOG, Out, Short};
 use crate::dedup::Window;
+use crate::jobs::{Jobs, READERS};
 use crate::net::Wire;
 use crate::op;
 use crate::peer::Peer;
@@ -89,7 +90,6 @@ pub(crate) fn wall() -> u64 {
     ms
 }
 
-const READERS: usize = 2;
 // Limitation: looking a late retry up walks its stream back to it, on one thread; look its writer up by
 // sequence in the index if retries wait too long
 /// `Hello::incarnation` of a connection that asks a peer for a copy of its files.
@@ -233,7 +233,11 @@ impl Conn {
 
     /// What it has the node hold.
     fn holds(&self) -> usize {
-        self.own.min(self.wire.queued) + self.room.made.load(Relaxed) + self.asks
+        self.own.min(self.wire.queued)
+            + self.room.made.load(Relaxed)
+            + self.asks
+            // (the parts of a frame; a page's request is `MAX_HELLO` at the most, and is what asks for this)
+            + (!matches!(self.end, End::Http) as usize) * self.wire.text().len()
     }
 
     fn of_client(&self) -> bool {
@@ -487,7 +491,7 @@ pub struct Node {
     waker: Arc<Waker>,
     /// Reads, and retries to be told from other batches: a node that was cut off comes back to
     /// hundreds of those, and no reader waits behind them.
-    jobs: [Sender<(Job, Segs, Store)>; 2],
+    jobs: [Jobs<(Job, Segs, Store)>; 2],
     /// To the thread that writes the log; and since when the disk owes the oldest write, or the last group
     /// it gave.
     writer: Sender<Arc<Writer>>,
@@ -523,6 +527,8 @@ pub struct Node {
     /// Appends applied, and not on all the disks their clients asked for.
     pub pend: Vec<Pend>,
     pub parked: BTreeMap<u64, Parked>,
+    /// Some of those wait for a barrier that is to be asked (`ask`).
+    asks: bool,
     /// The bytes of answers made in this turn: past `CONN_OUT` the rest wait for the next, for it is
     /// between turns that a client reads, or is seen not to (`shed`).
     pub made: usize,
@@ -1163,6 +1169,12 @@ impl Round {
     }
 }
 
+/// What a thread does for the loop, which waits to hear of it: a panic is its error.
+fn caught<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    got.unwrap_or_else(|_| Err(anyhow::anyhow!("it panicked: the node's log says where")))
+}
+
 /// The answer of what was asked of the files before (`Node::again`).
 fn over() -> anyhow::Error {
     anyhow::anyhow!("this node starts over: ask again")
@@ -1279,23 +1291,17 @@ impl Node {
         }
         let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
         let back = channel();
-        let (reads, take_read) = channel::<(Job, Segs, Store)>();
-        let (sames, take_same) = channel();
-        let take_read = Arc::new(parking_lot::Mutex::new(take_read));
-        let mut threads = vec![("same", Arc::new(parking_lot::Mutex::new(take_same)))];
-        threads.extend((0..READERS).map(|_| ("read", take_read.clone())));
+        let jobs = [Jobs::<(Job, Segs, Store)>::new(), Jobs::new()];
+        let mut threads = vec![("same", jobs[1].taker())];
+        threads.extend((0..READERS).map(|_| ("read", jobs[0].taker())));
         for (name, take) in threads {
             let (tx, waker) = (back.0.clone(), waker.clone());
             spawn_named(name, move || {
-                loop {
-                    let job = take.lock().recv();
-                    let Ok((job, segs, store)) = job else {
-                        return;
-                    };
+                let run = |(job, segs, store): (Job, Segs, Store)| {
                     let back = match &job.room {
                         Some(r) if r.full() => Back::Later(job),
                         r => {
-                            let got = (job.run)(&segs, &store);
+                            let got = caught(|| (job.run)(&segs, &store));
                             if let (Some(r), Ok(g)) = (r, &got) {
                                 r.made.fetch_add(g.len(), Relaxed);
                             }
@@ -1304,7 +1310,8 @@ impl Node {
                     };
                     let _ = tx.send(back);
                     let _ = waker.wake();
-                }
+                };
+                while take.take(run) {}
             })?;
         }
         let (writer, take) = channel::<Arc<Writer>>();
@@ -1360,7 +1367,7 @@ impl Node {
             poll,
             back,
             waker,
-            jobs: [reads, sames],
+            jobs,
             writer,
             writes: now(),
             listen: Some(listen),
@@ -1384,6 +1391,7 @@ impl Node {
             comes: [false; 2],
             pend: vec![],
             parked: BTreeMap::new(),
+            asks: false,
             made: 0,
             size: 0,
             caught: false,
@@ -1501,6 +1509,7 @@ impl Node {
             }
             self.lap(0);
             if !self.copying {
+                self.ask();
                 self.round()?;
             }
             // (the disk may have taken long; and by now it has what came of the leader meanwhile)
@@ -1569,6 +1578,14 @@ impl Node {
         let stores = !self.stores.is_empty() && !self.storing();
         let lists = !self.lists.is_empty() && !self.listing() && !self.halted;
         reads || !self.walks.is_empty() || stores || lists || self.comes != [false; 2]
+    }
+
+    /// One barrier for all that wait for one: each came before it is asked, and may go by it.
+    fn ask(&mut self) {
+        let last = |s: &Self| Some(*s.parked.iter().rfind(|p| p.1.asks() && p.1.at.is_none())?.0);
+        if let Some(id) = std::mem::take(&mut self.asks).then(|| last(self)).flatten() {
+            self.core.barrier(id);
+        }
     }
 
     /// What all that is stored of some streams is, is being read: a view of each takes megabytes.
@@ -1734,8 +1751,9 @@ impl Node {
             self.done(a);
         }
         for (id, idx) in out.met.drain(..) {
-            if let Some(p) = self.parked.get_mut(&id) {
-                p.at = Some(idx);
+            // (and of all that waited when it was asked)
+            for p in self.parked.range_mut(..=id).map(|p| p.1) {
+                p.at = p.at.or_else(|| p.asks().then_some(idx));
             }
         }
         if let Some(h) = out.seal.take() {
@@ -1751,7 +1769,8 @@ impl Node {
         let (tx, waker, run) = (self.back.0.clone(), self.waker.clone(), self.run);
         let t = spawn_named("seal", move || {
             let room = |n| free().is_none_or(|f| f >= beside + n);
-            let i = seg::seal(&dir, (&store, &segs), &h, &room);
+            // (none is cut meanwhile: a seal that never came back would end them for good)
+            let i = caught(|| seg::seal(&dir, (&store, &segs), &h, &room));
             drop(store);
             let _ = tx.send(Back::Sealed(run, h.into(), i));
             let _ = waker.wake();
@@ -1775,7 +1794,7 @@ impl Node {
         let (tls, wait) = (self.tls.clone(), Duration::from_secs(10));
         let (free, keep) = (self.room_of.clone(), self.core.a_step());
         spawn_named("copy", move || {
-            let got = (|| {
+            let got = caught(|| {
                 let s = std::net::TcpStream::connect_timeout(&resolve(&addr)?, wait)?;
                 s.set_read_timeout(Some(wait))?;
                 let mut s = tls::blocking(s, tls.map(|t| t.dials(&addr)).transpose()?);
@@ -1788,7 +1807,7 @@ impl Node {
                 let mut r = io::BufReader::with_capacity(1 << 20, s);
                 let room = |n| free().is_none_or(|f| f >= n + keep);
                 copy::receive(&mut r, &c.dir, &c.log, &hard, mine, disk, &room)
-            })();
+            });
             let _ = tx.send(Back::Copied(run, got));
             let _ = waker.wake();
         })?;
@@ -1951,8 +1970,7 @@ impl Node {
         let (tx, waker) = (self.back.0.clone(), self.waker.clone());
         spawn_named("archive", move || {
             // (one that dies says so too: nothing is dropped till it has it all)
-            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a(&s)));
-            let got = got.unwrap_or_else(|_| Err(anyhow::anyhow!("it panicked")));
+            let got = caught(|| a(&s));
             let _ = tx.send(Back::Stored(s.first, got));
             let _ = waker.wake();
         })?;
@@ -2010,12 +2028,10 @@ impl Node {
         self.caught = false;
         std::fs::remove_dir_all(none)?;
         let last = self.core.last();
-        for (id, p) in &mut self.parked {
+        for p in self.parked.values_mut() {
             p.at = p.own.then_some(last);
-            if !p.own {
-                self.core.barrier(*id);
-            }
         }
+        self.asks = true;
         Ok(())
     }
 
@@ -2113,14 +2129,7 @@ impl Node {
             // (a leader drops those asked before an entry of its term is committed, as all do
             // while there is none)
             // (a copy is taken with the loop's rounds stopped: what is asked then would pile up)
-            let copying = self.copying;
-            let waits = |p: &Parked| {
-                !copying && p.at.is_none() && !matches!(p.ask, Ask::Early(_) | Ask::Nodes(_))
-            };
-            let ids = self.parked.iter().filter(|p| waits(p.1));
-            for id in ids.map(|p| *p.0).collect::<Vec<_>>() {
-                self.core.barrier(id);
-            }
+            self.asks = true;
         }
         if every(500) {
             let dead = |c: &Conn| match c.end {
@@ -2719,10 +2728,27 @@ impl Node {
         self.strangers.leave(t);
         let v = PEER_PROTOCOL.to_le_bytes().to_vec();
         self.send(t, Kind::Ack, id, &[v.into()]);
-        let full = || self.clients() >= self.cfg.max_conns;
+        let mine = end.pays();
+        let its = |c: &&Conn| c.end.pays() == mine;
+        // (`Readers` is a rate's, never a connection's: `End::pays`)
+        let others = match mine {
+            Payer::Cell => false,
+            Payer::Token(_) => self.cfg.tokens.len() > 1 || crate::edition::is_set(),
+            Payer::Tenant(_) | Payer::Readers(_) => true,
+        };
+        // (an operator gets in though the others have all that they may)
+        let most = self.cfg.max_conns;
+        let all = match mine {
+            Payer::Cell => most,
+            _ => most - most / 32,
+        };
         match end {
             End::Peer(n) => self.link(t, n),
-            _ if full() => bail!("too many connections"),
+            _ if self.clients() >= all => bail!("too many connections"),
+            // (else one that opens them all leaves the others none)
+            _ if others && self.conns.values().filter(its).count() >= most.div_ceil(2) => {
+                bail!("too many connections of one token or tenant: it may have half of max_conns")
+            }
             end => self.conns.get_mut(&t).context("gone")?.end = end,
         }
         Ok(())
@@ -2834,15 +2860,19 @@ impl Node {
         let same = matches!(job.who, Who::Same { .. }) as usize;
         // (the files as they are now, not as when it was asked)
         let (segs, store) = (self.core.segs.clone(), self.core.wal.store.clone());
-        let _ = self.jobs[same].send((job, segs, store));
+        let of = match job.who {
+            Who::Client((t, _), _) => Some(t),
+            Who::Feed(id) => self.feeds.get(&id).map(|f| f.to.0),
+            Who::Same { .. } => None,
+        };
+        let lane = of.and_then(|t| self.conns.get(&t));
+        let lane = lane.map_or(Payer::Cell, |c| c.end.pays());
+        self.jobs[same].send(lane, (job, segs, store));
     }
 
     pub fn park(&mut self, at: Option<u64>, ask: Ask, to: (usize, u64)) {
         let id = self.next_id;
         self.next_id += 1;
-        if at.is_none() && !matches!(ask, Ask::Early(_) | Ask::Nodes(_)) {
-            self.core.barrier(id);
-        }
         let until = self.now + Duration::from_millis(self.cfg.rpc_timeout_ms);
         let own = at.is_some();
         let early = matches!(ask, Ask::Early(_));
@@ -2859,6 +2889,7 @@ impl Node {
             held,
             to,
         };
+        self.asks |= at.is_none() && p.asks();
         self.parked.insert(id, p);
     }
 

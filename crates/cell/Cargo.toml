@@ -33,7 +33,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustc-hash = "2"
 # (`no_huge_pages`; and in tests the file calls that `core/model_cell/disk` sees)
 libc = "0.2"
-rustix = { version = "1", features = ["time"] }
+rustix = { version = "1", features = ["net", "time"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 slog = "2"

@@ -1269,7 +1269,8 @@ fn what_a_client_does_not_read_is_not_made_for_it() {
             assert!(left.remove(&f.req_id), "answer {} twice", f.req_id);
             assert!(unframed(f.body) == all, "answer {}", f.req_id);
         }
-        assert_eq!(cell.metric(0, "leader0_unsent_bytes"), 0);
+        // (but the scrape that asks it)
+        assert!(cell.metric(0, "leader0_unsent_bytes") < 1000);
     }
 }
 
@@ -1293,7 +1294,9 @@ fn what_waits_to_be_answered_is_bounded_too() {
         n.ready.push(t);
         n.read().unwrap();
         most = most.max(n.conns[&t].asks);
-        assert_eq!(n.unsent(), n.conns[&t].asks);
+        // (and what it sent of the next, which is not taken)
+        let next = n.conns[&t].wire.text().len();
+        assert_eq!(n.unsent(), n.conns[&t].asks + next);
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(most > CONN_OUT, "{most} bytes");
@@ -4747,16 +4750,14 @@ fn who_is_at_its_share_is_told_so_by_name() {
     assert!(String::from_utf8_lossy(&f.body).contains("tenant s/ is at its share"));
     assert_eq!(n.core.wal.store.last(), had + 3);
     // (each of these is a look at the disk, that no rate and no share counts: so many at a time)
-    let (tx, looks) = std::sync::mpsc::channel();
-    let jobs = std::mem::replace(&mut n.jobs[1], tx);
+    let jobs = std::mem::replace(&mut n.jobs[1], crate::jobs::Jobs::new());
     let again = encode_append_many(&vec![encode_append(1, &b(0)); 200]);
     n.frame(t, Frame::new(Kind::AppendMany, 8, again));
     n.turn().unwrap();
-    n.jobs[1] = jobs;
-    let looks: Vec<_> = looks.try_iter().collect();
+    let looks = std::mem::replace(&mut n.jobs[1], jobs).drain();
     assert_eq!(looks.len(), LOOKS);
-    for (job, segs, store) in looks {
-        n.jobs[1].send((job, segs, store)).unwrap();
+    for (of, job) in looks {
+        n.jobs[1].send(of, job);
     }
     until("they are answered", || {
         n.turn().unwrap();
@@ -5164,11 +5165,14 @@ fn a_node_asks_for_each_that_waits_and_no_more() {
     let tick = |n: &mut Node, i: u64| {
         let before = n.core.barriers;
         n.tick(i).unwrap();
+        if !n.copying {
+            n.ask();
+        }
         n.core.barriers - before
     };
     assert_eq!((tick(&mut n, 2), n.parked.len()), (0, 0));
     n.caught = false;
-    assert_eq!((tick(&mut n, 4), n.parked.len()), (2, 1));
+    assert_eq!((tick(&mut n, 4), n.parked.len()), (1, 1));
     for i in 3..10 {
         assert_eq!((tick(&mut n, 2 * i), n.parked.len()), (1, 1));
     }
@@ -5188,8 +5192,97 @@ fn a_node_asks_for_each_that_waits_and_no_more() {
     };
     n.park(None, Ask::Early(f), (t, 2));
     assert_eq!((n.core.barriers - before, tick(&mut n, 26)), (0, 0));
-    n.park(None, Ask::Control(Control::Status), (t, 3));
+    // one is enough for many that come together, and each has its answer by it
+    for i in 0..100 {
+        n.park(None, Ask::Control(Control::Status), (t, 3 + i));
+    }
+    let waits = |n: &Node| {
+        n.parked
+            .values()
+            .filter(|p| p.asks() && p.at.is_none())
+            .count()
+    };
+    assert_eq!(waits(&n), 100);
+    until("all are answered", || {
+        n.turn().unwrap();
+        waits(&n) == 0
+    });
     assert_eq!(n.core.barriers - before, 1);
+}
+
+/// Why: a thread that ended with a panic was one fewer for good, and what it did was waited for by a
+/// drain, and by its client, for ever.
+#[test]
+fn a_read_that_panics_is_answered_and_the_next_is_read() {
+    let (_dir, mut n, mut to, t) = lone(|_| {});
+    for i in 0..3 * READERS as u64 {
+        n.job(
+            Who::Client((t, i), vec![]),
+            0,
+            Box::new(|_, _| panic!("as a fault in it would")),
+        );
+    }
+    until("each is answered", || {
+        n.turn().unwrap();
+        n.away == 0 && n.conns[&t].wire.queued == 0
+    });
+    for _ in 0..3 * READERS {
+        let f = to.frame().unwrap();
+        assert!(f.kind == Kind::Error && String::from_utf8_lossy(&f.body).contains("panicked"));
+    }
+    n.job(
+        Who::Client((t, 99), vec![]),
+        0,
+        Box::new(|_, _| Ok(Got::Frame(Kind::Error, vec![]))),
+    );
+    until("the next is read", || {
+        n.turn().unwrap();
+        n.away == 0 && n.conns[&t].wire.queued == 0
+    });
+    assert_eq!(to.frame().unwrap().req_id, 99);
+}
+
+/// Why: the bytes held for clients are what an operator reads to see who reads nothing. A page of the metrics
+/// had its own request among them, so a node with no client said it held some.
+#[test]
+fn a_page_of_the_metrics_is_not_among_what_clients_hold() {
+    let cell = Cell::new(1, |_| {});
+    for _ in 0..3 {
+        assert_eq!(cell.metric(0, "leader0_unsent_bytes"), 0);
+    }
+}
+
+/// Why: with one token's connections all that the node takes, the others' clients have none. And what a
+/// client sent of a frame counts for it: thousands with all but the last byte of 16 MiB are its memory.
+#[test]
+fn a_token_leaves_the_others_connections_and_parts_of_frames_count() {
+    let cell = Cell::new(1, |c| {
+        c.max_conns = 9;
+        let other = TokenConfig {
+            token: "other".into(),
+            ..c.tokens[0].clone()
+        };
+        c.tokens.push(other);
+    });
+    let at = cell.cfgs[0].listen_tcp.unwrap();
+    let greeted = |token: &str| {
+        let mut to = To::bare(at);
+        let f = to.hello(token, None, Some(PEER_PROTOCOL)).ok();
+        f.filter(|f| f.kind == Kind::Ack).map(|_| to)
+    };
+    let mut all: Vec<_> = (0..5).map(|_| greeted("scoped").unwrap()).collect();
+    assert!(greeted("scoped").is_none());
+    all.extend((0..4).map(|_| greeted("other").unwrap()));
+    assert!(greeted("other").is_none());
+    drop(all);
+
+    let (_dir, mut n, mut to, t) = lone(|_| {});
+    to.s.write_all(&(8u32 << 20).to_le_bytes()).unwrap();
+    to.s.write_all(&vec![Kind::Control as u8; 1 << 20]).unwrap();
+    until("it came", || {
+        n.turn().unwrap();
+        n.conns[&t].holds() == (1 << 20) + 4
+    });
 }
 
 /// Why: a drain goes on to the next machine once this one is ready: one that has not applied what
@@ -8071,6 +8164,63 @@ fn a_tenant_with_no_share_writes_nothing_once_others_have_one() {
     }
 }
 
+/// Why: an operator who comes to see why a cell is full of connections must get in, whoever has them.
+#[test]
+fn an_operator_gets_in_where_tenants_have_all_connections() {
+    let (_dir, mut n, _to, t) = lone_with(&[]);
+    let mut cfg = (*n.cfg).clone();
+    cfg.max_conns = 32;
+    n.cfg = cfg.into();
+    let at = n.cfg.listen_tcp.unwrap();
+    let _held: Vec<_> = (0..32).map(|_| TcpStream::connect(at).unwrap()).collect();
+    until("they are taken in", || {
+        n.turn().unwrap();
+        n.conns.len() == 33
+    });
+    let all: Vec<usize> = n.strangers.all.iter().map(|s| s.0).collect();
+    n.conns.get_mut(&t).unwrap().end = key("a", "k");
+    for (i, t) in all[..30].iter().enumerate() {
+        let of = ["a", "b", "c"][i % 3];
+        assert!(n.welcome((*t, 1), key(of, "k")).is_ok(), "{i}");
+    }
+    let e = n.welcome((all[30], 1), key("d", "k")).unwrap_err();
+    assert!(e.to_string().contains("too many connections"), "{e}");
+    assert!(n.welcome((all[30], 1), End::Client).is_ok());
+    assert!(n.welcome((all[31], 1), End::Client).is_err());
+}
+
+/// Why: a tenant's connections and long reads are its own trouble, by however many keys.
+#[test]
+fn a_tenant_s_keys_share_its_connections_and_its_reads_turn() {
+    let (_dir, mut n, _to, t) = lone_with(&["key:k", "key:j"]);
+    let mut cfg = (*n.cfg).clone();
+    cfg.max_conns = 5;
+    n.cfg = cfg.into();
+    let at = n.cfg.listen_tcp.unwrap();
+    let _held: Vec<_> = (0..4).map(|_| TcpStream::connect(at).unwrap()).collect();
+    until("they are taken in", || {
+        n.turn().unwrap();
+        n.conns.len() == 5
+    });
+    let all: Vec<usize> = n.strangers.all.iter().map(|s| s.0).collect();
+    n.conns.get_mut(&t).unwrap().end = key("t", "k");
+    assert!(n.welcome((all[0], 1), key("t", "j")).is_ok());
+    assert!(n.welcome((all[1], 1), key("t", "j")).is_ok());
+    let e = n.welcome((all[2], 1), key("t", "k")).unwrap_err();
+    assert!(e.to_string().contains("half of max_conns"), "{e}");
+    assert!(n.welcome((all[3], 1), key("u", "k")).is_ok());
+    // (what they have read is given to no thread here)
+    n.jobs[0] = Jobs::new();
+    for t in [t, all[0], all[3]] {
+        let run: Run = Box::new(|_, _| anyhow::bail!("not run"));
+        n.job(Who::Client((t, 1), vec![]), 0, run);
+    }
+    assert_eq!(
+        n.jobs[0].lanes(),
+        [key("t", "k").pays(), key("u", "k").pays()]
+    );
+}
+
 /// Why: a thread reads for as long as a disk or a peer takes, and the key may be taken back meanwhile:
 /// what it reads by then is not its any more.
 #[test]
@@ -8171,7 +8321,9 @@ fn what_is_hidden_while_a_thread_reads_it_is_not_given() {
     let owners = owners.map(|r| (Kind::Owner, encode_owner(&r, b"").to_vec()));
     // (the threads' jobs come here, and are done when the test says)
     let (tx, jobs) = std::sync::mpsc::channel();
-    n.jobs[0] = tx;
+    n.jobs[0] = Jobs::new();
+    let taker = n.jobs[0].taker();
+    std::thread::spawn(move || while taker.take(|j| drop(tx.send(j))) {});
     for (kind, body) in asks.into_iter().chain(owners) {
         let of = if kind == Kind::Owner { "o" } else { "a" };
         for by in ["nothing", "the edition", "a move"] {

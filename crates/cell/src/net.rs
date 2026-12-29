@@ -3,9 +3,13 @@ use anyhow::Result;
 use bytes::{Buf, Bytes, BytesMut};
 use leader0_wire::proto::{Frame, Kind, MAX_FRAME_BYTES};
 use mio::net::TcpStream;
+use rustix::net::sockopt::{
+    set_socket_keepalive, set_tcp_keepcnt, set_tcp_keepidle, set_tcp_keepintvl,
+};
 use rustls::{Connection, HandshakeKind};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, IoSlice, Read, Write};
+use std::time::Duration;
 
 pub const HEAD: usize = 13;
 /// A piece shorter than this is copied next to its neighbours.
@@ -60,6 +64,13 @@ pub struct Wire {
 impl Wire {
     pub fn new(sock: TcpStream, tls: Option<Box<Connection>>) -> Wire {
         let _ = sock.set_nodelay(true);
+        // (a client may be silent for hours. One whose machine went has its connection for two
+        // minutes, or while TCP sends again what it was being sent, a quarter of an hour. A shorter time for that
+        // would close who is only slow to read, too)
+        let _ = set_socket_keepalive(&sock, true)
+            .and_then(|()| set_tcp_keepidle(&sock, Duration::from_secs(60)))
+            .and_then(|()| set_tcp_keepintvl(&sock, Duration::from_secs(15)))
+            .and_then(|()| set_tcp_keepcnt(&sock, 4));
         Wire {
             sock,
             tls,

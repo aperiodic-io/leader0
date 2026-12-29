@@ -392,13 +392,24 @@ pub type Latest = (Vec<(Vec<u8>, Vec<u8>)>, Vec<(u64, String, u64, u64)>);
 pub fn latest(at: Place, recs: &[Rec], max: usize) -> Result<Latest> {
     let mut m = BTreeMap::<Vec<u8>, ((u64, String, u64, u64), Vec<u8>)>::new();
     let mut read = Batches::new(at);
+    // (what the map takes. Its answer takes more, so what is past `max` here is too: known at once, and
+    // not once the node holds every key of a stream of any size)
+    let mut held = 0;
     for r in recs {
+        anyhow::ensure!(
+            held <= max,
+            "the stream has too many keys, or values too large, for Latest (more than {max} bytes): \
+             read the stream from a consumer"
+        );
         let Some(b) = read.get(r)? else { continue };
         let b = Batch::parse(b)?;
         let log = &b.id.log;
         for (seq, time, k, p) in b.keyed().context("a batch that does not read")? {
             let order = (time, log.writer.clone(), log.epoch, seq);
-            if m.get(&k).is_none_or(|(o, _)| *o <= order) {
+            let was = m.get(&k);
+            if was.is_none_or(|(o, _)| *o <= order) {
+                held -= was.map_or(0, |w| k.len() + w.1.len() + 96);
+                held += k.len() + p.len() + 96;
                 m.insert(k, (order, p.to_vec()));
             }
         }
@@ -438,14 +449,13 @@ pub fn at_time(recs: &[Rec], logs: &[Want], time_ms: u64) -> Vec<(String, u64, u
 
 /// Per log, where retention took it to: its oldest record's start, or its end.
 pub fn trimmed(recs: &[Rec], logs: &[Want]) -> Vec<(String, u64, u64, u64)> {
-    let first = |l: &Want| {
-        recs.iter()
-            .filter(|r| r.lid == l.lid)
-            .map(|r| r.first)
-            .min()
-    };
+    let mut first = HashMap::<u32, u64>::new();
+    for r in recs {
+        let x = first.entry(r.lid).or_insert(r.first);
+        *x = (*x).min(r.first);
+    }
     let of = |l: &Want| {
-        let f = first(l).unwrap_or(l.to);
+        let f = first.get(&l.lid).copied().unwrap_or(l.to);
         if f <= l.from { 0 } else { f }
     };
     (logs.iter())
@@ -478,6 +488,58 @@ mod model {
             // (the string's, without its quotes)
             prop_assert_eq!(said(&e), 128 + e.stream.len() + e.writer.len() + json.len() - 2);
         }
+    }
+
+    /// Why: the answer's size was looked at once every key of the stream was in memory, and a stream may have
+    /// gigabytes of them.
+    #[test]
+    fn the_newest_values_are_given_up_as_soon_as_they_are_too_many() {
+        use leader0_wire::proto::{Batch, LogId};
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let segs = Segs::default();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = leader0_storage::Config::new(dir.path().join("log"));
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let mut t = Table::new(1);
+        let mut recs = vec![];
+        for i in 0..20u64 {
+            // (one key again and again, then one after the other)
+            let key = format!("{:0>100}", i.saturating_sub(9));
+            let b = Batch::encode_keyed(&log, i, &[(i, key.as_bytes(), &[7; 1000][..])]).unwrap();
+            let mut g = 1000u64.to_le_bytes().to_vec();
+            op::put(&mut g, Kind::Append, 0, 0, &[&b]);
+            let e = Entry {
+                index: i + 1,
+                term: 1,
+                data: g.into(),
+                ..Entry::default()
+            };
+            wal.write(std::slice::from_ref(&e), None, 0, false).unwrap();
+            apply(
+                &mut t,
+                i + 1,
+                &e.data,
+                &mut |_, r| recs.push(*r),
+                |_, _, _, _| {},
+            )
+            .unwrap();
+        }
+        let at = || Place {
+            stream: "s",
+            segs: &segs,
+            store: &wal.store,
+        };
+        // (4 for each byte of its answer)
+        let one = 4 * 1100 + 96;
+        assert_eq!(latest(at(), &recs[..10], one).unwrap().0.len(), 1);
+        assert_eq!(latest(at(), &recs, 11 * one).unwrap().0.len(), 11);
+        assert!(latest(at(), &recs, 11 * one - 1).is_err());
+        let e = latest(at(), &recs, 5000).unwrap_err().to_string();
+        assert!(e.contains("too many keys"), "{e}");
     }
 
     /// Why: an entry may be stamped before the last (a guess that was ahead is over). A reader that
