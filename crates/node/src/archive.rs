@@ -216,7 +216,7 @@ pub fn scope(stream: &str) -> &str {
 }
 
 /// A pack: the chunks of many logs in one object, and the marks of what their archivers
-/// decided (leader0-models `archive_pack`, results/archive-packing.md). Bumped on any change.
+/// decided (results/archive-packing.md). Bumped on any change.
 /// (3: a flags byte, `SPLIT`. A pack of 1 or 2, no flags, of a release before, is refused.)
 pub const PACK: &[u8; 4] = b"PCAP";
 pub const PACK_VERSION: u8 = 3;
@@ -240,9 +240,9 @@ pub enum Entry {
         off: u64,
         len: u64,
     },
-    /// Retention dropped the log below this (archive_pack's floor mark).
+    /// Retention dropped the log below this.
     Floor(u64),
-    /// The log is deleted (archive_pack's tomb).
+    /// The log is deleted.
     Tomb,
 }
 
@@ -500,9 +500,8 @@ pub fn parse_index(index: &[u8], end: u64, size: u64) -> Option<Vec<(LogId, Entr
         .collect()
 }
 
-/// A chunk of a log as the store holds it, for judging what is live (leader0-models
-/// `archive_pack`): its sequences, where the log began when it was put, its generation, and
-/// the object it is in.
+/// A chunk of a log as the store holds it, for judging what is live: its sequences, where
+/// the log began when it was put, its generation, and the object it is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Held {
     pub from: u64,
@@ -521,7 +520,7 @@ pub struct Stored {
 }
 
 impl Stored {
-    /// Whether the store holds the log's delete (archive_pack `tomb`).
+    /// Whether the store holds the log's delete.
     pub fn tomb(&self) -> bool {
         !self.tombs.is_empty()
     }
@@ -535,8 +534,8 @@ impl Stored {
             .unwrap_or(0)
     }
 
-    /// The sequences of `c` a restore takes (archive_pack `chosen`, `era_wins`): from where
-    /// the log begins, less those the store holds of a newer generation.
+    /// The sequences of `c` a restore takes: from where the log begins, less those the store
+    /// holds of a newer generation.
     pub fn taken(&self, c: &Held) -> Vec<std::ops::Range<u64>> {
         let mut newer: Vec<_> = (self.chunks.iter())
             .filter(|d| d.era > c.era)
@@ -556,21 +555,21 @@ impl Stored {
         out
     }
 
-    /// Whether `c` is dead (archive_pack `dead`, `by_record`): the log's delete is in the
-    /// store, or no sequence of it is one a restore takes.
+    /// Whether `c` is dead: the log's delete is in the store, or no sequence of it is one a
+    /// restore takes.
     pub fn dead(&self, c: &Held) -> bool {
         self.tomb() || self.taken(c).is_empty()
     }
 
-    /// Whether a mark in object `at` is still needed (archive_pack `needed`, `marks_kept`):
-    /// another object holds a chunk of the log below `below` (any, for a tomb).
+    /// Whether a mark in object `at` is still needed: another object holds a chunk of the log
+    /// below `below` (any, for a tomb).
     pub fn needed(&self, at: usize, below: Option<u64>) -> bool {
         (self.chunks.iter()).any(|c| c.at != at && below.is_none_or(|f| c.from < f))
     }
 }
 
-/// The judge of what is live against leader0-models `archive_pack`'s, sequence by sequence:
-/// the same chunks and marks, judged as the model judges them.
+/// The judge of what is live, checked sequence by sequence against an independent
+/// reference: the same chunks and marks, judged by the reference's rules.
 #[cfg(test)]
 mod model_pack {
     use super::*;
@@ -598,7 +597,7 @@ mod model_pack {
             })
     }
 
-    /// archive_pack `chosen`: the newest generation the store holds at `k`.
+    /// The newest generation the store holds at `k`.
     fn chosen(s: &Stored, k: u64) -> Option<u32> {
         (s.chunks.iter())
             .filter(|c| c.from <= k && k < c.to)
@@ -608,8 +607,8 @@ mod model_pack {
 
     proptest! {
         /// Why: compaction drops what this judges dead, and a restore takes what it judges
-        /// taken; the model checked those rules against every interleaving, so the code must
-        /// judge exactly as the model does.
+        /// taken; the reference checks those rules sequence by sequence, so the code must
+        /// judge exactly as the reference does.
         #[test]
         fn the_judge_is_the_model_s(s in stored()) {
             let base = (s.floors.iter().map(|f| f.0))

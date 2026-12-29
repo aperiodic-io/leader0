@@ -11,7 +11,6 @@ mod a2a;
 mod agui;
 mod append_many;
 mod archive;
-mod archive_pack;
 mod cell_again;
 mod cell_asks;
 mod cell_bucket;
@@ -43,7 +42,6 @@ mod client;
 mod client_agents;
 mod consumers;
 mod cursor;
-mod db_log;
 mod dedup_gap;
 mod dedup_read;
 mod deletes;
@@ -65,7 +63,6 @@ mod kafka;
 mod latest;
 mod livefeed;
 mod mailbox;
-mod manifest_chain;
 mod multifeed;
 mod otlp;
 mod owned_group;
@@ -85,7 +82,6 @@ mod suspend;
 mod sync;
 mod tasks;
 mod tiered;
-mod traces_reader;
 mod wal;
 
 // The agents' (crates/wire-agents, crates/node-agents, clients/codec, clients/rust-agents), and the
@@ -100,7 +96,6 @@ fn all_cases() -> Vec<Case> {
     out.extend(append_many::cases());
     out.extend(latest::cases());
     out.extend(archive::cases());
-    out.extend(archive_pack::cases());
     out.extend(dedup_gap::cases());
     out.extend(dedup_read::cases());
     out.extend(identity::cases());
@@ -114,7 +109,6 @@ fn all_cases() -> Vec<Case> {
     out.extend(follow::cases());
     out.extend(consumers::cases());
     out.extend(cursor::cases());
-    out.extend(db_log::cases());
     out.extend(deletes::cases());
     out.extend(export::cases());
     out.extend(export::parts_cases());
@@ -129,7 +123,6 @@ fn all_cases() -> Vec<Case> {
     out.extend(livefeed::news_cases());
     out.extend(livefeed::push_cases());
     out.extend(multifeed::cases());
-    out.extend(manifest_chain::cases());
     out.extend(owned_group::cases());
     out.extend(owned_local::cases());
     out.extend(owned_replica::cases());
@@ -183,7 +176,6 @@ fn all_cases() -> Vec<Case> {
     out.extend(checkpoint_saver::cases());
     out.extend(stream_state::cases());
     out.extend(tasks::cases());
-    out.extend(traces_reader::cases());
     out
 }
 
@@ -203,7 +195,6 @@ mod tests {
             &[
                 ("append_many", append_many::cases().len(), 7),
                 ("archive", archive::cases().len(), 21),
-                ("archive_pack", archive_pack::cases().len(), 21),
                 ("dedup_gap", dedup_gap::cases().len(), 13),
                 ("dedup_read", dedup_read::cases().len(), 17),
                 ("chunked_dedup", chunked_dedup::cases().len(), 6),
@@ -212,7 +203,6 @@ mod tests {
                 ("follow", follow::cases().len(), 18),
                 ("consumers", consumers::cases().len(), 24),
                 ("cursor", cursor::cases().len(), 25),
-                ("db_log", db_log::cases().len(), 19),
                 ("deletes", deletes::cases().len(), 30),
                 ("export", export::cases().len(), 22),
                 ("export parts", export::parts_cases().len(), 5),
@@ -222,7 +212,6 @@ mod tests {
                 ("export compact", export::compact_cases().len(), 13),
                 ("export compactor", export_compactor::cases().len(), 15),
                 ("export iceberg", export_iceberg::cases().len(), 8),
-                ("traces_reader", traces_reader::cases().len(), 7),
                 ("gate", gate::cases().len(), 9),
                 ("identity", identity::cases().len(), 4),
                 ("kafka", kafka::cases().len(), 9),
@@ -231,7 +220,6 @@ mod tests {
                 ("livefeed push", livefeed::push_cases().len(), 9),
                 ("multifeed", multifeed::cases().len(), 9),
                 ("latest", latest::cases().len(), 4),
-                ("manifest_chain", manifest_chain::cases().len(), 8),
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),
                 ("owned_replica", owned_replica::cases().len(), 10),

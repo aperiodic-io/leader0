@@ -2000,7 +2000,6 @@ dependencies = [
  "proptest",
  "rand 0.9.5",
  "redb",
- "ring",
  "serde",
  "serde_json",
  "shuttle",

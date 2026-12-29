@@ -586,7 +586,7 @@ checked before anything is written or sent. Property tests cover them:
 - **`crates/node/tests/addon.rs`** and the toy addon of `crates/cluster/tests/owned.rs` test the
   hook. They go with it, and what they check of a class's path (it is asked before a batch is
   stored, and for each copy) becomes a test of the extents class itself.
-- **`apps/traces`** has a model of its own, `TracesReader`, before its code: the export model's
+- **`apps/traces`** was to have a model of its own before its code: the export model's
   rules that change when the writer is a client: floors asked over the wire, from a node that may be
   behind; the exclusive create; the watermark read again after losing; the messages committed before
   the spans. Each has a case that fails.
@@ -628,7 +628,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | 12 | `feat(node): serve extents, event reads and forks in every build` | L | 3,500 | 12-20 | 11 |
 | 13 | `test(acceptance): run a node's features in Core's suite` | M | 2,000 | 6-10 | 12 |
 | 14 | `refactor(export): take the table's writer out of the node`, in two: the trait it asks the node through (built, `export::Host`), then the move | L | 8,000 | 12-20 | |
-| 15 | `test(models): the traces table's writer as a client`: built (`TracesReader`) | M | | 6-10 | |
+| 15 | `test(models): the traces table's writer as a client`: deleted; the traces writer was never built | M | | 6-10 | |
 | 16 | `feat(traces): write the traces table beside the gateway`, and take the kind out of the node | L | 1,700 | 12-20 | 12, 14, 15 |
 | 17 | `feat(cluster): serve --single`, and one binary in a release | M | | 6-10 | 12, 16 |
 | 18 | `refactor(node): remove the addon hook` and the empty crates | M | | 6-10 | 16, 17 |

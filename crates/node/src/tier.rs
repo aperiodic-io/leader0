@@ -1,6 +1,5 @@
 //! The object store's packs, shared by the Core uploader and the Enterprise archive
-//! (the design notes, Part 1; the Tiered model, crates/models/src/tiered.rs, and
-//! leader0-models `archive_pack`).
+//! (the design notes, Part 1; the Tiered model, crates/models/src/tiered.rs).
 //!
 //! A pass puts the new chunks of every log of a scope in one object, a pack (`encode_pack`),
 //! with marks of what it decided (a log's delete, its retention floor), named for when, by whom
@@ -23,7 +22,7 @@
 //!   compact_confirms  `Packer::compact`: an old pack goes only once its rewrite reads back,
 //!                     and `REMOTE` moved to it (`Uploader::compact`), and
 //!                     `compact_grace_ms` after that (`Packer::reap`)
-//!   by_record, owners, marks_kept, dedupe (archive_pack): `Packs::kept`; a node alone is the
+//!   by_record, owners, marks_kept, dedupe: `Packs::kept`; a node alone is the
 //!                     only owner of its packs
 //!
 //! Every call to the store has a deadline (`ObjectStoreConfig::timeout_ms`), and none is made
@@ -280,7 +279,7 @@ impl<K: Ord + Clone> Dirty<K> {
     }
 }
 
-/// Packs and what their indexes say, by an id each (leader0-models `archive_pack`).
+/// Packs and what their indexes say, by an id each.
 #[derive(Default)]
 pub struct Packs {
     /// By id; None: gone.
@@ -377,8 +376,8 @@ impl Packs {
         Ok(self.add(path, pack.len() as u64, (index, pack_split(pack))))
     }
 
-    /// Of pack `id`'s entries, those compaction keeps (leader0-models `archive_pack`: a chunk
-    /// not `dead`, a mark still `needed`), the bytes of chunks among them, and whether a chunk
+    /// Of pack `id`'s entries, those compaction keeps (a chunk not `dead`, a mark still
+    /// `needed`), the bytes of chunks among them, and whether a chunk
     /// it drops is of a log whose delete the store holds (the deletion bound waits on it).
     ///
     /// A mark is judged only on a whole view (`whole`: at the look at everything): between
@@ -692,8 +691,7 @@ impl Packer {
         Ok(())
     }
 
-    /// Puts a pack of `items` (`split`: one stream's alone) under the scope (leader0-models
-    /// `archive_pack`, `confirm`): the
+    /// Puts a pack of `items` (`split`: one stream's alone) under the scope (`confirm`): the
     /// logs' chunks and marks in it count only once the store gives these bytes back under its
     /// name, which says who put it, when, and how long it is.
     pub async fn put_pack(
@@ -1788,7 +1786,7 @@ pub trait Owner {
     /// Rule `look_after_fail`: a PUT not known put (torn, its answer lost) may have landed: the
     /// owner looks at all the store holds before it puts again.
     fn forget(&mut self);
-    /// Whether this node compacts `pack` (leader0-models `archive_pack`, `owners`).
+    /// Whether this node compacts `pack`.
     fn compacts(&self, _pack: &Pack) -> bool {
         true
     }
@@ -1967,7 +1965,7 @@ impl<'a, A: Addon> Sync<'a, A> {
         };
         // (the highest first: what is left is the log's chunks up to the replaced batch, and
         // the log is put again from there by what follows; a pack's bytes stay, and a restore
-        // takes the newest of each sequence, leader0-models `archive_pack` `era_wins`)
+        // takes the newest of each sequence)
         if let Some(seq) = o.again(log) {
             let rows = db.remote_rows(log).map_err(anyhow::Error::msg)?;
             let later: Vec<u64> = rows.iter().map(|r| r.0).filter(|&to| to > seq).collect();
@@ -2394,8 +2392,8 @@ mod model_tiered {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(24))]
-        /// Why (the Tiered model, `confirm` and `reads`; leader0-models `archive_pack`,
-        /// `compact_confirms`): the node records a chunk as the store's only once its pack
+        /// Why (the Tiered model, `confirm`, `reads` and `compact_confirms`): the node records a
+        /// chunk as the store's only once its pack
         /// reads back, through torn PUTs, lost answers, a store away, restarts, deletes and
         /// retention; a later read (U4's cold read, a restore) finds there what was
         /// acknowledged. And once the store answers, the log goes on from what `REMOTE` says:
@@ -2866,8 +2864,8 @@ mod props_tier {
         assert_eq!(files(store.path()).len(), 2);
     }
 
-    /// Why (leader0-models `archive_pack`, `dedupe`, with `REMOTE`): a crash between a
-    /// rewrite's put and `REMOTE`'s move leaves the chunk in the old pack, which `REMOTE` names,
+    /// Why: a crash between a rewrite's put and `REMOTE`'s move leaves the chunk in the old pack,
+    /// which `REMOTE` names,
     /// and in the rewrite, which it does not. The look at everything drops the older copies, and
     /// the row moves to the copy left: never dropped with the pack it named while the store
     /// still holds its sequences.
@@ -2900,8 +2898,8 @@ mod props_tier {
         assert_eq!(format!("/{name}"), newer.display().to_string());
     }
 
-    /// Why (leader0-models `archive_pack`, `marks_kept`): a delete's mark stays while a pack holds
-    /// a chunk it kills, and goes at the look at everything once none does: the store is rid of
+    /// Why: a delete's mark stays while a pack holds a chunk it kills, and goes at the look at
+    /// everything once none does: the store is rid of
     /// a deleted stream for good, not left with its marks.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_s_mark_goes_once_nothing_it_kills_is_left() {

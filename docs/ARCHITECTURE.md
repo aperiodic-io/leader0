@@ -2434,8 +2434,7 @@ development only, and it is unsafe on ext4 (network filesystems are untested). A
 `object_store` nothing changes on any path. The one-node binary (`leader0-node-single`) takes `object_store` and refuses
 `takeover_ms` and `destinations` by name: they are a cluster's, and a cluster is `leader0-node`'s (Core).
 
-**Packs** (private:results/archive-packing.md, `crates/models/src/archive_pack.rs` is the model,
-written first; the archive's only objects). A pass puts one object a
+**Packs** (private:results/archive-packing.md; the archive's only objects). A pass puts one object a
 scope of every new chunk of the logs it archives (`<scope>/pack/<ms>-<node>-<n>.<bytes>`),
 not an object a log: at 50k quiet streams that is a PUT a pass, not a PUT a stream. The pack's
 index (sealed by a checksum of its own) names each chunk's log, range, generation and offset;
@@ -2446,8 +2445,8 @@ replaced batch the log's next generation). A restore leaves out a log a pack mar
 begins each log at the highest floor the store holds, and takes the newest generation of each
 sequence. A node learns where its logs are archived to from the packs' indexes at its look at
 everything, and archives nothing before. Each node compacts the packs it put, and the
-first fresh node those of a node that is not (`archive_pack`'s `owners`: two compactors never
-of one pack), judging from the marks alone: at its look at everything a pack with nothing live
+first fresh node those of a node that is not (two compactors never of one pack), judging from
+the marks alone: at its look at everything a pack with nothing live
 goes, and one with fewer live bytes than `pack_live_percent` (50) is put again with them; a
 node's own packs with a deleted log's chunk are put again at once once its tomb is in the
 store, and while a node is away the first fresh node looks at its packs' scopes each pass, so
