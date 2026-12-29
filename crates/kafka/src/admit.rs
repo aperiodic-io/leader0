@@ -17,10 +17,6 @@ pub struct Grant<T> {
     pub read: bool,
     pub write: bool,
     pub tenant: T,
-    /// The token or key the listener reaches the nodes with for this grant's requests, so that
-    /// the nodes check, count and limit its tenant themselves. None: the listener's own
-    /// `node_token`.
-    pub token: Option<String>,
 }
 
 /// Why `admit` refuses: the tenant is at a quota (a partition is answered `POLICY_VIOLATION`),
@@ -99,7 +95,6 @@ impl Admission for Operator {
             read: true,
             write: true,
             tenant: (),
-            token: None,
         })
     }
 
@@ -124,7 +119,7 @@ mod props_admit {
         fn only_the_operators_token_signs_in(token in "[a-z0-9]{1,24}", other in "[a-z0-9]{0,24}") {
             let op = Operator { token: token.clone(), prefix: "acme/".into() };
             let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-            let want = Grant { prefix: "acme/".into(), read: true, write: true, tenant: (), token: None };
+            let want = Grant { prefix: "acme/".into(), read: true, write: true, tenant: () };
             prop_assert_eq!(rt.block_on(op.sign_in(&token)), Some(want.clone()));
             prop_assert_eq!(rt.block_on(op.recheck(&token)), Some(want));
             prop_assert_eq!(rt.block_on(op.admit(&(), "acme/kafka/t/0", 1 << 20)), Ok(()));

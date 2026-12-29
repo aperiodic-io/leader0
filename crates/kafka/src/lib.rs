@@ -249,11 +249,7 @@ pub struct Door<A: Admission> {
     admit: A,
     client: leader0_client::Client,
     epochs: Arc<AtomicU64>,
-    /// Each prefix's state, by the token its requests reach the nodes with (`Grant::token`).
-    // Limitation: a prefix's state is a token's: two of its tokens or keys at once are two
-    // writers of its streams, as two listeners are (their owners fence each other's, and neither
-    // sees the other's catalog or groups); one state a prefix if a tenant's clients share one
-    tenants: Mutex<HashMap<Held, Arc<Tenant>>>,
+    tenants: Mutex<HashMap<String, Arc<Tenant>>>,
     conns: Arc<Semaphore>,
     admitted: leader0_wire::rpc::Meter,
     pub counts: Counts,
@@ -359,9 +355,6 @@ struct Advertised {
     host: String,
     port: i32,
 }
-
-/// A prefix's state's key: the prefix, and the token it reaches the nodes with.
-type Held = (String, Option<String>);
 
 /// The listener's and its metrics' addresses, as bound.
 pub struct Bound {
@@ -480,36 +473,20 @@ impl<A: Admission> Door<A> {
         Ok(bound)
     }
 
-    /// The state of `prefix` as `token` (`Grant::token`) reaches the nodes, read back from its
-    /// streams on first use.
-    async fn tenant(&self, prefix: &str, token: &Option<String>) -> Result<Arc<Tenant>> {
-        let mut tenants = self.tenants.lock().await;
-        let key = (prefix.to_string(), token.clone());
-        let st = match tenants.get(&key) {
-            Some(st) => Arc::clone(st),
-            None => {
-                let mc = match token {
-                    None => Arc::clone(self.client.mesh()),
-                    Some(t) => {
-                        let timeout = Duration::from_millis(self.cfg.rpc_timeout_ms);
-                        let c = leader0_client::Client::connect_with_timeout(
-                            &self.cfg.nodes,
-                            t,
-                            timeout,
-                        );
-                        Arc::clone(c.context("nodes")?.mesh())
-                    }
-                };
-                let st = Tenant::new(
-                    mc,
-                    key.0.clone(),
-                    Arc::clone(&self.epochs),
-                    self.cfg.open_streams,
-                );
-                Arc::clone(tenants.entry(key).or_insert(Arc::new(st)))
-            }
-        };
-        drop(tenants);
+    /// The state of `prefix`, read back from its streams on first use.
+    async fn tenant(&self, prefix: &str) -> Result<Arc<Tenant>> {
+        let st = Arc::clone(
+            (self.tenants.lock().await)
+                .entry(prefix.to_string())
+                .or_insert_with(|| {
+                    Arc::new(Tenant::new(
+                        Arc::clone(self.client.mesh()),
+                        prefix.to_string(),
+                        Arc::clone(&self.epochs),
+                        self.cfg.open_streams,
+                    ))
+                }),
+        );
         st.hydrate().await?;
         Ok(st)
     }
@@ -841,7 +818,7 @@ impl<A: Admission> Door<A> {
         adv: &Advertised,
         gate: Gate,
     ) -> Result<Option<After>> {
-        let state = self.tenant(&grant.prefix, &grant.token).await?;
+        let state = self.tenant(&grant.prefix).await?;
         self.admit.used(&grant.tenant, Use::Requests, 1);
         let (v, a) = (h.api_version, &self.admit);
         match h.api_key {

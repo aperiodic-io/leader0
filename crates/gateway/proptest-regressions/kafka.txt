@@ -5,4 +5,3 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 278f8a5d87ac6bd579d0357aabb11041bb4e60f9aa54ef28854cd59a7fafdbb1 # shrinks to bytes = 1, n = 1
-cc 813536d1ce940e105f310b8c04e4b46d813337257b9950902e4d01fe2afa5df3 # shrinks to forward = true, tenant = "a", secret = "a0a0a000"

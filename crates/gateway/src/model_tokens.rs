@@ -147,7 +147,9 @@ async fn each_job_reaches_the_nodes_with_its_own_token() {
 }
 
 /// Why: a token of `node_tokens` is held to `node_token`'s rules: none is empty, and none is
-/// a tenant's (a tenant presenting it would be the job).
+/// a tenant's (a tenant presenting it would be the job). And the Kafka door, which reaches the
+/// nodes with `node_token` alone, is refused beside `forward_tokens` rather than let its
+/// tenants past the nodes' count.
 #[test]
 fn a_config_whose_node_tokens_would_not_confine_a_job_is_refused() {
     let refused = |more: Value, why: &str| {
@@ -168,11 +170,7 @@ fn a_config_whose_node_tokens_would_not_confine_a_job_is_refused() {
         );
     }
     let kafka = json!({"forward_tokens": true, "listen_kafka": "127.0.0.1:0"});
-    let cfg = config("tcp://127.0.0.1:1", kafka);
-    assert!(
-        crate::doors(&cfg, DEFAULT_ADMIT, NO_PRODUCTS).is_ok(),
-        "and the Kafka door"
-    );
+    refused(kafka, "forward_tokens");
     let cfg = config("tcp://127.0.0.1:1", json!({"node_tokens": {"shares": "s"}}));
     assert!(crate::doors(&cfg, DEFAULT_ADMIT, NO_PRODUCTS).is_ok());
 }

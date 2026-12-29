@@ -51,8 +51,6 @@ struct Scoped {
     gate: parking_lot::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// Each `admit` asked: its stream and bytes.
     asked: parking_lot::Mutex<Vec<(String, u64)>>,
-    /// Its grants reach the nodes with the token that signed in (`Grant::token`).
-    forward: AtomicBool,
 }
 
 impl Admission for Arc<Scoped> {
@@ -73,7 +71,6 @@ impl Admission for Arc<Scoped> {
             read,
             write,
             tenant: (),
-            token: self.forward.load(Ordering::Relaxed).then(|| token.into()),
         })
     }
 
@@ -110,45 +107,6 @@ async fn door(
     let d = Door::open(cfg, Arc::clone(&admit)).unwrap();
     let bound = d.spawn().await.unwrap();
     (d, bound, admit)
-}
-
-/// Why: a grant that names its token (`Grant::token`) has its client's requests reach the nodes
-/// with that token, so the nodes check, count and limit each signed-in tenant themselves; one
-/// that names none reaches them with the listener's `node_token`, as before.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_grant_s_requests_reach_the_nodes_with_its_token() {
-    for forward in [false, true] {
-        let tokens = serde_json::json!([{"token": "tenant", "prefixes": ["acme/"]},
-                                        {"token": "other", "prefixes": ["bolt/"]}]);
-        let n = leader0_testkit::node()
-            .set("segment_size", 4 << 20)
-            .set("tokens", tokens)
-            .set("peer_token", "peers")
-            .start()
-            .await;
-        let (nodes, seen) = leader0_testkit::seen_by(n.addr()).await;
-        let mut cfg = config(n.addr());
-        cfg.nodes = vec![nodes];
-        let admit = Arc::new(Scoped::default());
-        admit.forward.store(forward, Ordering::Relaxed);
-        let d = Door::open(cfg, Arc::clone(&admit)).unwrap();
-        let at = d.spawn().await.unwrap();
-        for token in ["tenant", "other"] {
-            let mut c = Plain::signed_in(at.kafka, token).await;
-            let made = create_code(&mut c, 0, &create(0, "t", 1, 1, false, false, false)).await;
-            assert_eq!(made, 0, "{token}");
-            assert_eq!(
-                produce_one(&mut c, "t", 0, &big(0, 100)).await,
-                (0, 0),
-                "{token}"
-            );
-        }
-        let want: std::collections::BTreeSet<String> = match forward {
-            true => ["tenant", "other"].map(String::from).into(),
-            false => ["tok".to_string()].into(),
-        };
-        assert_eq!(*seen.lock().unwrap(), want, "forwarding {forward}");
-    }
 }
 
 /// A client connection: raw frames, each request's header of the version's encoding.
@@ -1429,7 +1387,7 @@ async fn catalog_offsets_and_timestamp_scans_are_held_to_the_tenancy() {
     // it read, the partition's bytes up to the record found: here its one 1 MiB read, all 3)
     admit.seeks.lock().clear();
     assert_eq!(list(&mut c, 1, "t", 0, at1).await, (0, at1, 1));
-    let st = d.tenant("acme/", &None).await.unwrap();
+    let st = d.tenant("acme/").await.unwrap();
     let read: u64 = (read_all(&st, "acme/kafka/t/0").await.iter())
         .map(|(_, b)| b.len() as u64)
         .sum();
@@ -1456,7 +1414,7 @@ async fn an_admission_is_charged_what_the_write_stores() {
         commit(&mut c, 2, &commit_body(2, "g", -1, "", "a-topic", 1, 7)).await,
         0
     );
-    let st = d.tenant("acme/", &None).await.unwrap();
+    let st = d.tenant("acme/").await.unwrap();
     let (meta, offsets) = ("acme/kafka/__metadata", "acme/kafka/__consumer_offsets");
     let meta_bytes = read_all(&st, meta).await.last().unwrap().1.len() as u64;
     let offsets_bytes = read_all(&st, offsets).await.last().unwrap().1.len() as u64;
@@ -1536,7 +1494,7 @@ async fn an_idempotent_producer_retries_without_duplicates_across_a_restart() {
     let (code, pid, epoch) = init_pid(&mut c, 2, None).await;
     assert_eq!((code, epoch), (0, 0));
     // (the ids are the sequence numbers of the prefix's producer-id stream)
-    let st = d.tenant("acme/", &None).await.unwrap();
+    let st = d.tenant("acme/").await.unwrap();
     let ids = read_all(&st, "acme/kafka/__producer_ids").await;
     assert_eq!(ids.last().map(|(at, _)| *at as i64), Some(pid));
     let mut r = Plain::signed_in(at.kafka, "reader").await;
@@ -1912,7 +1870,7 @@ async fn groups_fence_stale_members_and_positions_survive_a_restart() {
     let a = c.call(HEARTBEAT, 0, &heartbeat(0, g2, &id2)).await;
     assert_eq!(code(0, a), UNKNOWN_MEMBER_ID);
     // positions are kept in the prefix's offsets stream
-    let st = _d.tenant("acme/", &None).await.unwrap();
+    let st = _d.tenant("acme/").await.unwrap();
     assert!(
         !read_all(&st, "acme/kafka/__consumer_offsets")
             .await
@@ -2049,7 +2007,7 @@ async fn a_rebalance_waits_for_every_member() {
 async fn claims_are_bounded_fenced_and_claimed_again() {
     let mut n = node().await;
     let (d, _, _) = door(n.addr(), |c| c.open_streams = 2).await;
-    let st = d.tenant("acme/", &None).await.unwrap();
+    let st = d.tenant("acme/").await.unwrap();
     for p in 0..5 {
         let stream = st.part_stream("orders", p);
         assert_eq!(st.append(&stream, &[(1, b"first")]).await.unwrap(), 0);
@@ -2174,7 +2132,7 @@ async fn read_all(st: &Tenant, stream: &str) -> Vec<(u64, Bytes)> {
 async fn a_damaged_catalog_or_offset_log_is_refused_loudly() {
     let n = node().await;
     let (d, _, _) = door(n.addr(), |_| {}).await;
-    let st = d.tenant("acme/", &None).await.unwrap();
+    let st = d.tenant("acme/").await.unwrap();
     let meta = st.meta_stream();
     let offs = st.offsets_stream();
     let mc = Arc::clone(n.client().mesh());
@@ -2197,14 +2155,14 @@ async fn a_damaged_catalog_or_offset_log_is_refused_loudly() {
     .await
     .unwrap();
     let (d2, _, _) = door(n.addr(), |_| {}).await;
-    let e = d2.tenant("acme/", &None).await.err().unwrap();
+    let e = d2.tenant("acme/").await.err().unwrap();
     assert!(format!("{e:#}").contains("version"), "{e:#}");
     let mut o = Owner::takeover(Arc::clone(&mc), &meta, u64::MAX / 2)
         .await
         .unwrap();
     o.append(&[(1, b"not json")]).await.unwrap();
     let (d3, _, _) = door(n.addr(), |_| {}).await;
-    let e = d3.tenant("acme/", &None).await.err().unwrap();
+    let e = d3.tenant("acme/").await.err().unwrap();
     assert!(format!("{e:#}").contains("does not parse"), "{e:#}");
     // a partition whose producer history does not read is a storage error, never a write
     let part = st.part_stream("p", 0);
@@ -2444,7 +2402,7 @@ async fn a_client_that_signed_in_is_not_held_to_an_unsigned_peers_limits() {
 async fn a_topic_s_claims_stop_at_the_first_that_fails() {
     let n = node().await;
     let (d, _, _) = door(n.addr(), |_| {}).await;
-    let st = d.tenant("acme/", &None).await.unwrap();
+    let st = d.tenant("acme/").await.unwrap();
     let log = leader0_wire::proto::LogId {
         stream: st.part_stream("t", 0),
         writer: "w".into(),

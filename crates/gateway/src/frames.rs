@@ -228,12 +228,6 @@ impl Shared {
         })
     }
 
-    /// Whether each tenant reaches the nodes with the token or key it presented
-    /// (`Config::forward_tokens`).
-    pub fn forwards(&self) -> bool {
-        self.forwarded.is_some()
-    }
-
     /// The client a tenant that presented `token` reaches the nodes with: one of its own with
     /// `Config::forward_tokens`, else `client`.
     pub fn client_of(&self, token: &str) -> leader0_client::Client {

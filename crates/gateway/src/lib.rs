@@ -99,10 +99,11 @@ pub struct Config {
     /// Each tenant's requests reach the nodes with the token or key the tenant presented, not
     /// `node_token`: the nodes then check, count and limit each tenant themselves (its token's
     /// prefixes and `append_bytes_per_s` in the nodes' config), one count however many
-    /// gateways it comes through: at every door (frames, HTTP and its products, Kafka). A
+    /// gateways it comes through: at the frames door and the HTTP door with its products. A
     /// product reaches the nodes on a tenant's behalf with `http::Http::client_for`. The
     /// gateway's own writes (the usage ledger, a stream it writes for a tenant outside its
-    /// prefixes) stay on `node_token`. Off by default.
+    /// prefixes) stay on `node_token`. Refused with `listen_kafka`, whose door reaches the
+    /// nodes with `node_token` alone. Off by default.
     #[serde(default)]
     pub forward_tokens: bool,
     /// The tokens the gateway's own jobs reach the nodes with, each `node_token` unless given:
@@ -305,6 +306,11 @@ pub fn doors(cfg: &Config, make: MakeAdmit, products: http::Products) -> Result<
     if let Some(ca) = cfg.tls.as_ref().and_then(|t| t.ca.as_ref()) {
         leader0_wire::transport::trust(ca)?;
     }
+    anyhow::ensure!(
+        !(cfg.forward_tokens && cfg.listen_kafka.is_some()),
+        "forward_tokens: the Kafka door reaches the nodes with node_token alone: \
+         give listen_kafka or forward_tokens, not both"
+    );
     leader0_wire::serve::warn_unbounded(&cfg.tokens);
     // a tenant's ledger, its rate and the keys are the gateway's, one each whichever doors
     // listen (`Shared`)

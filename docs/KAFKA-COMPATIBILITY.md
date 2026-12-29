@@ -46,11 +46,7 @@ and charged nothing), a `ListOffsets` by timestamp held to the rate by what its 
 charged, so a scan of a large partition makes the tenant's next requests wait), each admission
 waited for before the partition or the group is taken, and every signed-in connection's
 token checked again before each of its requests, so that a revoked key's connection is closed
-at its next request. A grant may name the token its requests reach the nodes with
-(`Grant::token`; the gateway's with `forward_tokens`), so that the nodes check, count and limit
-the tenant themselves; without one, the listener's `node_token`. A prefix's topics and groups
-are then held a token at a time: two tokens or keys of one prefix signed in at once are two
-writers of its streams, as two listeners are.
+at its next request.
 
 ## What it serves
 
