@@ -738,6 +738,22 @@ mod props {
         assert_eq!((got.page.rows.len(), left.len()), (1, 0));
     }
 
+    /// Why: a batch of the archive that does not read is not left out of a restore as one of a
+    /// deleted stream would be: the cell would serve its stream without it. The restore stops.
+    #[test]
+    fn a_restore_with_a_batch_that_does_not_read_stops() {
+        let log = LogId {
+            stream: "a/x".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let good = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        let mut bad = good.to_vec();
+        *bad.last_mut().unwrap() ^= 1;
+        let batches = vec![(good, 1), (Bytes::from(bad), 2)];
+        assert!(restorable(State::default(), batches, &[], &[]).is_err());
+    }
+
     /// Why: the archive is older than the loss. A tenant that was on its way out may serve in its
     /// target by now, and in two cells if it were restored: an operator says which.
     #[test]

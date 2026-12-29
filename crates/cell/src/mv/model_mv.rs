@@ -1514,6 +1514,20 @@ fn suspensions_go_along_and_a_target_that_holds_no_more_takes_none() {
     c.step(1, HOLD).unwrap();
     c.step(1, Step::Held(held(0, 2))).unwrap();
     assert!(c.t.edition.suspension("p1/").is_some());
+    // (nor does an operator suspend what is copied in: the suspensions of its source cell come)
+    let suspend = serde_json::to_vec(&leader0_wire::control::Command::Suspend {
+        prefixes: vec!["b/x".into()],
+        level: None,
+        token: 2,
+        take: false,
+    });
+    let mut b = time(c.now).to_le_bytes().to_vec();
+    op::put(&mut b, Kind::Command, 0, 0, &[&suspend.unwrap()]);
+    let Done::Ruled(Err(why)) = c.entry(b) else {
+        panic!("taken")
+    };
+    assert!(why.to_string().contains("is moving"), "{why}");
+    assert!(c.t.edition.suspension("b/x").is_none());
     assert_eq!(c.step(1, Step::Held(held(2, 1 << 12))), Err(Why::Full));
     assert!(c.t.edition.suspension("p2/").is_none());
     let mut w = Cell::new();
