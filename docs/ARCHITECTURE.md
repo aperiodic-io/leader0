@@ -1194,57 +1194,9 @@ format 9, which the release before refuses by name; one that never had any is as
 
 ### Copying a prefix into another cluster
 
-Releases up to 0.10 had this command; this release does not. Nothing copies streams into a cell
-yet ([Not built yet](#not-built-yet)): keep the 0.10 cluster.
-
-`leader0-node copy --from old.json --cluster new.json --prefix a/` copies every stream of a prefix
-from one cluster into another, so that its writers and readers go on there where they were. The
-batches keep their bytes, their identity `(stream, writer, epoch, first_seq)` and the time they
-were accepted, so a batch sent again after the move is a duplicate there too. The Import model
-(`crates/models/src/import.rs`) has a switch for each rule here. In order:
-
-1. `suspend --reads --token T` the prefix in the target, so that nobody uses it half copied.
-2. `copy --token T`, while its clients still write to the source. Repeat it as often as it helps:
-   each run goes on from what every node of the target holds.
-3. `suspend` the prefix's writes in the source, and `copy --token T` once more: now the target has
-   every acknowledged batch.
-4. `resume --token T` the prefix in the target, and point the clients at it.
-
-- **What is copied.** What any of the source's nodes holds of a stream goes to each of the
-  target's nodes for it, what is past a gap too, and what only the source's object store still
-  holds (to be uploaded again to the target's). Then the ranges of each log that retention took,
-  without which a reader would wait for them (a gap stays one while enough of the source's nodes to
-  acknowledge a batch would still take it, though one that dropped what lay around it says it is
-  gone); the epoch below which a stream was deleted; an owned stream's
-  acknowledged end and checkpoint; and the readers' positions, which only move on.
-- **When it ends**, each node of the target has all that on its disk (a position: a majority of
-  them). One that ends early is run again. It says how many batches no node of the target took, as
-  the retention there was past them.
-- **Every node is needed**: each of the source's, and those of the target that hold the streams. If
-  one does not answer, or `--from` leaves one out, or either cluster is still handing streams to
-  other nodes (a change of its list), the copy fails. So it does for a stream deleted in the target
-  and not in the source, whose batches the target refuses for good, and while the disk of a node of
-  the target is under the floor of its write gate, and where a node of the source holds a batch back
-  that the stream's nodes do not agree on yet (a repair settles it).
-- **Under its own suspension only.** With `--token` a node takes a batch only while the prefix is
-  under that run's suspension, without it only while it is under none, so a request of a copy that
-  died, arriving late, writes nothing under a later run.
-
-Limits: the values of a compacted stream that only its snapshot still holds stay behind, as they do
-when a node hands a stream to another. What the target's own configuration says of a stream (its
-class, retention, its owner) is the target's: give it the source's first. The batches go through
-the machine the command runs on.
-
-- A tenant's audit stream is left out unless `--prefix` is its whole name: each cluster writes it
-  itself, and two clusters' records are different batches of one identity.
-- The target's retention keeps an owned stream from its owner's checkpoint while it is copied. A node
-  that starts again between a copy's batches and its end forgets that, and if its retention passes
-  the checkpoint then, the copy fails and does so again: replace that node empty. A copy that died and
-  is not run again leaves its streams kept so until the node starts again.
-- A target's own disk counts a stream's age (`retention_ms`) and answers a seek by time from when the
-  batch was copied; its object store goes by when the source accepted it.
-- With a dedup window, the target knows no event id of the source's: an event sent again in another
-  batch, once in each cluster, is kept twice (a batch sent again is a duplicate).
+Releases up to 0.10 had `leader0-node copy`. A cell has none, and none will be built: there is no
+data of an earlier release to move, and an old data directory is refused by name
+([SIMPLIFICATION.md](SIMPLIFICATION.md), "One engine").
 
 ## The audit log: what was done to a tenant, in its own stream
 
@@ -2950,8 +2902,7 @@ object store's packs, which are read and do nothing. A restore from the archive 
 - **Write caching (`flush_delay_ms`).** Until it is back every append waits for a disk sync: no lower latency is to be had by giving that up. Scenarios removed: "With write caching, a subscriber that stops reading while 900 batches are written gets each of them once and in order when it reads again"; "With write caching, what a node acknowledged and lost in a power cut is still on its peers"; "With write caching, two nodes that lose power at the same moment lose nothing the third still holds"; "With write caching, a node back from a power cut tells no reader that it has all of a stream until it followed its peers"; "With write caching and one copy, a power cut loses batches the node acknowledged"; "A node that lost power under write caching starts though its operator has turned write caching off"; "Damage followed by later data stops the node, though its operator has turned write caching on"; "Appends are answered within seconds while a capped log rolls and retention copies forward"; "A write-caching node whose config does not name the spare fill writes no spare of zeros and keeps acknowledging across rolls"; "A node whose fsync fails while a client holds its drain exits 70 at the deadline". They come back with the feature.
 - **A cap on a stream's writer logs (`max_writer_logs_per_stream`).** Until it is back nothing stops one stream from gathering writer logs without end. Scenarios removed: "A stream at its cap refuses a new writer and takes its writers' retries, across a restart". They come back with the feature.
 - **The agents' features on more than one node** (context extents, forks, the extents event read, the traces export: `leader0-node-single-agents` alone). `leader0-node` has none of them and refuses their settings and requests by name. Until they are back an operator who needs them runs one node, and loses what the other two give: writes and reads stop while it is down, and a lost disk takes what the object store's archive does not have yet. Scenarios removed: the agents' scenarios of several nodes; those of the Kafka listener and of the Claude Agent SDK and LangGraph stores run on one node.
-- **`copy` into a cell.** Until it is back the streams of a running cluster cannot be moved into a cell: keep the 0.10 cluster. Scenarios removed: "Writers and readers go on in the other cluster where they were"; "A stream whose beginning retention took is read to its end in the other cluster". They come back with the feature.
-- **A one-node file backup and its restore (`backup`).** Until it is back one node has no backup to a file: its copy off the node is the object store's archive. Scenarios removed: "The operator backs up a stopped Community node, wipes it, and restores it: every acknowledged event and the saved positions come back"; "A restore killed in the middle leaves a node that refuses to start until the restore is run again, which finishes it"; "A restore killed in the middle and run again with another backup file of the same length is refused, and finishes with its own file's streams alone"; "A backup file <how> is refused, and the node is left empty"; "The operator backs up a stopped node that has an object store: the file holds its disk, and says the store is not in it". They come back with the feature.
+- **A one-node file backup and its restore (`backup`): dropped.** The cell's archive covers it: an object store, a directory (`file:///dir`) included, and `leader0-node restore` from it. `leader0-node backup` is refused by name. Scenarios removed: "The operator backs up a stopped Community node, wipes it, and restores it: every acknowledged event and the saved positions come back"; "A restore killed in the middle leaves a node that refuses to start until the restore is run again, which finishes it"; "A restore killed in the middle and run again with another backup file of the same length is refused, and finishes with its own file's streams alone"; "A backup file <how> is refused, and the node is left empty"; "The operator backs up a stopped node that has an object store: the file holds its disk, and says the store is not in it". The archive's own scenarios (`archive.feature`) hold a restore's promise.
 - **Fair group filling between prefixes.** Until it is back one busy prefix can make a small writer under another wait behind its backlog. Scenarios removed: "A small writer is acknowledged ahead of a neighbour's backlog of several groups". They come back with the feature.
 - **A bound on when deleted bytes leave the disk and the store (`delete_within_ms`, and a store's retention).** Until it is back there is no promise when deleted or expired bytes are gone from the disk or the store, and the store is told of neither a delete nor retention. Near a full disk a delete frees no room soon: it waits for the log's oldest segments to go. Scenarios removed: "A delete's rewrite of old batches past a dedup key's hides it from no restart within the window"; "A delete reaches the store as a mark, and the packs are rid of the deleted stream's bytes"; "Retention reaches the store as a mark, and the packs are rid of what it dropped"; "Writes are refused near a full disk, taken again once a delete frees room, and nothing acknowledged is lost". They come back with the feature.
 - **A key for each node (`node_key`, `require_node_keys`).** Until it is back nodes are told apart by the shared peer token alone: one node cannot be shut out without changing it on all. Scenarios removed: "A node whose key the operator takes out of the list is refused by the others, which go on". They come back with the feature.
