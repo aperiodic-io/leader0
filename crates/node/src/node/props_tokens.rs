@@ -163,6 +163,45 @@ async fn commit(
     control(node, ident, &c).await
 }
 
+/// Why: a node with no peers takes nothing that only a peer sends, from any token (a client that
+/// sent one would have it fan out nowhere, or be answered for a cell), and a token that may only
+/// read commits a position of its stream only of the writers that stream has here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lone_node_refuses_a_peer_s_requests_and_a_reader_commits_only_its_writers() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(alone(d.path())).await.unwrap();
+    let refused = |f: Result<Frame>| format!("{:#}", f.err().unwrap());
+    for kind in [Kind::Replicate, Kind::ReplicateTimed, Kind::Raft] {
+        let e = refused(
+            node.handle(Frame::new(kind, 1, Bytes::new()), Ident::Client)
+                .await,
+        );
+        assert!(e.contains("no peers"), "{kind:?}: {e}");
+    }
+    let own = serde_json::json!({"op": "own", "stream": "acme/1", "epoch": 1, "log": []});
+    let own: Control = serde_json::from_value(own).unwrap();
+    let peer = encode_owner(&OwnerReq::Peer { own }, &[]);
+    let e = refused(
+        node.handle(Frame::new(Kind::Owner, 1, peer), Ident::Client)
+            .await,
+    );
+    assert!(e.contains("no peers"), "{e}");
+    let asked = Control::Suspension {
+        prefix: "acme/".into(),
+        token: 1,
+    };
+    let e = refused(control(&node, Ident::Client, &asked).await);
+    assert!(e.contains("this node is one node"), "{e}");
+    let ack = append(&node, Ident::Client, batch("acme/1", 0)).await;
+    assert!(ack.is_success());
+    let reader = Ident::Scoped(1);
+    commit(&node, reader, "g", "acme/1", cursor_of("acme/1", "w", 1, 1))
+        .await
+        .unwrap();
+    let other = commit(&node, reader, "g", "acme/1", cursor_of("acme/1", "v", 1, 1));
+    assert!(other.await.is_err());
+}
+
 #[cfg(feature = "enterprise")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scoped_token_that_is_another_token_is_refused_at_the_open() {
