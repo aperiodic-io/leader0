@@ -62,13 +62,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "hang_probe"
-path = "fuzz_targets/hang_probe.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "wire_round_trip"
 path = "fuzz_targets/wire_round_trip.rs"
 test = false
