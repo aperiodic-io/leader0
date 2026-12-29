@@ -30,6 +30,13 @@ fn table(rt: &tokio::runtime::Runtime, cfg: &ExportConfig) -> Rows {
     rows
 }
 
+/// How many files the table holds, once it reads: an emptied table is one that reads with none.
+fn files(rt: &tokio::runtime::Runtime, cfg: &ExportConfig) -> Option<usize> {
+    let x: Exporter = Exporter::open(cfg).unwrap();
+    let table = rt.block_on(x.replay(x.prefix(), cfg.schema_string(), cfg.layout()));
+    table.ok().map(|t| t.files.len())
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Step {
     /// A batch of the stream, its first event of a dedup key (which may be one sent before).
@@ -362,4 +369,84 @@ fn an_export_s_config_is_refused_or_said_before_it_starts() {
     crate::export::check(&c).unwrap();
     assert!(leader0_node::export::ids::short_logs(&c).is_some());
     assert!(crate::export::open(&c).unwrap().is_some());
+}
+
+/// Why: a scope's rows are its own: an edition that keeps a table a scope (`Local::tables`) has each
+/// scope's streams in its table (`<url>/<scope>`) and the rest at `<url>/_`, and once the scope is
+/// deleted (`State::deleted`) its table is emptied, though its streams are still in the log.
+#[test]
+fn each_scope_has_a_table_of_its_own_and_a_deleted_one_s_is_emptied() {
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |scope: &str| -> ExportConfig {
+        let url = format!("file://{}/{scope}", out.path().display());
+        let x = serde_json::json!({ "url": url, "interval_ms": 20, "max_delay_ms": 0 });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        // (the edition of the tests keeps a table a scope where the config says `control`)
+        c.control = true;
+        c.export = Some(at(""));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("acme/*".into(), of.clone()), ("x".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    assert_eq!(name_it(&mut to, "scope:acme"), None);
+    for s in ["acme/s", "x"] {
+        let b = Batch::encode(&log(s, "w", 1), 0, &[(0, s.as_bytes())]).unwrap();
+        assert_eq!(to.store(2, &b), AckStatus::Ok);
+    }
+    let rows =
+        |scope: &str| -> Vec<String> { table(&rt, &at(scope)).into_iter().map(|r| r.0).collect() };
+    until("each in its table", || {
+        rows("acme") == ["acme/s"] && rows("_") == ["x"]
+    });
+    assert_eq!(name_it(&mut to, "gone:acme"), None);
+    until("the deleted scope's table emptied", || {
+        files(&rt, &at("acme")) == Some(0)
+    });
+    assert_eq!(rows("_"), ["x"]);
+}
+
+/// Why: a scope's table is the leader's to keep though no log goes to it now: a node that comes to
+/// lead, which knows no table yet, still takes a deleted stream's rows out of its scope's.
+#[test]
+fn a_new_leader_takes_a_deleted_stream_out_of_its_scope_s_table() {
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |scope: &str| -> ExportConfig {
+        let url = format!("file://{}/{scope}", out.path().display());
+        // (passes far apart: the stream is deleted and its leader killed between two)
+        let x = serde_json::json!({ "url": url, "interval_ms": 3000, "max_delay_ms": 0 });
+        serde_json::from_value(x).unwrap()
+    };
+    let mut cell = Cell::new(3, |c| {
+        c.control = true;
+        c.export = Some(at(""));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("acme/*".into(), of.clone()), ("x".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    assert_eq!(name_it(&mut to, "scope:acme"), None);
+    let b = Batch::encode(&log("acme/s", "w", 1), 0, &[(0, &b"a"[..])]).unwrap();
+    assert_eq!(to.store(2, &b), AckStatus::Ok);
+    until("the scope's table", || files(&rt, &at("acme")) == Some(1));
+    let was = leader(&cell, &[0, 1, 2]);
+    let c = Control::Delete {
+        stream: "acme/s".into(),
+    };
+    cell.to(was).tell(&c).unwrap();
+    cell.up[was].take().unwrap().end().unwrap();
+    cell.start(was);
+    until("the deleted stream's rows gone", || {
+        files(&rt, &at("acme")) == Some(0)
+    });
 }

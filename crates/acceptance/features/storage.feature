@@ -51,7 +51,9 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
 
   # The log's manifest has room for 1,336 segments, and new writes are refused past 1,300: the
   # node goes on serving what it holds, and starts as often as it is asked to.
-  @node
+  # (@small_segments: 8 KiB segments, to fill the log in seconds. A node with an edition takes
+  # segments of 1 MiB or more, `edition::LEAST_SEGMENT`: a suite of an edition's node leaves these out.)
+  @node @small_segments
   Scenario: A node whose log is full of segments refuses appends, starts again with every batch, and takes appends once retention drops some
     Given a 1-node cluster with 1 MiB segments
     When the operator sets "segment_size" to 8192 in node 0's config
@@ -72,7 +74,7 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
 
   # A write that fails at a node once the batch is on its way to a peer fences the node, which
   # exits: a cluster's nodes refuse new writes before their logs are that full.
-  @cluster
+  @cluster @small_segments
   Scenario: The nodes of a cluster whose logs fill refuse appends and stay up, and take them once retention drops some
     Given a 2-node cluster with 1 MiB segments
     When the operator sets "segment_size" to 8192 in node 0's config
