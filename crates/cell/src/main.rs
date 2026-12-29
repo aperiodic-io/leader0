@@ -214,7 +214,7 @@ fn serve_config(args: &[String]) -> Result<(NodeConfig, Shares)> {
 /// `node::run`, till a SIGTERM.
 fn serve(
     (mut cfg, shares): (NodeConfig, Shares),
-    term: &leader0_node::sigterm::Stop,
+    term: &leader0_export::sigterm::Stop,
 ) -> Result<Option<anyhow::Error>> {
     let deadline = Duration::from_millis(cfg.drain_timeout_ms);
     // (a fault of the storage ends `run` at once: the thread that waits for the deadline need not
@@ -353,7 +353,7 @@ fn run() -> Result<()> {
             let cfg = serve_config(&args)?;
             says();
             // (before any other thread starts)
-            let term = leader0_node::sigterm::watch();
+            let term = leader0_export::sigterm::watch();
             if let Some(e) = serve(cfg, &term)? {
                 eprintln!("the node's storage failed: {e:#}");
                 std::process::exit(70);

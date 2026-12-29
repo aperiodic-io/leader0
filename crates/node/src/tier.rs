@@ -196,13 +196,7 @@ pub struct Stats {
     pub adopted: AtomicU64,
 }
 
-/// No answer: the deadline, or a test's fault.
-pub fn lost() -> object_store::Error {
-    object_store::Error::Generic {
-        store: "archive",
-        source: "no answer (the deadline, or a test's fault)".into(),
-    }
-}
+pub use leader0_export::obj::lost;
 
 /// A read that failed for what the object is (missing, damaged, of another version, gone)
 /// is passed over when `lossy`, and said; an error of the store itself is never, nor batches of

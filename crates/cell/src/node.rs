@@ -22,7 +22,7 @@ use crate::tls::{self, Tls};
 use crate::wal::{Store, Writer};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use leader0_node::metrics::{Histogram, SECONDS};
+use leader0_export::metrics::{Histogram, SECONDS};
 use leader0_node::node::{NodeConfig, Recovering, StreamConfig};
 use leader0_node::store::Recovery;
 use leader0_wire::keys::constant_time_eq;
