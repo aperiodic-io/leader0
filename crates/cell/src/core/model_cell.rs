@@ -471,7 +471,16 @@ impl Sim {
         // (as `Node::tick` does, at one that is cut off too)
         let before = now.saturating_sub(c.cfg.waits_ms);
         let alone = seed.is_multiple_of(3) && c.leader().is_none();
-        c.expire(before, if alone { now.saturating_sub(30) } else { 0 });
+        // (and appends at the same time: a round leaves out one that waited for so long, so its client
+        // is told then, CellLate)
+        c.expire(
+            before,
+            if alone {
+                now.saturating_sub(30)
+            } else {
+                before
+            },
+        );
         c.tick(now);
     }
 
@@ -1541,10 +1550,11 @@ fn a_cell_keeps_what_it_acknowledged_through_crashes_cut_links_and_a_lost_disk()
         .collect();
     eprintln!("acked and the rest: {sum:?}");
     // (each fault happened, or the run proves nothing of it; and enough was acknowledged for them to lose, and
-    // is checked: some 320 and 170 a run; 140 and 33 where writers did not go back)
+    // is checked: some 220 and 115 a run; 140 and 33 where writers did not go back. Some 290 a run while an
+    // append waited for ever here, which no node does: it is told at its time that nobody knows, CellLate)
     assert!(seeds < 24 || sum.iter().all(|x| x.1 > 0), "{sum:?}");
     let enough = |i: usize, least| sum[i].1 as u64 >= least * seeds;
-    assert!(seeds < 24 || enough(0, 250) && enough(18, 100), "{sum:?}");
+    assert!(seeds < 24 || enough(0, 200) && enough(18, 100), "{sum:?}");
 }
 
 /// Why: a tenant is told that its data is stored, and one that writes much must not have it dropped
@@ -6508,9 +6518,14 @@ fn a_leader_that_held_a_delete_past_its_time_does_it_no_more() {
             .map(|o| o.kind)
             .filter(|k| matches!(k, Kind::Delete | Kind::Append))
             .collect();
-        // (what came with it is written)
-        let want = [Kind::Delete, Kind::Append];
-        assert_eq!(kinds, want[late as usize..], "{of_a_peer} {late}");
+        // (what came with it is written with it; held as long, it is as late, and is not either: its
+        // client is told so at its time, CellLate)
+        let want: &[Kind] = if late {
+            &[]
+        } else {
+            &[Kind::Delete, Kind::Append]
+        };
+        assert_eq!(kinds, want, "{of_a_peer} {late}");
     }
 }
 
@@ -6580,8 +6595,9 @@ fn a_delete_sent_to_a_leader_of_before_takes_no_write_stored_since() {
     }
 }
 
-/// Why: a group goes by the first of its deletes and commands that is given up, or that one is done late; and
-/// what else is in it goes on, for a batch is never too late.
+/// Why: a group goes by the first of its deletes, commands and appends that is given up, or that one is done
+/// late; and they all go with it: who asked for each is told then that nobody knows (CellLate, `late_appends`).
+/// What nobody waits for goes on.
 #[test]
 fn a_group_goes_by_the_first_of_its_deletes_and_commands() {
     let (mut s, l, rest) = Sim::led(3);
@@ -6594,7 +6610,7 @@ fn a_group_goes_by_the_first_of_its_deletes_and_commands() {
     let gives = |c: &mut Core<Req>, kind, mono| {
         c.submit(Kind::Delete, vec![], "s".into(), Req::Delete, now);
         c.submit(kind, vec![], "s".into(), Req::Delete, now - 9);
-        c.submit(Kind::Append, vec![], "s".into(), Req::Delete, now - 99);
+        c.submit(Kind::Append, vec![], "s".into(), Req::Delete, now);
         c.ahead.insert(l, ahead);
         c.mono = mono;
         let mut out = Out::default();
@@ -6608,7 +6624,7 @@ fn a_group_goes_by_the_first_of_its_deletes_and_commands() {
     let by = first.saturating_add_signed(ahead);
     for kind in [Kind::Command, Kind::Recorded] {
         assert_eq!(gives(c, kind, first - 1), [(by, 3)]);
-        assert_eq!(gives(c, kind, first), [(u64::MAX, 1)]);
+        assert_eq!(gives(c, kind, first), []);
     }
 }
 
@@ -7046,9 +7062,10 @@ fn ops_share_a_group_up_to_its_bound() {
     }
 }
 
-/// Why: a held group goes by its earliest delete or command. What nobody waits for, the leader's own command,
-/// stays in it: without that its streams' floors rise 5 s later. The cost: a newer delete goes with the older,
-/// and who asked is told that nobody knows. (It is safe, and takes a cell that is short of room so long)
+/// Why: a held group goes by its earliest delete, command or append. What nobody waits for, the leader's own
+/// command, stays in it: without that its streams' floors rise 5 s later. The cost: a newer delete or append
+/// goes with the older, and who asked is told that nobody knows. (It is safe, and takes a cell that is short of
+/// room, or slow for its load, so long)
 #[test]
 fn a_late_delete_takes_the_newer_ones_of_its_group_along_and_no_more() {
     let (mut s, l, _) = Sim::led(0);
@@ -7071,8 +7088,33 @@ fn a_late_delete_takes_the_newer_ones_of_its_group_along_and_no_more() {
     };
     use Kind::*;
     assert_eq!(held(waits - 1), [Command, Delete, Delete, Append]);
-    assert_eq!(held(waits), [Command, Append]);
-    assert_eq!(held(u64::MAX - 1), [Command, Append]);
+    assert_eq!(held(waits), [Command]);
+    assert_eq!(held(u64::MAX - 1), [Command]);
+}
+
+/// Why: an append that waits in the leader's queue past its client's time is not proposed after it
+/// (CellLate, `NotAfterUnknown`): its client was told that nobody knows what became of it, and sends
+/// it again. Proposed all the same, it was logged beside its new copy, and a cell whose disk is slow
+/// for the load filled its log with what it had answered (rules `late_appends`, `margin`, `at_leader`).
+#[test]
+fn an_append_queued_past_its_client_s_time_is_not_proposed() {
+    let (mut s, l, _) = Sim::led(0);
+    let now = s.clock(l);
+    let c = s.core(l);
+    // (it does not know what room the others have, and holds what it has)
+    c.peers.clear();
+    c.queue.clear();
+    c.submit(Kind::Append, vec![], "s".into(), Req::Delete, now);
+    let waits = c.cfg.waits_ms - c.cfg.waits_ms / 8;
+    let mut held = |mono| {
+        c.mono = mono;
+        c.give(now, &mut Out::default());
+        let ops = |g: &Vec<u8>| op::ops(g, op::GROUP_HEAD).unwrap();
+        let ops: Vec<_> = c.queue.iter().flat_map(ops).collect();
+        ops.iter().map(|o| o.kind).collect::<Vec<_>>()
+    };
+    assert_eq!(held(now + waits - 1), [Kind::Append]);
+    assert_eq!(held(now + waits), []);
 }
 
 /// Why: a node that is not yet formed has no Raft to step, though it has stopped waiting for its

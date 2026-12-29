@@ -544,6 +544,26 @@ it, and then has it, is `who_makes_room_in_a_full_share_has_it_in_a_quiet_cell`,
 `who_is_full_may_write_what_makes_room` and
 `what_is_kept_counts_for_no_more_than_it_did_in_the_log`.
 
+## An append that waits past its client's time: `CellLate` (`crates/models/src/cell_late.rs`)
+
+A client that waited `rpc_timeout_ms` is told that nobody knows what became of its append
+(`Core::expire`), and sends it again. One that still waited in the leader's queue was proposed after
+that, beside its new copy, and a cell whose disk is slow for its load (a 4 MiB round an fsync) filled
+its log with batches it had answered so: 22 to 149 times the bytes acknowledged, at 30 ms an fsync.
+An append's group now goes by its time as a delete's does (`sooner` in `Core::enqueue`), and the
+round leaves out what is late by the leader's clock before it proposes (`without` in `Core::round`).
+
+| Model | Invariant | Rules (each off fails it) | Bound |
+|---|---|---|---|
+| `CellLate` | `NotAfterUnknown` (also `NoLostAck`, `OnceUnlessResent`, `KeptOnceProposed`) | `late_appends`, `margin`, `at_leader` | a leader and a follower, clocks a tick apart, two batches of two copies each, a queue of four, seven ticks, a wait of three |
+
+The code's checks: `an_append_queued_past_its_client_s_time_is_not_proposed`,
+`an_op_that_happens_once_may_be_taken_for_seven_eighths_of_its_wait`,
+`a_group_goes_by_the_first_of_its_deletes_and_commands`,
+`a_leader_that_held_a_delete_past_its_time_does_it_no_more`. Not in it: a group goes by its earliest
+op, so a newer append in a late group goes with it, and its client is told that nobody knows; and a
+follower that does not know the leader's clock sends its appends with no time, as before.
+
 ## What an edition hears of the cell's log: `edition::State`
 
 An edition may keep a count of what the log takes, and write batches of its own under the cell's
