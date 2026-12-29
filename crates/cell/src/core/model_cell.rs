@@ -7054,3 +7054,26 @@ fn a_late_delete_takes_the_newer_ones_of_its_group_along_and_no_more() {
     assert_eq!(held(waits), [Command, Append]);
     assert_eq!(held(u64::MAX - 1), [Command, Append]);
 }
+
+/// Why: a node that is not yet formed has no Raft to step, though it has stopped waiting for its
+/// peers (`go_on`, after `ALONE` with one away): a Raft message from a peer is dropped, not taken
+/// for a fault of the node or of its peer.
+#[test]
+fn a_node_not_yet_formed_drops_a_raft_message() {
+    let mut s = Sim::new(3);
+    let (n, from) = (0, 1);
+    let Node { core, out, .. } = &mut s.nodes[n as usize];
+    let c = core.as_mut().unwrap();
+    assert!(c.raft.is_none() && !c.formed());
+    // (as `go_on` leaves it once it waited out the one away)
+    c.unheard.clear();
+    let mut m = Message {
+        to: c.me,
+        from: c.me,
+        term: 1,
+        ..Message::default()
+    };
+    m.set_msg_type(MessageType::MsgHeartbeat);
+    c.heard(from, Peer::Raft(Box::new(m), 0, 0), out).unwrap();
+    assert!(c.raft.is_none() && !c.formed());
+}
