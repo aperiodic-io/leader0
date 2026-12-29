@@ -222,7 +222,7 @@ jobs:
       # (the nightly in the key: a cache of an older one's is restored whole, is never saved again,
       # and every dependency builds anyway)
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: "fuzz-${{ steps.nightly.outputs.rustc }}", workspaces: fuzz }
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: "fuzz-${{ steps.nightly.outputs.rustc }}", workspaces: "fuzz\ncrates/cell/fuzz" }
       # Every target built once, then two at a time (a runner's 4 CPUs are 2 cores), each for its
       # whole FUZZ_SECONDS
       - working-directory: fuzz
@@ -242,6 +242,9 @@ jobs:
           targets=$(cargo fuzz list)
           [ -n "$targets" ]
           xargs -P 2 -I{} bash -c 'one {}' <<< "$targets"
+      # The cell engine's targets, a workspace of their own: built, so that they keep building
+      - working-directory: crates/cell/fuzz
+        run: env -u RUSTFLAGS cargo +nightly fuzz build --codegen-units 16 --target x86_64-unknown-linux-gnu
 
   # The SDKs in other languages against real leader0-node processes on loopback, in two
   # jobs of about the same length, each SDK's gate run whatever the others say:
