@@ -2396,7 +2396,7 @@ impl<R> Core<R> {
             self.given = (leader, term);
             self.queue.clear();
             if let Some(k) = &mut self.keys {
-                k.quiet = r.raft.raft_log.last_index(); // (rule `own_term`)
+                k.leads(r.raft.raft_log.last_index());
             }
             self.noting = Noting::default();
             let mut tags: Vec<u64> = self.waiting.keys().copied().collect();

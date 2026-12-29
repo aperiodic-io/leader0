@@ -40,7 +40,7 @@ struct State {
     leads: bool,
     /// How often it came to lead.
     terms: u8,
-    /// Nothing is left out before the entry here is applied (`Core::quiet`).
+    /// Nothing is left out before the entry here is applied (`dedup::Keys::quiet`).
     quiet: u8,
     /// The keys it has, a bit each.
     keys: u8,
@@ -158,7 +158,7 @@ impl Model for Dedup {
                 out.push(ns);
             }
         }
-        // Lead
+        // Lead (`Core::give`, `dedup::Keys::leads`)
         if !s.leads && s.terms < self.terms {
             let mut ns = *s;
             (ns.leads, ns.terms) = (true, s.terms + 1);

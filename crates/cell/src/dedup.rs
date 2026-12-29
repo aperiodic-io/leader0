@@ -326,6 +326,13 @@ impl Keys {
         out
     }
 
+    /// It leads from now on, in a new term, and its log ends at `last` (`Core::give`). What that has
+    /// may be another leader's, that `without` never saw: a delete, a move's step, a drop. Till all
+    /// of it is applied, nothing is left out (rule `own_term` of `CellDedup`).
+    pub fn leads(&mut self, last: u64) {
+        self.quiet = last;
+    }
+
     /// The log ends at `last`, with the group that `without` had.
     pub fn logged(&mut self, last: u64) {
         if self.quiet == u64::MAX {
@@ -974,6 +981,39 @@ mod model {
         assert_eq!(n.keys.len, 0);
     }
 
+    /// Why: a new leader's log may end with what another leader logged and it did not apply, as a
+    /// delete: an event sent again then, left out for the copy that the delete takes, would be
+    /// nowhere. So it is stored twice, till the leader has applied what its log had as it came to
+    /// lead; from then on it is left out again. (`CellDedup`'s `own_term`.)
+    #[test]
+    fn a_new_leader_leaves_nothing_out_till_it_applied_what_its_log_had() {
+        let del = [&u64::MAX.to_le_bytes()[..], b"s"].concat();
+        let mut n = One::new();
+        n.put(group(1, &[(Kind::Append, &keyed("s", ("a", 1), 0, &[1]))]));
+        n.apply();
+        // (another leader logged it, and this node did not apply it)
+        n.log.push(group(2, &[(Kind::Delete, &del)]).into());
+        n.keys.leads(n.log.len() as u64);
+        // (of an epoch past the delete's)
+        n.put(group(3, &[(Kind::Append, &keyed("s", ("b", 2), 0, &[1]))]));
+        assert_eq!(left(&n.log[2]), [1]);
+        (0..2).for_each(|_| n.apply());
+        assert_eq!(seen(&n.log, "s"), [1].into());
+
+        // (and once it applied up to there, a copy counts)
+        let mut n = One::new();
+        n.put(group(1, &[(Kind::Append, &keyed("s", ("a", 1), 0, &[1]))]));
+        n.log
+            .push(group(2, &[(Kind::Append, &keyed("t", ("x", 1), 0, &[2]))]).into());
+        n.keys.leads(n.log.len() as u64);
+        n.apply();
+        n.put(group(3, &[(Kind::Append, &keyed("s", ("b", 1), 0, &[1]))]));
+        assert_eq!(left(&n.log[2]), [1], "the log it came with is not applied");
+        n.apply();
+        n.put(group(4, &[(Kind::Append, &keyed("s", ("c", 1), 0, &[1]))]));
+        assert_eq!(left(&n.log[3]), [0u8; 0]);
+    }
+
     /// Why: a step of a tenant's move may take its streams from readers, as a delete does.
     #[test]
     fn nothing_is_left_out_while_a_move_is_not_applied() {
@@ -1105,7 +1145,7 @@ mod model {
                         let to = n.log.len().saturating_sub(cut as usize).max(n.applied);
                         n.log.truncate(to);
                         sent.truncate(to);
-                        n.keys.quiet = to as u64; // (`Core::give`)
+                        n.keys.leads(to as u64); // (`Core::give`)
                     }
                 }
                 // wherever the log is cut: a batch that readers have has its keys, there or before
