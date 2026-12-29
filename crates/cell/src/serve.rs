@@ -302,6 +302,16 @@ fn place<'a>(v: &'a View, segs: &'a Segs, store: &'a Store) -> Place<'a> {
     }
 }
 
+/// The first `most` of `all` by their keys, in their order.
+fn first_of<K: Ord + Copy, V>(mut all: Vec<(K, V)>, most: usize) -> Vec<(K, V)> {
+    if all.len() > most {
+        all.select_nth_unstable_by_key(most, |l| l.0);
+        all.truncate(most);
+    }
+    all.sort_unstable_by_key(|l| l.0);
+    all
+}
+
 fn json(r: &ControlResp) -> Got {
     let failed = |e: serde_json::Error| (Kind::Error, e.to_string().into_bytes());
     let (mut kind, mut b) = r.encode().map_or_else(failed, |b| (Kind::ControlResp, b));
@@ -2045,7 +2055,7 @@ impl Node {
         // (the first of all in their order, which is not the table's: they are chosen, and those sorted)
         // ponytail: a reference a log, on the loop; a heap of `STATUS_LOGS` if a node has millions
         let logs = t.streams.iter();
-        let mut logs: Vec<_> = logs
+        let logs: Vec<_> = logs
             .flat_map(|s| {
                 s.logs
                     .iter()
@@ -2053,12 +2063,7 @@ impl Node {
             })
             .collect();
         let logs_total = logs.len() as u64;
-        if logs.len() > STATUS_LOGS {
-            logs.select_nth_unstable_by_key(STATUS_LOGS, |l| l.0);
-            logs.truncate(STATUS_LOGS);
-        }
-        logs.sort_unstable_by_key(|l| l.0);
-        let first = logs
+        let first = first_of(logs, STATUS_LOGS)
             .into_iter()
             .map(|((stream, writer, epoch), l)| Frontier {
                 log: log_id(stream, writer, epoch),
@@ -2871,7 +2876,40 @@ mod props {
     use leader0_wire::cursor::FOLDED;
     use proptest::prelude::*;
 
+    /// Why: an answer that a frame does not hold is a frame of its own error, which a client
+    /// reads, not one that its reader refuses whole and drops the connection for.
+    #[test]
+    fn an_answer_too_large_for_a_frame_is_an_error() {
+        let of = |n: usize| ControlResp::Repair {
+            fetched: 0,
+            errors: vec!["x".repeat(n)],
+        };
+        let most = MAX_FRAME_BYTES - 9 - of(0).encode().unwrap().len();
+        for (n, fits) in [(0, true), (most, true), (most + 1, false)] {
+            let Got::Frame(kind, b) = json(&of(n)) else {
+                panic!("not a frame")
+            };
+            let want = if fits { Kind::ControlResp } else { Kind::Error };
+            assert_eq!(kind, want, "{n}");
+            assert!(fits || b[0].starts_with(b"the answer is too large"));
+        }
+    }
+
     proptest! {
+        /// Why: a status names the first logs of a node in their order (an operator looks for a
+        /// writer by its place), and no more than a frame holds, however many the node has.
+        #[test]
+        fn a_status_names_the_first_logs_in_their_order(
+            keys in prop::collection::btree_set(0..64u32, 0..24), most in 0..12usize, seed: u64,
+        ) {
+            let mut all: Vec<(u32, ())> = keys.iter().map(|&k| (k, ())).collect();
+            let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(seed);
+            rand::seq::SliceRandom::shuffle(&mut all[..], &mut rng);
+            let want: Vec<u32> = keys.iter().copied().take(most).collect();
+            let got: Vec<u32> = first_of(all, most).into_iter().map(|l| l.0).collect();
+            prop_assert_eq!(got, want);
+        }
+
         /// Why: what a feed forgets of its cursor too early it sends twice, and what it never
         /// forgets it looks at for every batch.
         #[test]
