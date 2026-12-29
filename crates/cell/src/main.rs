@@ -1,7 +1,6 @@
 //! A cell's node: `init` writes a cell's configs, `serve` runs one.
-mod cli;
-
 use anyhow::{Context, Result, bail, ensure};
+use leader0_cell::cli;
 use leader0_cell::mover::Cell;
 use leader0_cell::node::Stop;
 use leader0_cell::restore::Says;
@@ -361,7 +360,7 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Some(what) if ASKS.contains(&what) => cli::main(),
+        Some(what) if ASKS.contains(&what) => cli::main_of(std::env::args_os()),
         what => match NOT_HERE.iter().find(|n| Some(n.0) == what) {
             Some((what, why)) => bail!("no {what} in a cell: {why}"),
             None => bail!(USAGE),

@@ -1,6 +1,6 @@
 //! The commands that only ask a cell's nodes, over the wire: what an operator of leader0 knew as
 //! `leader0-node status`, `streams`, `owner`, `stored`, `read`, `demo`, `repair`, `scrub`,
-//! `suspend` and `resume`.
+//! `suspend` and `resume`, which the binary `leader0-node` runs (`main_of`).
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use leader0_wire::client::{MeshClient, Writer};
@@ -406,9 +406,9 @@ async fn run(cmd: Cmd) -> Result<()> {
     }
 }
 
-/// Runs the command the process was given.
-pub fn main() -> Result<()> {
-    let cli = Cli::parse();
+/// Runs the command of these arguments, the first the program's name (the process's).
+pub fn main_of(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<()> {
+    let cli = Cli::parse_from(args);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

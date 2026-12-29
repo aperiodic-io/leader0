@@ -2798,6 +2798,35 @@ fn a_node_that_stops_says_so_over_tls() {
     until("it stops", || up.at.as_ref().unwrap().is_finished());
 }
 
+/// Why: an operator runs `leader0-node suspend`, `resume`, `demo` and `read` as typed, with a
+/// cluster file of `tls://` nodes and their CA: the cell is to do what each says, and a run with a
+/// file that is not there to fail.
+#[test]
+fn an_operator_s_commands_reach_the_cell_as_they_are_typed() {
+    let dir = tempfile::tempdir().unwrap();
+    let tls = crate::tls::model::files(dir.path());
+    let cell = Cell::new(1, |c| c.tls = Some(tls.clone()));
+    let file = dir.path().join("cluster.json");
+    let node = format!("tls://{}", cell.cfgs[0].listen_tcp.unwrap());
+    let json = serde_json::json!({"token": "own", "nodes": [node], "ca": tls.ca});
+    std::fs::write(&file, json.to_string()).unwrap();
+    let cli = |args: &[&str], at: &std::path::Path| {
+        let all = ["leader0-node"].iter().chain(args).copied().map(Into::into);
+        crate::cli::main_of(all.chain(["--cluster".into(), at.into()]))
+    };
+    let b = |first| batch(&log("a/s", "w", 1), first, 1, 0);
+    assert_eq!(cell.to(0).store(1, &b(0)), AckStatus::Ok);
+    cli(&["suspend", "--prefix", "a/", "--reads"], &file).unwrap();
+    // (a client of a suspended prefix is told to ask again)
+    assert_eq!(cell.to(0).append(1, &b(1)).status, AckStatus::Unknown);
+    cli(&["resume", "--prefix", "a/"], &file).unwrap();
+    assert_eq!(cell.to(0).store(1, &b(1)), AckStatus::Ok);
+    cli(&["demo", "--count", "2", "--stream", "a/d"], &file).unwrap();
+    cli(&["read", "--stream", "a/d"], &file).unwrap();
+    let e = cli(&["streams"], &dir.path().join("none.json")).unwrap_err();
+    assert!(format!("{e:#}").contains("none.json"), "{e:#}");
+}
+
 /// Why: a write that meets a full disk ends the node, and three nodes that hold the same meet it
 /// together. The cell stops short of that, answers what a client may send again, still serves and
 /// deletes, and goes on once a majority has room, its leader in it.
