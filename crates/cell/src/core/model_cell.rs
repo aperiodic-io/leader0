@@ -3030,6 +3030,26 @@ fn a_disk_of_an_earlier_build_is_refused_by_name() {
     assert_eq!(std::fs::read(&at).unwrap(), was.as_bytes());
 }
 
+/// Why: a build of disk format 1 kept a vote in its record's payload alone, which this one does
+/// not read: its votes would read as none, and the node vote twice in a term. Such a disk is
+/// refused by name, and left as it is.
+#[test]
+fn a_disk_of_format_1_is_refused_by_name() {
+    let mut s = Sim::new(2);
+    turn(&mut s);
+    s.append(0);
+    s.nodes[1].core = None;
+    let cfg = s.cfg(1);
+    let at = cfg.dir.join("cell.json");
+    let now = Disk::of(&std::fs::read(&at).unwrap()).unwrap();
+    Disk { format: 1, ..now }.write(&cfg.dir).unwrap();
+    let was = std::fs::read(&at).unwrap();
+    let e = Core::<Req>::open(cfg.clone(), 9).err();
+    let e = e.map(|e| format!("{e:#}")).unwrap_or_default();
+    assert!(e.contains("format 1: this one reads only format 2"), "{e}");
+    assert_eq!(std::fs::read(&at).unwrap(), was);
+}
+
 /// Why: a disk that lost its log, and not `cell.json` or its snapshots, began where the snapshot
 /// ends as if it had all before it: it could vote twice in a term, and its readers met holes.
 #[test]

@@ -2241,6 +2241,27 @@ pub async fn scrub(w: &mut Mesh, i: usize, damaged: String, restored: String) {
     }
 }
 
+/// Of what the reads before it did not come upon (an entry of no batch: a leader's first, a change
+/// of members), the scrub restores each from a peer, however many.
+#[then(regex = r"^a scrub of node (\d+) restores every damaged entry it finds$")]
+pub async fn scrub_restores(w: &mut Mesh, i: usize) {
+    match w.client().control(i, &Control::Scrub).await {
+        Ok(ControlResp::Scrub {
+            checked,
+            damaged,
+            restored,
+            errors,
+        }) => {
+            assert!(checked > 0, "node {i} scrubbed nothing");
+            assert!(
+                damaged == restored && errors.is_empty(),
+                "node {i}: {errors:?}"
+            );
+        }
+        other => panic!("node {i}: {other:?}"),
+    }
+}
+
 #[then(regex = r"^a scrub of node (\d+) says it could not ask node (\d+) or node (\d+)$")]
 pub async fn scrub_unasked(w: &mut Mesh, i: usize, a: usize, b: usize) {
     let Ok(ControlResp::Scrub {
