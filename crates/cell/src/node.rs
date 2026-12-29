@@ -3108,12 +3108,20 @@ impl Node {
             put("leader0_audit_records_total", self.core.noted);
         }
         if self.archive.is_some() {
-            let since = self.core.unstored().unwrap_or(self.now_ms);
-            let late = self.now_ms.saturating_sub(since) / 1000;
+            // (rounded up, and from the oldest owed entry to the newest applied: neither is 0 while
+            // a client's entry is not in the archive, however new it is)
+            let (late, owed) = match self.core.unstored() {
+                Some((at, since)) => (
+                    self.now_ms.saturating_sub(since).max(1).div_ceil(1000),
+                    (self.core.applied + 1).saturating_sub(at),
+                ),
+                None => (0, 0),
+            };
             put("leader0_archived_entry", self.core.table.left.stored);
             // (by the names, and the label, that the mesh has: a cell has one destination)
             let of = |name: &str| format!("leader0_archive_{name}{{destination=\"default\"}}");
             put(&of("lag_seconds"), late);
+            put(&of("owed_entries"), owed);
             put(&of("failures_total"), n.unstored);
             put(&of("chunks_total"), n.chunks);
         }
