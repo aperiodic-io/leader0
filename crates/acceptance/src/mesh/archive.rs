@@ -444,42 +444,44 @@ pub async fn kill_archiver(w: &mut Mesh) {
 }
 
 /// The archiver killed (SIGKILL) as it archives the batches appended: the moment a
-/// `file://` store holds a pack of its it did not hold before the appends, or one being put
-/// (its staging file, `<name>#<n>`, beside where it goes), watched for while the writer
-/// appends and after. A staging file lasts as long as a PUT; a pack that landed stays, so
-/// the watch never misses one, and the node is killed before it has recorded or compacted it.
+/// `file://` store holds a pack it did not hold before the appends, or one being put (its
+/// staging file, `<name>#<n>`, beside where it goes), the node that its name says put it,
+/// watched for while the writer appends and after. That is whichever node leads by then: the
+/// lead may have moved since the chunks before were put. A staging file lasts as long as a
+/// PUT; a pack that landed stays, so the watch never misses one, and the node is killed before
+/// it has recorded or compacted it.
 #[when(
     regex = r"^the writer appends (\d+) more batches, and the node that archives its stream is killed as it archives them$"
 )]
 pub async fn kill_archiver_mid_pass(w: &mut Mesh, n: u64) {
-    let archiver = archiver(w).await;
-    let (procs, dir, mine) = (w.procs.clone(), store(w), format!("-{archiver}-"));
+    let (procs, dir) = (w.procs.clone(), store(w));
     let packs = move |d: &Path| {
         let (mut dirs, mut out) = (vec![d.to_path_buf()], vec![]);
         while let Some(d) = dirs.pop() {
             for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
                 match e.file_type().map(|t| t.is_dir()) {
                     Ok(true) => dirs.push(e.path()),
-                    _ if name.contains(&mine) => out.push(name),
-                    _ => {}
+                    _ => out.push(e.file_name().to_string_lossy().to_string()),
                 }
             }
         }
         out
     };
+    // (`<first>-<last>-<node>-<run>.<what>`: `bucket::Of::name`)
+    let putter = |name: &str| name.split('-').nth(2)?.parse::<usize>().ok();
     let before = packs(&dir);
     let watch = std::thread::spawn(move || {
         let began = Instant::now();
         // (no pause between looks: a pack's PUT to a local directory takes milliseconds)
         while began.elapsed() < Duration::from_secs(60) {
-            let seen = packs(&dir).into_iter().find(|p| !before.contains(p));
-            if let Some(seen) = seen {
-                if let Some(mut c) = procs.lock().unwrap()[archiver].take() {
+            let seen = packs(&dir).into_iter().filter(|p| !before.contains(p));
+            let seen = seen.filter_map(|p| Some((putter(&p)?, p))).next();
+            if let Some((node, seen)) = seen {
+                if let Some(mut c) = procs.lock().unwrap()[node].take() {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
-                return Some(seen);
+                return Some((node, seen));
             }
         }
         None
@@ -488,8 +490,8 @@ pub async fn kill_archiver_mid_pass(w: &mut Mesh, n: u64) {
     w.append(i, n).await;
     let seen = tokio::task::spawn_blocking(move || watch.join().unwrap());
     let seen = seen.await.unwrap();
-    let seen = seen.unwrap_or_else(|| panic!("node {archiver} was seen putting no pack"));
-    println!("      (node {archiver}, at {seen})");
+    let (node, seen) = seen.expect("no node was seen putting a pack");
+    println!("      (node {node}, at {seen})");
 }
 
 #[when(regex = r#"^the operator archives tenant "(\w+)" to destination "(\w+)"$"#)]
