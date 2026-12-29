@@ -118,53 +118,6 @@ async fn past_the_cap_a_connection_is_closed_and_one_let_go_makes_room() {
     }
 }
 
-/// Why: a peer's connections (replication, raft, the feeds it relays) are as many as its
-/// work, and a client flood that took every place kept a peer that redialed out (failed
-/// first: the third peer was refused). A peer gives its place back once its hello says
-/// it is one: with a cap of 2, three peers are served, and the clients still have both.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_peer_gives_its_place_back_and_clients_keep_the_cap() {
-    let d = tempfile::tempdir().unwrap();
-    let mut c = config(d.path());
-    let (held, addr) = crate::test_util::reserve();
-    (c.listen_tcp, c.max_conns) = (Some(addr), 2);
-    c.peer_token = Some("peers".into());
-    let node = Node::open(c).await.unwrap();
-    drop(held);
-    node.spawn_listeners().await.unwrap();
-    let connect = async |peer: bool| {
-        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let hello = Hello {
-            token: if peer { "peers" } else { "tok" }.into(),
-            node_id: peer.then_some(1),
-            incarnation: peer.then_some(7),
-            protocol: None,
-        };
-        let hello = serde_json::to_vec(&hello).unwrap().into();
-        s.write_all(&frame(Kind::Hello, 1, hello)).await.unwrap();
-        let mut buf = BytesMut::new();
-        let ack = tokio::time::timeout(Duration::from_secs(5), async {
-            crate::rpc::read_frame(&mut s, &mut buf).await
-        });
-        let served = matches!(ack.await, Ok(Ok(Some(f))) if f.kind == Kind::Ack);
-        (s, served)
-    };
-    let mut held = vec![];
-    for _ in 0..3 {
-        let (s, served) = connect(true).await;
-        assert!(served, "a peer refused");
-        held.push(s);
-        // (its place is given back once its hello is read)
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    for _ in 0..2 {
-        let (s, served) = connect(false).await;
-        assert!(served, "a client refused under the cap");
-        held.push(s);
-    }
-    assert!(!connect(false).await.1, "a client served past the cap");
-}
-
 /// Why: a scrape cut short at `METRICS_WAIT` gave its admin place back while its walk
 /// went on, on a blocking thread: scrapes of a slow node piled up walks without bound
 /// (failed first: the place was free with the walk still under way). The walk holds the

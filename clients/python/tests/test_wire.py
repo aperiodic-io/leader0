@@ -94,30 +94,28 @@ def test_frame_header_refuses_lengths_out_of_bounds() -> None:
         codec.frame_header(bytes(5))
 
 
-@pytest.mark.parametrize(
-    ("name", "by_id", "size"), [("append_many_acks", codec.ACK_BY_ID, 20), ("append_many_acks_11", 0, 10)]
-)
-def test_acks_split_one_for_each_append(wire_json: Any, name: str, by_id: int, size: int) -> None:
-    acks = bytes.fromhex(wire_json[name])
+def test_acks_split_one_for_each_append(wire_json: Any) -> None:
+    acks = bytes.fromhex(wire_json["append_many_acks"])
     got = codec.split_acks(acks, 2)
+    by_id = codec.ACK_BY_ID
     assert [a[0] for a in got] == [by_id, by_id | 3] and [a[1] for a in got] == [2, 1]
-    assert [len(a) for a in got] == [size, size]
+    assert [len(a) for a in got] == [20, 20]
     for n in (0, 1, 3):
         with pytest.raises(errors.ProtocolError):
             codec.split_acks(acks, n)
 
 
+def test_an_ack_of_the_layout_before_peer_protocol_12_is_refused() -> None:
+    # (a bit for each node below 32: no node of the protocol spoken sends it)
+    assert codec.ack_len(bytes([0, 2, 5, 0, 0, 0, 7, 0, 0, 0])) == -1
+
+
 @given(
-    st.lists(st.tuples(st.integers(0, 4), st.booleans(), st.sets(st.integers(0, 2**32 - 1), max_size=9)), max_size=9),
+    st.lists(st.tuples(st.integers(0, 4), st.sets(st.integers(0, 2**32 - 1), max_size=9)), max_size=9),
     st.binary(min_size=1, max_size=7),
 )
-def test_props_acks_of_both_layouts_split_back(acks: list[tuple[int, bool, set[int]]], more: bytes) -> None:
-    each = [
-        struct.pack(f"<BBIH{len(ids)}I", codec.ACK_BY_ID | s, 1, 7, len(ids), *sorted(ids))
-        if by_id
-        else bytes([s]) + bytes(9)
-        for s, by_id, ids in acks
-    ]
+def test_props_acks_split_back(acks: list[tuple[int, set[int]]], more: bytes) -> None:
+    each = [struct.pack(f"<BBIH{len(ids)}I", codec.ACK_BY_ID | s, 1, 7, len(ids), *sorted(ids)) for s, ids in acks]
     assert codec.split_acks(b"".join(each), len(each)) == each
     with pytest.raises(errors.ProtocolError):  # (no ack fits in 7 bytes)
         codec.split_acks(b"".join(each) + more, len(each) + 1)

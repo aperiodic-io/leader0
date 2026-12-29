@@ -7,7 +7,7 @@ impl<A: Addon> LocalNode<A> {
     /// A write to the log, run to its end once begun, whoever stops waiting for it (`to_end`):
     /// from where a batch is reserved until the store counts it durable or failed, holding its
     /// stream's gate. Every path that logs a batch goes through it (`append`, `store_local`,
-    /// `store_unexpired`, `replace_with`, `restore_with`, `copy_forward`); a batch queued by an
+    /// `store_unexpired`, `copy_forward`); a batch queued by an
     /// append and never counted would stop every reader of the node at its record.
     pub(super) fn to_end<F>(&self, work: impl FnOnce(Arc<Self>) -> F) -> crate::to_end::ToEnd<F>
     where
@@ -320,9 +320,6 @@ impl<A: Addon> LocalNode<A> {
             };
         }
         self.to_end(|node| async move {
-            if let Some(x) = node.ext() {
-                return x.append(copies, bytes).await;
-            }
             let t = crate::clock::now();
             let ack = node.append_here(copies, bytes).await;
             node.appended(&ack, t);

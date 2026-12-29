@@ -56,8 +56,8 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     Given a 1-node cluster with 1 MiB segments
     When the operator sets "segment_size" to 8192 in node 0's config
     And node 0 is killed and restarted
-    And a writer appends 1 batches of 3000 bytes to stream "full" with 1 copy
-    And the writer appends up to 3000 more batches, while they are acknowledged
+    And a writer appends 1 batches of 1000 bytes to stream "full" with 1 copy
+    And the writer appends up to 9000 more batches, while they are acknowledged
     Then node 0 reports at least 1300 segments
     And node 0's log says "the log is full"
     And node 0 holds exactly the writer's acknowledged batches
@@ -66,7 +66,7 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     When the operator sets "retention_bytes" to 4194304 in node 0's config
     And node 0 is killed and restarted
     And retention has run on node 0
-    And a writer appends 50 batches of 3000 bytes to stream "after" with 1 copy
+    And a writer appends 50 batches of 1000 bytes to stream "after" with 1 copy
     Then node 0 keeps at most 1000 segments
     And a cursor reads every batch of stream "after" from every node
 
@@ -79,8 +79,8 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     And the operator sets "segment_size" to 8192 in node 1's config
     And node 0 is killed and restarted
     And node 1 is killed and restarted
-    And a writer appends 1 batches of 3000 bytes to stream "full" with 2 copies
-    And the writer appends up to 3000 more batches, while they are acknowledged
+    And a writer appends 1 batches of 1000 bytes to stream "full" with 2 copies
+    And the writer appends up to 9000 more batches, while they are acknowledged
     Then node 0 reports at least 1300 segments
     And node 1 reports at least 1300 segments
     And node 0 holds exactly the writer's acknowledged batches
@@ -91,7 +91,7 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     And node 1 is killed and restarted
     And retention has run on node 0
     And retention has run on node 1
-    And a writer appends 50 batches of 3000 bytes to stream "after" with 2 copies
+    And a writer appends 50 batches of 1000 bytes to stream "after" with 2 copies
     Then node 0 keeps at most 1000 segments
     And node 1 keeps at most 1000 segments
     And a cursor reads every batch of stream "after" from every node
@@ -175,24 +175,20 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     When the writer of stream "gapped" sends its batches 0 to 4 late
     Then within 10 seconds node 0's metrics count 0 writer logs held at a gap
 
-  # A batch the cap forgot is never taken again, from a retry or a repair: not when its
-  # stream was idle on disk as the cap dropped it, and a batch of its log that landed late
-  # (below it, in a later segment) held the log's floor down. And the retry of what landed late
-  # and is still held is acknowledged.
+  # A batch the cap dropped is never taken again, though its stream was idle on disk as it went.
   @community
   Scenario: A batch the node cap dropped while its stream was idle is not taken again
     Given a 1-node cluster with 1 MiB segments and 4 MiB retention, where idle streams leave RAM
-    When a writer of stream "late" sends its batch 9 with 1 copy
+    When a writer of stream "late" sends its batch 0 with 1 copy
+    And the writer of stream "late" sends its batches 1 to 8 late
     And a writer appends 2000 batches of 1000 bytes with 1 copy
-    And the writer of stream "late" sends its batches 0 to 8 late
-    And the writer appends 1000 more batches
     Then node 0 holds every stream but the writer's only on disk
-    When the writer appends 2000 more batches
+    When the writer appends 3000 more batches
     And retention has run on node 0
     Then the oldest batch is gone from node 0
-    And a retry of batch 9 of stream "late" is refused by node 0
-    And node 0 serves no batch 9 of stream "late"
-    And a retry of batch 0 of stream "late" is acknowledged by node 0
+    And node 0 serves no batch 8 of stream "late"
+    And a retry of batch 8 of stream "late" is refused by node 0
+    And node 0 serves no batch 8 of stream "late"
 
   # A writer's batches can land out of order (a repair, a late retry): its batch 9 in a segment
   # the cap drops, its batches 0 to 8 after it, but for 4, which never reached the node. The node
@@ -235,6 +231,91 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     And the writer appends 6000 more batches
     And retention has run on node 0
     Then a cursor reads every batch of stream "low" from every node
+
+  @community
+  Scenario: A node whose streams retain half of its cap says nothing of it
+    Given a 1-node cluster with 1 MiB segments and 4 MiB retention, where stream "low" retains 2 MiB
+    Then the log of node 0 has no warning of what its streams retain
+
+  @community
+  Scenario: A torn final write is truncated and the node carries on
+    Given a 1-node cluster with 4 MiB segments
+    When a writer appends 200 batches of 2000 bytes with 1 copy
+    And node 0 is stopped
+    And a torn, unacknowledged write is left after the last record of node 0's active segment
+    And node 0 is started
+    Then node 0 holds exactly the writer's 200 batches
+    And node 0's metrics count the bytes its recovery cut from the end of its log, and no record that still read
+    And node 0's log says "recovery truncated the end of the log"
+    When the writer appends 50 more batches
+    Then every acknowledged batch is readable from node 0
+
+  @community
+  Scenario: Damage followed by later data stops the node
+    Given a 1-node cluster with 4 MiB segments
+    When a writer appends 200 batches of 2000 bytes with 1 copy
+    And node 0 is stopped
+    And an early record of node 0's active segment is damaged
+    Then node 0 refuses to start, saying "corrupt"
+
+  @stress @nightly @community
+  Scenario: Acknowledged appends survive SIGKILL under sustained load
+    Given a 1-node cluster with 8 MiB segments
+    When a writer appends 30000 batches of 4000 bytes with 1 copy while node 0 is killed 20 times
+    Then every acknowledged batch is readable from node 0
+
+  # A spare segment is reserved, not filled. An operator who wants it written with zeros first says so.
+  @community
+  Scenario: A node told not to fallocate its spare segments writes them with zeros
+    Given a 1-node cluster with 1 MiB segments
+    When the operator sets "fallocate_spares" to false in node 0's config
+    And node 0 is killed and restarted
+    And a writer appends 400 batches of 4000 bytes with 1 copy
+    Then node 0's metrics count spare segments written with zeros
+
+  # A batch past a gap in its writer's log is held, unanswered, and read by no one till the gap fills. An
+  # operator sees such a log, held for longer than `gap_held_ms`, in leader0_logs_held_at_gap.
+  @cluster
+  Scenario: In a cell, a writer log held at a gap for long is counted in the metrics until its gap fills
+    Given a 1-node cluster with 1 MiB segments, where a log held at a gap counts after a second
+    When the writer of stream "gapped" sends its batch 5 with 1 copy, and it is not acknowledged yet
+    Then within 10 seconds node 0's metrics count 1 writer log held at a gap
+    When the writer of stream "gapped" sends its batches 0 to 4 late
+    Then within 10 seconds node 0's metrics count 0 writer logs held at a gap
+
+  # A writer's batches sent out of order: those past a gap are held, across a restart too, and a cursor
+  # reads up to the gap, and past it once it fills.
+  @cluster
+  Scenario: In a cell, a cursor reads batches sent out of order up to the gap, and past it once it fills
+    Given a 1-node cluster with 1 MiB segments
+    When a writer of stream "late" sends its batch 0 with 1 copy
+    And the writer of stream "late" sends its batches 1 to 3 late
+    And the writer of stream "late" sends its batch 5 with 1 copy, and it is not acknowledged yet
+    Then a cursor reads batches 0 to 3 of stream "late" from node 0
+    When node 0 is killed and restarted
+    Then a cursor reads batches 0 to 3 of stream "late" from node 0
+    And a repair of batch 4 of stream "late" is acknowledged by node 0
+    And a cursor reads batches 0 to 5 of stream "late" from node 0
+
+  @cluster
+  Scenario: A cell's node says how far each phase of its recovery from its snapshot is
+    Given a 1-node cluster with 1 MiB segments
+    When 4 writers each append 1500 batches of 2000 bytes with 1 copies
+    And the nodes log how far their recovery is every 1 ms
+    And node 0 is killed and restarted
+    Then node 0's log says how far each phase of its recovery from its snapshot was
+    And every acknowledged batch is readable from node 0
+
+  @cluster
+  Scenario: A cell's node killed while it starts recovers from its snapshot, not from the start of its log
+    Given a 1-node cluster with 1 MiB segments
+    When 4 writers each append 1500 batches of 2000 bytes with 1 copies
+    And retention has run on node 0
+    And the nodes log how far their recovery is every 1000 ms
+    And node 0 is killed 6 times while it starts
+    And node 0 is started
+    Then node 0's last start applied fewer than 3000 log entries past its snapshot
+    And every acknowledged batch is readable from node 0
 
   @community
   Scenario: A node says at its start that its streams retain most of its cap
@@ -285,76 +366,6 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     When 2 writers that start 120 times each append, at every start, 40 batches of 16 KiB to stream "fast" and 40 batches of 8192 bytes to stream "slow"
     Then the log of node 0 warns that its streams may retain 88% of its cap
     And node 0 has copied forward no more than it took in, and its cap cut stream "slow"
-
-  @community
-  Scenario: A node whose streams retain half of its cap says nothing of it
-    Given a 1-node cluster with 1 MiB segments and 4 MiB retention, where stream "low" retains 2 MiB
-    Then the log of node 0 has no warning of what its streams retain
-
-  @community
-  Scenario: A torn final write is truncated and the node carries on
-    Given a 1-node cluster with 4 MiB segments
-    When a writer appends 200 batches of 2000 bytes with 1 copy
-    And node 0 is stopped
-    And a torn, unacknowledged write is left after the last record of node 0's active segment
-    And node 0 is started
-    Then node 0 holds exactly the writer's 200 batches
-    And node 0's metrics count the bytes its recovery cut from the end of its log, and no record that still read
-    And node 0's log says "recovery truncated the end of the log"
-    When the writer appends 50 more batches
-    Then every acknowledged batch is readable from node 0
-
-  @community
-  Scenario: Damage followed by later data stops the node
-    Given a 1-node cluster with 4 MiB segments
-    When a writer appends 200 batches of 2000 bytes with 1 copy
-    And node 0 is stopped
-    And an early record of node 0's active segment is damaged
-    Then node 0 refuses to start, saying "corrupt"
-
-  # (the log was written with an fsync per group: the open decides a lost tail by how it was
-  # written, as its manifest says, not by the config it starts with. Write caching with one
-  # copy makes it an Enterprise scenario)
-  @cluster
-  Scenario: Damage followed by later data stops the node, though its operator has turned write caching on
-    Given a 1-node cluster with 4 MiB segments
-    When a writer appends 200 batches of 2000 bytes with 1 copy
-    And node 0 is stopped
-    And an early record of node 0's active segment is damaged
-    And the operator sets "flush_delay_ms" to 5 in node 0's config
-    Then node 0 refuses to start, saying "corrupt"
-
-  @stress @nightly @community
-  Scenario: Acknowledged appends survive SIGKILL under sustained load
-    Given a 1-node cluster with 8 MiB segments
-    When a writer appends 30000 batches of 4000 bytes with 1 copy while node 0 is killed 20 times
-    Then every acknowledged batch is readable from node 0
-
-  # (the bound is the debug binary's, at 680k records a segment: what sets it is a roll, which
-  # writes the segment's index; results/copy-forward.md has the release binary's numbers. The
-  # copies are not bounded, copy_ratio 1e300, or the default would cut "low" instead. Write
-  # caching makes it an Enterprise scenario: a Community node refuses it with one copy)
-  @nightly @copy-forward
-  @cluster
-  Scenario: Appends are answered within seconds while a capped log rolls and retention copies forward
-    Given a 1-node cluster with 64 MiB segments and 192 MiB retention, where stream "low" retains 1024 MiB, where a batch is acknowledged once written, where its copies are not bounded
-    When 64 writers each append 40000 batches of 1 bytes with 1 copy, one in 4 of them to stream "low"
-    Then node 0 has copied at least 16 MiB forward
-    And node 0 answered every append within 5 seconds
-
-  # Write caching acknowledges a batch once written on its copies' nodes: no ack waits for the
-  # fsync that zero-filled spares make cheaper, so a node whose config does not name
-  # `fallocate_spares` reserves its spares by fallocate. an earlier change's zero-filled default had a roll
-  # that found no spare write a whole segment of zeros on the WAL thread, on every node at
-  # once (256 MiB: acks stalled 1.3-2.2 s); the zeros its preallocator wrote meanwhile landed
-  # between the deferred fsyncs. (The bound is CI's: a debug node, a shared runner's disk.)
-  @cluster
-  Scenario: A write-caching node whose config does not name the spare fill writes no spare of zeros and keeps acknowledging across rolls
-    Given nodes that acknowledge a write up to 100 ms before its fsync
-    And a 3-node cluster with 4 MiB segments
-    When 8 producers append batches of 16000 bytes with 2 copies for 5 seconds, each trying node 0 first
-    Then every one of their appends was acknowledged within 2 seconds
-    And no node's metrics count a spare segment written with zeros
 
   # Fsync per group (the default), the acks wait for each group's fsync, and a group over
   # zeros syncs cheaper than one over a fallocated extent, which it converts (-20% on

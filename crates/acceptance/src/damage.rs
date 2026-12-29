@@ -2,10 +2,6 @@
 //! short file or a flipped bit leaves, made in a stopped node's data directory.
 
 use super::*;
-use redb::{ReadableTable, TableDefinition};
-
-/// The owned streams' copies in `streams.redb` (`leader0_node::owned::TABLE`).
-const OWNED: TableDefinition<&str, &[u8]> = TableDefinition::new("owned");
 
 /// Where the active segment's last record starts, and where it ends.
 fn last_record(seg: &Path) -> (u64, u64) {
@@ -88,16 +84,6 @@ async fn seek_first(w: &Mesh, i: usize) -> anyhow::Result<Vec<(String, u64, u64)
 }
 
 #[then(
-    regex = r#"^a consumer that seeks to the first batch by time on node (\d+) is refused, saying "([^"]+)"$"#
-)]
-pub async fn seek_refused(w: &mut Mesh, i: usize, why: String) {
-    let e = seek_first(w, i)
-        .await
-        .expect_err("placed past what it was never given");
-    assert!(format!("{e:#}").contains(&why), "{e:#}");
-}
-
-#[then(
     regex = r"^with no restart a consumer that seeks to the first batch by time on node (\d+) starts at the first batch$"
 )]
 pub async fn seek_starts(w: &mut Mesh, i: usize) {
@@ -115,17 +101,6 @@ async fn read_start(w: &Mesh, i: usize) -> anyhow::Result<Frame> {
     };
     let body = Bytes::from(serde_json::to_vec(&read)?);
     w.client().call(i, Kind::Control, body).await
-}
-
-#[then(
-    regex = r"^a consumer that reads from the start on node (\d+) is given an error, not an end$"
-)]
-pub async fn read_refused(w: &mut Mesh, i: usize) {
-    let f = read_start(w, i).await.map(|f| f.body.len());
-    assert!(
-        f.is_err(),
-        "an answer of {f:?} bytes: the consumer takes it for all there is"
-    );
 }
 
 /// The first answer of `ask` that is no error, within 20 s.
@@ -153,7 +128,7 @@ pub async fn read_starts(w: &mut Mesh, i: usize) {
 /// bytes of a slot's body overwritten, so its checksum no longer holds.
 #[when(regex = r"^node (\d+)'s MANIFEST is damaged in (its first slot|both slots)$")]
 pub async fn damage_manifest(w: &mut Mesh, i: usize, slots: String) {
-    let path = w.root().join(format!("n{i}/log/MANIFEST"));
+    let path = w.log_dir(i).join("MANIFEST");
     let at: &[u64] = if slots == "both slots" {
         &[0, 64 << 10]
     } else {
@@ -165,88 +140,46 @@ pub async fn damage_manifest(w: &mut Mesh, i: usize, slots: String) {
     }
 }
 
-/// Reads of every acknowledged batch from node `i` alone: some fail, each one loudly, and
-/// every one that does not is the batch as written.
-#[then(
-    regex = r"^a read from node (\d+) fails for the batches its disk lost, and serves every other whole$"
-)]
-pub async fn lost_reads_fail(w: &mut Mesh, i: usize) {
-    let ws = w.writers.last().unwrap();
-    let (mut failed, mut served) = (0, 0);
-    for seq in 0..ws.acked {
-        // (one at a time: a fetch of several fails whole for one it cannot read)
-        let ids = vec![BatchId {
-            log: LogId {
-                stream: ws.stream.clone(),
-                writer: ws.name.clone(),
-                epoch: ws.epoch,
-            },
-            first_seq: seq,
-        }];
-        let body = Bytes::from(serde_json::to_vec(&Control::Fetch { ids }).unwrap());
-        match w.client().call(i, Kind::Control, body).await {
-            Ok(f) => {
-                assert_eq!(f.kind, Kind::Batches, "{seq}");
-                assert!(
-                    f.body.len() > 4,
-                    "node {i} served nothing of {seq}, and said nothing"
-                );
-                let n = u32::from_le_bytes(f.body[..4].try_into().unwrap()) as usize;
-                let b = Batch::parse(f.body.slice(4..4 + n)).expect("a whole batch");
-                let e = b.events().next().unwrap();
-                assert_eq!(
-                    &e.payload[..],
-                    &payload(&ws.name, seq, ws.size)[..],
-                    "{seq}"
-                );
-                served += 1;
+/// A node that leads is killed, and started once another does: it follows from then on, and the
+/// leader after it knows what it tells it that it has.
+#[when(regex = r"^node (\d+) does not lead$")]
+pub async fn not_leading(w: &mut Mesh, i: usize) {
+    if drain::leader(w).await != i {
+        return;
+    }
+    w.kill(i);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let others = (0..w.n).filter(|&n| n != i).collect::<Vec<_>>();
+    'led: loop {
+        for &n in &others {
+            if archive::gauge(w, n, "leader0_control_leader").await == 1.0 {
+                break 'led;
             }
-            Err(_) => failed += 1,
         }
+        assert!(std::time::Instant::now() < until, "no other node leads");
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(
-        failed > 0 && served > 0,
-        "node {i}: {failed} failed, {served} served"
-    );
+    w.start(i);
+    w.wait_ready(i).await;
 }
 
-/// A scrub of node `i` that finds damaged batches and restores each from a peer.
-#[then(regex = r"^a scrub of node (\d+) restores every damaged batch it finds$")]
-pub async fn scrub_restores_all(w: &mut Mesh, i: usize) {
-    match w.client().control(i, &Control::Scrub).await {
-        Ok(ControlResp::Scrub {
-            damaged,
-            restored,
-            errors,
-            ..
-        }) => assert!(
-            damaged > 0 && restored == damaged,
-            "node {i}: {damaged} damaged, {restored} restored: {errors:?}"
-        ),
-        other => panic!("node {i}: {other:?}"),
-    }
-}
-
-/// The record of owned stream `stream`'s copy in the streams database changed by one byte, as
-/// a disk that hands back other bytes than it was given leaves it: the page's own checksum
-/// holds (redb wrote it), the copy's record's does not.
-#[when(
-    regex = r#"^node (\d+)'s copy of owned stream "([\w/-]+)" is damaged in its streams database$"#
+#[then(
+    regex = r#"^a consumer that seeks to the first batch by time on node (\d+) is refused, saying "([^"]+)"$"#
 )]
-pub async fn damage_owned_copy(w: &mut Mesh, i: usize, stream: String) {
-    let p = w.root().join(format!("n{i}/streams.redb"));
-    let db = redb::Database::open(&p).unwrap();
-    let tx = db.begin_write().unwrap();
-    {
-        let mut t = tx.open_table(OWNED).unwrap();
-        let mut v = t
-            .get(stream.as_str())
-            .unwrap()
-            .unwrap_or_else(|| panic!("{}: no copy of {stream:?}", p.display()))
-            .value()
-            .to_vec();
-        v[1] ^= 0xA5;
-        t.insert(stream.as_str(), &v[..]).unwrap();
-    }
-    tx.commit().unwrap();
+pub async fn seek_refused(w: &mut Mesh, i: usize, why: String) {
+    let e = seek_first(w, i)
+        .await
+        .expect_err("placed past what it was never given");
+    assert!(format!("{e:#}").contains(&why), "{e:#}");
+}
+
+#[then(
+    regex = r"^a consumer that reads from the start on node (\d+) is given an error, not an end$"
+)]
+pub async fn read_refused(w: &mut Mesh, i: usize) {
+    let f = read_start(w, i).await.map(|f| f.body.len());
+    assert!(
+        f.is_err(),
+        "an answer of {f:?} bytes: the consumer takes it for all there is"
+    );
 }

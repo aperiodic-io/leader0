@@ -38,8 +38,7 @@ fn the_memory_plan_takes_its_parts_of_the_limit_and_says_when_they_pass_it() {
     let (said, over) = c.plan_said(Some(gib));
     assert!(!over, "{said}");
     assert!(
-        said.contains("limit 1024 MiB; tail cache 64, requests in flight 192")
-            && said.contains("batches queued for peers 0,"),
+        said.contains("limit 1024 MiB; tail cache 64, requests in flight 192"),
         "{said}"
     );
     assert!(
@@ -51,20 +50,6 @@ fn the_memory_plan_takes_its_parts_of_the_limit_and_says_when_they_pass_it() {
     assert!(!c.plan_said(None).1);
     c.say_plan();
     c.say_plan_at(Some(gib / 2));
-    // (a node with no peers queues nothing for one: their budget is no part of its plan, or a
-    // small one warns at every start of a budget it never fills)
-    let sum = |said: &str| -> u64 {
-        let all = said.rsplit("reserve ").next().unwrap();
-        all.split(' ').nth(1).unwrap().parse().unwrap()
-    };
-    let alone = sum(&c.plan_said(Some(gib)).0);
-    c.peers = vec![peer(1)];
-    let (said, over) = c.plan_said(Some(gib));
-    assert!(
-        !over && said.contains("batches queued for peers 128,"),
-        "{said}"
-    );
-    assert_eq!(sum(&said), alone + 128);
 }
 
 fn peer(id: u32) -> PeerConfig {
@@ -276,8 +261,7 @@ async fn a_tier_class_takes_an_age_limit_and_a_store_and_nothing_that_drops_firs
 /// class that says `pack`) would start a node that keeps none of it, its classes held on
 /// disk or dropped by age with no store: it is refused, naming what to change, never read
 /// as a config without it. What asks for nothing (`null`, `pack: false`, as the release
-/// before's `init` writes every field) is no store: read as absent, or a rolling upgrade
-/// stops at its first node (upgrade.feature).
+/// before's `init` writes every field) is no store: read as absent.
 #[test]
 fn a_config_that_still_names_the_packs_store_is_refused_by_name() {
     let v = serde_json::json!({"id": 0, "domain": "a", "data_dir": "/x",
@@ -365,11 +349,7 @@ async fn a_node_takes_ids_past_31_and_a_cluster_s_most_nodes() {
         let opened = Node::open_with_as(c, Default::default(), true).await;
         opened.map(|n| (n, d)).map_err(|e| e.to_string())
     };
-    let (node, _d) = open(HANDOFF - 1, 127).await.unwrap();
-    let hello =
-        |id: u32| node.authenticate(format!(r#"{{"token":"tok","node_id":{id}}}"#).as_bytes());
-    assert_eq!(hello(HANDOFF - 2).unwrap(), Ident::Peer(HANDOFF - 2, 0));
-    assert!(hello(HANDOFF).is_err() && hello(HANDOFF - 1).is_err());
+    open(HANDOFF - 1, 127).await.unwrap();
     let e = open(200, 128).await.err().unwrap();
     assert_eq!(e, "129 nodes: a cluster has at most 128");
     assert_eq!(

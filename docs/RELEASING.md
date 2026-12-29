@@ -19,7 +19,7 @@ checked before anything is published.
 | TypeScript SDK | npm | `@aperiodic-io/leader0-client` (with provenance), only with the repository variable `NPM_PUBLISH` = `true`: off by default, and off for 0.9.0 |
 | Python SDK | PyPI | `leader0-client` (trusted publishing): the sdist, a pure wheel, and a Linux x86_64 wheel (`manylinux_2_34`) with the trace codec |
 
-The crates `leader0-storage`, `leader0-node`, `leader0-cluster` and `leader0-models` are not
+The crates `leader0-storage`, `leader0-node`, `leader0-cell` and `leader0-models` are not
 published; the node ships as binaries and images.
 
 The images hold the release's own binaries, the ones in its tarballs. The aarch64 binaries are

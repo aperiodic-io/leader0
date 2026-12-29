@@ -2,7 +2,7 @@
 Feature: A node says how far its recovery is, and a kill while it recovers costs the next start nothing
   A node that starts opens its log's segments, replays the log's index past its checkpoint,
   and rebuilds its compacted streams and its dedup window before it serves. On a large log
-  that takes a while (docs/ARCHITECTURE.md, "Recovery"). Meanwhile its log says which phase it
+  that takes a while. Meanwhile its log says which phase it
   is in, how far, and how fast; its metrics port answers, so a liveness probe can tell a node
   that recovers from one that is dead and a readiness probe keeps traffic from it; and a node
   killed at any point of a start finds its checkpoint again at the next.

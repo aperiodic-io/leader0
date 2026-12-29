@@ -3143,109 +3143,6 @@ fn copies_of_a_stream_out_of_ram_keep_their_place_when_their_old_segment_drops()
     );
 }
 
-/// Why: after `VACATE_TRIES` failed passes the cap drops a segment unvacated
-/// (`Node::retain_segments`): a stream out of RAM then drops its log's whole range there,
-/// copies and all. The copies are held, acknowledged batches in a later segment: a cursor
-/// must still read them (the range is what went, not a floor past what is held).
-#[test]
-fn repair_s_inventory_leaves_dormant_streams_out_of_ram() {
-    // Why: a peer that follows this node's log from its start (a replaced node's
-    // repair) asks for the frontier of every log the log names, a page at a time, and each
-    // page woke its streams: serving a full repair of 200,000 dormant streams brought them
-    // all into RAM (790 to 950 MiB a peer, 400 steady). A dormant stream's frontier is in
-    // its summary.
-    let mut t = store_with(TINY);
-    let names: Vec<String> = (0..20).map(|i| format!("s{i}")).collect();
-    for seq in 0..3 {
-        for n in &names {
-            let x = on(n, "w", seq);
-            t.s.reserve(&x);
-            t.durable(&x);
-        }
-    }
-    // (another stream's batches past theirs: theirs are all in sealed segments)
-    for seq in 0..40 {
-        let x = on("z", "w", seq);
-        t.s.reserve(&x);
-        t.durable(&x);
-    }
-    t.s.absorb();
-    t.s.checkpoint().unwrap();
-    let awake = t.s.inventory(0, 1 << 10, 1 << 10, |_, _| false).unwrap();
-    let listed = |n: &String| awake.2.iter().any(|f| f.log.stream == *n && f.high == 3);
-    assert!(names.iter().all(listed), "{awake:?}");
-    t.s.evict(
-        Dormancy {
-            idle_ms: 0,
-            budget: 0,
-        },
-        0,
-    );
-    assert!(names.iter().all(|n| !t.s.in_ram(n)), "all dormant");
-    let dormant = t.s.inventory(0, 1 << 10, 1 << 10, |_, _| false).unwrap();
-    assert_eq!(dormant, awake, "the same page from their summaries");
-    let woke: Vec<_> = names.iter().filter(|n| t.s.in_ram(n)).collect();
-    assert!(woke.is_empty(), "woken by the inventory: {woke:?}");
-}
-
-#[test]
-fn an_inventory_page_costs_nothing_per_dead_copy() {
-    // Why: a page reads each dormant log it names from its summary into an `Inner`
-    // of its own (`asleep`), under the store's lock, and that took a copy of every dead
-    // record's LSN (`Inner::dead`), which the cleaner's copies forward and replacements
-    // add to: a copy a log. A replaced node's full repair asked page after page of a peer
-    // whose cleaner had copied 200k streams forward, and the peer's runtime spent itself
-    // copying under the lock: it answered no peer in time, not even a hello, for good.
-    let page = |dead: u64| {
-        let mut t = store_with(64 << 10);
-        for seq in 0..dead {
-            let x = on("r", "w", seq);
-            t.s.reserve(&x);
-            t.durable(&x);
-            let y = Batch::encode(&x.id.log, seq, &[(seq, &[7u8; 100][..])]).unwrap();
-            let y = Batch::parse(y).unwrap();
-            let lsn = t.log.append(&[(Meta::default(), &y.bytes[..])]).unwrap();
-            t.s.replace(&y, lsn);
-        }
-        let from = t.s.durable_len();
-        for i in 0..64 {
-            let x = on(&format!("s{i}"), "w", 0);
-            t.s.reserve(&x);
-            t.durable(&x);
-        }
-        // (another stream's batches past theirs: theirs are in a sealed segment)
-        for seq in 0..400 {
-            let x = on("z", "w", seq);
-            t.s.reserve(&x);
-            t.durable(&x);
-        }
-        t.s.absorb();
-        t.s.checkpoint().unwrap();
-        t.s.evict(
-            Dormancy {
-                idle_ms: 0,
-                budget: 0,
-            },
-            0,
-        );
-        let mut named = 0;
-        let n = crate::allocs::of(|| {
-            named =
-                t.s.inventory(from, 1 << 10, 1 << 10, |_, _| false)
-                    .unwrap()
-                    .2
-                    .len();
-        });
-        assert_eq!(named, 65, "the 64 and the filler");
-        n
-    };
-    let (none, many) = (page(0), page(5_000));
-    assert!(
-        many <= none + 64,
-        "{many} allocations for the page with 5,000 dead copies, {none} with none"
-    );
-}
-
 #[test]
 fn repair_s_fetches_leave_dormant_streams_out_of_ram() {
     // Why: a peer's full repair fetches every log it lacks (`Control::FetchLog`),
@@ -3340,10 +3237,7 @@ fn repair_reads_a_dormant_stream_as_its_wake_would_after_segments_dropped() {
                 .collect()
         };
         let fetched: Vec<_> = names.iter().map(fetch).collect();
-        (
-            s.inventory(0, 1 << 10, 1 << 10, |_, _| false).unwrap(),
-            fetched,
-        )
+        fetched
     };
     let asleep = reads(&t.s);
     assert!(names.iter().all(|n| !t.s.in_ram(n)), "read out of RAM");
@@ -3762,36 +3656,6 @@ fn idle_streams_leave_ram_and_past_its_budget_the_least_recently_used_go_first()
     assert!(!has(&t, "t"), "used at 40");
     t.s.evict(idle, 71);
     assert!(!has(&t, "s") && !has(&t, "v"), "idle for 20 at 70");
-}
-
-#[test]
-fn a_peer_is_followed_again_from_the_first_open_after_the_boot_it_followed() {
-    // Why: a peer under write caching can lose its unsynced tail in a crash and log other
-    // records at those LSNs; after two crashes the boot in between did too
-    // (the Inventory model in crates/models/src/mesh_a.rs, `MC_inventory_lastboot`). Following on would skip them.
-    let boots = [(3, 0), (5, 400), (7, 100), (9, 300)];
-    assert_eq!(rejoin(500, 9, &boots), 500, "this boot: on from 500");
-    assert_eq!(rejoin(500, 7, &boots), 300, "back to this boot's open");
-    assert_eq!(rejoin(500, 5, &boots), 100, "back to the lowest open since");
-    assert_eq!(rejoin(50, 5, &boots), 50, "below it nothing changed");
-    assert_eq!(
-        rejoin(500, 11, &boots),
-        0,
-        "a boot it does not know: from the start"
-    );
-    let t = store();
-    for i in 0..70 {
-        t.s.boot(i, 10 * i);
-    }
-    assert_eq!(t.s.rejoin(1000, 69), 1000);
-    assert_eq!(t.s.rejoin(1000, 10), 110, "the boots after it");
-    assert_eq!(
-        t.s.rejoin(1000, 5),
-        0,
-        "older than the boots kept: from the start"
-    );
-    let back = reopen(&t);
-    assert_eq!(back.rejoin(1000, 10), 110, "kept with the checkpoint");
 }
 
 #[test]

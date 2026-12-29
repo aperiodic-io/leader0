@@ -4,6 +4,7 @@
 //! under `metadata/v<N>.metadata.json`, Avro manifest lists and manifests, and data files under
 //! `data/`. Commits use optimistic conditional creation of the next metadata version, like the
 //! Delta path; a refused create reads the winner and retries unless a log this node read moved.
+use super::Host;
 use super::bounds;
 use super::*;
 use apache_avro::types::Value as Avro;
@@ -1197,20 +1198,13 @@ impl<X: Ext> Exporter<X> {
         })
     }
 
-    fn follow_iceberg<A: Addon>(
-        &self,
-        node: &LocalNode<A>,
-        table: &IceTable,
-        now: u64,
-    ) -> Vec<String> {
+    fn follow_iceberg<H: Host>(&self, node: &H, table: &IceTable, now: u64) -> Vec<String> {
         table
             .files
             .values()
             .filter(|f| {
                 let deleted = self.floor(node, &f.part.topic) > f.max_epoch;
-                let keep = node
-                    .class(&f.part.topic)
-                    .and_then(|c| c.1.remote_retention_ms);
+                let keep = node.keeps_ms(&f.part.topic);
                 let expired = keep.is_some_and(|k| f.max_accept_ms.saturating_add(k) < now);
                 deleted || expired
             })
@@ -1555,18 +1549,16 @@ impl<X: Ext> Exporter<X> {
         }
     }
 
-    async fn commit_iceberg<A: Addon>(
+    async fn commit_iceberg<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         st: &mut State<X>,
         removes: Vec<String>,
         now: u64,
     ) -> Result<()> {
         let (mut adds, mut parts) = (vec![], vec![]);
         for (part, rows) in std::mem::take(&mut st.rows) {
-            let keep = node
-                .class(&part.topic)
-                .and_then(|c| c.1.remote_retention_ms);
+            let keep = node.keeps_ms(&part.topic);
             let floor = self.floor(node, &part.topic);
             let rows: Vec<Row> = rows
                 .into_iter()
@@ -1595,9 +1587,9 @@ impl<X: Ext> Exporter<X> {
         Ok(())
     }
 
-    async fn merge_iceberg<A: Addon>(
+    async fn merge_iceberg<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         st: &mut State<X>,
         picked: Vec<String>,
         now: u64,
@@ -1608,9 +1600,7 @@ impl<X: Ext> Exporter<X> {
         };
         let part = first.part.clone();
         let floor = self.floor(node, &part.topic);
-        let keep = node
-            .class(&part.topic)
-            .and_then(|c| c.1.remote_retention_ms);
+        let keep = node.keeps_ms(&part.topic);
         let live = |accept: u64| keep.is_none_or(|k| accept.saturating_add(k) >= now);
         let mut rows = vec![];
         let (mut bytes, mut taken) = (0, vec![]);
@@ -1653,7 +1643,7 @@ impl<X: Ext> Exporter<X> {
     }
 
     /// `mixed`, of an Iceberg table's files.
-    fn mixed_iceberg<A: Addon>(&self, node: &LocalNode<A>, table: &IceTable) -> Vec<String> {
+    fn mixed_iceberg<H: Host>(&self, node: &H, table: &IceTable) -> Vec<String> {
         let unread = self.unread.lock();
         (table.files.values())
             .filter(|f| {
@@ -1701,12 +1691,7 @@ impl<X: Ext> Exporter<X> {
         out
     }
 
-    async fn compact_iceberg<A: Addon>(
-        &self,
-        node: &LocalNode<A>,
-        st: &mut State<X>,
-        now: u64,
-    ) -> Result<()> {
+    async fn compact_iceberg<H: Host>(&self, node: &H, st: &mut State<X>, now: u64) -> Result<()> {
         let table = st.ice.as_ref().context("no Iceberg table")?;
         for one in self.mixed_iceberg(node, table) {
             let r = self.merge_iceberg(node, st, vec![one.clone()], now).await;
@@ -1746,9 +1731,9 @@ impl<X: Ext> Exporter<X> {
         Ok(())
     }
 
-    pub(super) async fn pass_inner_iceberg<A: Addon>(
+    pub(super) async fn pass_inner_iceberg<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         now: u64,
         st: &mut State<X>,
         logs: &mut std::collections::BTreeSet<LogId>,

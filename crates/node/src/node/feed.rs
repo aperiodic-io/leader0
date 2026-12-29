@@ -5,28 +5,18 @@ use crate::addon::Addon;
 use leader0_wire::control::Level;
 
 impl<A: Addon> LocalNode<A> {
-    /// Whether a live feed goes on (the KeyLease model in crates/models/src/control.rs, Push): a feed opened with a
-    /// tenant's key is a request for as long as its connection lives, so the key is asked for
-    /// again before the feed reads what it will push, and a key that is refused (revoked,
-    /// expired, its tenant deleted, the node's copy not confirmed within the lease) ends the
-    /// feed with that refusal, sent from the room the feed holds (`room`) so that it does not
-    /// wait for more. What was read before the answer changed may still arrive. A
-    /// token of the config is what it was when the feed began: nothing is asked. A stream whose
-    /// reads are suspended ends the feed too, whoever opened it. What it returns is held until
-    /// what is read next is sent (`suspend`); None: the feed has ended.
+    /// Whether a live feed goes on: a stream whose reads are suspended ends the feed, its
+    /// refusal sent from the room the feed holds (`room`) so that it does not wait for more.
+    /// What it returns is held until what is read next is sent (`suspend`); None: the feed has
+    /// ended.
     pub async fn feed_goes_on(
         &self,
-        ident: Ident,
         stream: &str,
         req_id: u64,
         tx: &Out,
         room: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Option<super::suspend::Admitted> {
-        let key = match ident {
-            Ident::Key(_) => self.allow(ident, Need::Read(stream)),
-            _ => Ok(()),
-        };
-        let e = match key.and_then(|()| self.admit(stream, Level::Reads)) {
+        let e = match self.admit(stream, Level::Reads) {
             Ok(admitted) => return Some(admitted),
             Err(e) => e,
         };
@@ -37,8 +27,8 @@ impl<A: Addon> LocalNode<A> {
 }
 
 impl<A: Addon> LocalNode<A> {
-    /// A live feed of one stream from a reader's position (`Kind::Subscribe`): carried for a
-    /// stream another node holds (`Ext::relay_feed`), else `cursor_feed`. A request without a
+    /// A live feed of one stream from a reader's position (`Kind::Subscribe`): served by
+    /// `cursor_feed`. A request without a
     /// stream and a cursor is refused (`Subscribe::decode`): there is no feed of the node's log.
     pub async fn push_loop(self: Arc<Self>, req: Frame, ident: Ident, tx: impl Into<Out>) {
         let tx: Out = tx.into();
@@ -63,29 +53,8 @@ impl<A: Addon> LocalNode<A> {
             }
         };
         self.requests[SUBSCRIBE][0].fetch_add(1, Ordering::Relaxed);
-        if let Some(x) = self.ext().filter(|x| x.passes_on(ident, &stream)) {
-            // (as this version writes it)
-            let sub = Subscribe {
-                stream: stream.clone(),
-                cursor,
-            };
-            let req = Frame::new(
-                req.kind,
-                req.req_id,
-                serde_json::to_vec(&sub).unwrap().into(),
-            );
-            return x.relay_feed(stream, req, ident, tx).await;
-        }
-        // (a peer carries a client's feed here, and the stream is not this node's by its
-        // own list: a feed from here would never carry anything)
-        if !self.holds(&stream) {
-            let e = format!("stream {stream:?} is not this node's by its list of nodes");
-            let e = Frame::new(Kind::Error, req.req_id, e.into());
-            let _ = tx.send(e, &mut None).await;
-            return;
-        }
         self.expire(&stream, crate::store::now_ms());
-        self.cursor_feed(&stream, cursor, req.req_id, ident, traffic, tx)
+        self.cursor_feed(&stream, cursor, req.req_id, traffic, tx)
             .await
     }
 
@@ -130,11 +99,6 @@ impl<A: Addon> LocalNode<A> {
                 return Read::Ended;
             }
         };
-        // (a contested batch settled since: what its log held behind it, sent first below)
-        let mut freed = {
-            let (start, next, held) = &mut *live;
-            self.settled_held(*start, next, held)
-        };
         let sent = !due.is_empty();
         for (stream_name, b) in due {
             if let Some(t) = traffic {
@@ -147,38 +111,30 @@ impl<A: Addon> LocalNode<A> {
         }
         // (an owner log's backlog is sent a read's worth at a time: one sent reads again, and
         // does not wait for the next wake-up: an earlier change's review, finding 1)
-        if batches.is_empty() && freed.is_empty() && sent {
+        if batches.is_empty() && sent {
             return Read::Sent;
         }
-        if batches.is_empty() && freed.is_empty() {
+        if batches.is_empty() {
             return if moved { Read::Moved } else { Read::Nothing };
         }
-        for item in std::iter::once(None).chain(batches.into_iter().map(Some)) {
-            let (stream_name, b, then) = match item {
-                None => (stream.to_string(), None, std::mem::take(&mut freed)),
-                Some((log, first_seq, end_seq, bytes)) => {
-                    let stream_name = log.stream.clone();
-                    let (start, next, held) = &mut *live;
-                    let (b, then) =
-                        self.in_log_order(*start, next, held, log, first_seq, end_seq, bytes);
-                    // past `max_held_batches_per_feed` behind gaps: ended, not grown (finding
-                    // 9); its client opens it again from its cursor. Limitation: counted over
-                    // every held log, only when a batch was held
-                    let max = self.cfg.max_held_batches_per_feed;
-                    let count = || held.values().map(|h| h.len() as u64).sum::<u64>();
-                    if b.is_none() && count() > max {
-                        let why = format!(
-                            "a feed of {stream_name:?} holds more than max_held_batches_per_feed \
+        for (log, first_seq, end_seq, bytes) in batches {
+            let stream_name = log.stream.clone();
+            let (start, next, held) = &mut *live;
+            let (b, then) = self.in_log_order(*start, next, held, log, first_seq, end_seq, bytes);
+            // past `max_held_batches_per_feed` behind gaps: ended, not grown (finding
+            // 9); its client opens it again from its cursor. Limitation: counted over
+            // every held log, only when a batch was held
+            let max = self.cfg.max_held_batches_per_feed;
+            let count = || held.values().map(|h| h.len() as u64).sum::<u64>();
+            if b.is_none() && count() > max {
+                let why = format!(
+                    "a feed of {stream_name:?} holds more than max_held_batches_per_feed \
                              ({max}) batches behind gaps in its writer logs; open it again"
-                        );
-                        tracing::warn!("{why}");
-                        let _ =
-                            (tx.send(Frame::new(Kind::Error, req_id, why.into()), &mut None)).await;
-                        return Read::Ended;
-                    }
-                    (stream_name, b, then)
-                }
-            };
+                );
+                tracing::warn!("{why}");
+                let _ = (tx.send(Frame::new(Kind::Error, req_id, why.into()), &mut None)).await;
+                return Read::Ended;
+            }
             // what it releases is read as it is sent: a log's backlog behind a gap is never in
             // memory at once
             let then = then.into_iter().map(|id| self.store.try_get_raw(&id));
@@ -296,11 +252,6 @@ impl<A: Addon> LocalNode<A> {
     ///   is read.
     /// - `send_checks_generation`: changes are applied between two reads, on this task, so no
     ///   batch read of a member is sent after its remove's answer.
-    ///
-    ///
-    /// A member the node does not hold is carried by one of its nodes (`Ext::relay_many`,
-    /// MultiRelay), which answers its changes: a change is answered in parts, this node's and
-    /// each carrying node's, each naming its streams.
     pub async fn many_feed(
         self: Arc<Self>,
         first: Frame,
@@ -311,28 +262,8 @@ impl<A: Addon> LocalNode<A> {
         let req_id = first.req_id;
         let mut feed = self.store.watch_many();
         let mut members: HashMap<String, (u64, Live, Gate)> = HashMap::new();
-        // the members carried by other nodes, once there is one
-        type Relay = (
-            mpsc::Sender<SubscribeMany>,
-            tokio::task::JoinHandle<Option<String>>,
-        );
-        let mut relay: Option<Relay> = None;
-        // (it ended its part: the feed ends, and says so)
-        let end = async |relay: Option<Relay>| {
-            if let Some((_, ended)) = relay
-                && let Ok(Some(why)) = ended.await
-            {
-                let _ = tx
-                    .send(Frame::new(Kind::Error, req_id, why.into()), &mut None)
-                    .await;
-            }
-        };
         let mut change = Some(first);
         loop {
-            // (a relay that ended its part, while the members here keep the feed busy)
-            if relay.as_ref().is_some_and(|(r, _)| r.is_closed()) {
-                return end(relay).await;
-            }
             // the changes that came, between two reads
             while let Some(f) = change.take().or_else(|| changes.try_recv().ok()) {
                 let Ok(c) = serde_json::from_slice::<SubscribeMany>(&f.body) else {
@@ -341,14 +272,9 @@ impl<A: Addon> LocalNode<A> {
                     return;
                 };
                 let mut done = FeedChanged::default();
-                let mut carried = SubscribeMany::default();
-                let passed = |s: &str| self.ext().filter(|x| x.passes_on(ident, s));
                 for stream in c.remove {
                     if members.remove(&stream).is_some() {
                         feed.remove(&stream);
-                    } else if passed(&stream).is_some() {
-                        carried.remove.push(stream);
-                        continue;
                     }
                     done.removed.push(stream);
                 }
@@ -359,18 +285,7 @@ impl<A: Addon> LocalNode<A> {
                     }
                     let may = (self.allow(ident, Need::Read(&stream)))
                         .and_then(|()| self.admit(&stream, Level::Reads));
-                    let refused = if let Err(e) = may {
-                        Some(e.to_string())
-                    } else if passed(&stream).is_some() {
-                        carried.add.push(stream);
-                        continue;
-                    } else if !self.holds(&stream) {
-                        // (a peer carries a client's feed here, and the stream is not this
-                        // node's by its own list: a feed from here would never carry anything)
-                        Some(format!("stream {stream:?} is not this node's"))
-                    } else {
-                        None
-                    };
+                    let refused = may.err().map(|e| e.to_string());
                     if let Some(why) = refused {
                         done.refused.push((stream, why));
                         continue;
@@ -391,22 +306,6 @@ impl<A: Addon> LocalNode<A> {
                     done.added.push(stream);
                 }
                 self.requests[SUBSCRIBE][0].fetch_add(1, Ordering::Relaxed);
-                let carries = carried != SubscribeMany::default();
-                if carries {
-                    if relay.is_none()
-                        && let Some(x) = self.ext()
-                    {
-                        let (to, from) = mpsc::channel(4);
-                        let ended = tokio::spawn(x.relay_many(req_id, ident, tx.clone(), from));
-                        relay = Some((to, ended));
-                    }
-                    // (the relay gone: it ended its part, which the loop's next turn says)
-                    let (to, _) = relay.as_ref().expect("a relay");
-                    let _ = to.send(carried).await;
-                }
-                if carries && done == FeedChanged::default() {
-                    continue;
-                }
                 let body = Bytes::from(serde_json::to_vec(&done).expect("json"));
                 if !tx
                     .send(Frame::new(Kind::ControlResp, req_id, body), &mut None)
@@ -419,12 +318,6 @@ impl<A: Addon> LocalNode<A> {
             let ready = feed.take_ready();
             if ready.is_empty() {
                 self.feed_idles.fetch_add(1, Ordering::Relaxed);
-                let relayed = async {
-                    match &relay {
-                        Some((r, _)) => r.closed().await,
-                        None => std::future::pending().await,
-                    }
-                };
                 tokio::select! {
                     () = feed.notify().notified() => {
                         // (`feed_wake_batch_ms`: the members that wake meanwhile are read in the
@@ -439,17 +332,6 @@ impl<A: Addon> LocalNode<A> {
                         None => return, // (its connection ended)
                     },
                     () = tx.closed() => return,
-                    () = relayed => {}
-                    // (its key asked for again with nothing to push, as a feed of one stream's:
-                    // a key refused ends it within seconds, the KeyLease model in crates/models/src/control.rs, Push;
-                    // a key is refused for every stream, so one member's check says)
-                    () = key_asked_again(ident) => {
-                        if let Some(stream) = members.keys().next()
-                            && (self.feed_goes_on(ident, stream, req_id, &tx, &mut None).await).is_none()
-                        {
-                            return;
-                        }
-                    }
                 }
                 continue;
             }
@@ -460,9 +342,7 @@ impl<A: Addon> LocalNode<A> {
                     .expect("a marked stream is a member");
                 loop {
                     let mut room = tx.room(FEED_READ).await;
-                    let Some(_admitted) = self
-                        .feed_goes_on(ident, &stream, req_id, &tx, &mut room)
-                        .await
+                    let Some(_admitted) = self.feed_goes_on(&stream, req_id, &tx, &mut room).await
                     else {
                         return;
                     };
@@ -497,7 +377,6 @@ impl<A: Addon> LocalNode<A> {
         stream: &str,
         cursor: WireCursor,
         req_id: u64,
-        ident: Ident,
         traffic: Option<&Traffic>,
         tx: Out,
     ) {
@@ -517,23 +396,9 @@ impl<A: Addon> LocalNode<A> {
             let notified = watch.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let Some(admitted) = self
-                .feed_goes_on(ident, stream, req_id, &tx, &mut room)
-                .await
-            else {
+            let Some(admitted) = self.feed_goes_on(stream, req_id, &tx, &mut room).await else {
                 return;
             };
-            // the stream is no longer this node's (a newer list of nodes, `adopt_list`, which
-            // wakes the feeds): its batches land elsewhere from now on, so the feed ends and
-            // says so, and its reader opens another from its position (the
-            // CursorFeed model, EndOnMove). A feed carried for another node ends the same way.
-            if !self.holds(stream) {
-                let e = format!("stream {stream:?} is not this node's by its list of nodes");
-                let _ = tx
-                    .send(Frame::new(Kind::Error, req_id, e.into()), &mut None)
-                    .await;
-                return;
-            }
             // (a feed open for longer than the stream's age limit serves nothing past it)
             self.expire(stream, crate::store::now_ms());
             self.owner_starts(stream, &mut cursor);
@@ -582,7 +447,6 @@ impl<A: Addon> LocalNode<A> {
                         biased;
                         _ = &mut notified => break,
                         () = tx.closed() => return,
-                        () = key_asked_again(ident) => break,
                         res = watch.live.recv() => match res {
                             Ok(b) => b,
                             Err(_) => break,
@@ -599,20 +463,10 @@ impl<A: Addon> LocalNode<A> {
                         break;
                     }
                     let mut room = tx.room(item.bytes.len()).await;
-                    let Some(_admitted) = self
-                        .feed_goes_on(ident, stream, req_id, &tx, &mut room)
-                        .await
+                    let Some(_admitted) = self.feed_goes_on(stream, req_id, &tx, &mut room).await
                     else {
                         return;
                     };
-                    if !self.holds(stream) {
-                        let e =
-                            format!("stream {stream:?} is not this node's by its list of nodes");
-                        let _ = tx
-                            .send(Frame::new(Kind::Error, req_id, e.into()), &mut None)
-                            .await;
-                        return;
-                    }
                     cursor.insert(item.log, item.end_seq);
                     if let Some(t) = traffic {
                         t.sent_bytes

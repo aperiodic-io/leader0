@@ -84,7 +84,6 @@ pub async fn appends_through_sigterm(
         acked: 0,
         size,
         copies,
-        format_2: false,
         held: vec![],
     };
     let log = LogId {
@@ -254,17 +253,6 @@ pub async fn drain_timeout(w: &mut Mesh, i: usize, ms: u64) {
     std::fs::write(p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
     w.start(i);
     w.wait_ready(i).await;
-}
-
-#[given(
-    regex = r"^the nodes take an archiving node for gone (\d+) seconds after its last heartbeat$"
-)]
-pub async fn takeover_bound(w: &mut Mesh, secs: u64) {
-    archive::reconfigure(w, |v| {
-        v["object_store"]["takeover_ms"] = (secs * 1000).into()
-    })
-    .await;
-    archive::start_all(w).await;
 }
 
 #[then(

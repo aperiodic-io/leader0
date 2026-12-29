@@ -39,8 +39,7 @@ WORKSPACES = {"": ("crates/", "clients/"), "apps": ("apps/",)}
 # Process setup, transport setup, and test-only sources are outside the gate, and so is every
 # crate's binaries' `src/bin/` (a main: argument parsing and process setup).
 EXEMPT = {
-    "crates/cluster/src/bin/": "the leader0-node binary: its main",
-    "crates/cluster/src/cli.rs": "the leader0-node CLI: argument parsing and process setup",
+    "crates/cell/src/main.rs": "the leader0-node binary: argument parsing and process setup",
     "crates/node/src/bin/": "the leader0-node-single CLI: argument parsing and process setup",
     "crates/node/src/community.rs": "the leader0-node-single CLI's body, which a build with an addon's binary runs too",
     "crates/node/src/sigterm.rs": "process setup: SIGTERM's thread (the drain it starts is gated)",
@@ -56,8 +55,8 @@ EXEMPT = {
 # Files of declarations only (`mod`, `pub use`): llvm-cov gives them no record at all.
 # What a build `--without` a feature holds (ci.yml's test-leader0, the design notes §6.5): the
 # formal-coverage job judges every other crate's lines
-WITHOUT = ("crates/wire/src/", "crates/node/src/", "crates/cluster/src/", "clients/rust/src/")
-DECLARATIONS = {"clients/codec/src/lib.rs", "crates/cluster/src/lib.rs", "crates/node/src/lib.rs", "crates/storage/src/lib.rs", "crates/wire/src/import.rs", "crates/wire/src/lib.rs"}
+WITHOUT = ("crates/wire/src/", "crates/node/src/", "crates/cell/src/", "clients/rust/src/")
+DECLARATIONS = {"clients/codec/src/lib.rs", "crates/cell/src/lib.rs", "crates/node/src/lib.rs", "crates/storage/src/lib.rs", "crates/wire/src/import.rs", "crates/wire/src/lib.rs"}
 
 
 def hits(lcov):
@@ -213,48 +212,48 @@ def test():
     code = "pub fn f(x: u64) -> u64 {\n    let y = x + 1;\n    y * 2\n}\n"
     tests = "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n"
     moved = "fn g(values: &[u64]) -> u64 {\n    let total: u64 = values.iter().sum();\n    total * 3\n}\n"
-    lcov_a = "SF:{root}/crates/cluster/src/a.rs\nDA:1,{n}\nDA:2,{n}\nDA:3,{n}\nend_of_record\n"
+    lcov_a = "SF:{root}/crates/cell/src/a.rs\nDA:1,{n}\nDA:2,{n}\nDA:3,{n}\nend_of_record\n"
     cases = [
         # (what, {path: head content}, lcov, passes)
-        ("no coverage data at all", {"crates/cluster/src/a.rs": code}, "", False),
-        ("a record of another file only", {"crates/cluster/src/a.rs": code},
-         "SF:{root}/crates/cluster/src/b.rs\nDA:1,1\nend_of_record\n", False),
-        ("a record under a path that is not the file's", {"crates/cluster/src/a.rs": code},
-         "SF:{root}/crates/cluster/src/a.rs.orig\nDA:1,1\nDA:2,1\nDA:3,1\nend_of_record\n", False),
+        ("no coverage data at all", {"crates/cell/src/a.rs": code}, "", False),
+        ("a record of another file only", {"crates/cell/src/a.rs": code},
+         "SF:{root}/crates/cell/src/b.rs\nDA:1,1\nend_of_record\n", False),
+        ("a record under a path that is not the file's", {"crates/cell/src/a.rs": code},
+         "SF:{root}/crates/cell/src/a.rs.orig\nDA:1,1\nDA:2,1\nDA:3,1\nend_of_record\n", False),
         ("a documentation change", {"the design notes": "words\n"}, "", True),
         # (the crates gated are every crate's src/, so one an export does not hold is not named here)
         ("a protocol model's source, not gated", {"crates/models/src/x.rs": code}, "", True),
         ("a private protocol model's source, not gated", {"crates/models-private/src/x.rs": code}, "", True),
         ("a crate no list names, gated", {"crates/newcrate/src/x.rs": code}, "", False),
         ("a binary's main, of any crate, exempt", {"crates/newcrate/src/bin/x.rs": code}, "", True),
-        ("a change to tests only, of a file with no record", {"crates/cluster/src/c.rs": tests}, "", True),
-        ("a declarations-only file, exempt", {"crates/cluster/src/lib.rs": "pub mod a;\npub mod b;\n"}, "", True),
+        ("a change to tests only, of a file with no record", {"crates/cell/src/c.rs": tests}, "", True),
+        ("a declarations-only file, exempt", {"crates/cell/src/lib.rs": "pub mod a;\npub mod b;\n"}, "", True),
         ("any crate's file of declarations only (modules, uses, docs), exempt",
          {"crates/newcrate/src/lib.rs": "//! x\n\n#[cfg(test)]\nmod t;\npub mod a;\npub use a::B;\n"}, "", True),
         ("the codec's standalone crate, which only includes leader0-wire's file",
          {"clients/codec/src/lib.rs": 'mod codec {\n    include!("x.rs");\n}\npub use codec::*;\n'}, "", True),
-        ("every changed line run", {"crates/cluster/src/a.rs": code}, lcov_a.replace("{n}", "1"), True),
-        ("a changed line not run", {"crates/cluster/src/a.rs": code}, lcov_a.replace("{n}", "0"), False),
+        ("every changed line run", {"crates/cell/src/a.rs": code}, lcov_a.replace("{n}", "1"), True),
+        ("a changed line not run", {"crates/cell/src/a.rs": code}, lcov_a.replace("{n}", "0"), False),
         # a test-only item above the code: the code after it is still gated (it was not, and
         # most of archive.rs went unchecked behind a `#[cfg(test)] const`)
         ("code after a test-only item, not run",
-         {"crates/cluster/src/a.rs": "#[cfg(test)]\nconst T: u8 = 1;\n" + code},
-         "SF:{root}/crates/cluster/src/a.rs\nDA:3,0\nDA:4,0\nDA:5,0\nend_of_record\n", False),
+         {"crates/cell/src/a.rs": "#[cfg(test)]\nconst T: u8 = 1;\n" + code},
+         "SF:{root}/crates/cell/src/a.rs\nDA:3,0\nDA:4,0\nDA:5,0\nend_of_record\n", False),
         ("a test-only item's own lines, not run",
-         {"crates/cluster/src/a.rs": code + "#[cfg(test)]\nfn helper() {\n    let _ = 1;\n}\n"},
+         {"crates/cell/src/a.rs": code + "#[cfg(test)]\nfn helper() {\n    let _ = 1;\n}\n"},
          lcov_a.replace("{n}", "1") .replace("end_of_record", "DA:6,0\nDA:7,0\nend_of_record"), True),
         ("production code after an inline test module, not run",
-         {"crates/cluster/src/a.rs": tests + code},
-         "SF:{root}/crates/cluster/src/a.rs\nDA:7,0\nDA:8,0\nDA:9,0\nend_of_record\n", False),
+         {"crates/cell/src/a.rs": tests + code},
+         "SF:{root}/crates/cell/src/a.rs\nDA:7,0\nDA:8,0\nDA:9,0\nend_of_record\n", False),
         ("production code after an external proof module, not run",
-         {"crates/cluster/src/a.rs": "#[cfg(kani)]\nmod proofs;\n" + code},
-         "SF:{root}/crates/cluster/src/a.rs\nDA:3,0\nDA:4,0\nDA:5,0\nend_of_record\n", False),
+         {"crates/cell/src/a.rs": "#[cfg(kani)]\nmod proofs;\n" + code},
+         "SF:{root}/crates/cell/src/a.rs\nDA:3,0\nDA:4,0\nDA:5,0\nend_of_record\n", False),
         ("production code after a module with a brace in a literal, not run",
-         {"crates/cluster/src/a.rs": '#[cfg(test)]\nmod tests {\n    fn helper() { println!("{{"); }\n}\n' + code},
-         "SF:{root}/crates/cluster/src/a.rs\nDA:5,0\nDA:6,0\nDA:7,0\nend_of_record\n", False),
+         {"crates/cell/src/a.rs": '#[cfg(test)]\nmod tests {\n    fn helper() { println!("{{"); }\n}\n' + code},
+         "SF:{root}/crates/cell/src/a.rs\nDA:5,0\nDA:6,0\nDA:7,0\nend_of_record\n", False),
         ("a test helper is exempt when production code follows it",
-         {"crates/cluster/src/a.rs": "#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n" + code},
-         "SF:{root}/crates/cluster/src/a.rs\nDA:3,0\nDA:5,1\nDA:6,1\nDA:7,1\nend_of_record\n", True),
+         {"crates/cell/src/a.rs": "#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n" + code},
+         "SF:{root}/crates/cell/src/a.rs\nDA:3,0\nDA:5,1\nDA:6,1\nDA:7,1\nend_of_record\n", True),
         ("a module requiring test and another cfg is exempt",
          {"crates/storage/src/a.rs": '#[cfg(all(test, shuttle))]\nmod model_shuttle {\n    fn t() {}\n}\n'},
          "", True),
@@ -314,8 +313,8 @@ def test():
         # (the formal-coverage job cats the shards' reports, and llvm-cov ends one with no
         # newline: the next shard's first record, clients/codec/src/lib.rs, went unread)
         ("every changed line run in the second of two shards' reports, cat'ed",
-         {"crates/cluster/src/a.rs": code},
-         lcov_a.replace("{n}", "0") + "SF:{root}/crates/cluster/src/b.rs\nDA:1,1\nend_of_record"
+         {"crates/cell/src/a.rs": code},
+         lcov_a.replace("{n}", "0") + "SF:{root}/crates/cell/src/b.rs\nDA:1,1\nend_of_record"
          + lcov_a.replace("{n}", "1").rstrip("\n"), True),
         # the adapters' workspace (apps/, docs/proposals/one-node-binary.md): one diff of the
         # whole repository, each part judged by its own workspace's run
@@ -325,7 +324,7 @@ def test():
         ("a crate's line not run, in the apps' run",
          {"crates/node/src/x.rs": code}, "", True, ["--workspace", "apps"]),
         ("every changed apps line run, in the apps' run",
-         {"apps/gateway/src/a.rs": code}, lcov_a.replace("crates/cluster", "apps/gateway").replace("{n}", "1"), True,
+         {"apps/gateway/src/a.rs": code}, lcov_a.replace("crates/cell", "apps/gateway").replace("{n}", "1"), True,
          ["--workspace", "apps"]),
         ("the apps' testkit and acceptance, not gated",
          {"apps/testkit/src/x.rs": code, "apps/acceptance/src/x.rs": code}, "", True, ["--workspace", "apps"]),

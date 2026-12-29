@@ -178,8 +178,7 @@ l0_status frame_header(const uint8_t h[13], uint8_t *kind, uint64_t *id, uint32_
 }
 
 size_t ack_len(const uint8_t *b, size_t n) {
-    if (n < 8 || (b[0] & ~ACK_BY_ID) > 4) return 0;
-    if (!(b[0] & ACK_BY_ID)) return n >= 10 ? 10 : 0;
+    if (n < 8 || !(b[0] & ACK_BY_ID) || (b[0] & ~ACK_BY_ID) > 4) return 0;
     size_t end = 8 + 4 * ((size_t)b[6] | (size_t)b[7] << 8);
     if (end > n) return 0;
     for (size_t at = 12; at < end; at += 4)

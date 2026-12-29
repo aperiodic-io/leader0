@@ -4,16 +4,15 @@ use super::*;
 use crate::addon::Addon;
 
 impl<A: Addon> LocalNode<A> {
-    /// What the stream is kept by: its own entry or its class in the config, else its
-    /// tenant's class in the control plane (`control::Class`, under the key `<tenant>/*`).
+    /// What the stream is kept by: its own entry or its class in the config, if any.
     pub fn class(&self, stream: &str) -> Option<(String, StreamConfig)> {
         let (key, c) = self.classed(stream)?;
         Some((key.label(stream)?, c))
     }
 
-    /// `classed` of this node's config and its tenants' classes.
+    /// `classed` of this node's config.
     pub(super) fn classed(&self, stream: &str) -> Option<(ClassKey<'_>, StreamConfig)> {
-        classed(&self.cfg, stream, || self.ext()?.class(stream))
+        classed(&self.cfg, stream, || None)
     }
 
     /// Drops the readers' positions that are older than their stream's age limit: everything
@@ -38,7 +37,7 @@ impl<A: Addon> LocalNode<A> {
         match ident {
             Ident::Client => self.traffic.first(),
             Ident::Scoped(i) => self.traffic.get(i + 1),
-            Ident::Peer(..) | Ident::Key(_) => None,
+            Ident::Peer(..) => None,
         }
     }
 

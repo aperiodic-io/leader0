@@ -9,9 +9,7 @@ use crate::frames::Shared;
 use crate::http::{Http, Key, Products, Tenant};
 use anyhow::Result;
 pub use leader0_testkit::{Node, node as one_node};
-use leader0_wire::proto::{
-    ControlResp, Hello, Kind, PEER_PROTOCOL, encode_append, parse_frame_ack,
-};
+use leader0_wire::proto::{Kind, encode_append, parse_frame_ack};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,26 +21,6 @@ pub async fn door(products: Products, change: impl FnOnce(&mut Http)) -> (Socket
     let (http, at) = door_to(node.addr(), products, change).await;
     drop(http);
     (at, node)
-}
-
-/// What `node` answers another node of its cluster that asks it `q`: what only a peer may.
-pub async fn as_peer(node: &Node, q: &leader0_wire::proto::Control) -> ControlResp {
-    let t = std::time::Duration::from_secs(10);
-    let peer = leader0_wire::transport::connect(&node.url().parse().unwrap(), t).await;
-    let (peer, hello) = (
-        peer.unwrap(),
-        Hello {
-            token: leader0_testkit::TOKEN.into(),
-            node_id: Some(1),
-            incarnation: None,
-            protocol: Some(PEER_PROTOCOL),
-        },
-    );
-    let hello = serde_json::to_vec(&hello).unwrap().into();
-    peer.call(Kind::Hello, hello, t).await.unwrap();
-    let q = serde_json::to_vec(q).unwrap().into();
-    let said = peer.call(Kind::Control, q, t).await.unwrap();
-    ControlResp::decode(&said.body).unwrap()
 }
 
 /// Has `node` store `batch` as it is, past any door: what a door's own client would not send.

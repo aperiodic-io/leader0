@@ -914,8 +914,9 @@ pub fn next_run<A: Addon>(
     synced: leader0_storage::Lsn,
 ) -> Result<Option<Run>> {
     let (mut range, mut run) = (None, vec![]);
-    // (to the first contested batch: the archive is a restore's)
-    let below = node.log_batches_shared(log, at.max(local), CHUNK_BYTES, synced);
+    let below = node
+        .store
+        .log_batches_below(log, at.max(local), CHUNK_BYTES, synced);
     for (bytes, lsn) in below.map_err(anyhow::Error::msg)? {
         let b = Batch::parse(bytes)?;
         let (first, end) = (b.id.first_seq, b.end_seq());
@@ -1403,22 +1404,21 @@ impl Uploader {
         within: &Path,
         pass: bool,
     ) -> Result<()> {
-        let alone = node.alone();
         let all = self.packer.list_objects(within).await?;
         let mut listed: Vec<(Path, u64)> = vec![];
         for m in all {
             let pack = m.location.parts().any(|p| p.as_ref() == "pack");
             match named_size(&m.location) {
                 Some(len) if pack && len == m.size => listed.push((m.location, m.size)),
-                Some(_) if pack && alone => self.packer.delete_object(&m.location).await?,
+                Some(_) if pack => self.packer.delete_object(&m.location).await?,
                 _ => {}
             }
         }
         listed.sort();
         let mut packs = self.view(&self.packer, node, listed).await?;
-        let keep = |l: &LogId| alone || node.tier_class(&l.stream);
+        let keep = |_: &LogId| true;
         self.take(&self.packer, node, &packs, keep).await?;
-        if alone {
+        {
             // (how much of the packs' bytes is live: what compaction leaves,
             // `pack_live_percent`; of all the store's, not one scope's)
             let me = node.cfg.id;
@@ -2036,8 +2036,7 @@ impl<'a, A: Addon> Sync<'a, A> {
         let left = (node.store)
             .log_batches_below(log, at.max(local), 1, leader0_storage::Lsn::MAX)
             .map_err(anyhow::Error::msg)?;
-        let contested = node.hidden_end(log) != u64::MAX;
-        Ok(contiguous >= high && left.iter().all(|b| b.1 < self.synced) && !contested)
+        Ok(contiguous >= high && left.iter().all(|b| b.1 < self.synced))
     }
 
     /// `item` of `log` to wait for its pack, what waits put first if the item would take its
@@ -2782,20 +2781,6 @@ mod props_tier {
                 .load(Relaxed),
             1
         );
-    }
-
-    /// Why: in a cluster the archive's pass of each stream's first fresh node puts its logs
-    /// (`leader0_cluster::archive`), and the node's own uploader puts none (`uploads`): two
-    /// would put every batch twice.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_node_in_a_cluster_leaves_its_logs_to_the_archive_s_pass() {
-        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let node = LocalNode::open(alone(d.path(), store.path()))
-            .await
-            .unwrap();
-        assert!(node.alone() && node.uploads().is_some());
-        let _cluster = crate::node::fake_ext::Fake::default().attach(&node);
-        assert!(!node.alone() && node.uploads().is_none());
     }
 
     /// Why (`Uploader::epochs`, a delete's floor): a tenant's own destination is listed too, with

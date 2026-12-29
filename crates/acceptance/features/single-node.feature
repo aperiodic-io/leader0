@@ -98,35 +98,6 @@ Feature: A single node keeps the promises a cluster keeps
     Then every acknowledged batch is held by all 1 nodes
     And the clients' history checks out against what every node serves
 
-  @dormant
-  Scenario: Streams that come faster than their segment fills leave RAM all the same
-    Given a 1-node cluster with 4 MiB segments, where idle streams leave RAM, with 256 KiB for streams in RAM
-    When 2000 streams each get a batch of 300 bytes with 1 copies
-    Then node 0 holds at least 1500 streams only on disk
-    And every acknowledged batch is readable from node 0
-    When node 0 is killed and restarted
-    Then every acknowledged batch is readable from node 0
-
-  # Every tenant of a node shares its log and its group commit. The streams under a name's first
-  # part (`acme/...`) are one tenant's, and the groups are filled a tenant at a time, a share of
-  # bytes each: a tenant with more queued than a group holds waits for its own backlog, and the
-  # tenant beside it does not. A node's log, not a cluster's: a node passes an append on to the
-  # stream's nodes over its one connection to each, first come first served, so on three nodes a
-  # small writer's append waits behind a neighbour's frames there (and a client's hedges to the
-  # other nodes hid it: spec/README.md, Not verified).
-  # (a retention bound: on a tmpfs the writers fill the ~1,336 segments a log's manifest holds,
-  # 1.3 GiB of 1 MiB segments, within the 4 s, and the node then refuses new writes. 160
-  # writers of 100 KiB, each on a connection of its own: 16 MiB queued, more than a group
-  # holds. Counted, not timed: while the small writer waits, how many of the neighbour's
-  # appends are acknowledged, fewer than the neighbour's writers if it is not behind their
-  # backlog. @disk: on a disk, whose fsyncs make the log the bottleneck; on a tmpfs a runner
-  # short of CPU is bound by its intake, where no tenant has turns)
-  @fair @disk
-  Scenario: A small writer is acknowledged ahead of a neighbour's backlog of several groups
-    Given a 1-node cluster with 1 MiB segments and 256 MiB retention
-    When 160 writers append batches of 100 KiB under "big/" through node 0 for 4 seconds, beside one writer of 500 bytes under "small/"
-    Then the writer under "small/" was acknowledged ahead of the backlog of the writers under "big/"
-
   @metrics
   Scenario: Readers of a class's streams are one series, however many sessions there are
     Given a 1-node cluster with 1 MiB segments, where stream "acme/*" retains 2 MiB
@@ -154,8 +125,9 @@ Feature: A single node keeps the promises a cluster keeps
     Then every acknowledged batch is held by all 1 nodes
 
   @storage
+  # (a cell takes a batch of half a segment at most)
   Scenario: A batch stored under larger segments is acknowledged again once the segments are smaller
-    Given a 1-node cluster with 2 MiB segments
+    Given a 1-node cluster with 4 MiB segments
     Then a batch of 1100000 bytes with a dedup key and 1 copies is acknowledged within 20 seconds
     When every node is stopped and started again with 1 MiB segments
     Then a batch of 1100000 bytes with a dedup key and 1 copies is acknowledged within 20 seconds
@@ -197,3 +169,38 @@ Feature: A single node keeps the promises a cluster keeps
     Then every node serves the new certificate to its next connection
     When a writer appends 10 batches of 1000 bytes to stream "session-2" with 1 copy
     Then a cursor reads every batch of stream "session-2" from every node
+
+  Scenario: A node refuses a key of a node, as it has no peers
+    Given a 1-node cluster with 1 MiB segments
+    When node 0 is stopped
+    And the operator sets "require_node_keys" in node 0's config
+    Then node 0 refuses to start, saying "this node has no peers"
+
+  @dormant
+  Scenario: Streams that come faster than their segment fills leave RAM all the same
+    Given a 1-node cluster with 4 MiB segments, where idle streams leave RAM, with 256 KiB for streams in RAM
+    When 2000 streams each get a batch of 300 bytes with 1 copies
+    Then node 0 holds at least 1500 streams only on disk
+    And every acknowledged batch is readable from node 0
+    When node 0 is killed and restarted
+    Then every acknowledged batch is readable from node 0
+
+  # Every tenant of a node shares its log and its group commit. The streams under a name's first
+  # part (`acme/...`) are one tenant's, and the groups are filled a tenant at a time, a share of
+  # bytes each: a tenant with more queued than a group holds waits for its own backlog, and the
+  # tenant beside it does not. A node's log, not a cluster's: a node passes an append on to the
+  # stream's nodes over its one connection to each, first come first served, so on three nodes a
+  # small writer's append waits behind a neighbour's frames there (and a client's hedges to the
+  # other nodes hid it: spec/README.md, Not verified).
+  # (a retention bound: on a tmpfs the writers fill the ~1,336 segments a log's manifest holds,
+  # 1.3 GiB of 1 MiB segments, within the 4 s, and the node then refuses new writes. 160
+  # writers of 100 KiB, each on a connection of its own: 16 MiB queued, more than a group
+  # holds. Counted, not timed: while the small writer waits, how many of the neighbour's
+  # appends are acknowledged, fewer than the neighbour's writers if it is not behind their
+  # backlog. @disk: on a disk, whose fsyncs make the log the bottleneck; on a tmpfs a runner
+  # short of CPU is bound by its intake, where no tenant has turns)
+  @fair @disk
+  Scenario: A small writer is acknowledged ahead of a neighbour's backlog of several groups
+    Given a 1-node cluster with 1 MiB segments and 256 MiB retention
+    When 160 writers append batches of 100 KiB under "big/" through node 0 for 4 seconds, beside one writer of 500 bytes under "small/"
+    Then the writer under "small/" was acknowledged ahead of the backlog of the writers under "big/"

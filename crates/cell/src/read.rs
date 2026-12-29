@@ -1,0 +1,1049 @@
+//! Reads: what the loop knows of a stream (`View`) is taken in one step, and the rest, on
+//! whichever thread, from files that do not change: the segments' indexes and the log. So a read
+//! sees applied entries alone (rule `read_committed`), all those applied when it was asked.
+use crate::old::Old;
+use crate::seg::{Seg, Segs};
+use crate::table::{Rec, Sees, Table};
+use crate::wal::Store;
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use leader0_wire::proto::{Batch, Event, MAX_FRAME_BYTES};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+/// A read stops once it has this much, whatever the reader asked for.
+pub const MOST: usize = 16 << 20;
+/// The most of the events of an answer by time: a frame, and room for what else it says.
+const ANSWER: usize = MAX_FRAME_BYTES - (1 << 20);
+
+/// A writer log as a read has it.
+#[derive(Clone, Debug)]
+pub struct Want {
+    pub lid: u32,
+    pub writer: Box<str>,
+    pub epoch: u64,
+    /// Wanted from here, to `to`.
+    pub from: u64,
+    pub to: u64,
+    /// The events of `from..to` not come upon yet.
+    left: u64,
+}
+
+/// A read of a stream, begun: its records in the segment being filled, and where the ones
+/// before those are.
+#[derive(Clone, Debug)]
+pub struct View {
+    pub stream: Box<str>,
+    pub logs: Vec<Want>,
+    /// Newest first.
+    recs: Vec<Rec>,
+    next: (u32, u32),
+    sees: Sees,
+    /// Retention took one, and all before it (`Left::ms`).
+    gone: bool,
+    /// The place of the last record come upon (`Rec::upto`).
+    at: u64,
+    /// Only records past this one's place are wanted, and whether one before was come upon.
+    past: (u64, bool),
+    /// And only of those that a later entry than this showed.
+    since: u64,
+}
+
+impl View {
+    /// Of `stream`, what `range` says of each of its logs (its row, to the range wanted).
+    pub fn of(
+        t: &Table,
+        stream: &str,
+        range: impl Fn(&crate::table::Log) -> (u64, u64),
+    ) -> Option<View> {
+        View::begin(t, stream, range, (0, 0))
+    }
+
+    /// Every batch of the stream that readers saw after the one whose place (`Rec::upto`) is `past`.
+    pub fn past(t: &Table, stream: &str, past: u64) -> Option<View> {
+        View::begin(t, stream, |_| (0, u64::MAX), (past, 0))
+    }
+
+    /// Every batch of the stream that readers saw by an entry past `entry`.
+    pub fn since(t: &Table, stream: &str, entry: u64) -> Option<View> {
+        View::begin(t, stream, |_| (0, u64::MAX), (0, entry))
+    }
+
+    fn begin(
+        t: &Table,
+        stream: &str,
+        range: impl Fn(&crate::table::Log) -> (u64, u64),
+        (past, since): (u64, u64),
+    ) -> Option<View> {
+        let s = t.get(stream)?;
+        let logs = s.logs.iter().map(|l| {
+            let (from, to) = range(l);
+            let from = from.max(l.start);
+            Want {
+                lid: l.lid,
+                writer: l.writer.clone(),
+                epoch: l.epoch,
+                from,
+                to,
+                left: to.saturating_sub(from),
+            }
+        });
+        let mut v = View {
+            stream: stream.into(),
+            logs: logs.collect(),
+            recs: vec![],
+            next: s.tail,
+            sees: t.sees(s),
+            gone: false,
+            at: u64::MAX,
+            past: (past, false),
+            since,
+        };
+        while v.next.0 == t.fill.seg && v.wants() {
+            let r = t.fill.recs[v.next.1 as usize];
+            v.next = r.prev;
+            v.see(r);
+        }
+        Some(v)
+    }
+
+    /// The time that a record of it counts as of.
+    pub fn counted(&self, r: &Rec) -> u64 {
+        self.sees.counted(r.seen, r.accept_ms)
+    }
+
+    fn wants(&self) -> bool {
+        self.logs.iter().any(|l| l.left > 0)
+    }
+
+    fn see(&mut self, r: Rec) {
+        self.at = r.upto;
+        if r.upto > self.sees.bytes {
+            return; // (its segment was sealed since, and has more)
+        }
+        self.gone |= !self.sees.has(r.born());
+        if self.gone {
+            self.next = (0, 0);
+            return;
+        }
+        // (one that is still there, so all since are: its segment's index has those that went too)
+        if r.upto <= self.past.0 || r.seen <= self.since {
+            (self.next, self.past.1) = ((0, 0), true);
+            return;
+        }
+        // (none: its writer began another log since, and this one had nothing left)
+        let mine = self.logs.iter_mut().find(|l| l.lid == r.lid);
+        let Some(l) = mine else { return };
+        let (from, to) = (r.first.max(l.from), r.end().min(l.to));
+        if from < to {
+            l.left -= to - from;
+            self.recs.push(r);
+        }
+    }
+
+    /// The bytes that it holds.
+    pub fn held(&self) -> usize {
+        let logs = self.logs.iter().map(|l| size_of::<Want>() + l.writer.len());
+        size_of::<Rec>() * self.recs.len() + logs.sum::<usize>()
+    }
+
+    /// Whether the rest is on disk: else `records` waits for none.
+    pub fn on_disk(&self) -> bool {
+        self.next.0 != 0 && self.wants()
+    }
+
+    /// Comes upon every record wanted that is on disk.
+    fn walk(&mut self, segs: &Segs) -> Result<()> {
+        // Limitation: a read far behind walks every segment with the stream back to its cursor,
+        // at each page; keep the walk for the next page if readers catching up are too slow
+        while self.on_disk() {
+            self.step(segs)?;
+        }
+        Ok(())
+    }
+
+    /// The records past `View::past`, and whether they are all that is left of the stream:
+    /// whatever was before them is gone, and there may have been more between.
+    pub fn rest(self, segs: &Segs) -> Result<(Vec<Rec>, bool)> {
+        let mut v = self;
+        v.walk(segs)?;
+        v.recs.reverse();
+        Ok((v.recs, !v.past.1))
+    }
+
+    /// Every record wanted, each log's in its sequence, the logs' together as readers came to
+    /// see them: a batch that waited for a gap to fill comes when the gap's did.
+    pub fn records(mut self, segs: &Segs) -> Result<(Vec<Rec>, Vec<Want>)> {
+        self.walk(segs)?;
+        let mut recs = self.recs;
+        recs.reverse();
+        Ok((recs, self.logs))
+    }
+
+    /// On to the records before those come upon, of one place.
+    fn step(&mut self, segs: &Segs) -> Result<()> {
+        match segs.get(self.next.0) {
+            // (retention's: what is kept of it, and before it, is in the file for that)
+            None => {
+                self.next = (0, 0);
+                let old = segs.old().map(|o| o.records(&self.stream)).transpose()?;
+                for (r, _) in old.into_iter().flatten().rev() {
+                    if r.upto < self.at {
+                        self.see(r);
+                    }
+                }
+            }
+            Some(Seg::Fill(f)) => {
+                let r = f.recs[self.next.1 as usize];
+                self.next = r.prev;
+                self.see(r);
+            }
+            Some(Seg::Index(i)) => {
+                let (recs, prev) = i.records(&self.stream)?;
+                self.next = (prev, u32::MAX);
+                // (some may be come upon: it was in memory till now)
+                for r in recs.into_iter().rev() {
+                    if r.upto < self.at {
+                        self.see(r);
+                    }
+                }
+                // (its place in a segment still in memory is not in the index)
+                if let Some(Seg::Fill(_)) = segs.get(prev) {
+                    anyhow::bail!("corrupt: segment {prev} has no index, and a later one does");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An entry of the log whose record does not read, for whatever reason (a disk that fails to give it
+/// has lost it as much as one that gives other bytes), or what a stream keeps of one: a peer has it. And
+/// the streams whose batches in it are asked for.
+#[derive(Clone, Debug)]
+pub struct Damaged(pub u64, pub Vec<String>);
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "corrupt: entry {} does not read", self.0)
+    }
+}
+impl std::error::Error for Damaged {}
+
+/// Where a stream's batches are.
+#[derive(Clone, Copy)]
+pub struct Place<'a> {
+    pub stream: &'a str,
+    pub segs: &'a Segs,
+    pub store: &'a Store,
+}
+
+/// A file of what streams keep, and one stream's records in it by place.
+type Kept = (Arc<Old>, Vec<(Rec, u64)>);
+
+/// Reads batches by their records; entry by entry, for a stream's batches often share one.
+pub struct Batches<'a> {
+    at: Place<'a>,
+    last: (u64, Bytes),
+    /// What the stream keeps of what is not in the log any more, once one was not.
+    old: Option<Kept>,
+}
+
+impl<'a> Batches<'a> {
+    pub fn new(at: Place<'a>) -> Batches<'a> {
+        Batches {
+            at,
+            last: (0, Bytes::new()),
+            old: None,
+        }
+    }
+    /// The bytes of `r`; none if retention took them since.
+    pub fn get(&mut self, r: &Rec) -> Result<Option<Bytes>> {
+        if self.last.0 != r.idx {
+            match self.at.store.entry(r.idx) {
+                Ok(Some(b)) => self.last = (r.idx, b),
+                Ok(None) => return self.kept(r),
+                // (it may be in the file of what is kept by now, whole)
+                Err(e) => {
+                    let b = self.kept(r)?;
+                    if b.is_none() && self.at.segs.mended(self.at.stream, r).is_none() {
+                        return Err(e).with_context(|| self.damage(r));
+                    }
+                    return Ok(b);
+                }
+            }
+        }
+        let (at, end) = (r.off as usize, r.off as usize + r.len as usize);
+        let b = &self.last.1;
+        ensure!(end <= b.len(), "corrupt: an index past entry {}", r.idx);
+        Ok(Some(b.slice(at..end)))
+    }
+
+    fn damage(&self, r: &Rec) -> Damaged {
+        Damaged(r.idx, vec![self.at.stream.into()])
+    }
+
+    fn kept(&mut self, r: &Rec) -> Result<Option<Bytes>> {
+        // (none of it at a peer that had let go of it: a later drop took it)
+        if let Some(b) = self.at.segs.mended(self.at.stream, r) {
+            return Ok(b);
+        }
+        loop {
+            if let Some((o, recs)) = &self.old {
+                let at = recs.binary_search_by_key(&r.upto, |(r, _)| r.upto);
+                if let Ok(i) = at {
+                    let b = o.batch(&recs[i])?;
+                    return b.map(Some).ok_or_else(|| self.damage(r).into());
+                }
+            }
+            // (the log let go of more since that file was made: there is a newer)
+            let had = self.old.as_ref().map(|o| o.0.n);
+            let Some(o) = self.at.segs.old().filter(|o| Some(o.n) != had) else {
+                return Ok(None);
+            };
+            let recs = o.records(self.at.stream)?;
+            self.old = Some((o, recs));
+        }
+    }
+}
+
+/// The first batches of `recs`, about `max` bytes of them and at least one, each with when it
+/// was accepted.
+pub fn batches(at: Place, recs: &[Rec], max: usize) -> Result<Vec<(Bytes, u64)>> {
+    Ok(page(at, recs, max)?.0)
+}
+
+/// `batches`, and whether none of `recs` is left to read: retention took what is not among them.
+pub fn page(at: Place, recs: &[Rec], max: usize) -> Result<(Vec<(Bytes, u64)>, bool)> {
+    let (mut out, mut bytes, mut read) = (vec![], 0, Batches::new(at));
+    for r in recs {
+        if bytes > 0 && bytes + r.len as usize > max.min(MOST) {
+            return Ok((out, false));
+        }
+        let Some(b) = read.get(r)? else {
+            // (it went as this was read, and what was before it: no page has a hole)
+            if out.is_empty() {
+                continue;
+            }
+            return Ok((out, false));
+        };
+        bytes += b.len();
+        out.push((b, r.accept_ms));
+    }
+    Ok((out, true))
+}
+
+/// What an event takes of an answer's JSON, about: a byte that is no text takes up to six there.
+fn said(e: &Event) -> usize {
+    let p = String::from_utf8_lossy(&e.payload);
+    let p = p.bytes().map(|b| match b {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+        ..32 => 6,
+        _ => 1,
+    });
+    128 + e.stream.len() + e.writer.len() + p.sum::<usize>()
+}
+
+/// The stream's first `limit` events by (time, writer, epoch, sequence) from time `from` on, or as many
+/// of the first as one answer has room for.
+pub fn by_time(at: Place, recs: &[Rec], from: u64, limit: usize) -> Result<Vec<Event>> {
+    type Order = (u64, String, u64, u64);
+    let (mut first, mut bytes) = (BTreeMap::<Order, (Event, usize)>::new(), 0);
+    // (the first that found no room: none from there on is taken, or the answer would skip it)
+    let mut cut: Option<Order> = None;
+    let mut read = Batches::new(at);
+    for r in recs {
+        let Some(b) = read.get(r)? else { continue };
+        for e in Batch::parse(b)?.try_events()? {
+            let order = (e.event_time_us, e.writer.clone(), e.epoch, e.seq);
+            if e.event_time_us < from || cut.as_ref().is_some_and(|c| order >= *c) {
+                continue;
+            }
+            let n = said(&e);
+            bytes += n;
+            if let Some((_, was)) = first.insert(order, (e, n)) {
+                bytes -= was;
+            }
+            while first.len() > limit || (bytes > ANSWER && first.len() > 1) {
+                if let Some((order, (_, n))) = first.pop_last() {
+                    bytes -= n;
+                    cut = Some(order);
+                }
+            }
+        }
+    }
+    ensure!(
+        bytes <= ANSWER,
+        "an event too large for one answer by time: read it with a consumer"
+    );
+    Ok(first.into_values().map(|e| e.0).collect())
+}
+
+pub type Latest = (Vec<(Vec<u8>, Vec<u8>)>, Vec<(u64, String, u64, u64)>);
+
+/// The newest value of every key of the stream, and its order.
+pub fn latest(at: Place, recs: &[Rec], max: usize) -> Result<Latest> {
+    let mut m = BTreeMap::<Vec<u8>, ((u64, String, u64, u64), Vec<u8>)>::new();
+    let mut read = Batches::new(at);
+    for r in recs {
+        let Some(b) = read.get(r)? else { continue };
+        let b = Batch::parse(b)?;
+        let log = &b.id.log;
+        for (seq, time, k, p) in b.keyed().context("a batch that does not read")? {
+            let order = (time, log.writer.clone(), log.epoch, seq);
+            if m.get(&k).is_none_or(|(o, _)| *o <= order) {
+                m.insert(k, (order, p.to_vec()));
+            }
+        }
+    }
+    let size: usize = m
+        .iter()
+        .map(|(k, (_, p))| 4 * (k.len() + p.len()) + 96)
+        .sum();
+    ensure!(
+        size <= max,
+        "the newest values are too large for Latest (about {size} bytes of answer, past a \
+         frame's {max}): read the stream from a consumer"
+    );
+    Ok(m.into_iter().map(|(k, (o, p))| ((k, p), o)).unzip())
+}
+
+/// Whether the batch at `first..end` of one log is the one held there (`Done::Taken`), of the
+/// records `recs` of that range; none if retention took what was.
+pub fn same(recs: &[Rec], (first, end): (u64, u64), ident: u64) -> Option<bool> {
+    let mut over = recs.iter().filter(|r| r.first < end && first < r.end());
+    let r = over.next()?;
+    Some((r.first, r.end(), r.ident) == (first, end, ident))
+}
+
+/// Each log's first batch accepted at or after `time_ms`, or its end.
+pub fn at_time(recs: &[Rec], logs: &[Want], time_ms: u64) -> Vec<(String, u64, u64)> {
+    let mut at = HashMap::<u32, u64>::new();
+    for r in recs.iter().filter(|r| r.accept_ms >= time_ms) {
+        let x = at.entry(r.lid).or_insert(r.first);
+        *x = (*x).min(r.first);
+    }
+    let of = |l: &Want| at.get(&l.lid).copied().unwrap_or(l.to);
+    logs.iter()
+        .map(|l| (l.writer.to_string(), l.epoch, of(l)))
+        .collect()
+}
+
+/// Per log, where retention took it to: its oldest record's start, or its end.
+pub fn trimmed(recs: &[Rec], logs: &[Want]) -> Vec<(String, u64, u64, u64)> {
+    let first = |l: &Want| {
+        recs.iter()
+            .filter(|r| r.lid == l.lid)
+            .map(|r| r.first)
+            .min()
+    };
+    let of = |l: &Want| {
+        let f = first(l).unwrap_or(l.to);
+        if f <= l.from { 0 } else { f }
+    };
+    (logs.iter())
+        .map(|l| (l.writer.to_string(), l.epoch, of(l), l.to))
+        .collect()
+}
+
+#[cfg(test)]
+mod model {
+    use super::*;
+    use crate::op::{self, Kind};
+    use crate::seg::{self, SnapHead, apply};
+    use crate::table::{Done, Table, model_table::*};
+    use crate::wal::Wal;
+    use proptest::prelude::*;
+    use raft::eraftpb::{ConfState, Entry};
+
+    proptest! {
+        /// Why: a read by time stops at what one answer's JSON holds, by `said`: one that counts
+        /// a byte for less than its escape makes an answer that no frame holds.
+        #[test]
+        fn what_an_event_takes_of_an_answer_is_what_its_json_takes(
+            payload in prop::collection::vec(prop_oneof![any::<u8>(), 0..40u8, Just(b'"'), Just(b'\\')], 0..64),
+        ) {
+            let e = Event {
+                stream: "s".into(), writer: "w".into(), epoch: 1, seq: 0, event_time_us: 0,
+                payload: payload.into(),
+            };
+            let json = serde_json::to_string(&String::from_utf8_lossy(&e.payload)).unwrap();
+            // (the string's, without its quotes)
+            prop_assert_eq!(said(&e), 128 + e.stream.len() + e.writer.len() + json.len() - 2);
+        }
+    }
+
+    /// Why: an entry may be stamped before the last (a guess that was ahead is over). A reader that
+    /// asks for a time then gets more than it asked for, and misses nothing accepted since.
+    #[test]
+    fn a_time_that_steps_back_hides_nothing() {
+        let rec = |(first, accept_ms)| Rec {
+            lid: 0,
+            count: 1,
+            first,
+            idx: first + 1,
+            seen: first + 1,
+            off: 0,
+            len: 1,
+            ident: 0,
+            accept_ms,
+            upto: 0,
+            prev: (0, 0),
+        };
+        let recs: Vec<Rec> = [(0, 10), (1, 90), (2, 20), (3, 30)].map(rec).into();
+        let logs = [Want {
+            lid: 0,
+            writer: "w".into(),
+            epoch: 1,
+            from: 0,
+            to: 4,
+            left: 4,
+        }];
+        let at = |ms| at_time(&recs, &logs, ms)[0].2;
+        assert_eq!([5, 20, 30, 90, 91].map(at), [0, 1, 1, 1, 4]);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 128, ..Default::default() })]
+        /// Why: a reader goes by its cursor alone. From any cursor it must get every batch of
+        /// each log past it that readers see and retention left, whole, once and in sequence,
+        /// wherever they are kept: in the log, or in the file of what its stream keeps. One that
+        /// began before the last seal and drop gets all of it that is there still, with no hole
+        /// (rule `log_then_old`).
+        #[test]
+        fn a_read_is_every_batch_past_its_cursor(
+            steps in prop::collection::vec(step(), 1..80), from in 0u64..9,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = leader0_storage::Config { segment_size: 5 << 10, spares: 0, ..leader0_storage::Config::new(dir.path().join("log")) };
+            let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+            let (segs, mut t) = (Segs::default(), Table::new(1));
+            // every batch shown and not deleted since, by stream, log and place
+            let mut shown = BTreeMap::<(u32, u32, u64), (Rec, Bytes)>::new();
+            let (mut idx, mut oldest, mut cut_at) = (0, 0, 0);
+            let mut before = begin(&t, from);
+            for d in steps {
+                if let Do::Cut = d {
+                    if cut_at == idx { continue }
+                    cut_at = idx;
+                    let f = Arc::new(t.cut());
+                    segs.sealing(f.clone());
+                    let h = SnapHead { seg: f.seg, upto: idx, term: 1, ..SnapHead::default() };
+                    if idx % 3 == 0 {
+                        // (read while its index is not there yet)
+                        check(&t, (true, begin(&t, from)), &segs, &wal, &shown)?;
+                    }
+                    segs.sealed(seg::seal(dir.path(), (&wal.store, &segs), &h, &|_| true).unwrap());
+                    wal.drop_to(oldest).unwrap();
+                    segs.drop_to(oldest).unwrap();
+                    check(&t, (false, before), &segs, &wal, &shown)?;
+                    check(&t, (true, begin(&t, from)), &segs, &wal, &shown)?;
+                    before = begin(&t, from);
+                    continue;
+                }
+                idx += 1;
+                let len = |s: usize| t.get(STREAMS[s]).and_then(|s| s.own.as_ref()).map_or(0, |o| o.len);
+                let b: Bytes = encode(&d, len, idx, &mut oldest).into();
+                wal.write(&[Entry { index: idx, term: 1, data: b.clone(), ..Entry::default() }], None, 0, false).unwrap();
+                let mut new = vec![];
+                apply(&mut t, idx, &b, &mut |s, r| new.push((s, *r)), |t, o, _, done| {
+                    if let (Kind::Delete, Done::Deleted(1..)) = (o.kind, done) {
+                        let name = std::str::from_utf8(&b[o.at + 8..o.at + o.len]).unwrap();
+                        let at = t.find(name).unwrap();
+                        shown.retain(|k, _| k.0 != at);
+                    }
+                }).unwrap();
+                for (s, r) in new {
+                    let at = Place { stream: &t.streams[s as usize].name.clone(), segs: &segs, store: &wal.store };
+                    let bytes = Batches::new(at).get(&r).unwrap().unwrap();
+                    prop_assert_eq!(op::ident(&bytes), r.ident);
+                    shown.insert((s, r.lid, r.first), (r, bytes));
+                }
+                check(&t, (true, begin(&t, from)), &segs, &wal, &shown)?;
+            }
+        }
+    }
+
+    /// Why: the file of what a stream keeps is made anew at each drop, and a reader may have one
+    /// open that is of the drop before: it must look in the newer for what that lacks, or it takes
+    /// for gone what is kept.
+    #[test]
+    fn a_reader_of_an_older_file_looks_in_the_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = leader0_storage::Config {
+            segment_size: 5 << 10,
+            spares: 0,
+            ..leader0_storage::Config::new(dir.path().join("log"))
+        };
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let (segs, mut t) = (Segs::default(), Table::new(1));
+        let store = wal.store.clone();
+        let (mut idx, mut oldest) = (0, 0);
+        let mut put = |wal: &mut Wal, t: &mut Table, d| {
+            idx += 1;
+            let b: Bytes = encode(&d, |_| 0, idx, &mut oldest).into();
+            let e = Entry {
+                index: idx,
+                term: 1,
+                data: b.clone(),
+                ..Entry::default()
+            };
+            wal.write(&[e], None, 0, false).unwrap();
+            apply(t, idx, &b, &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+            if let Do::Drop { .. } = d {
+                let h = SnapHead {
+                    seg: t.cut().seg,
+                    upto: idx,
+                    term: 1,
+                    ..SnapHead::default()
+                };
+                segs.sealed(seg::seal(dir.path(), (&wal.store, &segs), &h, &|_| true).unwrap());
+                wal.drop_to(t.left.oldest).unwrap();
+                segs.drop_to(t.left.oldest).unwrap();
+            }
+        };
+        let write = |s, first, n| Do::Append {
+            s,
+            w: 0,
+            epoch: 1,
+            first,
+            n,
+            salt: 0,
+        };
+        let gone = Do::Drop {
+            archive: false,
+            rest: true,
+            back: 0,
+            most: [Some(9999), Some(0)],
+            ages: [999; 2],
+            halved: 0,
+        };
+        put(&mut wal, &mut t, write(0, 0, 1));
+        (0..8).for_each(|i| put(&mut wal, &mut t, write(1, i, 1)));
+        put(&mut wal, &mut t, gone.clone());
+        put(&mut wal, &mut t, write(0, 1, 1));
+        let v = View::of(&t, "a", |l| (l.start, l.next)).unwrap();
+        let (recs, _) = v.records(&segs).unwrap();
+        let mut read = Batches::new(Place {
+            stream: "a",
+            segs: &segs,
+            store: &store,
+        });
+        assert!(store.entry(recs[0].idx).unwrap().is_none());
+        assert!(read.get(&recs[0]).unwrap().is_some());
+        (8..16).for_each(|i| put(&mut wal, &mut t, write(1, i, 1)));
+        put(&mut wal, &mut t, gone);
+        assert!(store.entry(recs[1].idx).unwrap().is_none());
+        assert!(read.get(&recs[1]).unwrap().is_some());
+    }
+
+    /// Why: a writer's batches may be in the log in another order than its own. Retention took the
+    /// later one first, and a reader was led past it with nothing said (rule `by_shown`). And the one
+    /// that stays has its bytes where the log has let go of them.
+    #[test]
+    fn a_batch_that_waited_is_kept_with_the_one_that_showed_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = leader0_storage::Config {
+            segment_size: 5 << 10,
+            spares: 0,
+            ..leader0_storage::Config::new(dir.path().join("log"))
+        };
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let (segs, mut t) = (Segs::default(), Table::new(1));
+        let write = |s, first| Do::Append {
+            s,
+            w: 0,
+            epoch: 1,
+            first,
+            n: 1,
+            salt: 0,
+        };
+        let gone = |back| Do::Drop {
+            back,
+            most: [None; 2],
+            ages: [99; 2],
+            halved: 0,
+            archive: false,
+            rest: true,
+        };
+        let mut all = vec![write(0, 1)];
+        all.extend((0..9).map(|i| write(1, i)));
+        all.push(write(0, 0));
+        all.extend((9..12).map(|i| write(1, i)));
+        // (the entry of 0, which showed both, is 11)
+        all.extend([gone(4), gone(0)]);
+        let (mut oldest, mut got) = (0, vec![]);
+        for (idx, d) in (1..).zip(&all) {
+            let b: Bytes = encode(d, |_| 0, idx, &mut oldest).into();
+            let e = Entry {
+                index: idx,
+                term: 1,
+                data: b.clone(),
+                ..Entry::default()
+            };
+            wal.write(&[e], None, 0, false).unwrap();
+            apply(&mut t, idx, &b, &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+            if [5, 13, 15, 16].contains(&idx) {
+                let h = SnapHead {
+                    seg: t.cut().seg,
+                    upto: idx,
+                    term: 1,
+                    ..SnapHead::default()
+                };
+                segs.sealed(seg::seal(dir.path(), (&wal.store, &segs), &h, &|_| true).unwrap());
+                wal.drop_to(t.left.oldest).unwrap();
+                segs.drop_to(t.left.oldest).unwrap();
+            }
+            if idx > 14 {
+                let v = View::of(&t, "a", |l| (l.start, l.next)).unwrap();
+                let recs = v.records(&segs).unwrap().0;
+                let at = Place {
+                    stream: "a",
+                    segs: &segs,
+                    store: &wal.store,
+                };
+                let there = batches(at, &recs, 1 << 20).unwrap().into_iter();
+                let first = there.map(|(b, _)| Batch::parse(b).unwrap().id.first_seq);
+                got.push(first.collect::<Vec<_>>());
+                if idx == 15 {
+                    assert!(
+                        wal.store.entry(1).unwrap().is_none(),
+                        "the log has it still"
+                    );
+                }
+            }
+        }
+        assert_eq!(got, [vec![0, 1], vec![]]);
+    }
+
+    /// Why: nodes cut their segments where they like, and all of them must show the same. A batch
+    /// whose leader's clock was behind was past an age before an older one was, and its writer
+    /// began another log: the older one came back, on the nodes that had put both in their files.
+    #[test]
+    fn where_a_node_cuts_its_log_changes_nothing_that_it_shows() {
+        let show = |cut: u64| {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = leader0_storage::Config::new(dir.path().join("log"));
+            let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+            let (segs, mut t) = (Segs::default(), Table::new(1));
+            let write = |s, w, epoch, first| Do::Append {
+                s,
+                w,
+                epoch,
+                first,
+                n: 1,
+                salt: 0,
+            };
+            let gone = |back, age| Do::Drop {
+                archive: false,
+                rest: true,
+                back,
+                most: [Some(9999); 2],
+                ages: [age; 2],
+                halved: 0,
+            };
+            let all = [
+                write(1, 0, 1, 0),
+                write(1, 0, 1, 1),
+                write(1, 0, 1, 2),
+                write(0, 1, 1, 0),
+                write(0, 0, 1, 0), // (accepted before the one before it: `time`)
+                gone(99, 0),
+                write(0, 0, 2, 0),
+                write(1, 0, 1, 3),
+                gone(0, 12),
+            ];
+            let mut oldest = 0;
+            for (idx, d) in (1..).zip(&all) {
+                let b: Bytes = encode(d, |_| 0, idx, &mut oldest).into();
+                let e = Entry {
+                    index: idx,
+                    term: 1,
+                    data: b.clone(),
+                    ..Entry::default()
+                };
+                wal.write(&[e], None, 0, false).unwrap();
+                apply(&mut t, idx, &b, &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+                if idx == cut || idx == 9 {
+                    let h = SnapHead {
+                        seg: t.cut().seg,
+                        upto: idx,
+                        term: 1,
+                        ..SnapHead::default()
+                    };
+                    segs.sealed(seg::seal(dir.path(), (&wal.store, &segs), &h, &|_| true).unwrap());
+                    segs.drop_to(t.left.oldest).unwrap();
+                }
+            }
+            let v = View::of(&t, "a", |l| (l.start, l.next)).unwrap();
+            let recs = v.records(&segs).unwrap().0;
+            recs.iter().map(|r| r.idx).collect::<Vec<_>>()
+        };
+        for cut in 4..9 {
+            assert_eq!(show(cut), [4, 5, 7], "cut at {cut}");
+        }
+    }
+
+    /// Why: a segment's index is done while reads go through its records in memory. One that is in
+    /// the middle of them goes on in the index: what it has, it must not take again, or an owner
+    /// that replays its log has an event twice.
+    #[test]
+    fn a_segment_sealed_in_the_middle_of_a_read_is_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = leader0_storage::Config::new(dir.path().join("log"));
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let (segs, mut t) = (Segs::default(), Table::new(1));
+        for first in 0..3 {
+            let d = Do::Append {
+                s: 0,
+                w: 0,
+                epoch: 1,
+                first,
+                n: 1,
+                salt: 0,
+            };
+            let b: Bytes = encode(&d, |_| 0, first + 1, &mut 0).into();
+            let e = Entry {
+                index: first + 1,
+                term: 1,
+                data: b.clone(),
+                ..Entry::default()
+            };
+            wal.write(&[e], None, 0, false).unwrap();
+            apply(&mut t, first + 1, &b, &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+        }
+        let f = Arc::new(t.cut());
+        segs.sealing(f.clone());
+        let mut v = View::of(&t, "a", |l| (0, l.next)).unwrap();
+        v.step(&segs).unwrap();
+        // (a stream may have tens of thousands of logs, and a view names each)
+        let recs = v.recs.len() * size_of::<Rec>();
+        let logs = v.logs.len() * size_of::<Want>() + v.logs[0].writer.len();
+        assert!(recs > 0 && v.logs.len() == 1 && v.held() == recs + logs);
+        let h = SnapHead {
+            seg: f.seg,
+            upto: 3,
+            term: 1,
+            ..SnapHead::default()
+        };
+        segs.sealed(seg::seal(dir.path(), (&wal.store, &segs), &h, &|_| true).unwrap());
+        let (recs, _) = v.records(&segs).unwrap();
+        assert_eq!(recs.iter().map(|r| r.first).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    /// Reads of all the streams from `from` on, begun.
+    fn begin(t: &Table, from: u64) -> Vec<View> {
+        let of = |n: &&str| View::of(t, n, |l| (from, l.next));
+        STREAMS.iter().filter_map(of).collect()
+    }
+
+    /// Their rest: each log's batches that are there by now, and maybe some before them that went
+    /// since the read began (`now`: it began just now, and has none).
+    fn check(
+        t: &Table,
+        (now, views): (bool, Vec<View>),
+        segs: &Segs,
+        wal: &Wal,
+        shown: &BTreeMap<(u32, u32, u64), (Rec, Bytes)>,
+    ) -> Result<(), TestCaseError> {
+        for v in views {
+            let row = t.find(&v.stream).unwrap();
+            // (the newest that retention took: none before it is seen)
+            let s = &t.streams[row as usize];
+            let all = shown.range((row, 0, 0)..(row + 1, 0, 0)).map(|x| &x.1.0);
+            let gone = all.filter(|r| !t.sees(s).has(r.born()));
+            let gone = gone.map(|r| r.upto).max();
+            let at = Place {
+                stream: &v.stream.clone(),
+                segs,
+                store: &wal.store,
+            };
+            let (recs, logs) = v.records(segs).unwrap();
+            let mut read = Batches::new(at);
+            let (mut got, mut first) = (vec![], None);
+            for r in &recs {
+                match read.get(r).unwrap() {
+                    Some(b) => {
+                        first.get_or_insert((b.clone(), r.accept_ms));
+                        got.push((b, r.accept_ms));
+                    }
+                    // (a page ends before one that went since: `page`)
+                    None => got.clear(),
+                }
+            }
+            for l in &logs {
+                let all: Vec<_> = (shown.range((row, l.lid, 0)..=(row, l.lid, u64::MAX)))
+                    .filter(|(_, (r, _))| r.end() > l.from && r.first < l.to)
+                    .map(|(_, (r, b))| (Some(r.upto) > gone, b.clone()))
+                    .collect();
+                let mine: Vec<_> = got
+                    .iter()
+                    .filter(|(b, _)| {
+                        let b = Batch::parse(b.clone()).unwrap();
+                        (&*b.id.log.writer, b.id.log.epoch) == (&*l.writer, l.epoch)
+                    })
+                    .map(|(b, _)| b.clone())
+                    .collect();
+                if t.streams[row as usize].log(l.lid).is_none() {
+                    continue; // (deleted since)
+                }
+                // (the log's last ones, always: what is gone of it is its beginning)
+                let mut mine = mine.into_iter().peekable();
+                let (mut more, mut began) = (0, false);
+                for (left, b) in all {
+                    let is = mine.next_if_eq(&b).is_some();
+                    prop_assert!(is || !began, "{} {:?}: one within is gone", at.stream, l);
+                    began |= is;
+                    prop_assert!(is || !left, "{} {:?}: a hole", at.stream, l);
+                    more += (is && !left) as usize;
+                }
+                prop_assert!(mine.next().is_none());
+                prop_assert!(
+                    !now || more == 0,
+                    "{} {:?}: more than is left",
+                    at.stream,
+                    l
+                );
+            }
+            // a page is a start of it, and never none of what there is
+            let page = batches(at, &recs, 1).unwrap();
+            prop_assert_eq!(page.first(), first.as_ref());
+            // (and a read by time that is given a record twice has its events once, and counts
+            // the room they take once)
+            let twice = [&recs[..], &recs[..]].concat();
+            for limit in [1, 3, usize::MAX] {
+                let once = by_time(at, &recs, 0, limit).map_err(|e| format!("{e:#}"));
+                let again = by_time(at, &twice, 0, limit).map_err(|e| format!("{e:#}"));
+                prop_assert_eq!(again, once);
+            }
+        }
+        Ok(())
+    }
+
+    /// Why: what a read lacks is retention's or damage, and a reader told of the wrong one takes a
+    /// hole for all there is.
+    #[test]
+    fn a_page_ends_at_what_went_and_damage_is_no_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = leader0_storage::Config::new(dir.path().join("log"));
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let (segs, mut t) = (Segs::default(), Table::new(1));
+        let mut fills = vec![];
+        for first in 0..3 {
+            let d = Do::Append {
+                s: 0,
+                w: 0,
+                epoch: 1,
+                first,
+                n: 1,
+                salt: 0,
+            };
+            let b: Bytes = encode(&d, |_| 0, first + 1, &mut 0).into();
+            let e = Entry {
+                index: first + 1,
+                term: 1,
+                data: b.clone(),
+                ..Entry::default()
+            };
+            wal.write(&[e], None, 0, false).unwrap();
+            apply(&mut t, first + 1, &b, &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+            if first < 2 {
+                fills.push(Arc::new(t.cut()));
+            }
+        }
+        // the second segment's index is there, and the first's is still being made
+        let seal = |seg, upto| {
+            let h = SnapHead {
+                seg,
+                upto,
+                term: 1,
+                ..SnapHead::default()
+            };
+            seg::seal(dir.path(), (&wal.store, &segs), &h, &|_| true).unwrap()
+        };
+        let one = seal(1, 1);
+        segs.sealed(seal(2, 2));
+        segs.sealing(fills[0].clone());
+        let v = || View::of(&t, "a", |l| (0, l.next)).unwrap();
+        let e = v().records(&segs).unwrap_err().to_string();
+        assert!(e.contains("segment 1 has no index"), "{e}");
+        segs.sealed(one);
+        let (mut recs, _) = v().records(&segs).unwrap();
+        // (an entry that went as the page was read)
+        recs[1].idx = 77;
+        let at = Place {
+            stream: "a",
+            segs: &segs,
+            store: &wal.store,
+        };
+        let (got, all) = page(at, &recs, 1 << 20).unwrap();
+        assert_eq!((got.len(), all), (1, false));
+        // (and none before it: what is there still)
+        let (got, all) = page(at, &recs[1..], 1 << 20).unwrap();
+        assert_eq!((got.len(), all), (1, true));
+    }
+
+    /// Why: a disk may give other bytes than it was given, or an error in place of them. A peer
+    /// has the batch either way.
+    #[test]
+    fn an_entry_that_the_disk_does_not_give_is_a_lost_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let cfg = leader0_storage::Config {
+            tail_cache_bytes: 0,
+            ..leader0_storage::Config::new(log.clone())
+        };
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let (segs, mut t) = (Segs::default(), Table::new(1));
+        let d = Do::Append {
+            s: 0,
+            w: 0,
+            epoch: 1,
+            first: 0,
+            n: 1,
+            salt: 0,
+        };
+        let b: Bytes = encode(&d, |_| 0, 1, &mut 0).into();
+        let e = Entry {
+            index: 1,
+            term: 1,
+            data: b.clone(),
+            ..Entry::default()
+        };
+        wal.write(&[e], None, 0, false).unwrap();
+        apply(&mut t, 1, &b, &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+        for f in std::fs::read_dir(&log).unwrap() {
+            let p = f.unwrap().path();
+            if p.extension().is_some_and(|e| e == "log") {
+                std::fs::File::options()
+                    .write(true)
+                    .open(p)
+                    .unwrap()
+                    .set_len(100)
+                    .unwrap();
+            }
+        }
+        let v = View::of(&t, "a", |l| (0, l.next)).unwrap();
+        let (recs, _) = v.records(&segs).unwrap();
+        let get = || {
+            Batches::new(Place {
+                stream: "a",
+                segs: &segs,
+                store: &wal.store,
+            })
+            .get(&recs[0])
+        };
+        assert!(get().unwrap_err().is::<Damaged>());
+        let h = SnapHead {
+            seg: 1,
+            upto: 1,
+            term: 1,
+            ..SnapHead::default()
+        };
+        let sealed = seg::seal(dir.path(), (&wal.store, &segs), &h, &|_| true);
+        assert!(sealed.err().unwrap().is::<Damaged>());
+        // as a peer has it
+        segs.mend_whole(1, b);
+        assert_eq!(get().unwrap().map(|b| op::ident(&b)), Some(recs[0].ident));
+    }
+}

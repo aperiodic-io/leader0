@@ -1,0 +1,365 @@
+//! The table a cell exports (`export`) against a plain reference, while its leader is killed and
+//! started again (as it was, or on an empty disk) and streams are deleted.
+
+use super::*;
+use leader0_node::export::{ExportConfig, Exporter};
+use leader0_node::node::StreamConfig;
+
+/// Each row of the table: stream, dedup key, payload.
+type Rows = Vec<(String, Vec<u8>, Vec<u8>)>;
+
+fn table(rt: &tokio::runtime::Runtime, cfg: &ExportConfig) -> Rows {
+    let x: Exporter = Exporter::open(cfg).unwrap();
+    let got = rt.block_on(async {
+        let at = x.prefix();
+        let table = x.replay(at, cfg.schema_string(), cfg.layout()).await?;
+        let mut rows = vec![];
+        for (path, f) in &table.files {
+            rows.extend(x.read_file(at, path, f.size).await?);
+        }
+        anyhow::Ok(rows)
+    });
+    // (a file that compaction took meanwhile: looked at again)
+    let Ok(rows) = got else {
+        return vec![];
+    };
+    let mut rows: Rows = (rows.into_iter())
+        .map(|r| (r.stream, r.key, r.payload))
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// A batch of the stream, its first event of a dedup key (which may be one sent before).
+    Append(usize, u8),
+    Delete(usize),
+    Kill {
+        wiped: bool,
+    },
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        6 => (0..2usize, 0..4u8).prop_map(|(s, k)| Step::Append(s, k)),
+        1 => (0..2usize).prop_map(Step::Delete),
+        1 => any::<bool>().prop_map(|wiped| Step::Kill { wiped }),
+    ]
+}
+
+fn run_steps(steps: &[Step]) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let export: ExportConfig = serde_json::from_value(serde_json::json!({
+        "url": format!("file://{}", out.path().display()),
+        "interval_ms": 20, "max_delay_ms": 0, "compact_grace_ms": 0, "compact_files": 3,
+        "dedup_window_ms": 300_000,
+    }))
+    .unwrap();
+    let mut cell = Cell::new(3, |c| {
+        c.export = Some(export.clone());
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("x".into(), of.clone()), ("y".into(), of)].into();
+    });
+    // by stream: its epoch, the next sequence number of its writer, and what the table is to hold
+    let mut streams = [("x", 1, 0, Rows::new()), ("y", 1, 0, Rows::new())];
+    let holds = |want: &[(&str, u64, u64, Rows); 2]| {
+        let mut want: Rows = want.iter().flat_map(|s| s.3.clone()).collect();
+        want.sort();
+        let mut got = vec![];
+        let end = now() + Duration::from_secs(30);
+        while got != want {
+            assert!(
+                now() < end,
+                "{steps:?}: the table has {got:?}, not {want:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+            got = table(&rt, &export);
+        }
+    };
+    for &step in steps {
+        match step {
+            Step::Append(i, k) => {
+                let (name, epoch, next, want) = &mut streams[i];
+                let key = format!("k{k}").into_bytes();
+                let payload = format!("{name} {epoch} {next}").into_bytes();
+                let events = [(0, &key[..], &payload[..]), (0, &[][..], &payload[..])];
+                let b = Batch::encode_keyed(&log(name, "w", *epoch), *next, &events).unwrap();
+                assert_eq!(
+                    cell.to(leader(&cell, &[0, 1, 2])).store(2, &b),
+                    AckStatus::Ok
+                );
+                *next += 2;
+                if !want.iter().any(|r| r.1 == key) {
+                    want.push((name.to_string(), key, payload.clone()));
+                }
+                want.push((name.to_string(), vec![], payload));
+            }
+            Step::Delete(i) => {
+                let (name, epoch, next, want) = &mut streams[i];
+                let at = leader(&cell, &[0, 1, 2]);
+                let c = Control::Delete {
+                    stream: name.to_string(),
+                };
+                cell.to(at).tell(&c).unwrap();
+                (*epoch, *next) = (*epoch + 1, 0);
+                want.clear();
+            }
+            Step::Kill { wiped } => {
+                // (what the table is to hold is there: the dedup ids are then in every log)
+                holds(&streams);
+                let at = leader(&cell, &[0, 1, 2]);
+                cell.up[at].take().unwrap().end().unwrap();
+                if wiped {
+                    std::fs::remove_dir_all(&cell.cfgs[at].data_dir).unwrap();
+                }
+                cell.start(at);
+                // (two disks of three lost at once are a lost cell: till the new one is taken in)
+                if wiped {
+                    until("the new disk is taken in", || {
+                        cell.metric(at, "leader0_control_rejoining") == 0
+                            && (0..3).all(|n| cell.metric(n, "leader0_voters_changing") == 0)
+                    });
+                }
+            }
+        }
+    }
+    holds(&streams);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 6, max_shrink_iters: 40, ..Default::default() })]
+    /// Why: whichever node exports, each event is in the table once, each dedup id once, and
+    /// nothing of a deleted stream.
+    #[test]
+    fn the_table_is_the_reference_s(steps in prop::collection::vec(step(), 1..14)) {
+        run_steps(&steps);
+    }
+}
+
+/// Why: a node that comes to lead has no list of the ids the last one wrote: it reads them from
+/// its log, or a copy of an id would be exported again.
+#[test]
+fn a_new_leader_skips_a_copy_of_an_id_the_last_one_exported() {
+    use Step::{Append, Delete, Kill};
+    let steps = [
+        Append(0, 1),
+        Append(1, 1),
+        Kill { wiped: false },
+        Append(0, 1),
+        Kill { wiped: true },
+        Append(0, 1),
+        Kill { wiped: true },
+        Append(0, 1),
+        Delete(0),
+        Append(0, 1),
+        Append(1, 1),
+    ];
+    run_steps(&steps);
+}
+
+/// Why: an export that could not write for a while goes on from what retention left, and says how
+/// much it passed over; it neither stops at the gap nor reads what was dropped.
+#[test]
+fn an_export_that_retention_overtook_goes_on_from_what_is_left() {
+    let out = tempfile::tempdir().unwrap();
+    let at = out.path().join("table");
+    // (a file where the table's directory is to be: every pass fails)
+    std::fs::write(&at, b"").unwrap();
+    let export: ExportConfig = serde_json::from_value(serde_json::json!({
+        "url": format!("file://{}", at.display()), "interval_ms": 20, "max_delay_ms": 0,
+    }))
+    .unwrap();
+    let cell = Cell::new(1, |c| {
+        c.export = Some(export.clone());
+        let of = StreamConfig {
+            export: true,
+            retention_bytes: Some(1000),
+            ..Default::default()
+        };
+        c.streams = [("x".into(), of)].into();
+    });
+    let l = log("x", "w", 1);
+    let mut to = cell.to(leader(&cell, &[0]));
+    (0..40).for_each(|i| assert_eq!(to.store(1, &batch(&l, i, 1, 0)), AckStatus::Ok));
+    until("a pass failed", || {
+        cell.metric(0, "leader0_export_failures_total") > 0
+    });
+    until("retention took some", || {
+        let ends = to.tell(&Control::Ends { stream: "x".into() });
+        matches!(ends, Ok(ControlResp::Ends { ends, .. }) if ends.iter().any(|e| e.2 > 0))
+    });
+    std::fs::remove_file(&at).unwrap();
+    until("it skipped what went", || {
+        cell.metric(0, "leader0_export_skipped_total") > 0
+            && cell.metric(0, "leader0_export_rows_total") > 0
+    });
+    let skipped = cell.metric(0, "leader0_export_skipped_total");
+    assert_eq!(
+        skipped + cell.metric(0, "leader0_export_rows_total"),
+        40,
+        "each event is in the table or counted"
+    );
+}
+
+/// Why: the exporter asks a cell's node as it asks a lone one. A log of a stream with two writers
+/// is read alone, a stream that is not there gives nothing, and a node that stops says nothing
+/// that a pass would take for the logs' end.
+#[test]
+fn a_cell_s_host_reads_one_log_at_a_time_and_nothing_of_a_node_that_stops() {
+    use leader0_node::export::Host;
+    let x = StreamConfig {
+        export: true,
+        ..Default::default()
+    };
+    let (dir, mut n, mut to, _) = lone(|c| c.streams = [("x".into(), x.clone())].into());
+    for w in ["w1", "w2"] {
+        let b = encode_append(1, &batch(&log("x", w, 1), 0, 2, 0));
+        to.put(Kind::Append, &b).unwrap();
+    }
+    until("both are applied", || {
+        n.turn().unwrap();
+        let t = &n.core.table;
+        t.get("x")
+            .is_some_and(|s| s.logs.iter().all(|l| l.next == 2) && s.logs.len() == 2)
+    });
+    let cfg = n.cfg.clone();
+    let db = |name: &str| leader0_node::summary::Db::open(&dir.path().join(name), 1 << 20).unwrap();
+    // (a node is its loop's: the host's asks are run by this thread, the host's calls by another)
+    let (tx, asks) = std::sync::mpsc::channel::<crate::export::Ask>();
+    let tx = parking_lot::Mutex::new(tx);
+    let send = Box::new(move |f| tx.lock().send(f).is_ok());
+    let host = crate::export::host(cfg.clone(), db("a.redb"), send);
+    let calls = std::thread::spawn(move || {
+        let w1 = log("x", "w1", 1);
+        let got = host.batches(&w1, 0, 1 << 20).unwrap();
+        assert_eq!(
+            got.iter().map(|b| &b.0).collect::<Vec<_>>(),
+            [&batch(&w1, 0, 2, 0)]
+        );
+        assert_eq!(host.past_gone(&w1, 0), u64::MAX);
+        assert!(host.cursor_at("none", 0).unwrap().is_empty());
+        assert_eq!(host.appended().len(), 2);
+    });
+    while !calls.is_finished() {
+        if let Ok(f) = asks.recv_timeout(Duration::from_millis(10)) {
+            f(&n);
+        }
+    }
+    calls.join().unwrap();
+    let gone = crate::export::host(cfg, db("b.redb"), Box::new(|_| false));
+    assert!(gone.appended().is_empty() && gone.deleted_below("x") == 0);
+    let (held, e) = gone.held(&mut Default::default());
+    assert!(held.is_empty() && e.is_some());
+}
+
+/// Why: the exporter reads a log's dedup ids from where the log begins on this node. Of one whose
+/// start retention took, that is the first batch it kept: a read from before it that gave nothing
+/// would have the exporter take the log for one that holds nothing.
+#[test]
+fn a_cell_s_host_reads_a_log_whose_start_went_from_the_first_it_kept() {
+    use leader0_node::export::Host;
+    let x = StreamConfig {
+        export: true,
+        retention_bytes: Some(1000),
+        ..Default::default()
+    };
+    let (dir, mut n, mut to, _) = lone(|c| {
+        c.retention_interval_ms = 20;
+        c.streams = [("x".into(), x.clone())].into();
+    });
+    let l = log("x", "w", 1);
+    for i in 0..40 {
+        to.put(Kind::Append, &encode_append(1, &batch(&l, i, 1, 0)))
+            .unwrap();
+    }
+    let kept = |n: &Node| {
+        let v = crate::read::View::of(&n.core.table, "x", |l| (0, l.next))?;
+        let (recs, _) = v.records(&n.core.segs).ok()?;
+        recs.first().map(|r| r.first)
+    };
+    until("retention took its start", || {
+        n.turn().unwrap();
+        let next = n.core.table.get("x").map(|s| s.logs[0].next);
+        next == Some(40) && kept(&n).is_some_and(|f| f > 0)
+    });
+    let first = kept(&n).unwrap();
+    let db = leader0_node::summary::Db::open(&dir.path().join("a.redb"), 1 << 20).unwrap();
+    let (tx, asks) = std::sync::mpsc::channel::<crate::export::Ask>();
+    let tx = parking_lot::Mutex::new(tx);
+    let send = Box::new(move |f| tx.lock().send(f).is_ok());
+    let host = crate::export::host(n.cfg.clone(), db, send);
+    let calls = std::thread::spawn(move || {
+        let got = host.batches(&l, 0, 1).unwrap();
+        assert_eq!(
+            got.iter().map(|b| &b.0).collect::<Vec<_>>(),
+            [&batch(&l, first, 1, 0)]
+        );
+    });
+    while !calls.is_finished() {
+        if let Ok(f) = asks.recv_timeout(Duration::from_millis(10)) {
+            f(&n);
+        }
+    }
+    calls.join().unwrap();
+}
+
+/// Why: the export's ids are a database of the node's. A write of it that failed fences it
+/// (`Db::fence_with`, the export's `fatal`): it may have lost what it wrote, and the node stops, as
+/// at an fsync of its log that fails (Ack means durable), to recover at its next start.
+#[test]
+fn a_node_whose_export_database_is_fenced_stops() {
+    let out = tempfile::tempdir().unwrap();
+    let export: ExportConfig = serde_json::from_value(serde_json::json!({
+        "url": format!("file://{}", out.path().join("table").display()), "interval_ms": 20,
+    }))
+    .unwrap();
+    let x = StreamConfig {
+        export: true,
+        ..Default::default()
+    };
+    let (_dir, mut n, _to, _) = lone(|c| {
+        c.export = Some(export.clone());
+        c.streams = [("x".into(), x.clone())].into();
+    });
+    n.turn().unwrap();
+    let fatal = n.export.as_ref().expect("it exports").fatal.clone();
+    fatal.store(true, std::sync::atomic::Ordering::Release);
+    let end = now() + Duration::from_secs(20);
+    let e = loop {
+        if let Err(e) = n.turn() {
+            break e;
+        }
+        assert!(now() < end, "it goes on");
+    };
+    let fatal = matches!(e.downcast_ref(), Some(leader0_storage::Error::Fatal(_)));
+    assert!(fatal, "{e:#}");
+}
+
+/// Why: a stream to export and nothing to export it to is refused before anything is written, and
+/// one that keeps its log for less than the dedup window is said to start with.
+#[test]
+fn an_export_s_config_is_refused_or_said_before_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = NodeConfig::single(0, "d", dir.path().join("n"), "own".into());
+    let x = StreamConfig {
+        export: true,
+        retention_ms: Some(1),
+        ..Default::default()
+    };
+    c.streams = [("x".into(), x)].into();
+    let e = crate::export::check(&c).unwrap_err().to_string();
+    assert!(e.contains("\"x\" export"), "{e}");
+    let export = serde_json::json!({
+        "url": format!("file://{}", dir.path().join("t").display()), "dedup_window_ms": 1000,
+    });
+    c.export = Some(serde_json::from_value(export).unwrap());
+    std::fs::create_dir_all(&c.data_dir).unwrap();
+    crate::export::check(&c).unwrap();
+    assert!(leader0_node::export::ids::short_logs(&c).is_some());
+    assert!(crate::export::open(&c).unwrap().is_some());
+}

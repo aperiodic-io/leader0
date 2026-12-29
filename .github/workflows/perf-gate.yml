@@ -6,7 +6,7 @@ run-name: "${{ github.event.pull_request.draft && 'draft: lint alone' || '' }}"
 on:
   pull_request:
     # (what the measured binaries are built from: scripts/ci-paths.py holds it to that)
-    paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/object/**", "crates/cluster/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
+    paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/object/**", "crates/cell/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
     inputs:
@@ -25,13 +25,11 @@ jobs:
   # Wall-clock throughput, the pull request against its merge base, every row's runs on one runner,
   # alternating (bench/perf-gate/gate.py), and every row in one job: in three, each built both
   # sides, a quarter of the gate's minutes, to end 13 minutes sooner. The rows:
-  # storage group commit, a 3-node mesh durable and with
-  # write caching, one record a batch through the SDK's window from one producer and from 16,
-  # follows and a catch-up reader, owned healthy appends and cold takeovers, one owned stream
-  # against one plain stream (one producer, batches of 100, durable: msg/s and ack p99), more
-  # streams than fit in RAM on one node (ack p99), and the
-  # Go SDK's batch path. Catches what instruction counts
-  # (crates/cluster/benches/gate.rs) cannot see: fsync, syscalls, threads, the network. The base's
+  # storage group commit, a 3-node cluster from 6 writers and from 128, one record a batch through
+  # the SDK's window from one producer and from 16, bursts, follows and a catch-up reader, owned
+  # healthy appends and cold takeovers, one owned stream against one plain stream (one producer,
+  # batches of 100: msg/s and ack p99), many streams on one node (ack p99), all durable, and the
+  # Go SDK's batch path. It runs the built binaries: fsync, syscalls, threads, the network. The base's
   # binaries are kept per merge base and workflow: the next push with the same base builds only the
   # head's.
   # ponytail: per PR (a PR's caches are its own); main saving each commit's would serve every PR
@@ -62,11 +60,14 @@ jobs:
             # (the node and the bench in one build, as AGENTS.md has it: apart, the bench built the
             # node's crates again for its own features. A merge base from before the bench has
             # none: the gate runs it with the head's)
+            # (a merge base from before the engine builds the node from the cluster crate)
+            node=leader0-cell
+            [ -d crates/cell ] || node=leader0-cluster
             if [ -d crates/bench ]; then
-              cargo build --release --locked -p leader0-cluster -p leader0-bench --bin leader0-node --bin leader0-bench
+              cargo build --release --locked -p "$node" -p leader0-bench --bin leader0-node --bin leader0-bench
               cp target/release/leader0-bench "$1"/
             else
-              cargo build --release --locked -p leader0-cluster --bin leader0-node
+              cargo build --release --locked -p "$node" --bin leader0-node
             fi
             # (apart: an example's build takes the dev-dependencies, the node's test hooks with them)
             cargo build --release --locked -p leader0-storage --example throughput
@@ -85,4 +86,8 @@ jobs:
       - if: steps.build.outputs.built == 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with: { path: "${{ runner.temp }}/base", key: "${{ steps.base.outputs.key }}" }
+      # (the builds are copied out: their target directory, several GB, is room the rows' nodes
+      # write in; a cell takes the single-record rows at ~1M msg/s, and on a full disk refuses
+      # writes, which the gate then reports instead of a number)
+      - run: rm -rf target && df -h "$RUNNER_TEMP"
       - run: python3 bench/perf-gate/gate.py --base "$RUNNER_TEMP/base" --head "$RUNNER_TEMP/head"

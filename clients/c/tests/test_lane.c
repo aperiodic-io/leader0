@@ -356,7 +356,7 @@ static void model_no_memory_to_learn_a_leader_is_not_nobody(void) {
 /* node `node` answers attempt `no` of batch s */
 static void answers(l0_producer *p, size_t node, uint64_t s, uint64_t no, uint8_t status, uint64_t now) {
     way *w = way_to(p, node);
-    const uint8_t ack[10] = {status, 2};
+    const uint8_t ack[8] = {(uint8_t)(ACK_BY_ID | status), 2};
     w->k->in.len = 0;
     buf_put(&w->k->in, ack, sizeof ack);
     w->k->heard++;

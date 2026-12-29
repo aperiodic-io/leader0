@@ -20,6 +20,7 @@ const FILE: &str = concat!(
 /// Each entry's pin (`digest`): an entry is never changed, and goes only with its format or that
 /// of the batches it holds.
 const PINS: &[(&str, &str)] = &[
+    ("PCAP v2 refused", "c8a6b24a7e11f2c4"),
     ("PCAP v3", "ae62204cdfcc6c78"),
     ("PCAP v3 split", "c1c668e076a31db8"),
     ("PCAP v4 refused", "958f9d866117feb2"),
@@ -171,8 +172,9 @@ fn every_archive_object_reads_as_it_did_and_today_s_writes_its_pinned_bytes() {
     ];
     let old = as_version(&raw, raw[4] - 1);
     made.push((name(&old, " refused"), old, true));
-    // (a pack of 2 still reads: the version past this one's is refused)
-    let new = as_version(&packed, packed[4] + 1);
-    made.push((name(&new, " refused"), new, true));
+    // (a pack of 2, a release before's, is refused, as the version past this one's is: that
+    // entry, of before this pack's refusal of 2, reads as `retired` does)
+    let old = as_version(&packed, packed[4] - 1);
+    made.push((name(&old, " refused"), old, true));
     check(FILE, PINS, &made, read, retired);
 }

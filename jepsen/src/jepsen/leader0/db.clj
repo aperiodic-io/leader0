@@ -32,24 +32,21 @@
 (defn config
   "The node's config: every other node of the test is a peer, each in its own failure domain."
   [test node]
-  (cond-> {:id                 (node-id test node)
-           :domain             (str "d" (node-id test node))
-           :data_dir           data-dir
-           :token              (:token test)
-           :listen_tcp         (str "0.0.0.0:" dc/port)
-           :listen_metrics     "0.0.0.0:9100"
-           :peers              (for [n (:nodes test) :when (not= n node)]
-                                 {:id (node-id test n) :domain (str "d" (node-id test n))
-                                  :addr (dc/node-addr n)})
-           :target_copies      (:target-copies test)
-           :rpc_timeout_ms     (:rpc-timeout-ms test)
-           :repair_interval_ms 1000
-           :segment_size       (* 16 1024 1024)
-           ;; (longer than any run: a resend's dedup is tested against the window, never past it)
-           :dedup_window_ms    (* 6 3600 1000)
-           :flush_delay_ms     (:flush-delay-ms test)}
-    (:control-plane test) (assoc :control true)
-    (:replace-after-ms test) (assoc :replace_after_ms (:replace-after-ms test))))
+  {:id                 (node-id test node)
+   :domain             (str "d" (node-id test node))
+   :data_dir           data-dir
+   :token              (:token test)
+   :listen_tcp         (str "0.0.0.0:" dc/port)
+   :listen_metrics     "0.0.0.0:9100"
+   :peers              (for [n (:nodes test) :when (not= n node)]
+                         {:id (node-id test n) :domain (str "d" (node-id test n))
+                          :addr (dc/node-addr n)})
+   :target_copies      (:target-copies test)
+   :rpc_timeout_ms     (:rpc-timeout-ms test)
+   :segment_size       (* 16 1024 1024)
+   ;; (longer than any run: a resend's dedup is tested against the window, never past it)
+   :dedup_window_ms    (* 6 3600 1000)
+   :flush_delay_ms     (:flush-delay-ms test)})
 
 (defn lazyfs-map [] (lazyfs/lazyfs {:dir data-dir :lazyfs-dir (str root "/lazyfs")}))
 

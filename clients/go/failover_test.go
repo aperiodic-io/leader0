@@ -52,8 +52,8 @@ func TestPublishingKeepsItsRateWhenANodeIsFrozen(t *testing.T) {
 
 func publishThroughAFault(t *testing.T, fault func(*cluster, int)) {
 	c := startCluster(t)
-	for i := range 3 { // (as the benchmark's cluster: write caching, a dedup window)
-		c.start(t, i, func(cfg map[string]any) { cfg["flush_delay_ms"] = 100 })
+	for i := range 3 { // (with a dedup window, as every test's cluster)
+		c.start(t, i, nil)
 	}
 	cl := connect(t, c)
 	// (with a dedup window every writer of a stream is on its first node: the one to fault)

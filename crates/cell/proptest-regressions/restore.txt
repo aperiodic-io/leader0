@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 41734a1e1406c25f70520d9a63b8ba611fe4f1127bbd451b06df5f2168c63ccb # shrinks to logs = [2, 1, 0]
+cc cf30cee46ac9d88a6b9734b1ebc9ddababc155b8c47a20ab86531a97ab2373f3 # shrinks to revoked = 1, live = 4
+cc 4f4889b3e37ee76487d98d49674553b4295d918d8d6c07e9cdc7cc2b25e16561 # shrinks to was = [], meanwhile = [CreateTenant { id: "c-1" }, IssueKey { tenant: "c-1", key: "k", digest: [110, 52, 11, 156, 255, 179, 122, 152, 156, 165, 68, 230, 187, 120, 10, 44, 120, 144, 29, 63, 179, 55, 56, 118, 133, 17, 163, 6, 23, 175, 160, 29], read: true, write: false, expires_ms: None }], runs = [], leaves = false
+cc 70cd767fe87f4225ceacce2d54b299f4b1fe196ec79fad90383b4cd044f61a60 # shrinks to was = [CreateTenant { id: "a" }, CreateTenant { id: "b" }], meanwhile = [], runs = [(0, false)], leaves = true

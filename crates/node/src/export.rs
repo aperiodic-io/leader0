@@ -38,6 +38,7 @@ mod bounds;
 pub mod compactor;
 pub use bounds::split_by;
 mod delta;
+mod host;
 mod iceberg;
 pub mod ids;
 #[cfg(feature = "fuzz")]
@@ -50,12 +51,13 @@ pub mod fuzz {
 }
 pub use iceberg::{live_files_iceberg, scan_iceberg};
 
-use crate::addon::Addon;
+#[cfg(test)]
 use crate::node::LocalNode;
 use crate::obj::Bucket;
 use crate::proto::{Batch, LogId};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
+pub use host::{Host, Next};
 use object_store::path::Path;
 use object_store::{ObjectStore, PutMode};
 use serde::{Deserialize, Serialize};
@@ -230,9 +232,9 @@ pub trait Ext: Default + Send + Sync + 'static {
     /// The kind's step before a scope's table is read (a pass's first, or after a failed one).
     fn open(x: &Exporter<Self>, st: &mut State<Self>) -> impl Future<Output = Result<()>> + Send;
     /// The kind's step before the files of `parts` are put, the export's removes `removes`.
-    fn commit<A: Addon>(
+    fn commit<H: Host>(
         x: &Exporter<Self>,
-        node: &LocalNode<A>,
+        node: &H,
         st: &mut State<Self>,
         parts: &[(Part, Vec<Row>)],
         removes: &[String],
@@ -241,11 +243,11 @@ pub trait Ext: Default + Send + Sync + 'static {
     /// The kind's step once those files are put, before their commit.
     fn put(x: &Exporter<Self>, st: &mut State<Self>) -> impl Future<Output = Result<()>> + Send;
     /// Whether the kind's own tables have files to remove: a commit then is due.
-    fn due<A: Addon>(x: &Exporter<Self>, node: &LocalNode<A>, st: &State<Self>, now: u64) -> bool;
+    fn due<H: Host>(x: &Exporter<Self>, node: &H, st: &State<Self>, now: u64) -> bool;
     /// The kind's step at a pass's end (its own tables compacted and purged).
-    fn tidy<A: Addon>(
+    fn tidy<H: Host>(
         x: &Exporter<Self>,
-        node: &LocalNode<A>,
+        node: &H,
         st: &mut State<Self>,
         now: u64,
     ) -> impl Future<Output = Result<()>> + Send;
@@ -291,9 +293,9 @@ impl Ext for NoExt {
     async fn open(_: &Exporter<Self>, _: &mut State<Self>) -> Result<()> {
         Ok(())
     }
-    async fn commit<A: Addon>(
+    async fn commit<H: Host>(
         _: &Exporter<Self>,
-        _: &LocalNode<A>,
+        _: &H,
         _: &mut State<Self>,
         _: &[(Part, Vec<Row>)],
         _: &[String],
@@ -304,15 +306,10 @@ impl Ext for NoExt {
     async fn put(_: &Exporter<Self>, _: &mut State<Self>) -> Result<()> {
         Ok(())
     }
-    fn due<A: Addon>(_: &Exporter<Self>, _: &LocalNode<A>, _: &State<Self>, _: u64) -> bool {
+    fn due<H: Host>(_: &Exporter<Self>, _: &H, _: &State<Self>, _: u64) -> bool {
         false
     }
-    async fn tidy<A: Addon>(
-        _: &Exporter<Self>,
-        _: &LocalNode<A>,
-        _: &mut State<Self>,
-        _: u64,
-    ) -> Result<()> {
+    async fn tidy<H: Host>(_: &Exporter<Self>, _: &H, _: &mut State<Self>, _: u64) -> Result<()> {
         Ok(())
     }
 }
@@ -1966,12 +1963,25 @@ impl<X: Ext> Exporter<X> {
     /// and, once enough waits or a file is to be removed, a commit (`commit`). `now`: ms.
     /// A pass that fails forgets what it read (the model's Crash, of the exporter alone): the
     /// next reads the table and the logs again from its watermarks. It is counted.
-    pub async fn pass<A: Addon>(&self, node: &LocalNode<A>, now: u64) -> Result<()> {
+    pub async fn pass<H: Host>(&self, node: &H, now: u64) -> Result<()> {
         let r = self.pass_all(node, now).await;
         if r.is_err() {
             self.stats.failures.fetch_add(1, Relaxed);
         }
         r
+    }
+
+    /// Lets go of what was read and of the tables as they were, for a node that did not export
+    /// for a while: the next pass reads them again and each log from its watermark there.
+    pub async fn restart(&self) {
+        self.state.lock().await.clear();
+        let noted = self.dirty.noted();
+        self.dirty.settle(noted.1.keys(), &noted);
+    }
+
+    /// Something was deleted: the next pass lets go of its dedup ids.
+    pub fn deleted(&self) {
+        self.purge.store(true, Relaxed);
     }
 
     /// Its config, as `preset` fixed it.
@@ -1984,7 +1994,7 @@ impl<X: Ext> Exporter<X> {
         &self.prefix
     }
 
-    async fn pass_all<A: Addon>(&self, node: &LocalNode<A>, now: u64) -> Result<()> {
+    async fn pass_all<H: Host>(&self, node: &H, now: u64) -> Result<()> {
         let mut states = self.state.lock().await;
         self.forget(node).await?;
         // (a table not loaded (the node's start, a failed pass): every export log the node
@@ -1993,16 +2003,21 @@ impl<X: Ext> Exporter<X> {
         // (a stream that does not read is the pass's error once the others' tables are done)
         let (mut unread, mut failed) = (self.looked.lock().await, None);
         if states.is_empty() || states.values().any(|s| !s.loaded) || unread.due() {
-            let (held, e) = unread.look(&node.store);
-            failed = e.map(anyhow::Error::from);
+            let (held, e) = node.held(&mut unread);
+            failed = e;
             for f in held {
-                if node.class(&f.log.stream).is_some_and(|c| c.1.export) {
+                if node.class(&f.log.stream).is_some_and(|c| c.export) {
                     self.dirty.note(&f.log);
                 }
             }
         }
+        for log in node.appended() {
+            if node.class(&log.stream).is_some_and(|c| c.export) {
+                self.dirty.note(&log);
+            }
+        }
         let noted = self.dirty.noted();
-        let synced = node.wal.sync().await?;
+        let synced = node.synced().await?;
         let mut logs: std::collections::BTreeSet<LogId> = noted.1.keys().cloned().collect();
         logs.extend(states.values().flat_map(|s| s.read.keys().cloned()));
         let mut scopes: BTreeMap<String, std::collections::BTreeSet<LogId>> = (states.keys())
@@ -2019,7 +2034,7 @@ impl<X: Ext> Exporter<X> {
                 Some(scope) => _ = scopes.entry(scope).or_default().insert(log),
                 // (an export class's log of a stream another node exports waits noted, read
                 // once this node does: a takeover, the ExportShared model's `keep_noted`)
-                None if node.class(&log.stream).is_some_and(|c| c.1.export) => {
+                None if node.class(&log.stream).is_some_and(|c| c.export) => {
                     _ = self.away.lock().insert(log.stream);
                 }
                 None => _ = done.insert(log),
@@ -2044,8 +2059,8 @@ impl<X: Ext> Exporter<X> {
     }
 
     /// The table this node reads `log` for now: an export class's, of a stream it exports.
-    fn scope<A: Addon>(&self, node: &LocalNode<A>, log: &LogId) -> Option<String> {
-        node.class(&log.stream).filter(|c| c.1.export)?;
+    fn scope<H: Host>(&self, node: &H, log: &LogId) -> Option<String> {
+        node.class(&log.stream).filter(|c| c.export)?;
         match self.route.get() {
             Some(route) => route(&log.stream).map(|r| r.0),
             None => Some("_".into()),
@@ -2055,12 +2070,12 @@ impl<X: Ext> Exporter<X> {
     /// The epoch `stream` is deleted below: the node's delete floor, or every epoch where its
     /// tenant is deleted (`Route`'s answer), so its table is emptied and nothing more of it is
     /// written (the model's `deletes`: a tenant delete is its every stream's floor).
-    pub fn floor<A: Addon>(&self, node: &LocalNode<A>, stream: &str) -> u64 {
+    pub fn floor<H: Host>(&self, node: &H, stream: &str) -> u64 {
         let gone = (self.route.get()).is_some_and(|r| r(stream).is_some_and(|r| r.1));
         if gone {
             u64::MAX
         } else {
-            node.store.floor(stream)
+            node.deleted_below(stream)
         }
     }
 
@@ -2100,9 +2115,9 @@ impl<X: Ext> Exporter<X> {
         }
     }
 
-    async fn pass_inner<A: Addon>(
+    async fn pass_inner<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         now: u64,
         st: &mut State<X>,
         logs: &mut std::collections::BTreeSet<LogId>,
@@ -2116,16 +2131,16 @@ impl<X: Ext> Exporter<X> {
 
     /// Leaves out of `logs` those of a stream whose summary does not read: they wait, noted, and
     /// the rest of the table goes on. The pass's error once it has (`pass_all`).
-    fn readable<A: Addon>(
+    fn readable<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         logs: &mut std::collections::BTreeSet<LogId>,
         st: &mut State<X>,
     ) {
         logs.retain(|l| {
-            let read = node.store.reads(&l.stream);
+            let read = node.reads(&l.stream);
             if let Err(e) = read {
-                let e = anyhow::Error::from(e).context(format!("{l:?}"));
+                let e = e.context(format!("{l:?}"));
                 st.unread.get_or_insert(e);
                 return false;
             }
@@ -2133,9 +2148,9 @@ impl<X: Ext> Exporter<X> {
         });
     }
 
-    async fn pass_inner_delta<A: Addon>(
+    async fn pass_inner_delta<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         now: u64,
         st: &mut State<X>,
         logs: &mut std::collections::BTreeSet<LogId>,
@@ -2270,8 +2285,8 @@ impl<X: Ext> Exporter<X> {
         Ok(Path::parse(format!("{prefix}/{rel}"))?)
     }
 
-    fn window<A: Addon>(&self, node: &LocalNode<A>) -> Option<u64> {
-        self.cfg.dedup_window_ms.or(node.cfg.dedup_window_ms)
+    fn window<H: Host>(&self, node: &H) -> Option<u64> {
+        self.cfg.dedup_window_ms.or(node.window_ms())
     }
 
     /// The rows of the file an `add` names (its path, a URI).
@@ -2282,48 +2297,13 @@ impl<X: Ext> Exporter<X> {
         rows_of(bytes).with_context(|| path.to_string())
     }
 
-    async fn source_batches<A: Addon>(
-        &self,
-        node: &LocalNode<A>,
-        log: &LogId,
-        at: u64,
-        synced: leader0_storage::Lsn,
-        local: u64,
-        tier: bool,
-    ) -> Result<Option<Vec<(u64, Batch)>>> {
-        let mut got: Vec<(u64, Batch)> = vec![];
-        // (behind local retention: a tier class's from `PCAP`, else skipped; a tier log
-        // that left the disk whole says so by `trimmed` alone, its start then unknown here)
-        if at < local || (tier && node.store.trimmed(log, at)) {
-            let cold = match (tier, node.uploader.as_ref()) {
-                (true, Some(u)) => u.read_cold(node, log, at, &crate::obj::BACKGROUND).await?,
-                _ => None,
-            };
-            // (nothing anywhere at or past where the log begins here: none read; behind it, skipped)
-            let Some(chunk) = cold else {
-                return Ok((local <= at).then_some(vec![]));
-            };
-            for b in chunk.parsed()? {
-                got.push((self.accept_of(&b, None), b));
-            }
-        } else {
-            let read = node.log_batches_shared(log, at, READ_BYTES, synced);
-            for (bytes, lsn) in read.map_err(anyhow::Error::msg)? {
-                let b = Batch::parse(bytes)?;
-                got.push((self.accept_of(&b, node.store.time_at(lsn)), b));
-            }
-        }
-        got.retain(|(_, b)| b.end_seq() > at);
-        Ok(Some(got))
-    }
-
     /// The batches of `log` past where it stands, below `synced`, read into what waits: from
     /// the node's disk, from `PCAP` where a tier class's left it, or (`tier: false`) counted as
     /// skipped. Each event of a log not deleted, and not a copy within the window, is a row.
     /// False: it stopped once what waits reached `target_file_bytes`, its end not read.
-    async fn read_log<A: Addon>(
+    async fn read_log<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         log: &LogId,
         synced: leader0_storage::Lsn,
         now: u64,
@@ -2344,7 +2324,6 @@ impl<X: Ext> Exporter<X> {
                 .unwrap_or(0),
         };
         let (mut at, mut mark) = st.read.get(log).copied().unwrap_or((mark_at, mark_at));
-        let class = node.class(&log.stream).map(|c| c.1).unwrap_or_default();
         // (a Delta txn's version is a long: a log's watermark goes no further, whether a batch or
         // retention's skip would take it past, and the log is held, the rest of the table going on)
         let last = match self.cfg.format {
@@ -2353,18 +2332,22 @@ impl<X: Ext> Exporter<X> {
         };
         let (mut full, mut held) = (false, false);
         while !full && !held {
-            let (local, floor) = node.store.begins(log)?;
-            let floor = floor.max(self.floor(node, &log.stream));
-            let Some(got) = self
-                .source_batches(node, log, at, synced, local, class.tier)
-                .await?
-            else {
-                let to = local.min(last);
-                self.stats.skipped.fetch_add(to - at, Relaxed);
-                (at, mark) = (to, to);
-                held = to < local;
-                continue;
+            let next = node.next(log, at, synced, READ_BYTES).await?;
+            let floor = next.floor.max(self.floor(node, &log.stream));
+            let got = match next.got {
+                Ok(got) => got,
+                Err(local) => {
+                    let to = local.min(last);
+                    self.stats.skipped.fetch_add(to - at, Relaxed);
+                    (at, mark) = (to, to);
+                    held = to < local;
+                    continue;
+                }
             };
+            let got: Vec<(u64, Batch)> = (got.into_iter())
+                .filter(|(_, b)| b.end_seq() > at)
+                .map(|(t, b)| (self.accept_of(&b, t), b))
+                .collect();
             if got.is_empty() {
                 break;
             }
@@ -2423,9 +2406,9 @@ impl<X: Ext> Exporter<X> {
     /// Batch `b`'s events at or past `at` as rows of what waits. `Some(seq)`: the log is read
     /// again from `seq`, and the rest of the batch is not read.
     #[allow(clippy::too_many_arguments)]
-    fn rows_of<A: Addon>(
+    fn rows_of<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         b: &Batch,
         at: u64,
         accept: u64,
@@ -2437,7 +2420,7 @@ impl<X: Ext> Exporter<X> {
         let mut rows: Vec<Row> = vec![];
         // (a log of events the build stores encoded, decoded: its reader may go back to read
         // one it starts inside, and resumes there, `Ext::resume`)
-        let class = node.class(&log.stream).map(|c| c.1).unwrap_or_default();
+        let class = node.class(&log.stream).unwrap_or_default();
         // (decoded as far as what waits is a file's bytes: at least an event)
         let room = (self.cfg.target_file_bytes.saturating_sub(st.bytes)).max(1) as usize;
         if let Some((events, back)) = X::decode(&mut st.side, b, at, &class, room) {
@@ -2550,11 +2533,11 @@ impl<X: Ext> Exporter<X> {
     /// The model's `deletes`, `expire` and `file_level`: the live files whose rows are all of
     /// logs their stream is deleted below, or whose newest row is past its class's
     /// `remote_retention_ms`.
-    pub fn follow<A: Addon>(&self, node: &LocalNode<A>, table: &Table, now: u64) -> Vec<String> {
+    pub fn follow<H: Host>(&self, node: &H, table: &Table, now: u64) -> Vec<String> {
         let mut out = vec![];
         for (path, f) in &table.files {
             let deleted = self.floor(node, &f.topic) > f.max_epoch;
-            let keep = node.class(&f.topic).and_then(|c| c.1.remote_retention_ms);
+            let keep = node.keeps_ms(&f.topic);
             let expired = keep.is_some_and(|k| f.max_accept_ms.saturating_add(k) < now);
             if deleted || expired {
                 out.push(path.clone());
@@ -2567,7 +2550,7 @@ impl<X: Ext> Exporter<X> {
     /// of: a compactor beside the nodes learns of a delete from the table alone (the
     /// ExportCompactor model's `publish`). A Delta long at most: of a floor past it, which no
     /// clock's epoch reaches, the compactor drops what is below that alone.
-    fn unsaid<A: Addon>(&self, node: &LocalNode<A>, table: &Table) -> Vec<(String, u64)> {
+    fn unsaid<H: Host>(&self, node: &H, table: &Table) -> Vec<(String, u64)> {
         let topics: BTreeSet<&String> = table.files.values().map(|f| &f.topic).collect();
         (topics.into_iter())
             .map(|t| (t.clone(), self.floor(node, t).min(i64::MAX as u64)))
@@ -2580,9 +2563,9 @@ impl<X: Ext> Exporter<X> {
     /// writer took the version, and this one reads the versions it missed and commits at the
     /// next (`catch_up`, the ExportShared model's `rebase`). Rows of a log deleted since they
     /// were read, or past retention, are not written (`drop_deleted`, `expire`).
-    async fn commit<A: Addon>(
+    async fn commit<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         st: &mut State<X>,
         removes: Vec<String>,
         now: u64,
@@ -2590,9 +2573,7 @@ impl<X: Ext> Exporter<X> {
         let v = st.table.as_ref().context("no table")?.next;
         let mut parts = vec![];
         for (part, rows) in std::mem::take(&mut st.rows) {
-            let keep = node
-                .class(&part.topic)
-                .and_then(|c| c.1.remote_retention_ms);
+            let keep = node.keeps_ms(&part.topic);
             let floor = self.floor(node, &part.topic);
             let rows: Vec<Row> = (rows.into_iter())
                 .filter(|r| r.epoch >= floor)
@@ -2631,7 +2612,7 @@ impl<X: Ext> Exporter<X> {
             let name = format!(
                 "{}/{min}-{max}-{}-{v}_{n}-{r:016x}.parquet",
                 part.dir(),
-                node.cfg.id
+                node.id()
             );
             let size = bytes.len() as u64;
             self.put_object(&Self::at(&st.prefix, &name)?, bytes.into(), PutMode::Create)
@@ -2836,7 +2817,7 @@ impl<X: Ext> Exporter<X> {
     /// The floor of `stream` where this node exports it, else 0 (nothing below it): the node that
     /// writes a stream's rows is the one that writes its files again (`mixed`). Another would
     /// not see what that one is about to commit.
-    pub fn own_floor<A: Addon>(&self, node: &LocalNode<A>, stream: &str) -> u64 {
+    pub fn own_floor<H: Host>(&self, node: &H, stream: &str) -> u64 {
         match self.route.get().is_none_or(|r| r(stream).is_some()) {
             true => self.floor(node, stream),
             false => 0,
@@ -2856,12 +2837,7 @@ impl<X: Ext> Exporter<X> {
     /// and is dropped if a delete came while it was written (`drop_deleted`); refused, it
     /// commits on the versions missed only while every file it merges is live in them
     /// (`live_check`).
-    pub async fn compact<A: Addon>(
-        &self,
-        node: &LocalNode<A>,
-        st: &mut State<X>,
-        now: u64,
-    ) -> Result<()> {
+    pub async fn compact<H: Host>(&self, node: &H, st: &mut State<X>, now: u64) -> Result<()> {
         let floor = |topic: &str| self.own_floor(node, topic);
         let table = st.table.as_ref().context("no table")?;
         if !self.mixed(table, floor).is_empty() {
@@ -3004,9 +2980,9 @@ impl<X: Ext> Exporter<X> {
     }
 
     /// One compaction of `compact`: `picked`, files of the partition at `dir`, merged.
-    pub async fn merge<A: Addon>(
+    pub async fn merge<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         st: &mut State<X>,
         dir: &str,
         picked: Vec<(String, File)>,
@@ -3014,8 +2990,8 @@ impl<X: Ext> Exporter<X> {
     ) -> Result<()> {
         let topic = picked[0].1.topic.clone();
         let by = By {
-            id: node.cfg.id.to_string(),
-            keep: node.class(&topic).and_then(|c| c.1.remote_retention_ms),
+            id: node.id().to_string(),
+            keep: node.keeps_ms(&topic),
             floor: &|_| self.floor(node, &topic),
         };
         self.merge_by(&by, st, dir, picked, now).await
@@ -5409,37 +5385,6 @@ mod model_export {
         Overtaken,
     }
 
-    /// Why: a table's rows stay (Delta's log is the export's record): a batch a peer holds
-    /// other bytes under, contested here (`LocalNode::contest`), is exported by no pass, nor
-    /// what follows it in its log, until it is settled (the review of an earlier change, M2).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_contested_batch_is_exported_once_settled_and_not_before() {
-        let (data, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let node = LocalNode::open(config(data.path(), dir.path()))
-            .await
-            .unwrap();
-        let log = LogId {
-            stream: "s".into(),
-            writer: "w".into(),
-            epoch: 1,
-        };
-        let mut batches = vec![];
-        for seq in 0..3u64 {
-            let n = format!("{{\"n\":{seq}}}");
-            let b = Batch::encode_keyed(&log, seq, &[(1_796_428_800_000_000, b"", n.as_bytes())])
-                .unwrap();
-            assert!(node.append(1, b.clone()).await.is_success());
-            batches.push(Batch::parse(b).unwrap());
-        }
-        node.contest(&batches[1]);
-        node.export_pass_at(crate::store::now_ms()).await.unwrap();
-        let seqs = |t: Vec<Event>| t.into_iter().map(|e| e.1).collect::<Vec<_>>();
-        assert_eq!(seqs(table(dir.path()).await), [0]);
-        node.settle(&batches[1].id);
-        node.export_pass_at(crate::store::now_ms()).await.unwrap();
-        assert_eq!(seqs(table(dir.path()).await), [0, 1, 2]);
-    }
-
     /// Two nodes that export to one table, each its own writer's log: `a` read it, then `b`
     /// committed on, and the log was cleaned up to `b`'s checkpoint, the last commit `a` read
     /// left there if `kept` (its delete failed, or is yet to come). With what was appended.
@@ -7663,6 +7608,7 @@ mod model_export {
 /// its steps counted), against what Core alone does (`NoExt`).
 #[cfg(test)]
 mod props_ext {
+    use super::Host;
     use super::*;
     use crate::node::{NodeConfig, StreamConfig};
 
@@ -7744,9 +7690,9 @@ mod props_ext {
             st.side.add("open");
             Ok(())
         }
-        async fn commit<A: crate::addon::Addon>(
+        async fn commit<H: Host>(
             _: &Exporter<Self>,
-            _: &LocalNode<A>,
+            _: &H,
             st: &mut State<Self>,
             parts: &[(Part, Vec<Row>)],
             _: &[String],
@@ -7760,17 +7706,12 @@ mod props_ext {
             st.side.add("put");
             Ok(())
         }
-        fn due<A: crate::addon::Addon>(
-            _: &Exporter<Self>,
-            _: &LocalNode<A>,
-            _: &State<Self>,
-            _: u64,
-        ) -> bool {
+        fn due<H: Host>(_: &Exporter<Self>, _: &H, _: &State<Self>, _: u64) -> bool {
             false
         }
-        async fn tidy<A: crate::addon::Addon>(
+        async fn tidy<H: Host>(
             _: &Exporter<Self>,
-            _: &LocalNode<A>,
+            _: &H,
             st: &mut State<Self>,
             _: u64,
         ) -> Result<()> {

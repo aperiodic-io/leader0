@@ -129,6 +129,21 @@ func TestAControlEventReadsAsItsTypeAndOtherEventsAsNone(t *testing.T) {
 	}
 }
 
+// ownOnceElected owns the stream, asking again while the cell elects a leader: writes wait for
+// one, and a claim not ruled on in the node's time is answered as unknown.
+func ownOnceElected(t *testing.T, cl *Client, stream string) *Owner {
+	t.Helper()
+	for end := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		o, err := cl.Own(context.Background(), stream)
+		if err == nil {
+			return o
+		}
+		if time.Now().After(end) {
+			t.Fatal(err)
+		}
+	}
+}
+
 // Against real nodes (needs leader0-node, as integration_test.go): an owner numbers its events
 // densely; one that takes over with a node down holds every acknowledged event at its number,
 // and the owner it superseded, still running, is refused at its next batch as fenced; a third,
@@ -182,10 +197,7 @@ func TestATakeoverHoldsEveryAcknowledgedEventAndFencesTheOwnerItSupersedes(t *te
 	reads(second, 15)
 	c.start(t, 1, nil)
 	c.kill(2)
-	third, err := connect(t, c).Own(ctx, "session-1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	third := ownOnceElected(t, connect(t, c), "session-1")
 	reads(third, 15)
 	if seq, err := third.Append(ctx, events(15, 1)); err != nil || seq != 15 {
 		t.Fatalf("third's append: %d %v", seq, err)
@@ -220,10 +232,7 @@ func TestAReadFromInsideABatchReadsFromThereAndLeavesOutASupersededOwnersBatch(t
 	c.start(t, 2, nil)
 	// (a new owner from the other two, which never saw it)
 	c.kill(0)
-	b, err := connect(t, c).Own(ctx, "loser/s")
-	if err != nil {
-		t.Fatal(err)
-	}
+	b := ownOnceElected(t, connect(t, c), "loser/s")
 	if _, err := b.Append(ctx, ev("b1")); err != nil {
 		t.Fatal(err)
 	}
@@ -231,16 +240,17 @@ func TestAReadFromInsideABatchReadsFromThereAndLeavesOutASupersededOwnersBatch(t
 	// (node 0 brought up to the new owner's log: with node 2 down, it is needed)
 	c.kill(2)
 	if _, err := b.Append(ctx, ev("b2", "b3")); err != nil {
-		// (b's owner ran on node 2: its client claims again, and sends at the number it expects)
-		var r *OwnerAnswer
-		if !errors.As(err, &r) || r.Code != "reclaim" {
-			t.Fatal(err)
-		}
-		if b, err = connect(t, c).Own(ctx, "loser/s"); err != nil || b.Len() != 2 {
-			t.Fatalf("claimed again: %v", err)
-		}
-		if _, err := b.Append(ctx, ev("b2", "b3")); err != nil {
-			t.Fatal(err)
+		// (the cell was electing a leader, or the claim was lost with it: claimed again, the
+		// batch sent at the number after what is stored)
+		b = ownOnceElected(t, connect(t, c), "loser/s")
+		switch b.Len() {
+		case 2:
+			if _, err := b.Append(ctx, ev("b2", "b3")); err != nil {
+				t.Fatal(err)
+			}
+		case 4: // (stored, its answer lost)
+		default:
+			t.Fatalf("claimed again at %d after %v", b.Len(), err)
 		}
 	}
 	all := []string{"a0", "b1", "b2", "b3"}

@@ -402,8 +402,9 @@ proptest! {
 
 /// Why: a data directory of a node before the streams database has only
 /// `<data_dir>/floors` (PCF1) for what its streams' retention forgot, which no release kept
-/// since writes (features/upgrade.feature). A rebuild from the log next to one is refused,
-/// naming it, not started as if retention had forgotten nothing; without it, it starts.
+/// since writes. A start next to one, a rebuild from the log too, is refused naming it and
+/// what the operator does, not started as if retention had forgotten nothing; without it, it
+/// starts.
 #[test]
 fn a_rebuild_beside_a_floors_file_is_refused_naming_it() {
     let d = tempfile::tempdir().unwrap();
@@ -427,6 +428,7 @@ fn a_rebuild_beside_a_floors_file_is_refused_naming_it() {
         std::fs::write(d.path().join("floors"), encode_floors(&floors)).unwrap();
         let e = format!("{:#}", Node::open(c.clone()).await.err().unwrap());
         assert!(e.contains("floors") && e.contains("PCF1"), "{e}");
+        assert!(e.contains("start on an empty data directory"), "{e}");
         std::fs::remove_file(d.path().join("floors")).unwrap();
         let node = Node::open(c.clone()).await.unwrap();
         let c0 = node.store.cursor_at("r", 0).unwrap();

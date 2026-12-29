@@ -1,10 +1,11 @@
 # leader0
 
-**The open-source, leaderless message broker for durable, low-latency event streams.**
+**The open-source message broker for durable, low-latency event streams.**
 
-Any node accepts writes and serves reads. There is no partition leader to elect, so clients can
-retry on another node when one fails. leader0 is built for market data, redundant collectors and
-other workloads that need many ordered streams without giving up durable replication.
+A cluster is one node or three, keeping one replicated log. Any node takes a request and serves
+reads; one of them orders the writes, and when it dies the others elect another. leader0 is built
+for market data, redundant collectors and other workloads that need many ordered streams without
+giving up durable replication.
 
 [![CI](https://github.com/aperiodic-io/leader0/actions/workflows/ci.yml/badge.svg)](https://github.com/aperiodic-io/leader0/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/aperiodic-io/leader0)](https://github.com/aperiodic-io/leader0/releases)
@@ -17,10 +18,10 @@ other workloads that need many ordered streams without giving up durable replica
 
 ## Why leader0?
 
-- **Writes continue through node failure.** Any node can accept any write; a client retries the same
-  bytes on another node instead of waiting for a leader election.
+- **A node's death costs a pause, not data.** Writes wait for the election of a new leader, and a
+  client sends its batch again: it is stored once. Writes need two of three nodes.
 - **An acknowledgement is durable.** With the default configuration and three-way replication, an
-  append is acknowledged after two nodes in different failure domains have fsynced it.
+  append is acknowledged after two of the three nodes have fsynced it.
 - **Retries and redundant producers do not create duplicate work.** Batch retries are idempotent.
   Optional event-ID deduplication lets A/B feed handlers publish the same event while readers see
   one copy within the configured window.
@@ -32,14 +33,24 @@ other workloads that need many ordered streams without giving up durable replica
   Trino and DataFusion.
 
 leader0 is self-hosted, Apache-2.0 licensed and runs as a single Linux binary. It also includes
-live scaling, automatic peer repair, retention, compaction, TLS, Prometheus metrics, backups and
-graceful drains. See the [guarantee documentation](https://leader0.com/docs/reference/guarantees)
+retention, TLS, Prometheus metrics, an off-site archive and graceful drains. More capacity is
+more clusters: which streams go to which is your choice. See the [guarantee documentation](https://leader0.com/docs/reference/guarantees)
 for the exact contract and its limits.
+
+**Not built yet** ([docs/proposals/cell.md](docs/proposals/cell.md#not-built-yet)):
+compacted streams (postponed), write caching, a cap on writer logs, `copy` into a cluster of this
+release, a one-node file backup, fair group filling between prefixes, `delete_within_ms`, a key for
+each node, tiered streams, an upload limit and separate packs for the object store, idle streams
+leaving memory, `copy_ratio`, and some metrics. A panicking request does not fail alone: one bad
+request can take the node down. Releases up to 0.10 had these; they refuse this release's data
+directory, and this release refuses theirs. Until `copy` is built, keep a 0.10 cluster for its streams.
+The agents' features (context extents, forks, the traces export) run on one node alone, the
+`leader0-node-single-agents` build: on it writes and reads stop while the node is down.
 
 ## Quickstart: a three-node Docker cluster
 
 You will start a real cluster from the published container image, write and read events, kill a
-node, and watch the cluster repair itself.
+node, and watch the cluster go on.
 
 **Prerequisites:** a Linux host with Docker Engine and `jq`. The node runs on Linux; the SDKs also
 build on other platforms. On macOS or Windows, use a Linux VM. The commands below use Docker's
@@ -116,15 +127,15 @@ docker run --rm --network host --user "$(id -u):$(id -g)" \
   --writer demo-writer-after-failover
 ```
 
-There is no election to wait for. Restart node 0 and watch it repair automatically:
+If node 0 was the leader, the write waits for the other two to elect one. Restart node 0 and it
+catches up by itself:
 
 ```sh
 docker start leader0-node-0
 docker logs -f leader0-node-0
 ```
 
-Its log includes `repair pulled missing batches`; press Ctrl-C to stop following the logs. Read
-from the repaired node to see all eight events:
+Press Ctrl-C to stop following the logs. Read from the restarted node to see all eight events:
 
 ```sh
 docker run --rm --network host --user "$(id -u):$(id -g)" \
@@ -222,13 +233,14 @@ clients work only with those of the same release line: move both together.
 
 ## How it works
 
-1. A producer sends a numbered batch to **any node**.
-2. That node stores the batch and replicates it to the stream's other nodes.
-3. The default acknowledgement waits until the required copies are fsynced in distinct failure
-   domains. A byte-identical retry has the same batch identity and is stored once.
-4. Peers continuously repair missing batches. A node that restarts, even with an empty data
-   directory, catches up without a manual restore.
-5. Consumers read from any node and replicate their committed cursors like other cluster data.
+1. A producer sends a numbered batch to **any node**, which passes it to the leader.
+2. The leader puts it in the cluster's one log, which all nodes keep. The log is also where the
+   batches are stored.
+3. The acknowledgement waits until a majority of the nodes have fsynced it. A byte-identical retry
+   has the same batch identity and is stored once.
+4. A node that restarts, even with an empty data directory, catches up from the log or from a copy
+   of a peer's files, without a manual restore.
+5. Consumers read from any node; their committed cursors are entries of the same log.
 
 Each writer's events have an exact order. Across writers, readers merge event-time ordered logs;
 leader0 does **not** provide one global order across producers. Read
@@ -239,6 +251,7 @@ semantics in production.
 
 ## Benchmarks
 
+These runs are of release 0.9, whose engine this one replaced; they are not yet measured again.
 On a modelled Binance futures spike, with three-node clusters on one host:
 
 | Broker | p99, real-time load | Saturation | Peak broker RAM |
@@ -262,7 +275,7 @@ or reproduce them with the [public benchmark suite](https://github.com/aperiodic
 | --- | --- |
 | Durable market-data capture and replay | One total order across many producers |
 | Redundant collectors with event deduplication | Single-digit-microsecond intra-host messaging |
-| Writes that continue without leader election | Full Kafka protocol and ecosystem compatibility |
+| Acknowledged data that survives the loss of a node | Full Kafka protocol and ecosystem compatibility |
 | Many independent, per-writer ordered streams | Atomic transactions across streams |
 | Self-hosted infrastructure with one Linux binary | A managed cloud service, or a macOS/Windows server |
 
@@ -294,7 +307,7 @@ Start with the [documentation home](https://leader0.com/docs/), then choose a pa
 
 | Path | Contents |
 | --- | --- |
-| `crates/cluster` | Clustered node: replication, repair, placement, moves, control plane and archive |
+| `crates/cell` | `leader0-node`: the node of a cluster, one replicated log |
 | `crates/node` | Streams, deduplication, retention and the single-node binary |
 | `crates/storage` | Segment log, group commit, indexes and crash recovery |
 | `crates/wire` | Wire protocol, RPC framing and transport, and what a server of the protocol checks |
@@ -327,5 +340,4 @@ not a public issue. See [SECURITY.md](SECURITY.md) for scope and response expect
 ## License
 
 leader0 is open source under [Apache License 2.0](LICENSE). The repository includes the replicated
-production cluster: replication, repair, node changes, write caching, tiered streams and the
-off-site archive.
+production cluster and its off-site archive.

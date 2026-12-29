@@ -506,25 +506,18 @@
       "hex": "ffffffff000000000000000000"
     },
     {
-      "name": "acks of 3 appends for 2",
+      "name": "acks of the layout before peer protocol 12",
       "kind": "acks",
-      "n": 3,
-      "why": "not one ack of 10 bytes for each append",
+      "n": 2,
+      "why": "an ack not by id",
       "hex": "0002050000000700000003010500000009000000"
     },
     {
-      "name": "acks cut by a byte",
+      "name": "an ack of the layout before peer protocol 12",
       "kind": "acks",
-      "n": 2,
-      "why": "not one ack of 10 bytes for each append",
-      "hex": "00020500000007000000030105000000090000"
-    },
-    {
-      "name": "acks with a byte after them",
-      "kind": "acks",
-      "n": 2,
-      "why": "not one ack of 10 bytes for each append",
-      "hex": "000205000000070000000301050000000900000000"
+      "n": 1,
+      "why": "an ack not by id",
+      "hex": "00020500000007000000"
     },
     {
       "name": "acks by id of 3 appends for 2",
@@ -588,13 +581,6 @@
       "n": 1,
       "why": "no status",
       "hex": "8502070000000300000000000200000028000000"
-    },
-    {
-      "name": "an ack of no status",
-      "kind": "acks",
-      "n": 1,
-      "why": "no status",
-      "hex": "05020500000007000000"
     },
     {
       "name": "an owner's answer cut before its head's length",

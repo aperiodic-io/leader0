@@ -457,16 +457,6 @@ impl ManyWake {
     }
 }
 
-/// What the node keeps of its peers' logs and its own boots, with the checkpoint, under a lock
-/// of its own (`Store::peers`): nothing else in the store changes with it.
-#[derive(Default)]
-struct PeerState {
-    /// Repair's position in each peer's log: (its incarnation, the next LSN to ask for).
-    peers: BTreeMap<u32, (u64, u64)>,
-    /// This node's boots, oldest first: (incarnation, where its log ended at the open).
-    boots: Vec<(u64, Lsn)>,
-}
-
 #[derive(Default)]
 struct StreamLog {
     /// The stream's writer logs.
@@ -662,21 +652,6 @@ fn read_run(r: &Reader, id: &LogId, base: Lsn) -> Res<Vec<leader0_storage::Entry
 
 /// Retained (batches, events, bytes).
 type Totals = (u64, u64, u64);
-
-/// Boots a node keeps: a follower of an older one follows its log from the start again.
-const BOOTS: usize = 64;
-
-/// Where a peer that followed this node's log up to `from` in the boot `theirs` goes on from,
-/// given its `boots` (oldest first; the last is this one): no later than where the log ended at
-/// the open of any boot after `theirs` (a crash may have lost an unsynced tail, and other
-/// records were logged at those LSNs since); from the start for a boot it no longer knows
-/// (the Inventory model in crates/models/src/mesh_a.rs: one boot back is not enough, `MC_inventory_lastboot`).
-pub fn rejoin(from: Lsn, theirs: u64, boots: &[(u64, Lsn)]) -> Lsn {
-    match boots.iter().rposition(|b| b.0 == theirs) {
-        Some(i) => boots[i + 1..].iter().fold(from, |m, b| m.min(b.1)),
-        None => 0,
-    }
-}
 
 /// While the log is replayed (`Store::replay`, a local of it): the absorbed segments' runs a
 /// batch that is not clear of its log was checked against (`Inner::replay_overlap`), by (log,
@@ -1155,8 +1130,6 @@ type TailPick = (Lsn, LogId, u64, u64);
 
 pub struct Store {
     inner: Timed<Inner>,
-    /// Taken alone, or after `inner` (a checkpoint), never before it.
-    peers: Mutex<PeerState>,
     /// Taken alone, or after `inner` (a wake-up), never before it.
     watchers: Mutex<Watchers>,
     reader: Reader,
@@ -1571,12 +1544,6 @@ mod model_log_index;
 #[cfg(test)]
 mod tests;
 
-/// Model-based test: random reserves (retries, overlaps, conflicting contents), durable marks
-/// and failures against a reference model of the per-node rules the Replication model in crates/models/src/mesh_a.rs
-/// assumes (identity, overlap = conflict, durable-only visibility) and of frontier arithmetic.
-#[cfg(test)]
-mod props_rejoin;
-
 #[cfg(test)]
 mod props_ooo;
 
@@ -1677,12 +1644,6 @@ mod props_unsure;
 
 #[cfg(test)]
 mod props_damage;
-
-/// Model test of what the store keeps of its peers' logs and its own boots (`PeerState`, under
-/// a lock of its own): after every step it agrees with a reference, and a restart from a
-/// checkpoint taken at any step finds what the reference held then.
-#[cfg(test)]
-mod model_peers;
 
 #[cfg(test)]
 mod model_news;

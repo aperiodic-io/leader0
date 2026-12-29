@@ -119,28 +119,21 @@ impl<A: Addon> LocalNode<A> {
         Ok(node)
     }
 
-    /// A restore's batches (`Archive::restore`): those of this node's streams go to its log
+    /// A restore's batches go to its log
     /// as a repair's do, each under its identity (one of a deleted stream is refused, a
     /// delete's record deletes: `durable`). Of each: whether this node holds it now, or
     /// `Err` of what it holds under the batch's identity with other bytes.
     pub async fn take(&self, batches: &[Batch]) -> Result<Vec<Result<bool, String>>> {
-        let mine = |b: &&Batch| self.holds(&b.id.log.stream);
         // (together: one group commit, not one each)
         // (unfenced, as repair: a restore puts back every epoch of a writer, in any order)
-        let stored = (batches.iter().filter(mine)).map(|b| self.store_unexpired(b, false));
-        let mut stored = futures::future::join_all(stored).await.into_iter();
+        let stored = batches.iter().map(|b| self.store_unexpired(b, false));
         let mut held = vec![];
-        for b in batches {
-            held.push(
-                match mine(&b)
-                    .then(|| stored.next().expect("one each"))
-                    .transpose()?
-                {
-                    Some(Ok(Local::Stored | Local::Duplicate)) => Ok(true),
-                    Some(Ok(Local::Conflict(e))) => Err(e),
-                    Some(Err(_) | Ok(Local::Expired(_) | Local::Closed(_))) | None => Ok(false),
-                },
-            );
+        for stored in futures::future::join_all(stored).await {
+            held.push(match stored? {
+                Ok(Local::Stored | Local::Duplicate) => Ok(true),
+                Ok(Local::Conflict(e)) => Err(e),
+                Err(_) | Ok(Local::Expired(_) | Local::Closed(_)) => Ok(false),
+            });
         }
         Ok(held)
     }
@@ -332,19 +325,10 @@ impl<A: Addon> LocalNode<A> {
             cfg.tokens.is_empty() || cfg.peer_token.is_some(),
             "scoped tokens need a peers' token (peer_token): the unscoped token would make a peer"
         );
-        if let Some(k) = &cfg.node_key {
-            crate::node_key::NodeKey::parse(k)?;
-        }
         anyhow::ensure!(
-            !cfg.require_node_keys || cfg.node_key.is_some(),
-            "require_node_keys without a node_key: this node's peers would refuse it"
+            cfg.node_key.is_none() && !cfg.require_node_keys,
+            "node_key and require_node_keys: this node has no peers"
         );
-        if cfg.node_key.is_some() && !cfg.require_node_keys {
-            tracing::warn!(
-                "node_key without require_node_keys: a node with no key in the list of nodes is \
-                 still taken by the peers' token, and none is revoked"
-            );
-        }
         // a scoped token that is also the unscoped or the peer token would not be confined
         let mut all = vec![&cfg.token];
         all.extend(&cfg.peer_token);
@@ -434,13 +418,12 @@ impl<A: Addon> LocalNode<A> {
         }
         let store = Arc::new(Store::open_with(wal.reader.clone(), db, &rec)?);
         // the streams' retention floors of a node before the streams database: no release
-        // kept since writes the file, and a rebuild without it would bring back what they forgot
+        // kept since writes the file, and a start without it would bring back what they forgot
         let p = cfg.data_dir.join("floors");
-        if rebuilt && p.exists() {
+        if p.exists() {
             bail!(
-                "{}: retention floors of format 1 (PCF1), of a node before the streams database: \
-                 this node no longer reads them; remove the file to rebuild from the log, and what \
-                 the streams' retention forgot comes back until it runs again",
+                "{}: retention floors of format 1 (PCF1), of a node before the streams database, \
+                 which this release does not read: start on an empty data directory",
                 p.display()
             );
         }
@@ -576,9 +559,8 @@ impl<A: Addon> LocalNode<A> {
                 }
             }
         }
-        // this boot, on disk before any peer follows it
+        // what recovery found, on disk before any request
         let incarnation = rand::random::<u64>().max(1);
-        store.boot(incarnation, wal.reader.next_lsn());
         let p = store.begin_checkpoint();
         let synced = wal.sync().await.map(|_| ());
         store.end_checkpoint(p, synced)?;
@@ -644,7 +626,6 @@ impl<A: Addon> LocalNode<A> {
             trimmed: Default::default(),
             deletes: AtomicU64::new(0),
             admitted: [(); 2].map(|()| Meter::new(cfg.inflight_bytes)),
-            peer_answers: peer_answers::PeerAnswers::new(cfg.peer_answer_bytes()),
             cfg,
             store,
             wal,
@@ -653,7 +634,6 @@ impl<A: Addon> LocalNode<A> {
             listeners: Default::default(),
             stopped: Default::default(),
             draining: Default::default(),
-            rekeyed: Default::default(),
             inflight: Semaphore::new(16_384),
             admin: Arc::new(Semaphore::new(ADMIN_READS)),
 
@@ -703,13 +683,10 @@ impl<A: Addon> LocalNode<A> {
             append_frames: AtomicU64::new(0),
             connections: Default::default(),
             retention_seconds: Histogram::new(SECONDS),
-            ext: Default::default(),
             cluster,
             owned,
             held: Default::default(),
             committed: parking_lot::Mutex::new(committed),
-            contested: Default::default(),
-            hidden: AtomicUsize::new(0),
             owner_local: Default::default(),
             plain_gates: std::array::from_fn(|_| tokio::sync::RwLock::new(())),
             owned_fences: parking_lot::RwLock::new(owned_fences),

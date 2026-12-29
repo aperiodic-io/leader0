@@ -141,7 +141,7 @@ def closure(roots, dev=(), optional=False):
 def measured():
     """The directories of the crates in the perf gate's binaries: leader0-node and leader0-bench,
     and leader0-storage's example, which its dev-dependencies are built for too."""
-    return closure(["leader0-cluster", "leader0-bench", "leader0-storage"], dev=["leader0-storage"])
+    return closure(["leader0-cell", "leader0-bench", "leader0-storage"], dev=["leader0-storage"])
 
 
 def released(file):
@@ -150,7 +150,7 @@ def released(file):
     checks and the sources of a crate no release ships. (Its manifest counts: the release builds at the workspace's root,
     where cargo unifies the features every member asks for.)"""
     if file.startswith("crates/") and not file.endswith("/Cargo.toml"):
-        shipped = closure(["leader0-cluster", "leader0-node", "leader0-wire", "leader0-client", "leader0-codec"])
+        shipped = closure(["leader0-cell", "leader0-node", "leader0-wire", "leader0-client", "leader0-codec"])
         return any(file.startswith(d) for d in shipped)
     if file.startswith(".github/"):
         return file in (".github/workflows/release.yml", ".github/workflows/cut-release.yml")
@@ -286,7 +286,7 @@ def main():
         assert unchecked(ci + ["!scripts/tmpdir.sh"], models, files) == ["scripts/tmpdir.sh"]
         assert runs(ci, "scripts/acceptance.py") and runs(ci, "scripts/formal-gate.py")
         # a change is tested by its crate and what is built from it, not by what is not
-        assert {"leader0-storage", "leader0-node", "leader0-cluster"} <= set(packages(["crates/storage/src/log.rs"]))
+        assert {"leader0-storage", "leader0-node", "leader0-cell"} <= set(packages(["crates/storage/src/log.rs"]))
         assert "leader0-otlp" in packages(["crates/otlp/src/lib.rs"]) and "leader0-storage" not in packages(["crates/otlp/src/lib.rs"])
         # (and what its tests start as a process, though they link none of it)
         # (a product's through the feature it asks its gateway for)
@@ -315,15 +315,15 @@ def main():
         assert unchecked([], [], ["crates/node/src/lib.rs"], [["**"]]) == ["crates/node/src/lib.rs"]
         # a proof's inputs hold the crates that only a feature builds in, and its own
         assert "crates/testkit/" in closure(["leader0-kafka"], dev=["leader0-kafka"], optional=True)
-        assert {"crates/node-agents/", "crates/cluster/"} <= set(closure(["leader0-cluster"], optional=True)) > set(closure(["leader0-cluster"]))
+        assert {"crates/testkit/"} <= set(closure(["leader0-gateway"], optional=True)) > set(closure(["leader0-gateway"]))
         assert len({inputs(p) for p in ("leader0-storage", "leader0-node", "leader0-codec")}) == 3
         lock = {"package": [{"name": "a", "version": "1", "dependencies": ["b 2", "c"]}, {"name": "b", "version": "1"}, {"name": "b", "version": "2"},
                             {"name": "c", "version": "1", "dependencies": ["a"]}, {"name": "d", "version": "1"}]}
         assert [(p["name"], p["version"]) for p in locked("a", lock)] == [("a", "1"), ("b", "2"), ("c", "1")]
         # perf-gate.yml runs for what its binaries are built from, not for the agents' crates,
         # which no default feature builds into them, nor for a crate's own tests
-        assert all(runs(perf, f) for f in ("crates/cluster/src/lib.rs", "crates/bench/src/main.rs", "bench/perf-gate/gate.py"))
-        assert not any(runs(perf, f) for f in ("crates/node-agents/src/lib.rs", "crates/wire-agents/src/lib.rs", "crates/otlp/src/lib.rs", "crates/cluster/tests/cluster.rs", "clients/codec/src/lib.rs"))
+        assert all(runs(perf, f) for f in ("crates/cell/src/lib.rs", "crates/bench/src/main.rs", "bench/perf-gate/gate.py"))
+        assert not any(runs(perf, f) for f in ("crates/node-agents/src/lib.rs", "crates/wire-agents/src/lib.rs", "crates/otlp/src/lib.rs", "crates/cell/tests/node.rs", "clients/codec/src/lib.rs"))
         # a job that does not ask whether the pull request is a draft is found, one that needs a
         # job that asks is not
         assert undrafted(text["ci"]) == ["lint"] and "gates" in text["ci"]

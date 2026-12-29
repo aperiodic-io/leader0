@@ -318,7 +318,7 @@ func restartedNode(t *testing.T, on bool) ([]byte, int) {
 		if kind == kindAppend {
 			time.Sleep(5 * time.Millisecond)
 			copies = append(copies, body[0])
-			return kindAck, []byte{0, 2, 0, 0, 0, 0, 0, 0, 0, 0}, true // (ok)
+			return kindAck, []byte{ackByID, 2, 0, 0, 0, 0, 0, 0}, true // (ok)
 		}
 		if asks++; asks == 1 {
 			return kindError, []byte("it has heard no peer"), true
@@ -362,7 +362,7 @@ func TestABatchHeldKeepsItsProducersCopies(t *testing.T) {
 		if kind == kindAppend {
 			copies <- body[0]
 		}
-		return kindAck, []byte{0, 2, 0, 0, 0, 0, 0, 0, 0, 0}, true
+		return kindAck, []byte{ackByID, 2, 0, 0, 0, 0, 0, 0}, true
 	})
 	cl, err := Connect([]string{addr}, "tok")
 	if err != nil {

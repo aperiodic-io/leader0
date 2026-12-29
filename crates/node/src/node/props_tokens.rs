@@ -163,6 +163,45 @@ async fn commit(
     control(node, ident, &c).await
 }
 
+/// Why: a node with no peers takes nothing that only a peer sends, from any token (a client that
+/// sent one would have it fan out nowhere, or be answered for a cell), and a token that may only
+/// read commits a position of its stream only of the writers that stream has here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lone_node_refuses_a_peer_s_requests_and_a_reader_commits_only_its_writers() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(alone(d.path())).await.unwrap();
+    let refused = |f: Result<Frame>| format!("{:#}", f.err().unwrap());
+    for kind in [Kind::Replicate, Kind::ReplicateTimed, Kind::Raft] {
+        let e = refused(
+            node.handle(Frame::new(kind, 1, Bytes::new()), Ident::Client)
+                .await,
+        );
+        assert!(e.contains("no peers"), "{kind:?}: {e}");
+    }
+    let own = serde_json::json!({"op": "own", "stream": "acme/1", "epoch": 1, "log": []});
+    let own: Control = serde_json::from_value(own).unwrap();
+    let peer = encode_owner(&OwnerReq::Peer { own }, &[]);
+    let e = refused(
+        node.handle(Frame::new(Kind::Owner, 1, peer), Ident::Client)
+            .await,
+    );
+    assert!(e.contains("no peers"), "{e}");
+    let asked = Control::Suspension {
+        prefix: "acme/".into(),
+        token: 1,
+    };
+    let e = refused(control(&node, Ident::Client, &asked).await);
+    assert!(e.contains("this node is one node"), "{e}");
+    let ack = append(&node, Ident::Client, batch("acme/1", 0)).await;
+    assert!(ack.is_success());
+    let reader = Ident::Scoped(1);
+    commit(&node, reader, "g", "acme/1", cursor_of("acme/1", "w", 1, 1))
+        .await
+        .unwrap();
+    let other = commit(&node, reader, "g", "acme/1", cursor_of("acme/1", "v", 1, 1));
+    assert!(other.await.is_err());
+}
+
 #[cfg(feature = "enterprise")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scoped_token_that_is_another_token_is_refused_at_the_open() {
@@ -233,4 +272,34 @@ async fn a_config_that_would_not_confine_a_token_is_refused_at_the_open() {
     let mut c = base();
     (c.tokens, c.peer_token) = (vec![], None);
     Node::open(c).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_hello_makes_a_peer() {
+    // Why: a node has no peers. A hello that names a node, with any token, is refused: a
+    // peer's connection passes checks a client's does not.
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(alone(d.path())).await.unwrap();
+    for token in ["admin", "peers", "acme"] {
+        for id in [1, 2] {
+            let hello = format!(r#"{{"token":"{token}","node_id":{id}}}"#);
+            assert!(node.authenticate(hello.as_bytes()).is_err(), "{hello}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_config_of_keys_of_nodes_is_refused() {
+    // Why: a setting that does nothing must not read as one that guards the node
+    let d = tempfile::tempdir().unwrap();
+    let cases: [fn(&mut NodeConfig); 2] = [
+        |c| c.require_node_keys = true,
+        |c| c.node_key = Some("00".repeat(32)),
+    ];
+    for change in cases {
+        let mut c = alone(d.path());
+        change(&mut c);
+        let e = Node::open(c).await.err().unwrap().to_string();
+        assert!(e.contains("this node has no peers"), "{e}");
+    }
 }

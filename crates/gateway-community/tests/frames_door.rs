@@ -399,12 +399,8 @@ mod props_gateway {
             };
             forbidden(mc.call(0, Kind::Control, ctl(stored)).await);
             forbidden(
-                mc.call(
-                    0,
-                    Kind::Replicate,
-                    encode_replicate(1, &batch("acme/session-1", 9)),
-                )
-                .await,
+                mc.call(0, Kind::Replicate, batch("acme/session-1", 9))
+                    .await,
             );
             // a feed of every stream is no feed: refused before anything is asked of a node
             for every in [

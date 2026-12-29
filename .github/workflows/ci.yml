@@ -98,10 +98,9 @@ jobs:
       - if: ${{ !cancelled() }}
         run: $RUN -E "not ($FORMAL)"
       - run: cargo llvm-cov report --lcov --output-path lcov-${{ matrix.shard }}/all
-      # (the tests of a node built without `enterprise`, which leader0-cluster turns on for every
-      # build of the workspace)
+      # (the tests of a node built without `enterprise`, which is on by default)
       - if: ${{ !cancelled() && matrix.shard == 1 }}
-        run: cargo nextest run --locked -p leader0-node -E 'test(/a_community_node_refuses/)'
+        run: cargo nextest run --locked -p leader0-node --no-default-features -E 'test(/a_community_node_refuses/)'
       # (what the gates read, whether each line ran: 2.3 MB, 0.4 compressed, of 25)
       - run: sed -i -nE '/^(SF:|end_of_record)/p; s/^(DA:[0-9]+,)0$/\10/p; s/^(DA:[0-9]+,)[1-9][0-9]*$/\11/p' lcov-${{ matrix.shard }}/*
       # (through the cache, not an artifact: the repository's artifacts have a quota)
@@ -164,7 +163,8 @@ jobs:
         include:
           - { name: kafka, crates: "leader0-kafka -Z stubbing" }
           - { name: "storage, node", crates: "leader0-storage -Z stubbing;leader0-node --lib --features export" }
-          - { name: "otlp, cluster, wire", crates: "leader0-otlp --lib;leader0-cluster --lib;leader0-wire;leader0-object --lib" }
+          - { name: "otlp, wire", crates: "leader0-otlp --lib;leader0-wire;leader0-object --lib" }
+          - { name: cell, crates: "leader0-cell --lib -Z stubbing" }
     name: kani (${{ matrix.name }})
     env: { KANI: 0.68.0, CRATES: "${{ matrix.crates }}" }
     steps:
@@ -222,7 +222,7 @@ jobs:
       # (the nightly in the key: a cache of an older one's is restored whole, is never saved again,
       # and every dependency builds anyway)
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: "fuzz-${{ steps.nightly.outputs.rustc }}", workspaces: fuzz }
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: "fuzz-${{ steps.nightly.outputs.rustc }}", workspaces: "fuzz\ncrates/cell/fuzz" }
       # Every target built once, then two at a time (a runner's 4 CPUs are 2 cores), each for its
       # whole FUZZ_SECONDS
       - working-directory: fuzz
@@ -242,6 +242,9 @@ jobs:
           targets=$(cargo fuzz list)
           [ -n "$targets" ]
           xargs -P 2 -I{} bash -c 'one {}' <<< "$targets"
+      # The cell engine's targets, a workspace of their own: built, so that they keep building
+      - working-directory: crates/cell/fuzz
+        run: env -u RUSTFLAGS cargo +nightly fuzz build --codegen-units 16 --target x86_64-unknown-linux-gnu
 
   # The SDKs in other languages against real leader0-node processes on loopback, in two
   # jobs of about the same length, each SDK's gate run whatever the others say:
@@ -307,16 +310,14 @@ jobs:
 
   # The acceptance scenarios, a suite a job:
   # - node: crates/acceptance/features against the one-node binary (`@node`,
-  #   `@community`), built with its test hooks, as the cluster's is: the
-  #   scenarios' faults, `LEADER0_PANIC_AT`; a release builds it without. `enterprise` and `export`
-  #   as the release's build has them, from leader0-cluster's;
+  #   `@community`), built with its test hooks: the scenarios' faults, `LEADER0_PANIC_AT`; a
+  #   release builds it without. `enterprise` and `export` as the release's build has them;
   # - cluster: the same features against the cluster's binary (`@cluster`, `@core`);
-  # - agents: crates/acceptance-agents/features against theirs, `leader0-node-single-agents`, and
-  #   `leader0-node-core-agents` for the `@cluster` ones.
+  # - agents: crates/acceptance-agents/features against theirs, `leader0-node-single-agents`.
   # Not the scenarios that need a cgroup or minutes (`@memory`, `@nightly`, `@stress`): scale.yml,
   # by hand, runs Core's. Nor these, which no job runs: `@disk` (it compares two
-  # writers' rates on a disk of their own, and a runner's is shared), `@upgrade` (there is no
-  # rolling upgrade to keep before v1.0) and the agents' one `@nightly`.
+  # writers' rates on a disk of their own, and a runner's is shared) and the agents' one
+  # `@nightly`.
   acceptance:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest

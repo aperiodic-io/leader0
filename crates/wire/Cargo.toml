@@ -1,6 +1,6 @@
 [package]
 name = "leader0-wire"
-description = "Wire protocol, RPC framing, TLS transport, placement, chunking and low-level client shared by leader0-cluster and leader0-client"
+description = "Wire protocol, RPC framing, TLS transport, placement, chunking and low-level client shared by the nodes and leader0-client"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -11,7 +11,7 @@ keywords = ["streaming", "broker", "protocol"]
 categories = ["network-programming", "encoding"]
 
 [features]
-# The simulation's sockets (`transport`) and time (`clock::now`): dev-only, for `crates/cluster/tests/sim.rs`.
+# The simulation's sockets (`transport`) and time (`clock::now`): dev-only.
 sim = ["dep:turmoil"]
 # What a server of the protocol checks (`keys`, `serve`) and its `clock`, shared by the node and the doors in front of it.
 # Not part of the API that a client may build on: it may change in any minor version.

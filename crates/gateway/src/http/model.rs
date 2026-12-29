@@ -2245,20 +2245,6 @@ async fn a_stream_has_an_owner_once_one_claimed_it_and_not_otherwise() {
     p.sync().await.unwrap();
     assert!(!http.has_owner("acme/plain").await, "a writer's");
 
-    // (a claim that failed, a node's promise its last trace: writers' appends are taken by the
-    // nodes that hold their batches, so a span refused now may be taken later)
-    let promise = leader0_wire::proto::Control::Promise {
-        stream: "acme/tried".into(),
-        epoch: 7,
-    };
-    let kept = crate::testkit::as_peer(&node, &promise).await;
-    use leader0_wire::proto::ControlResp;
-    assert!(
-        matches!(kept, ControlResp::Copy { fence: 7, .. }),
-        "{kept:?}"
-    );
-    assert!(!http.has_owner("acme/tried").await, "a fence alone");
-
     let mut owner = http.client.own("acme/owned").await.unwrap();
     assert!(http.has_owner("acme/owned").await);
     let kept = owner.append(&[(0, b"y")]).await;

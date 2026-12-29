@@ -36,7 +36,7 @@ type Answer = "ok" | "dup" | "conflict" | "rejected" | "unknown" | "lost" | "not
 const frameOf = (a: Answer) =>
   a === "badack"
     ? { kind: K.Ack, body: Uint8Array.of(0) }
-    : { kind: K.Ack, body: Uint8Array.of({ ok: 0, dup: 1, conflict: 2, unknown: 3, rejected: 4 }[a as "ok"], 2, 0, 0, 0, 0, 0, 0, 0, 0) };
+    : { kind: K.Ack, body: Uint8Array.of(0x80 | { ok: 0, dup: 1, conflict: 2, unknown: 3, rejected: 4 }[a as "ok"], 2, 0, 0, 0, 0, 0, 0) };
 
 test("model: an append's attempts settle as the Pipeline model's `unsure` says", () => {
   // (an ack that does not read may have been of a batch stored)

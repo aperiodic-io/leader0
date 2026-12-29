@@ -344,21 +344,6 @@ async fn the_edges_of_a_feed_of_several_streams() {
     let f = next(&mut rx).await;
     assert_eq!(f.kind, Kind::Error);
     feed.await.unwrap();
-    // a key this node cannot check (it keeps no control plane) opens no member
-    let key = Presented {
-        tenant: ([0; 32], 0),
-        key: ([0; 32], 0),
-        digest: [0; 32],
-    };
-    let (feed, mut rx, changes) = open(Ident::Key(key));
-    answer(next(&mut rx).await);
-    changes.send(change(&["a"], &[])).await.unwrap();
-    let done = answer(next(&mut rx).await);
-    assert!(done.added.is_empty(), "{done:?}");
-    assert_eq!(done.refused.len(), 1, "{done:?}");
-    // its changes gone (its connection's reader), the feed ends
-    drop(changes);
-    feed.await.unwrap();
     // its reader gone, the feed ends at its next send (or as it waits: it may have gone
     // before the change came)
     let (feed, rx, changes) = open(Ident::Client);

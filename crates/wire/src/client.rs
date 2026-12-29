@@ -456,7 +456,8 @@ pub struct MeshClient {
     pub append_deadline: Duration,
     /// An append not answered within this, or four times its node's round trip if longer, is
     /// sent to the next node too (`append`). One whose node has not answered the dial goes on
-    /// after `DIALLED`, 50 ms, if that is sooner.
+    /// after `DIALLED`, 50 ms, if that is sooner. Not a producer's append where the nodes name
+    /// a leader (`append_started`): a twin another node takes reaches that leader too.
     pub hedge_after: Duration,
     /// `Kind::AppendMany` frames a node may have unanswered: the appends waiting for it
     /// meanwhile go together in the next (`Link::append`). 0: each append alone, as an
@@ -989,7 +990,14 @@ impl MeshClient {
         // one is known to be)
         let third = crate::rpc::deadline(self.rpc_timeout / 3, body.len());
         let most = if once_each { third } else { Duration::MAX };
-        let hedge_of = |link: &Link| link.hedge(self.hedge_after, body.len()).min(most);
+        // (where the nodes name a leader a producer's append is not hedged: a twin that another
+        // node takes reaches that leader too, and a slow one would log the batch twice. It moves
+        // off a home that fails or is silent, `Follower::watch`)
+        let hedges = once_each || !self.leads();
+        let hedge_of = |link: &Link| match hedges {
+            true => link.hedge(self.hedge_after, body.len()).min(most),
+            false => deadline,
+        };
         let start = crate::clock::tokio_now();
         let mut next = 0;
         let mut attempts = 0;
@@ -1729,62 +1737,6 @@ mod props {
             let client = MeshClient::new(vec![addr], String::new()).unwrap();
             assert_eq!(client.end(0, "s").await.unwrap(), [("w".to_string(), 1, 7)]);
             assert_eq!(client.end(0, "empty").await.unwrap(), WireCursor::new());
-        });
-    }
-
-    /// Why: a node answers an inventory in binary (`ControlResp::encode`) and every
-    /// other control request in JSON, so a client reads the answer by its encoding: an
-    /// operator's client asking for an inventory reads it, as it reads any other answer.
-    #[test]
-    fn a_control_answer_reads_back_in_binary_or_json() {
-        use tokio::io::AsyncWriteExt;
-        let inv = Inventory {
-            incarnation: 7,
-            next: 9,
-            end: 11,
-            logs: vec![],
-        };
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = format!("tcp://{}", l.local_addr().unwrap())
-                .parse()
-                .unwrap();
-            let answer = inv.clone();
-            tokio::spawn(async move {
-                let (mut c, _) = l.accept().await.unwrap();
-                let mut buf = bytes::BytesMut::new();
-                while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
-                    let (kind, body) = match f.kind {
-                        Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec()),
-                        _ => match serde_json::from_slice(&f.body).unwrap() {
-                            Control::Inventory { .. } => {
-                                let r = ControlResp::Inventory(answer.clone());
-                                (Kind::ControlResp, r.encode().unwrap())
-                            }
-                            _ => (Kind::ControlResp, ControlResp::Committed.encode().unwrap()),
-                        },
-                    };
-                    let mut out = bytes::BytesMut::new();
-                    Frame::new(kind, f.req_id, body.into()).encode_into(&mut out);
-                    c.write_all(&out).await.unwrap();
-                }
-            });
-            let client = MeshClient::new(vec![addr], String::new()).unwrap();
-            let ask = Control::Inventory {
-                from: 0,
-                max: 1,
-                incarnation: 0,
-                format: INVENTORY_FORMAT,
-                asker: 0,
-                placement: None,
-            };
-            let ControlResp::Inventory(got) = client.control(0, &ask).await.unwrap() else {
-                panic!("not an inventory")
-            };
-            assert_eq!(got, inv);
-            let got = client.control(0, &Control::Status).await.unwrap();
-            assert!(matches!(got, ControlResp::Committed), "{got:?}");
         });
     }
 

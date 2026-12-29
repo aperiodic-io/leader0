@@ -17,10 +17,10 @@ func TestAppendsGoOnAtTheNodeThatTookTheLastOne(t *testing.T) {
 			if answers {
 				time.Sleep(150 * time.Millisecond)
 			}
-			return kindAck, []byte{3, 0, 0, 0, 0, 0, 0, 0, 0, 0}, answers // Unknown
+			return kindAck, []byte{ackByID | 3, 0, 0, 0, 0, 0, 0, 0}, answers // Unknown
 		})
 		acks, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) {
-			return kindAck, []byte{0, 1, 0, 0, 0, 0, 0, 0, 0, 0}, true
+			return kindAck, []byte{ackByID, 1, 0, 0, 0, 0, 0, 0}, true
 		})
 		cl, err := Connect([]string{silent, acks}, "tok")
 		if err != nil {
@@ -41,8 +41,8 @@ func TestAppendsGoOnAtTheNodeThatTookTheLastOne(t *testing.T) {
 }
 
 // ackOK and ackUnknown are an Append's answers as a node sends them.
-var ackOK = []byte{0, 1, 0, 0, 0, 0, 0, 0, 0, 0}
-var ackUnknown = []byte{3, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+var ackOK = []byte{ackByID, 1, 0, 0, 0, 0, 0, 0}
+var ackUnknown = []byte{ackByID | 3, 0, 0, 0, 0, 0, 0, 0}
 
 // Why: a batch in flight at a node that then answers that it does not know is sent again at the
 // node that took the one before it, not the one after that, which is the first node again.

@@ -99,7 +99,6 @@ pub async fn session(w: &Mesh, stream: &str) -> WriterState {
         acked: w.session.len() as u64,
         size: 0,
         copies: 0,
-        format_2: false,
         held: vec![],
     }
 }

@@ -450,12 +450,6 @@ impl NodeConfig {
         }
     }
 
-    /// The budget of the batches queued for peers (`PeerAnswers`): above one connection's bound, or
-    /// one peer that takes nothing takes it all.
-    pub(super) fn peer_answer_bytes(&self) -> usize {
-        self.inflight_bytes.max(2 * CONN_OUT_BYTES)
-    }
-
     /// `say_plan`'s line under `limit`, and whether the budgets pass it.
     pub(super) fn plan_said(&self, limit: Option<u64>) -> (String, bool) {
         let Some(limit) = limit else {
@@ -466,25 +460,19 @@ impl NodeConfig {
         };
         let dedup = (self.dedup_window_ms)
             .map_or(0, |_| self.dedup_max_total_entries as u64 * DEDUP_ID_BYTES);
-        // (a node whose config names no peers queues none, till a list gives it some)
-        let queued = match self.peers.is_empty() {
-            true => 0,
-            false => self.peer_answer_bytes() as u64,
-        };
         let parts = [
             self.tail_cache_bytes as u64,
             3 * self.inflight_bytes as u64,
-            queued,
             self.hot_streams_bytes,
             self.summary_cache_bytes,
             dedup,
             self.memory_reserve(),
         ];
         let sum: u64 = parts.iter().sum();
-        let [tail, flight, queued, hot, summaries, ids, reserve] = parts.map(|b| b >> 20);
+        let [tail, flight, hot, summaries, ids, reserve] = parts.map(|b| b >> 20);
         let said = format!(
             "memory plan: limit {} MiB; tail cache {tail}, requests in flight {flight} (clients, \
-             peers, copies after an ack), batches queued for peers {queued}, streams in RAM {hot}, summaries {summaries}, dedup ids {ids}, write gate \
+             peers, copies after an ack), streams in RAM {hot}, summaries {summaries}, dedup ids {ids}, write gate \
              reserve {reserve}: {} MiB in all",
             limit >> 20,
             sum >> 20,
@@ -828,7 +816,7 @@ pub struct StreamConfig {
     /// restarts; the event key is the compaction key, and the stream is never deduplicated.
     #[serde(default)]
     pub compacted: bool,
-    /// The nodes that hold the stream (`placement::nodes_of`). None: the node's `target_copies`.
+    /// The nodes that hold the stream. None: the node's `target_copies`.
     /// Every node of a cluster needs the same value, or they disagree on where the stream is.
     #[serde(default)]
     pub copies: Option<u8>,

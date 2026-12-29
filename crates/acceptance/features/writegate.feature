@@ -10,6 +10,18 @@ Feature: A node refuses new writes before its disk fills, and takes them again o
   take, and a write that would grow a file past it fails with ENOSPC.)
 
   @node
+  Scenario: A volume that says no size leaves the write gate open for its disk, and the node says so
+    A filesystem with no statfs (some FUSE ones) reports a volume of 0 bytes. Taken as a full
+    disk it closed the gate for good, and the node took no append again (found by the Jepsen
+    suite on LazyFS): a volume of no size is not known, the disk's half of the gate stays open,
+    and the node says so in its metrics.
+    Given a filesystem that can fill up
+    And a 1-node cluster with 1 MiB segments
+    And node 0's volume reports no size
+    When a writer appends 10 batches of 4000 bytes with 1 copy
+    Then node 0's metrics say its write gate does not know its disk, and the gate is open
+
+  @node
   Scenario: Writes are refused near a full disk, taken again once a delete frees room, and nothing acknowledged is lost
     Given a filesystem that can fill up
     And a 1-node cluster with 1 MiB segments
@@ -24,15 +36,3 @@ Feature: A node refuses new writes before its disk fills, and takes them again o
     Then every acknowledged batch of stream "s" is readable from node 0
     And every acknowledged batch of stream "after" is readable from node 0
     And the clients' history checks out against what every node serves
-
-  @node
-  Scenario: A volume that says no size leaves the write gate open for its disk, and the node says so
-    A filesystem with no statfs (some FUSE ones) reports a volume of 0 bytes. Taken as a full
-    disk it closed the gate for good, and the node took no append again (found by the Jepsen
-    suite on LazyFS): a volume of no size is not known, the disk's half of the gate stays open,
-    and the node says so in its metrics.
-    Given a filesystem that can fill up
-    And a 1-node cluster with 1 MiB segments
-    And node 0's volume reports no size
-    When a writer appends 10 batches of 4000 bytes with 1 copy
-    Then node 0's metrics say its write gate does not know its disk, and the gate is open

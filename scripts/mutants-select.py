@@ -233,7 +233,7 @@ def main(list_json, cov, tests_txt, out):
 
 # The packages nightly.yml's mutants job (dispatched by hand: no schedule) runs every mutant of
 # against every test of its package (each shard's `run`), which `test` checks against the job
-NIGHTLY = {"leader0-storage", "leader0-cluster", "leader0-node"}
+NIGHTLY = {"leader0-storage", "leader0-node"}
 
 
 def confirm(list_json, out, *missed):

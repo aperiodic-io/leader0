@@ -82,7 +82,7 @@ test("a batch of an earlier format is refused by name, not as damage", () => {
   }
 });
 
-// the inputs crates/cluster/tests/go_fixtures.rs encodes
+// the inputs crates/wire/tests/go_fixtures.rs encodes
 const STREAM = "raw.trades.x";
 const WRITER = "producer-a";
 const EPOCH = 1700000000123456789n;
@@ -116,15 +116,13 @@ test("wire.json: frames, batches and control requests byte for byte; answers rea
   assert.throws(() => frameHeader(Uint8Array.of(8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)), ProtocolError);
   assert.throws(() => frameHeader(Uint8Array.of(10, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0)), ProtocolError);
 
-  // acks: one for each append, else refused, by node id and in the layout before peer protocol 12
-  for (const [name, byId] of [["append_many_acks", 0x80], ["append_many_acks_11", 0]] as const) {
-    const all = fromHex(g[name] as string);
-    const acks = splitAcks(all, 2);
-    assert.deepEqual([acks[0][0], acks[0][1], acks[1][0], acks[1][1]], [byId, 2, byId | 3, 1]);
-    assert.deepEqual([acks[0].length, acks[1].length], [all.length / 2, all.length / 2]);
-    assert.throws(() => splitAcks(all, 3), ProtocolError);
-    assert.throws(() => splitAcks(all, 1), ProtocolError);
-  }
+  // acks: one for each append, by node id, else refused
+  const all = fromHex(g.append_many_acks as string);
+  const acks = splitAcks(all, 2);
+  assert.deepEqual([acks[0][0], acks[0][1], acks[1][0], acks[1][1]], [0x80, 2, 0x83, 1]);
+  assert.deepEqual([acks[0].length, acks[1].length], [all.length / 2, all.length / 2]);
+  assert.throws(() => splitAcks(all, 3), ProtocolError);
+  assert.throws(() => splitAcks(all, 1), ProtocolError);
 
   // control requests, byte for byte
   const c = new Cursor();

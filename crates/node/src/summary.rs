@@ -13,7 +13,6 @@
 //! older one loudly instead of misreading it.
 
 use crate::store::{Age, Cold, ColdStream};
-use anyhow::Context;
 use leader0_storage::Lsn;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::sync::{Arc, Mutex};
@@ -25,64 +24,34 @@ const RETIRED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("retired");
 const CHECKPOINT: &str = "checkpoint";
 /// Present once a look at all the object store holds went through on this disk (`set_adopted`).
 const ADOPTED: &str = "adopted";
-/// The list of nodes a cluster adopted (`Db::placement`; 11: was `placement.json`).
+/// The list of nodes a cluster adopted (`Db::placement`).
 const PLACEMENT: &str = "placement";
 /// Present from the database's creation (a new node's, or one's that lost its disk) until a
 /// cluster's node took its peers' fences (`Db::clear_unfenced`).
 const UNFENCED: &str = "unfenced";
-/// The faults a test injects into a carry (`Db::carry`): a crash before its commit, after it,
-/// and after the file's removal.
-pub(crate) const CARRY_STEPS: [&str; 3] = [
-    "carry:before_commit",
-    "carry:after_commit",
-    "carry:after_remove",
-];
 /// The chunks the object store holds of each log (`tier::Uploader`): by the log's key and the
 /// chunk's end, its pack and place there (`Remote`).
 const REMOTE: TableDefinition<(&[u8], u64), &[u8]> = TableDefinition::new("remote");
 /// The packs `REMOTE` names, by the number a row gives (`encode_pack_name`).
 const PACK_NAMES: TableDefinition<u32, &[u8]> = TableDefinition::new("pack_names");
 /// The compacted streams' snapshots, by stream (`node::encode_snapshot`, PCS2: its own magic
-/// and CRC-32C), 12 on; before, `<data_dir>/compact/<hex>.snap` (`node::load_snapshots`).
+/// and CRC-32C).
 const COMPACT: TableDefinition<&str, &[u8]> = TableDefinition::new("compact");
 
-/// The format of a stream's summary and of the checkpoint; bumped on any change.
-/// 3: a stream's summary has its epoch floor (`Store::set_floor`: a deleted stream).
-/// 4: and the LSN it was given up below (`Store::release`: a stream that moved away).
-/// 5: a writer log has the sequence it is packed to (its batches below were in the PCPK packs
-/// store, gone since: written 0, and a log packed is refused, `PACKED`).
-/// 6: whether some of its writer logs are retired (in `RETIRED`, not in the summary): the
-/// release before would take such a stream for one without them, so it refuses it instead.
-/// 7: a writer log has the ranges it dropped below its floor (`store::Log::gone`: a batch
-/// held or never held between them is not one it forgot).
-/// 8: the checkpoint has what deletes doom (`Checkpoint::doomed`, the residue), and a writer
-/// log out of order its highest LSN (`LogSum::top`: what a delete of it dooms).
-/// 9: a writer log has the newest append time of its batches (`LogSum::newest`: a seek to a
-/// later time skips it); before 9 it is its segments' newest times (`rebuilt_newest`). Written
-/// from 12 on (`encode_stream`).
-/// 10: the database has the tables `REMOTE` and `PACK_NAMES` (the chunks the object store
-/// holds, `tier`), whose values are of 10 on. A summary of 10 is one of 9, and none is written.
-/// 11: the database has the owned streams' copies (`owned::TABLE`, which were `owned.redb`) and
-/// the list of nodes a cluster adopted (`META`'s `placement`, which was `placement.json`), each
-/// carried from its file once (`Db::carry`). The checkpoint is written as 11: a release before
-/// it would find neither file, start with no fence and the config's list, and must refuse the
-/// database instead. A summary of 11 is one of 9, and none is written.
-/// 12: the database has the compacted streams' snapshots (`COMPACT`, which were
-/// `compact/<hex>.snap` files), each carried from its file once (`node::load_snapshots`). The
-/// checkpoint is written as 12: a release before it would find no file, start with the log's
-/// values alone, and must refuse the database instead. A summary of 12 is one of 9.
+/// The format of a stream's summary, of the checkpoint and of the object store's rows (`REMOTE`,
+/// `PACK_NAMES`); bumped on any change. It is the only one this release reads: a database of
+/// any other (a release before wrote it) is refused by name (`why`). 12: a summary has its
+/// epoch floor, the LSN it was given up below, whether some of its writer logs are retired (in
+/// `RETIRED`), and per writer log a word no longer used (0), its highest LSN out of order
+/// (`LogSum::top`), the newest append time of its batches (`LogSum::newest`) and the ranges it
+/// dropped below its floor (`store::Log::gone`); the checkpoint has what deletes doom
+/// (`Checkpoint::doomed`, the residue); the database holds the owned streams' copies
+/// (`owned::TABLE`), the list of nodes a cluster adopted (`META`'s `placement`) and the compacted
+/// streams' snapshots (`COMPACT`).
 pub const VERSION: u8 = 12;
-/// The format of a retired writer log's value; bumped on any change.
-/// 2: and the ranges it dropped below its floor (as a summary's at 7). Written as 1 where 1
-/// says it all (none), so the release before reads it.
+/// The format of a retired writer log's value; bumped on any change. 2 has the ranges it
+/// dropped below its floor (as a summary's); one with none is written as 1, which says it all.
 const RETIRED_VERSION: u8 = 2;
-/// The oldest version still read, the lowest this release and the oldest one
-/// features/upgrade.feature starts from write: one below 5 is a stream with no log packed, one
-/// below 7 a stream whose logs dropped all below their floors. Versions 2 and 3 (no epoch floor,
-/// no LSN given up below), which no release kept writes, are refused (`why`).
-const OLDEST: u8 = 4;
-/// The oldest version of a row of `REMOTE` or `PACK_NAMES`: the first with them.
-const REMOTE_OLDEST: u8 = 10;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -99,8 +68,7 @@ pub struct Remote {
     pub accept_ms: u64,
 }
 
-/// A row of `REMOTE`, sealed as a summary is, of `VERSION` (10 on: 10 the first with the
-/// table, 11 of the same layout).
+/// A row of `REMOTE`, sealed as a summary is, of `VERSION`.
 pub fn encode_remote(r: &Remote) -> Vec<u8> {
     let mut w = W(vec![VERSION]);
     for x in [
@@ -117,7 +85,7 @@ pub fn encode_remote(r: &Remote) -> Vec<u8> {
 }
 
 pub fn decode_remote(b: &[u8]) -> Option<Remote> {
-    let (_, mut r) = open_in(b, REMOTE_OLDEST..=VERSION)?;
+    let (_, mut r) = open(b)?;
     let row = Remote {
         pack: r.u64()?.try_into().ok()?,
         from: r.u64()?,
@@ -137,7 +105,7 @@ pub fn encode_pack_name(name: &str) -> Vec<u8> {
 }
 
 pub fn decode_pack_name(b: &[u8]) -> Option<String> {
-    let (_, mut r) = open_in(b, REMOTE_OLDEST..=VERSION)?;
+    let (_, mut r) = open(b)?;
     let name = r.str()?;
     r.0.is_empty().then_some(name)
 }
@@ -160,22 +128,6 @@ pub struct LogSum {
     pub top: Lsn,
     /// At least the append time (ms) of each batch it holds (`store::Log::newest`).
     pub newest: u64,
-}
-
-/// What a summary before version 9 says of a log's newest append time: the newest of the
-/// stream's batches in the segments holding the log's (its batches in RAM at the checkpoint
-/// are put back with their times). At least its own: a seek reads a log on past the time
-/// for one that stopped in a segment holding a later batch of another, as before
-/// (spec/README.md, Not verified).
-fn rebuilt_newest(cold: &std::collections::HashMap<Lsn, u64>, l: &LogSum) -> u64 {
-    (l.cold.iter())
-        .filter_map(|c| cold.get(&c.base).copied())
-        .max()
-        .unwrap_or(0)
-}
-
-fn max_times(cold: &[(Lsn, ColdStream)]) -> std::collections::HashMap<Lsn, u64> {
-    cold.iter().map(|(b, c)| (*b, c.max_time)).collect()
 }
 
 /// A stream as the store holds it, less its batches in RAM (a stream leaves RAM only once it has
@@ -211,10 +163,6 @@ pub struct Checkpoint {
     /// these.
     pub segs: Vec<(Lsn, Lsn, (u64, u64, u64))>,
     pub dead: Vec<Lsn>,
-    /// Repair's position in each peer's log: (peer, its incarnation, next LSN).
-    pub peers: Vec<(u32, u64, u64)>,
-    /// This node's boots, oldest first: (incarnation, where its log ended when it opened).
-    pub boots: Vec<(u64, u64)>,
     /// What deletes doom (`Store::doomed`): the log up to each LSN holds bytes of a stream
     /// deleted at that time (ms), the LSNs rising and the times with them.
     pub doomed: Vec<(Lsn, u64)>,
@@ -314,30 +262,17 @@ impl<'a> R<'a> {
 
 /// The value's version and its body, after its checksum and version are checked.
 fn open(b: &[u8]) -> Option<(u8, R<'_>)> {
-    open_in(b, OLDEST..=VERSION)
+    open_in(b, VERSION..=VERSION)
 }
 
-/// Why a summary or the checkpoint is refused, for the error that says so: the format it is
-/// of, where its checksum holds and this node does not read that format, a log in the packs
-/// store (`PACKED`), or damage.
+/// Why a summary, the checkpoint or a row of the object store's is refused, for the error that
+/// says so: the format it is of, where its checksum holds and it is not `VERSION`, or damage.
 fn why(b: &[u8]) -> String {
-    match decode_in(b) {
-        Some((_, true)) => PACKED.into(),
-        _ => why_in(b, OLDEST),
-    }
-}
-
-/// A summary of a log packed to the PCPK packs store, which no release reads since it went
-/// (the design notes, O3): its batches below are in that store alone.
-const PACKED: &str = "a writer log is \"packed\" to the packs store, which this release does \
-     not read: object_store with tier: true took its place; run the release before to read it";
-
-/// `why`, for a value whose oldest format read is `oldest`.
-fn why_in(b: &[u8], oldest: u8) -> String {
     match open_in(b, 0..=u8::MAX) {
-        Some((v, _)) if !(oldest..=VERSION).contains(&v) => {
-            format!("format {v}: this node reads {oldest} to {VERSION}")
-        }
+        Some((v, _)) if v != VERSION => format!(
+            "format {v}: this release reads only format {VERSION} (a release before or after it \
+             wrote it): start on an empty data directory"
+        ),
         _ => "damaged".into(),
     }
 }
@@ -351,32 +286,16 @@ fn open_in(b: &[u8], versions: std::ops::RangeInclusive<u8>) -> Option<(u8, R<'_
     versions.contains(&v).then_some((v, R(rest)))
 }
 
-/// Written as this version (`VERSION`), whatever it holds: until 1.0 a node reads the summaries
-/// of its release and the one before (4, 6, 7, 8 as that wrote them), and the release before
-/// refuses this one's database by its checkpoint already.
+/// Written as this version (`VERSION`), whatever it holds.
 pub fn encode_stream(s: &StreamSum) -> Vec<u8> {
-    encode_stream_as(s, VERSION)
-}
-
-/// The summary as `version` wrote it (the tests' older versions; a field a version did not
-/// have is left out).
-pub(crate) fn encode_stream_as(s: &StreamSum, version: u8) -> Vec<u8> {
-    encode_packed(s, version, 0)
-}
-
-/// `encode_stream_as`, each log packed to `packed` from version 5 (the tests' summaries of the
-/// packs store's logs, `PACKED`; 0: none).
-fn encode_packed(s: &StreamSum, version: u8, packed: u64) -> Vec<u8> {
     // room for a stream of one log in one segment: no regrowth
     let mut w = W(Vec::with_capacity(256));
-    w.0.push(version);
+    w.0.push(VERSION);
     w.age(s.floor);
     w.u64(s.bytes);
     w.u64(s.epoch_floor);
     w.u64(s.since);
-    if version >= 6 {
-        w.u64(s.retired as u64);
-    }
+    w.u64(s.retired as u64);
     w.u64(s.cold.len() as u64);
     for (base, c) in &s.cold {
         for x in [*base, c.end, c.batches, c.events, c.bytes, c.max_time] {
@@ -390,43 +309,30 @@ fn encode_packed(s: &StreamSum, version: u8, packed: u64) -> Vec<u8> {
         for x in [l.epoch, l.trimmed, l.contig, l.high, l.ooo as u64] {
             w.u64(x);
         }
-        if version >= 5 {
-            w.u64(packed);
-        }
-        if version >= 8 {
-            w.u64(l.top);
-        }
-        if version >= 9 {
-            w.u64(l.newest);
-        }
+        // (a word no longer used: the sequence a log was packed to, in a store gone since)
+        w.u64(0);
+        w.u64(l.top);
+        w.u64(l.newest);
         w.u64(l.cold.len() as u64);
         for c in &l.cold {
             for x in [c.base, c.lo, c.hi] {
                 w.u64(x);
             }
         }
-        if version >= 7 {
-            w.ranges(&l.gone);
-        }
+        w.ranges(&l.gone);
     }
     w.done()
 }
 
-/// A summary, None where it does not decode or a log of it is packed (`PACKED`).
+/// A summary, None where it does not decode.
 pub fn decode_stream(b: &[u8]) -> Option<StreamSum> {
-    decode_in(b).filter(|(_, packed)| !packed).map(|(s, _)| s)
-}
-
-/// The summary, and whether a log of it is packed.
-fn decode_in(b: &[u8]) -> Option<(StreamSum, bool)> {
-    let (version, mut r) = open(b)?;
-    let mut packed = false;
+    let (_, mut r) = open(b)?;
     let mut s = StreamSum {
         floor: r.age()?,
         bytes: r.u64()?,
         epoch_floor: r.u64()?,
         since: r.u64()?,
-        retired: version >= 6 && flag(&mut r)?,
+        retired: flag(&mut r)?,
         ..Default::default()
     };
     for _ in 0..r.u64()? {
@@ -449,12 +355,12 @@ fn decode_in(b: &[u8]) -> Option<(StreamSum, bool)> {
             contig: r.u64()?,
             high: r.u64()?,
             ooo: r.u64()? != 0,
-            // (after it, from 5, the sequence the log is packed to: `PACKED` if any)
-            top: {
-                packed |= version >= 5 && r.u64()? > 0;
-                if version < 8 { 0 } else { r.u64()? }
+            // (after it, a word no longer used: 0)
+            top: match r.u64()? {
+                0 => r.u64()?,
+                _ => return None,
             },
-            newest: if version < 9 { 0 } else { r.u64()? },
+            newest: r.u64()?,
             gone: vec![],
             cold: vec![],
         };
@@ -465,18 +371,10 @@ fn decode_in(b: &[u8]) -> Option<(StreamSum, bool)> {
                 hi: r.u64()?,
             });
         }
-        if version >= 7 {
-            l.gone = r.ranges()?;
-        }
+        l.gone = r.ranges()?;
         s.logs.push(l);
     }
-    if version < 9 {
-        let cold = max_times(&s.cold);
-        s.logs
-            .iter_mut()
-            .for_each(|l| l.newest = rebuilt_newest(&cold, l));
-    }
-    r.0.is_empty().then_some((s, packed))
+    r.0.is_empty().then_some(s)
 }
 
 /// A flag: 0 or 1, nothing else.
@@ -531,8 +429,7 @@ pub fn decode_retired(b: &[u8]) -> Option<(LogSum, Lsn)> {
     r.0.is_empty().then_some((l, since))
 }
 
-/// Version 11 (`VERSION`): the releases before refuse it, as they would miss the owned
-/// streams and the placement the database now holds. Laid out as 8 is.
+/// Of `VERSION`.
 pub fn encode_checkpoint(c: &Checkpoint) -> Vec<u8> {
     let mut w = W(vec![VERSION]);
     for x in [
@@ -560,17 +457,10 @@ pub fn encode_checkpoint(c: &Checkpoint) -> Vec<u8> {
             w.u64(x);
         }
     }
-    w.u64(c.peers.len() as u64);
-    for &(p, inc, next) in &c.peers {
-        for x in [p as u64, inc, next] {
-            w.u64(x);
-        }
-    }
-    w.u64(c.boots.len() as u64);
-    for &(inc, lsn) in &c.boots {
-        w.u64(inc);
-        w.u64(lsn);
-    }
+    // (the positions in peers' logs and this node's boots, which a node with no peers has none
+    // of: their counts stay, for the format)
+    w.u64(0);
+    w.u64(0);
     w.u64(c.doomed.len() as u64);
     for &(lsn, at) in &c.doomed {
         w.u64(lsn);
@@ -581,7 +471,7 @@ pub fn encode_checkpoint(c: &Checkpoint) -> Vec<u8> {
 }
 
 pub fn decode_checkpoint(b: &[u8]) -> Option<Checkpoint> {
-    let (v, mut r) = open(b)?;
+    let (_, mut r) = open(b)?;
     let mut c = Checkpoint {
         cold_end: r.u64()?,
         contiguous: r.u64()?,
@@ -599,19 +489,18 @@ pub fn decode_checkpoint(b: &[u8]) -> Option<Checkpoint> {
         c.segs
             .push((r.u64()?, r.u64()?, (r.u64()?, r.u64()?, r.u64()?)));
     }
-    for _ in 0..r.u64()? {
-        let p = u32::try_from(r.u64()?).ok()?;
-        c.peers.push((p, r.u64()?, r.u64()?));
-    }
-    for _ in 0..r.u64()? {
-        c.boots.push((r.u64()?, r.u64()?));
-    }
-    if v >= 8 {
+    // (an older node's positions in peers' logs, and its boots: read past)
+    for words in [3, 2] {
         for _ in 0..r.u64()? {
-            c.doomed.push((r.u64()?, r.u64()?));
+            for _ in 0..words {
+                r.u64()?;
+            }
         }
-        c.residue = r.u64()?;
     }
+    for _ in 0..r.u64()? {
+        c.doomed.push((r.u64()?, r.u64()?));
+    }
+    c.residue = r.u64()?;
     r.0.is_empty().then_some(c)
 }
 
@@ -951,48 +840,11 @@ impl Db {
         Ok(self.durable(tx)?)
     }
 
-    /// Carries a file of a node before version 12 into the database, once (a compacted stream's
-    /// snapshot, `compact/<hex>.snap`): `put` writes what it held in one durable commit, then the
-    /// file is removed and its directory synced (Directory entries are durable). A crash before
-    /// the removal finds the file again at the next start, which writes the same again.
-    pub(crate) fn carry(
-        &self,
-        file: &std::path::Path,
-        put: impl FnOnce(&redb::WriteTransaction) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let [before, after, removed] = CARRY_STEPS;
-        let tx = self.write()?;
-        put(&tx)?;
-        self.fault(before).map_err(anyhow::Error::msg)?;
-        self.durable(tx)?;
-        self.fault(after).map_err(anyhow::Error::msg)?;
-        std::fs::remove_file(file).with_context(|| format!("removing {}", file.display()))?;
-        self.fault(removed).map_err(anyhow::Error::msg)?;
-        let dir = file.parent().unwrap_or(".".as_ref());
-        std::fs::File::open(dir)?.sync_all()?;
-        tracing::info!("{} carried into the streams database", file.display());
-        Ok(())
-    }
-
     /// A compacted stream's snapshot (`node::encode_snapshot`), if one was written.
     pub fn snapshot(&self, stream: &str) -> anyhow::Result<Option<Vec<u8>>> {
         let tx = self.redb().begin_read()?;
         let got = tx.open_table(COMPACT)?.get(stream)?;
         Ok(got.map(|v| v.value().to_vec()))
-    }
-
-    /// `set_snapshots` of `stream`'s snapshot `b`, which `file` (a `compact/<hex>.snap` of a
-    /// node before 12) held, then the file removed (`carry`).
-    pub fn carry_snapshot(
-        &self,
-        file: &std::path::Path,
-        stream: &str,
-        b: &[u8],
-    ) -> anyhow::Result<()> {
-        self.carry(file, |tx| {
-            tx.open_table(COMPACT)?.insert(stream, b)?;
-            Ok(())
-        })
     }
 
     /// Writes the compacted streams' snapshots, in one commit, durably before it returns.
@@ -1147,7 +999,7 @@ impl Db {
         while let Some(kv) = if rev { it.next_back() } else { it.next() } {
             let (k, v) = kv.map_err(err)?;
             let refused = || {
-                let why = why_in(v.value(), REMOTE_OLDEST);
+                let why = why(v.value());
                 err(format!(
                     "a row of REMOTE of {log:?} does not decode ({why})"
                 ))
@@ -1227,12 +1079,7 @@ impl Db {
             .map_err(err)?
             .get(id)
             .map_err(err)?;
-        let refused = |b: &[u8]| {
-            err(format!(
-                "a pack's name does not decode ({})",
-                why_in(b, REMOTE_OLDEST)
-            ))
-        };
+        let refused = |b: &[u8]| err(format!("a pack's name does not decode ({})", why(b)));
         got.map(|v| decode_pack_name(v.value()).ok_or_else(|| refused(v.value())))
             .transpose()
     }
@@ -1251,7 +1098,7 @@ impl Db {
             let refused = || {
                 err(format!(
                     "a pack's name does not decode ({})",
-                    why_in(v.value(), REMOTE_OLDEST)
+                    why(v.value())
                 ))
             };
             out.push((k.value(), decode_pack_name(v.value()).ok_or_else(refused)?));
@@ -1611,40 +1458,25 @@ mod props {
                 ),
                 0..4,
             ),
-            prop::collection::vec((any::<u32>(), any::<u64>(), any::<u64>()), 0..4),
-            prop::collection::vec((any::<u64>(), any::<u64>()), 0..4),
             (
                 prop::collection::vec((any::<u64>(), any::<u64>()), 0..3),
                 prop_oneof![Just(0u64), any::<u64>()],
             ),
         )
-            .prop_map(
-                |(x, ram, dead, segs, peers, boots, (doomed, residue))| Checkpoint {
-                    cold_end: x[0],
-                    contiguous: x[1],
-                    floor: x[2],
-                    totals: (x[3], x[4], x[5]),
-                    ram,
-                    dead,
-                    segs: segs
-                        .into_iter()
-                        .map(|(b, e, t)| (b, e, (t[0], t[1], t[2])))
-                        .collect(),
-                    peers,
-                    boots,
-                    doomed,
-                    residue,
-                },
-            )
-    }
-
-    /// `s` as it reads back: each log's newest time as its segments say.
-    fn read_as(mut s: StreamSum) -> StreamSum {
-        let cold = max_times(&s.cold);
-        s.logs
-            .iter_mut()
-            .for_each(|l| l.newest = rebuilt_newest(&cold, l));
-        s
+            .prop_map(|(x, ram, dead, segs, (doomed, residue))| Checkpoint {
+                cold_end: x[0],
+                contiguous: x[1],
+                floor: x[2],
+                totals: (x[3], x[4], x[5]),
+                ram,
+                dead,
+                segs: segs
+                    .into_iter()
+                    .map(|(b, e, t)| (b, e, (t[0], t[1], t[2])))
+                    .collect(),
+                doomed,
+                residue,
+            })
     }
 
     /// Every way of damaging `b`: each byte flipped, cut at each length, a byte more.
@@ -1674,6 +1506,30 @@ mod props {
             }
         }
 
+        /// Why: a checkpoint of this version written by a node with peers holds its positions
+        /// in their logs and its boots, which a node of this build reads past, not for damage.
+        #[test]
+        fn a_checkpoint_with_a_peer_s_positions_reads_past_them(
+            c in checkpoint(),
+            positions in prop::collection::vec(any::<[u64; 3]>(), 0..4),
+            boots in prop::collection::vec(any::<[u64; 2]>(), 0..4),
+        ) {
+            let body = |c: &Checkpoint| {
+                let b = encode_checkpoint(c);
+                b[..b.len() - 4].to_vec()
+            };
+            // (the bytes before the two counts: a checkpoint's whose last two counts and residue are 0)
+            let before = body(&Checkpoint { doomed: vec![], residue: 0, ..c.clone() });
+            let before = &before[..before.len() - 4];
+            let mut w = W(before.to_vec());
+            w.u64(positions.len() as u64);
+            positions.iter().flatten().for_each(|&x| w.u64(x));
+            w.u64(boots.len() as u64);
+            boots.iter().flatten().for_each(|&x| w.u64(x));
+            w.0.extend_from_slice(&body(&c)[before.len() + 2..]);
+            prop_assert_eq!(decode_checkpoint(&w.done()), Some(c));
+        }
+
         #[test]
         fn a_checkpoint_round_trips_and_damage_is_refused(c in checkpoint()) {
             let b = encode_checkpoint(&c);
@@ -1683,11 +1539,10 @@ mod props {
             }
         }
 
-        /// Why: until 1.0 a node reads the summaries of its release and the one before, and the
-        /// release before refuses this one's database already (its checkpoint, 12): a summary is
-        /// written as this version whatever it holds, a log's newest time with it (no rebuild
-        /// from its segments' at the next start), and one of 4, 6, 7 or 8 as the release before
-        /// wrote it still reads (`summaries_of_version_4_still_read_and_older_or_another_is_refused`).
+        /// Why: a node reads only the summaries of its release: a summary is written as this
+        /// version whatever it holds, a log's newest time with it, and reads back as written
+        /// (one of another version is refused, `a_summary_of_a_version_before_this_one_is_
+        /// refused_by_name`).
         #[test]
         fn a_summary_is_written_as_this_version_with_its_newest_times(s in stream(), c in checkpoint()) {
             let mut s = s;
@@ -1720,58 +1575,54 @@ mod props {
             prop_assert_eq!(decode_stream(&encode_stream(&s)), None);
         }
 
-        /// Why: a node upgraded in place opens the summaries its older version wrote, from
-        /// version 4 on (the oldest release features/upgrade.feature starts from writes 4 to 9,
-        /// the lowest that says it all). One of version 3 (no LSN it was given up below) or 2
-        /// (no epoch floor either), which no release kept since writes, or of any other version
-        /// is refused, loudly, naming its format, not read as something else.
+        /// Why: a log's word no longer used is written 0, and one that is not is damage, not a
+        /// word to read past: a summary holding one is refused.
         #[test]
-        fn summaries_of_version_4_still_read_and_older_or_another_is_refused(s in stream(), other: u8) {
-            let mut s = read_as(StreamSum { epoch_floor: 0, since: 0, retired: false, ..s });
-            // a version 4 summary (no pointer to a pack) reads as that stream; one of 4, 5 or 6
-            // as a stream whose logs dropped all below their floors; one of 5 with a log packed
-            // to the packs store is refused (`PACKED`)
-            let whole = s.clone();
-            s.logs.iter_mut().for_each(|l| (l.gone, l.top) = (vec![], 0));
-            prop_assert_eq!(decode_stream(&encode_stream_as(&s, 5)), Some(s.clone()));
-            let packed = decode_stream(&encode_packed(&s, 5, 1));
-            prop_assert_eq!(packed, Some(s.clone()).filter(|s| s.logs.is_empty()));
-            let v4 = encode_stream_as(&s, 4);
-            prop_assert_eq!(decode_stream(&v4), Some(s.clone()));
-            prop_assert_eq!(decode_stream(&encode_stream(&whole)), Some(read_as(whole.clone())));
-            // as version 3 wrote it: the same, without the byte of `since` after the floor's;
-            // as version 2 did: without the floor's byte after the bytes either
-            let mut at = W(vec![]);
-            at.age(s.floor);
-            at.u64(s.bytes);
-            let at = 1 + at.0.len();
-            let v3 = [&v4[..at + 1], &v4[at + 2..]].concat();
-            prop_assert_eq!(v4[at + 1], 0, "since");
-            let seal = |version: u8, body: &[u8]| {
-                let mut v = [&[version][..], body].concat();
+        fn a_summary_whose_unused_word_is_not_0_is_refused(word in 1u64.., top: u64) {
+            let l = LogSum { writer: "w".into(), top, ..Default::default() };
+            let s = StreamSum { logs: vec![l], ..Default::default() };
+            let b = encode_stream(&s);
+            let body = &b[..b.len() - 4];
+            // (the log's last: the word, its top, its newest, its cold and gone counts)
+            let mut tail = W(vec![]);
+            [0, top, 0, 0, 0].into_iter().for_each(|x| tail.u64(x));
+            let at = body.len() - tail.0.len();
+            prop_assert_eq!(&body[at..], &tail.0[..]);
+            let mut w = W(body[..at].to_vec());
+            [word, top, 0, 0, 0].into_iter().for_each(|x| w.u64(x));
+            prop_assert_eq!(decode_stream(&b), Some(s));
+            prop_assert_eq!(decode_stream(&w.done()), None);
+        }
+
+        /// Why: this release reads only the summaries, the checkpoint and the object store's
+        /// rows it writes (`VERSION`): one of any version before it (a release before wrote it)
+        /// or after is refused, loudly, naming its format and what the operator does, never
+        /// read as something else.
+        #[test]
+        fn a_summary_of_a_version_before_this_one_is_refused_by_name(s in stream(), other: u8) {
+            let seal = |version: u8, b: &[u8]| {
+                let mut v = [&[version][..], &b[1..b.len() - 4]].concat();
                 let c = crc32c::crc32c(&v);
                 v.extend_from_slice(&c.to_le_bytes());
                 v
             };
-            let body = &v3[1..v3.len() - 4];
-            prop_assert_eq!(body[at - 1], 0, "the floor");
-            let old = [&body[..at - 1], &body[at..]].concat();
-            prop_assert_eq!(decode_stream(&seal(2, &old)), None);
-            prop_assert_eq!(why(&seal(2, &old)), "format 2: this node reads 4 to 12");
-            prop_assert_eq!(decode_stream(&seal(3, body)), None);
-            prop_assert_eq!(why(&seal(3, body)), "format 3: this node reads 4 to 12");
-            prop_assert_eq!(decode_stream(&encode_stream(&s)), Some(s));
-            // the checkpoint did not change between them (written as 11: as 4 is, and what is
-            // doomed, none, which 4 does not hold)
+            let b = encode_stream(&s);
+            prop_assert_eq!(decode_stream(&seal(VERSION, &b)), Some(s.clone()));
             let c = encode_checkpoint(&Checkpoint::default());
-            let c = &c[1..c.len() - 4 - 2];
-            prop_assert_eq!(decode_checkpoint(&seal(4, c)), Some(Checkpoint::default()));
-            prop_assert_eq!(decode_checkpoint(&seal(3, c)), None);
-            if !(4..=VERSION).contains(&other) {
-                prop_assert_eq!(why(&seal(other, c)), format!("format {other}: this node reads 4 to 12"));
-                prop_assert_eq!(decode_stream(&seal(other, &old)), None);
-                prop_assert_eq!(decode_stream(&seal(other, body)), None);
-                prop_assert_eq!(decode_checkpoint(&seal(other, c)), None);
+            prop_assert_eq!(decode_checkpoint(&seal(VERSION, &c)), Some(Checkpoint::default()));
+            let r = encode_remote(&Remote::default());
+            prop_assert_eq!(decode_remote(&seal(VERSION, &r)), Some(Remote::default()));
+            for v in [4, 11, other].into_iter().filter(|&v| v != VERSION) {
+                let said = format!(
+                    "format {v}: this release reads only format {VERSION} (a release before or \
+                     after it wrote it): start on an empty data directory"
+                );
+                prop_assert_eq!(decode_stream(&seal(v, &b)), None);
+                prop_assert_eq!(why(&seal(v, &b)), said.clone());
+                prop_assert_eq!(decode_checkpoint(&seal(v, &c)), None);
+                prop_assert_eq!(why(&seal(v, &c)), said.clone());
+                prop_assert_eq!(decode_remote(&seal(v, &r)), None);
+                prop_assert_eq!(why(&seal(v, &r)), said);
             }
         }
 
@@ -1923,7 +1774,7 @@ mod props {
             }
             tx.commit().unwrap();
         };
-        let old = "format 2: this node reads 4 to 12";
+        let old = "format 2: this release reads only format 12";
         // one in the middle of the table hides none after it from a walk of every stream (a
         // node's inventory, retention's cut): those are visited, then it is refused, named
         let sum = |bytes| StreamSum {
@@ -1958,43 +1809,6 @@ mod props {
         assert!(db.stream("s").unwrap_err().contains("(damaged)"));
     }
 
-    /// Why (O3, U6): the PCPK packs store is gone, and nothing reads its objects: a summary
-    /// of a log a node packed there (`packed`, written from version 5) would read as a log
-    /// that holds nothing below where it is trimmed, its packed batches lost in silence. It is
-    /// refused, loudly, naming the packs store, wherever it is read; one of version 5 with
-    /// nothing packed still reads.
-    #[test]
-    fn a_summary_of_a_log_in_the_packs_store_is_refused_naming_it() {
-        let d = tempfile::tempdir().unwrap();
-        let db = Db::open(&d.path().join("streams.redb"), 1 << 20).unwrap();
-        db.commit(&Checkpoint::default(), &[], &[]).unwrap();
-        let put = |key: &str, v: &[u8]| {
-            let tx = db.s().db.begin_write().unwrap();
-            tx.open_table(STREAMS).unwrap().insert(key, v).unwrap();
-            tx.commit().unwrap();
-        };
-        let log = LogSum {
-            writer: "w".into(),
-            epoch: 1,
-            trimmed: 7,
-            contig: 7,
-            high: 7,
-            ..Default::default()
-        };
-        let s = StreamSum {
-            logs: vec![log],
-            ..Default::default()
-        };
-        put("plain", &encode_stream_as(&s, 5));
-        assert_eq!(db.stream("plain").unwrap(), Some(s.clone()));
-        put("packed", &encode_packed(&s, 5, 7));
-        let named = |e: &str| e.contains("packs") && e.contains("\"packed\"");
-        let e = db.stream("packed").unwrap_err();
-        assert!(named(&e), "{e}");
-        assert!(named(&db.each(|_, _| ()).unwrap_err()));
-        assert!(named(&db.after("", |_, _| true).unwrap_err()));
-    }
-
     /// Why: a node is killed at any time, also while it starts (a liveness probe that gives
     /// up on a long recovery, an earlier change), and the first start of a new version finds what the
     /// version before wrote. Killed at any step of that start, the next one must find the
@@ -2014,7 +1828,7 @@ mod props {
         let new = Checkpoint {
             cold_end: 9,
             contiguous: 9,
-            boots: vec![(1, 9)],
+            floor: 1,
             ..Default::default()
         };
         let sum = |bytes| StreamSum {

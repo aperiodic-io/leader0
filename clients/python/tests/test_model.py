@@ -30,7 +30,7 @@ from hypothesis import HealthCheck, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
-from leader0_client import Client, codec, errors
+from leader0_client import Client, codec, errors, mesh
 from leader0_client.codec import Cursor, EventIn
 
 from .fakenode import FakeNode, Reply, ack, ctl
@@ -115,6 +115,9 @@ def reference_append(
 class ModelMesh(RuleBasedStateMachine):
     def __init__(self) -> None:
         super().__init__()
+        # (the reference keeps a detour for good; the client's lasts AWAY_FOR, 10 s, which a slow
+        # run of many hanging appends outlived: the real client went home and the reference not)
+        self.away_for, mesh.AWAY_FOR = mesh.AWAY_FOR, 1e9
         self.lp = _Loop()
         self.modes = ["ok"] * N
         self.stores: list[dict[Ident, bytes]] = [{} for _ in range(N)]  # the reference's
@@ -145,6 +148,7 @@ class ModelMesh(RuleBasedStateMachine):
         return on
 
     def teardown(self) -> None:
+        mesh.AWAY_FOR = self.away_for
         self.lp.run(self.client.close())
         for n in self.nodes:
             self.lp.run(n.stop())

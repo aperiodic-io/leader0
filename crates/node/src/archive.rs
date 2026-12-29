@@ -217,25 +217,15 @@ pub fn scope(stream: &str) -> &str {
 
 /// A pack: the chunks of many logs in one object, and the marks of what their archivers
 /// decided (leader0-models `archive_pack`, results/archive-packing.md). Bumped on any change.
-/// (1: of chunks of `VERSION` 2, never released: a node of 1 refuses a pack of 3's chunks at its
-/// index, before it reads any. 2: no flags; still read, as shared. 3: a flags byte, `SPLIT`.)
+/// (3: a flags byte, `SPLIT`. A pack of 1 or 2, no flags, of a release before, is refused.)
 pub const PACK: &[u8; 4] = b"PCAP";
 pub const PACK_VERSION: u8 = 3;
-/// What a pack's head is before its index: the magic, the version, the flags (from 3), the
-/// index's length. A reader takes this much first; a pack of 2's head is a byte shorter.
+/// What a pack's head is before its index: the magic, the version, the flags, the index's
+/// length. A reader takes this much first.
 pub const PACK_HEAD: usize = 10;
 /// A pack's flag: it holds one stream's entries alone (audit §7.2, stream splitting), and
 /// compaction never puts it again for space: it goes whole once nothing in it is live.
 pub const SPLIT: u8 = 1;
-
-/// The head's length of a pack of version `v`; None: a version this node does not read.
-fn head_len(v: u8) -> Option<usize> {
-    match v {
-        2 => Some(PACK_HEAD - 1),
-        PACK_VERSION => Some(PACK_HEAD),
-        _ => None,
-    }
-}
 
 /// What a pack says of one of its logs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -386,27 +376,30 @@ pub fn walk_head(head: &[u8]) -> Option<(usize, usize, u8)> {
     if head.get(..4)? != PACK {
         return None;
     }
-    let at = head_len(*head.get(4)?)?;
+    if *head.get(4)? != PACK_VERSION {
+        return None;
+    }
+    let at = PACK_HEAD;
     let len = u32::from_le_bytes(head.get(at - 4..at)?.try_into().ok()?) as usize;
-    let flags = if at == PACK_HEAD { head[5] } else { 0 };
-    Some((at, len, flags))
+    Some((at, len, head[5]))
 }
 
-/// How many bytes of a pack its head and index take, by its head (its first `PACK_HEAD`, or
-/// a pack of 2's 9: no pack is shorter than either).
+/// How many bytes of a pack its head and index take, by its head (its first `PACK_HEAD`: no
+/// pack is shorter).
 pub fn pack_index_len(head: &[u8]) -> Result<usize> {
     ensure!(head.len() >= 5, "a pack's head of {} bytes", head.len());
     ensure!(&head[..4] == PACK, "not a pack");
     ensure!(
-        head_len(head[4]).is_some(),
-        "pack version {}: this node reads 2 and {PACK_VERSION}",
+        head[4] == PACK_VERSION,
+        "pack version {}: this node reads only {PACK_VERSION} (a release before or after it \
+         wrote it)",
         head[4]
     );
     let (at, len, _) = walk_head(head).context("a pack's head cut short")?;
     Ok(at + len + 4)
 }
 
-/// Whether a pack whose head is `head` is split (`SPLIT`); a pack of 2 never is.
+/// Whether a pack whose head is `head` is split (`SPLIT`).
 pub fn pack_split(head: &[u8]) -> bool {
     walk_head(head).is_some_and(|h| h.2 & SPLIT != 0)
 }
@@ -866,20 +859,21 @@ mod props {
             prop_assert!(pack_index(&pack[..i.max(1).min(head - 1)], size).is_err());
             prop_assert!(pack_index(&pack[..head], size + 1).is_err());
             prop_assert!(pack_index(&pack[..head], size.wrapping_sub(1)).is_err());
-            for v in [1, PACK_VERSION + 1] {
+            for v in [1, 2, PACK_VERSION + 1] {
                 let mut other = pack.clone();
                 other[4] = v;
                 let e = pack_index(&other, size).unwrap_err().to_string();
-                prop_assert!(e.contains(&format!("pack version {v}")), "{}", e);
+                let said = format!("pack version {v}: this node reads only {PACK_VERSION}");
+                prop_assert!(e.contains(&said), "{}", e);
             }
         }
 
         /// Why (audit §7.2, format 3): a pack says whether it holds one stream's chunks alone
         /// (split), which compaction never puts again for space; it reads back as put, a flag
-        /// this node does not know is refused, and a pack of format 2 (no flags) still reads,
-        /// as shared, entry for entry.
+        /// this node does not know is refused, and a pack of format 2 (no flags, a release
+        /// before's) is refused.
         #[test]
-        fn a_pack_says_whether_it_is_split_and_a_pack_of_format_2_still_reads(
+        fn a_pack_says_whether_it_is_split_and_a_pack_of_format_2_is_refused(
             log in log(),
             items in prop::collection::vec(item(), 0..6),
             split: bool,
@@ -894,7 +888,7 @@ mod props {
                 (log.clone(), item)
             }).collect();
             let pack = encode_pack(&items, split);
-            let index = pack_index(&pack, pack.len() as u64).unwrap();
+            prop_assert!(pack_index(&pack, pack.len() as u64).is_ok());
             prop_assert_eq!(pack_split(&pack), split);
             let mut other = pack.clone();
             other[0] ^= 1;
@@ -912,19 +906,8 @@ mod props {
             let crc = crc32c::crc32c(&old);
             old.extend_from_slice(&crc.to_le_bytes());
             old.extend_from_slice(&pack[end..]);
-            let read = pack_index(&old, old.len() as u64).unwrap();
-            prop_assert_eq!(read.len(), index.len());
-            for ((l, a), (m, b)) in index.iter().zip(&read) {
-                prop_assert_eq!(l, m);
-                match (*a, *b) {
-                    (Entry::Chunk { off: x, len: n, .. }, Entry::Chunk { off: y, len: k, .. }) => {
-                        prop_assert_eq!(n, k);
-                        prop_assert_eq!(x - 1, y);
-                    }
-                    (a, b) => prop_assert_eq!(a, b),
-                }
-            }
-            prop_assert!(!pack_split(&old));
+            prop_assert!(pack_index(&old, old.len() as u64).is_err());
+            prop_assert!(walk_head(&old).is_none());
         }
     }
 
@@ -1029,15 +1012,15 @@ mod proofs {
     }
 
     /// `walk_head` on any bytes: never a panic, and what it accepts is a pack of a version this
-    /// node reads, its index past a head it holds whole, flags only from version 3.
+    /// node reads, its index past a head it holds whole.
     #[kani::proof]
     fn any_pack_head_is_refused_or_holds() {
         let b: [u8; PACK_HEAD] = kani::any();
         let n: usize = kani::any();
         kani::assume(n <= b.len());
         if let Some((at, _, flags)) = walk_head(&b[..n]) {
-            assert!(at <= n && (at == PACK_HEAD || (at == PACK_HEAD - 1 && flags == 0)));
-            assert!(b[4] == 2 || b[4] == PACK_VERSION);
+            assert!(at <= n && at == PACK_HEAD && flags == b[5]);
+            assert!(b[4] == PACK_VERSION);
         }
     }
 }

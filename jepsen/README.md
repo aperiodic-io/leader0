@@ -1,7 +1,7 @@
 # Jepsen tests for Leader0
 
 [Jepsen](https://github.com/jepsen-io/jepsen) (0.3.16) and its [Elle](https://github.com/jepsen-io/elle)
-checker against a real cluster of Leader0 nodes under faults: a control node and five or more
+checker against a real cluster of Leader0 nodes under faults: a control node and the three
 nodes in Docker, each node built from this checkout. It sits outside the Cargo workspace, which
 still needs no external system library. CI runs it on demand
 (`.github/workflows/jepsen.yml`), not on a schedule. It is never a pull request's gate.
@@ -13,9 +13,9 @@ run in the control container.
 
 ```bash
 jepsen/run.sh build              # both node builds, the sidecar, LazyFS, the two images
-jepsen/run.sh up 5               # the control container and n1..n5
+jepsen/run.sh up 3               # the control container and n1..n3
 jepsen/run.sh test --workload append --nemesis partition,kill --time-limit 300
-jepsen/run.sh test --workload set --nemesis kill --durability cache
+jepsen/run.sh test --workload set --nemesis kill
 jepsen/run.sh suite --time-limit 300                  # the standard matrix (below)
 jepsen/run.sh suite --suite-workloads owned,dedup     # its rows for two workloads
 jepsen/run.sh check                                  # the checkers' own tests (CI runs them first)
@@ -29,7 +29,7 @@ Results go to `jepsen/store/<test>/<time>/` (`store/latest` is the last run). `l
 |---|---|---|
 | `--workload` | `append` | `append`, `set`, `order`, `dedup`, `owned`, `cursor` |
 | `--nemesis` | none | comma-separated faults, `all` or `none` |
-| `--durability` | `fsync` | `fsync` (`flush_delay_ms` 0) or `cache` (write caching, `--flush-delay-ms`, 100) |
+| `--durability` | `fsync` | `fsync` (`flush_delay_ms` 0). A cell has no write caching yet: `cache` is refused, and what this file says of it is of releases up to 0.10 |
 | `--build` | `leader0` | `leader0` or `full`: the same node here |
 | `--lose` | `all` / `one` | killed nodes that lose their un-fsynced writes (LazyFS): `all`, `one` or `none` |
 | `--[no-]lazyfs` | on | data directories on LazyFS |
@@ -40,9 +40,9 @@ Results go to `jepsen/store/<test>/<time>/` (`store/latest` is the last run). `l
 | `--client-skew-s` | the workload's: 60 for `cursor`, else 0 | each sidecar's clock offset (its producers' and owners' epochs) |
 | `--op-timeout-ms` | 10000 | an operation's deadline in the sidecar |
 
-The number of nodes is the number `up` started (`jepsen/nodes`). Use five or more, so that
-majority/minority partitions and isolating one node mean different things from a stream's three
-nodes.
+The number of nodes is the number `up` started (`jepsen/nodes`): three, a cell's (`up 1` for one
+node). Where this file speaks of a stream's copies among five or more nodes, of repair or of moves,
+it is of releases up to 0.10.
 
 **In CI**, go to Actions, then jepsen, then Run workflow. In `test` mode, choose the workload,
 the faults, the time limit, the number of nodes, the durability mode, the concurrency, the build
@@ -158,11 +158,11 @@ writes are the runs without `disk`, on a disk with room.
 | `pause` | SIGSTOP of one node, a minority, a majority or all of them, held for the interval (10 s, longer than every timeout), then SIGCONT |
 | `clock` | each node's wall clock skewed and jumped by up to `--clock-skew-s`, using libfaketime with an offset file the nemesis rewrites (the monotonic clock is untouched, as an NTP step leaves it). Producers' and owners' epochs come from the client's clock: `--client-skew-s` skews each sidecar's |
 | `disk` | the data volume filled until 24, 8, 1 or 0 MiB is free, against the write gate's reserve of two segments (32 MiB), then drained |
-| `membership` | the list of nodes shrunk, never below `target_copies`, and grown again with `leader0-node place`, so streams move while clients write. A list refused while the nodes have not settled under the last one waits for the next shrink or grow; the final heal gives its list again until it is taken (failing the test after 3 minutes), so the final reads come after the moves. Owned streams' takeovers are the `owned` workload's |
+| `membership` | refused: a cell's members do not change yet. Releases up to 0.10 shrank and grew the list with `leader0-node place` |
 | `restart` | the whole cluster killed (with `--lose`) and restarted at once |
-| `wipe` | one node killed, its data directory emptied (a disk lost for good) and started again, every third interval. Only one node at a time: a wipe is skipped until the node wiped before has caught up from its peers (a repair pass after its start, not its first, that fetched nothing, with every peer linked, read from the node's `/metrics`; a link reads as up from local state, and a pass that cannot reach a peer fetches nothing too). It is asked for by name: `--nemesis all` leaves it out, and it is refused beside `kill`, `restart`, `membership` (which can take a majority of a stream's copies with it: lost tails, moves), `disk`, `pause` and `partition` (a pass that cannot reach a peer fetches nothing, which reads as caught up), so it runs alone or with `clock`. The final heal starts every node and waits for the wiped node to catch up (its heal op throws after 2 minutes, which Jepsen records as a crashed op and the final reads follow; read it in `jepsen.log`) before the final reads |
+| `wipe` | one node killed, its data directory emptied (a disk lost for good) and started again, every third interval. Only one node at a time: a wipe is skipped until the node wiped before has caught up from its peers (it votes, waits for no peer's word and has applied what any node had applied at the sample before, with every peer linked, read from the nodes' `/metrics`; a link reads as up from local state). It is asked for by name: `--nemesis all` leaves it out, and it is refused beside `kill`, `restart`, `membership` (which can take a majority of a stream's copies with it: lost tails, moves), `disk`, `pause` and `partition` (they hide how far the cell's log goes), so it runs alone or with `clock`. The final heal starts every node and waits for the wiped node to catch up (its heal op throws after 2 minutes, which Jepsen records as a crashed op and the final reads follow; read it in `jepsen.log`) before the final reads |
 
-Faults compose, except `wipe` (above). `--nemesis partition,kill,pause,clock,membership` runs them all at once, and
+Faults compose, except `wipe` (above). `--nemesis partition,kill,pause,clock` runs them all at once, and
 `--schedule shifting` runs a changing subset at a time. The suite runs each fault alone (`wipe` too) and the
 composed set under fsync, plus `kill` and the composed set under write caching.
 

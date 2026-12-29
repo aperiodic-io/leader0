@@ -1,11 +1,10 @@
-//! The agents' acceptance scenarios (features/) against real nodes of the agents' build
-//! (`leader0-node-core-agents`, the clustered one, which serves a node alone too) and its gateway
-//! (`leader0-gateway-community`), with Core's World and steps (`leader0_acceptance`) and the
-//! agents' own beside them. `LEADER0_NODE_BIN` names another node: the scenarios of one node
-//! (not `@cluster`) run on `leader0-node-single-agents` too. The build without agents
-//! (features/no-agents.feature) is the `leader0-node` in the target directory.
+//! The agents' acceptance scenarios (features/) against a real node of the agents' build
+//! (`leader0-node-single-agents`) and its gateway (`leader0-gateway-community`), with Core's World
+//! and steps (`leader0_acceptance`) and the agents' own beside them. `LEADER0_NODE_BIN` names
+//! another node. The build without agents (features/no-agents.feature) is the
+//! `leader0-node-single` in the target directory.
 //!
-//! cargo build && cargo build -p leader0-cluster --features agents --bin leader0-node-core-agents
+//! cargo build && cargo build -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
 //! cargo test -p leader0-acceptance-agents --test acceptance -- --tags 'not @nightly'
 // (it runs on the real clock)
 #![allow(clippy::disallowed_methods)]
@@ -48,10 +47,10 @@ use steps::*;
 #[tokio::main]
 async fn main() {
     const NODE: &str = "LEADER0_NODE_BIN";
-    let core_node = repo().join("target/debug/leader0-node");
+    let core_node = repo().join("target/debug/leader0-node-single");
     if std::env::var_os(NODE).is_none() {
         // (Core's steps start the node the variable names, else Core's own)
-        let agents = core_node.with_file_name("leader0-node-core-agents");
+        let agents = core_node.with_file_name("leader0-node-single-agents");
         let mut again = Command::new(std::env::current_exe().unwrap());
         let gateway = core_node.with_file_name("leader0-gateway-community");
         again.args(std::env::args_os().skip(1)).env(NODE, agents);

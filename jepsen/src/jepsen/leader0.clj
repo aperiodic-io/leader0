@@ -132,8 +132,8 @@
     :id :faults :default #{} :parse-fn parse-faults
     :validate [#(every? dn/known-faults %) "unknown fault"
                #(nil? (dn/fault-conflict %)) "wipe cannot run with kill, restart, membership, disk, pause or partition: together they can take a majority of a stream's copies"]]
-   [nil "--durability MODE" "fsync (flush_delay_ms 0) or cache (write caching)"
-    :default :fsync :parse-fn keyword :validate [#{:fsync :cache} "fsync or cache"]]
+   [nil "--durability MODE" "fsync (flush_delay_ms 0); a cell has no write caching yet"
+    :default :fsync :parse-fn keyword :validate [#{:fsync} "fsync (a cell has no write caching yet)"]]
    [nil "--flush-delay-ms MS" "flush_delay_ms under --durability cache"
     :default 100 :parse-fn parse-long]
    [nil "--build NAME" "leader0 or full"
@@ -156,18 +156,16 @@
 
 (def standard-faults
   "The suite's nemeses: each fault alone, and all of them composed (`wipe` only alone)."
-  [#{:kill} #{:partition} #{:pause} #{:clock} #{:disk} #{:membership} #{:restart} #{:wipe}
-   #{:partition :kill :pause :clock :membership}])
+  [#{:kill} #{:partition} #{:pause} #{:clock} #{:disk} #{:restart} #{:wipe}
+   #{:partition :kill :pause :clock}])
 
 (defn suite-tests
-  "The standard matrix for the given workloads (default all): every nemesis under fsync, kills
-  and the composed nemesis under write caching too."
+  "The standard matrix for the given workloads (default all): every nemesis."
   [opts]
   (let [workloads (or (:suite-workloads opts) (keys w/workloads))]
     (for [wl workloads
-          [durability faults] (concat (for [f standard-faults] [:fsync f])
-                                      [[:cache #{:kill}] [:cache (last standard-faults)]])]
-      (leader0-test (assoc opts :workload wl :durability durability :faults faults)))))
+          faults standard-faults]
+      (leader0-test (assoc opts :workload wl :durability :fsync :faults faults)))))
 
 (defn -main [& args]
   (cli/run! (merge (cli/single-test-cmd {:test-fn leader0-test :opt-spec cli-opts})

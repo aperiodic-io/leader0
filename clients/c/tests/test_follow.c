@@ -233,8 +233,8 @@ static bool answers(link_ *l, uint8_t kind, uint64_t id, const uint8_t *body, si
         if (f->slow_seq < 0 || (uint64_t)f->slow_seq == b.first_seq) due += f->slow;
         l0_batch_free(&b);
         rkind = says == ERRS ? K_ERROR : K_ACK;
-        uint8_t ack[10] = {(uint8_t)says, 2, 3};
-        if (says != ERRS) buf_put(&out, ack, says == DAMAGED ? 3 : 10);
+        uint8_t ack[8] = {(uint8_t)(ACK_BY_ID | (unsigned)says), 2};
+        if (says != ERRS) buf_put(&out, ack, says == DAMAGED ? 3 : 8);
         if (says <= 1) of = f->n - 1;
         open = says != CLOSES;
         if (says == HANGS) due += LONG;
@@ -1344,7 +1344,8 @@ static void model_an_append_costs_the_same_however_many_wait(void) {
  * the leader moves. */
 static void props_a_batch_that_may_be_stored_is_never_told_refused(void) {
     size_t refused = 0, unknown = 0, stored = 0;
-    for (uint64_t seed = 1; seed <= 150 / slow; seed++) {
+    /* (under valgrind each seed is slow, but 15 of them are too few to see 5 of each outcome) */
+    for (uint64_t seed = 1; seed <= (slow > 1 ? 50 : 150); seed++) {
         uint64_t rnd = seed * 7919;
         OPEN(3, 3, 40 * slow, 1000 * slow);
         for (size_t i = 0; i < 3; i++) {

@@ -15,9 +15,9 @@
 use crate::{Args, clock, percentile, wall_us};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use leader0_cluster::client::{MeshClient, Refused};
-use leader0_cluster::proto::{Batch, Control, Kind, LogId, Subscribe};
-use leader0_cluster::transport::Addr;
+use leader0_wire::client::{MeshClient, Refused};
+use leader0_wire::proto::{Batch, Control, Kind, LogId, Subscribe};
+use leader0_wire::transport::Addr;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -448,7 +448,9 @@ mod tests {
         let (_held, at) = leader0_node::test_util::reserve();
         let mut c = leader0_node::test_util::single(0, "d0", t.path().join("n"), "tok".into());
         c.listen_tcp = Some(at);
-        let node = leader0_cluster::node::Node::open(c).await.unwrap();
+        let node = leader0_node::node::LocalNode::<leader0_node::addon::NoAddon>::open(c)
+            .await
+            .unwrap();
         node.spawn_listeners().await.unwrap();
         let line = "leader0-bench streams --copies 1 --streams 40 --active 4 --rate 200 --cold 20 \
                     --subscribers 4 --duration 2 --warmup 1 --in-flight 8";

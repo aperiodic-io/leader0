@@ -124,11 +124,6 @@ fn answers(s: &Store) -> Vec<String> {
     let mut v = vec![
         format!("{:?} {f:?}", s.totals()),
         format!("{} {live:?}", s.durable_len()),
-        // (a peer's repair: before anything below wakes a dormant stream)
-        format!(
-            "{:?}",
-            s.inventory(0, 1 << 10, 1 << 10, |_, _| false).unwrap()
-        ),
     ];
     let only = |mut c: Cursor| {
         c.retain(|l, _| known.contains(l));
@@ -815,7 +810,7 @@ fn the_cases_the_model_found_and_its_rare_paths() {
             Durable(0),
         ],
         // a log deleted, retired, then its stream given up: void, as a log never seen, and
-        // a given-up log's frontier of nothing is no frontier (`inventory`)
+        // a given-up log's frontier of nothing is no frontier
         vec![Retiring(1, 0, 0, false), Delete(1, 2), Release(1)],
         // nightly run 45406390037
         vec![

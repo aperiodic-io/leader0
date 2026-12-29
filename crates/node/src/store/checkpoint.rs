@@ -45,7 +45,6 @@ impl Store {
                 _ => ram.push((lsn, lsn + 1)),
             }
         }
-        let peers = self.peers.lock();
         let cp = Checkpoint {
             cold_end: inner.cold_end,
             contiguous: inner.contiguous,
@@ -55,12 +54,10 @@ impl Store {
             segs: inner.segs.iter().map(|(&b, &(e, t))| (b, e, t)).collect(),
             // what was forgotten in RAM past `contiguous` is never served again either
             dead: inner.dead.union(&inner.superseded).copied().collect(),
-            peers: peers.peers.iter().map(|(&p, &(i, n))| (p, i, n)).collect(),
-            boots: peers.boots.clone(),
             doomed: inner.doomed.iter().map(|(&l, &t)| (l, t)).collect(),
             residue: inner.residue.unwrap_or(0),
         };
-        drop((peers, g));
+        drop(g);
         let enc = encode_checkpoint(&cp);
         Pending {
             cp,
