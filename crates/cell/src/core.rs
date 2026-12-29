@@ -1890,8 +1890,9 @@ impl<R> Core<R> {
         self.alone(Kind::Stored, &[&b[0], &b[1]]);
     }
 
-    /// Since when there is something that the archive has not. (Each entry is read once.)
-    pub fn unstored(&mut self) -> Option<u64> {
+    /// The oldest entry of a client's that the archive has not, and since when (ms). (Each entry is
+    /// read once.)
+    pub fn unstored(&mut self) -> Option<(u64, u64)> {
         let next = self.table.left.stored + 1;
         if self.owed.0 < next {
             self.owed = (next, None);
@@ -1902,7 +1903,7 @@ impl<R> Core<R> {
             self.owed.1 = b.filter(|b| clients(b)).and_then(|b| u64_at(&b, 0));
             self.owed.0 += self.owed.1.is_none() as u64;
         }
-        self.owed.1
+        self.owed.1.map(|ms| (self.owed.0, ms))
     }
 
     /// The connection to `node` ended: what it was given may be lost.

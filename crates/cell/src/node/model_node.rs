@@ -3527,6 +3527,31 @@ fn all_that_is_written_gets_to_the_archive() {
     assert_eq!(at(), was);
 }
 
+/// Why: an operator, or a step that waits for the archive, reads "nothing behind" as "all is
+/// stored": so neither gauge reads 0 while an acknowledged batch is not in the archive, however new
+/// it is (the lag is a ceiling in seconds, the entries a count from the oldest owed one).
+#[test]
+fn a_batch_not_archived_is_behind_from_its_first_millisecond() {
+    const LAG: &str = "leader0_archive_lag_seconds{destination=\"default\"}";
+    const OWED: &str = "leader0_archive_owed_entries{destination=\"default\"}";
+    let put = |_: &crate::archive::Sealed| -> anyhow::Result<(u64, u64)> {
+        anyhow::bail!("the bucket is away")
+    };
+    let mut cell = Cell::archived(3, |_| {}, Some((300, Arc::new(put))));
+    let l = leader(&cell, &[0, 1, 2]);
+    until("nothing is behind", || cell.metric(l, LAG) == 0);
+    let applied = cell.metric(l, "leader0_applied_entry");
+    let b = batch(&log("a", "w", 1), 0, 4, 0);
+    assert_eq!(cell.to(l).store(3, &b), AckStatus::Ok);
+    until("the leader applied it", || {
+        cell.metric(l, "leader0_applied_entry") > applied
+    });
+    // (read at once: well within its first second)
+    assert!(cell.metric(l, LAG) >= 1);
+    assert!(cell.metric(l, OWED) >= 1);
+    (0..3).for_each(|n| cell.stop(n));
+}
+
 /// Why: an operator asks any node for a tenant or a key, and is told "done" only of what the whole cell
 /// holds, and why not of what it does not. Nobody but the cell's own token may ask.
 #[test]

@@ -149,6 +149,14 @@ pub async fn caught_up(w: &mut Mesh, secs: u64, name: String) {
             if of(&lag) > 0.0 {
                 behind.push((i, of(&lag)));
             }
+            // (a cell's node counts the entries too, from the oldest it owes)
+            let m = scrape(w, i).await;
+            let owed = series_of(&m)
+                .into_iter()
+                .filter(|l| l.starts_with("leader0_archive_owed_entries"));
+            if owed.into_iter().any(|l| !l.ends_with(" 0")) {
+                behind.push((i, f64::NAN));
+            }
         }
         if behind.is_empty() && chunks > 0.0 {
             break;
