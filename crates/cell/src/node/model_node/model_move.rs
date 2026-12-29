@@ -185,18 +185,28 @@ fn a_tenant_moves_under_load_whoever_dies() {
             w.acked.iter().all(|n| n.load(Relaxed) > 20)
         });
         let (mut token, mut killed) = (0, 0);
-        // one move after another, there and back, each with the mover killed a step later
+        // one move after another, there and back, each with the mover killed a step later. A move
+        // copies all the tenant has, in pulls of what the target's log takes, and that grows as the
+        // clients write: a pull past a copy's second is no new place to die, or on a slow machine
+        // (llvm-cov's) the moves would have more steps than the kills come to
         for dies in 0.. {
             let home = w.home.load(Relaxed);
             let [a, b] = &mut cells;
             let (src, dst) = if home == 0 { (a, b) } else { (b, a) };
             assert!(dies < 60, "a move of ever more steps");
             token += 1;
-            let mut steps = vec![];
+            let (mut steps, mut places) = (Vec::<String>::new(), 0);
             let mut down = None;
             let got: Result<Moved> = {
                 let mut told = |what: &str| {
-                    ensure!(steps.len() != dies, "killed");
+                    let copies = |s: &str| matches!(s, "pull" | "import");
+                    let again = copies(what)
+                        && steps.len() >= 4
+                        && steps[steps.len() - 4..].iter().all(|s| copies(s));
+                    if !again {
+                        ensure!(places != dies, "killed");
+                        places += 1;
+                    }
                     steps.push(what.to_string());
                     Ok(())
                 };
