@@ -1269,12 +1269,31 @@ fn a_run_ends_at_an_answer_it_cannot_go_on_from() {
         prefixes: TENANT.map(Into::into).into(),
         token: 1,
         src: says(vec![]),
-        dst: says(vec![json(Said::Mark(2, Some(copy), 1 << 22)), there]),
+        dst: says(vec![
+            json(Said::Mark(2, Some(copy.clone()), 1 << 22)),
+            there,
+        ]),
         told: &mut |_| Ok(()),
     }
     .reopen()
     .unwrap_err();
     assert!(e.to_string().contains("may serve"), "{e:#}");
+    let served = mark(Phase::Serves { born: 1 });
+    let mut asked = vec![];
+    Mover {
+        tenant: "acme".into(),
+        prefixes: TENANT.map(Into::into).into(),
+        token: 1,
+        src: says(vec![json(Said::Step(Ok(served)))]),
+        dst: says(vec![
+            json(Said::Mark(2, Some(copy), 1 << 22)),
+            json(Said::List(vec![])),
+        ]),
+        told: &mut |what| Ok(asked.push(what.to_string())),
+    }
+    .reopen()
+    .unwrap();
+    assert_eq!(asked.last().map(|s| &s[..]), Some("reopen"));
 }
 
 /// Why: a commit is an entry, and the log says whether the tenant is here by then. A node that

@@ -1544,11 +1544,12 @@ mod props {
     }
 
     /// Why: `retire` deletes the copy that the tenant left. A mark in the target that does not
-    /// serve it is not overruled by the restored cell's one mark; and a source with a mark is
-    /// retired though it has no stream.
+    /// serve it is not overruled by the restored cell's one mark, which serves it where the target
+    /// has none of its own (and is the cell restored); a source with a mark is retired though it
+    /// has no stream, and one with neither was made again since, and has nothing to retire.
     #[test]
     fn a_source_is_retired_only_for_a_tenant_that_is_open() {
-        let run = |there: Phase, whole| {
+        let run = |there: Option<Phase>, whole, src_marked: bool| {
             let mark = |phase| {
                 Some(mv::Mark {
                     prefixes: vec!["t/".into()],
@@ -1560,7 +1561,8 @@ mod props {
             let asked = steps.clone();
             let src = says(move |a| match a {
                 Asked::Of(Ask::Mark { .. }) => {
-                    json(&Said::Mark(1, mark(Phase::Closed { born: 1 }), 1 << 22))
+                    let m = mark(Phase::Closed { born: 1 }).filter(|_| src_marked);
+                    json(&Said::Mark(1, m, 1 << 22))
                 }
                 Asked::Of(Ask::Step(_)) => {
                     asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1572,7 +1574,9 @@ mod props {
                 Asked::Of(Ask::Mark { tenant }) if tenant.is_empty() => {
                     json(&Said::Mark(9, mark(Phase::Serves { born: 1 }), 1 << 22))
                 }
-                Asked::Of(Ask::Mark { .. }) => json(&Said::Mark(9, mark(there.clone()), 1 << 22)),
+                Asked::Of(Ask::Mark { .. }) => {
+                    json(&Said::Mark(9, there.clone().and_then(mark), 1 << 22))
+                }
                 _ => json(&Said::Stored(0, None)),
             });
             let mut told = |_: &str| Ok(());
@@ -1587,13 +1591,18 @@ mod props {
             let done = m.retire(whole, std::time::Duration::ZERO).is_ok();
             (done, steps.load(std::sync::atomic::Ordering::SeqCst))
         };
-        assert_eq!(run(Phase::Serves { born: 1 }, 0), (true, 1));
+        let serves = Some(Phase::Serves { born: 1 });
+        assert_eq!(run(serves.clone(), 0, true), (true, 1));
         let held = Phase::Import {
             src: (0, 0),
             rows: String::new(),
             whole: true,
         };
-        assert_eq!(run(held, 9), (false, 0));
+        assert_eq!(run(Some(held), 9, true), (false, 0));
+        assert_eq!(run(None, 9, true), (true, 1));
+        assert_eq!(run(None, 8, true), (false, 0));
+        assert_eq!(run(None, 0, true), (false, 0));
+        assert_eq!(run(serves, 0, false), (true, 0));
     }
 
     /// Why: a page is one entry of the log: it takes as many names as fit, the positions that are
