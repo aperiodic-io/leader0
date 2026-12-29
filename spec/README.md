@@ -555,6 +555,7 @@ writer. What it is told, and when, is the engine's; what it makes of it is the e
 | `wrote`: the cell's own batch is told as the log took it: stored, waiting at a gap, or a duplicate of one it took | the same |
 | `due`: asked with the clock its leader's tick was given and the cell's writer | `core::model_cell::an_edition_is_asked_for_the_cell_s_batch_with_the_leader_s_clock_and_the_cell_s_writer` |
 | `writer`: the same on each of a cell's nodes, whatever the order of its Raft ids, and another for another cell's | `edition::model::each_cell_writes_its_own_batches_under_a_writer_of_its_own` |
+| `Local::tables`: the export keeps a table a scope, the one the state names a stream's, the rest at `<url>/_`, and a scope's table is emptied once `State::deleted` names it, though its streams are still in the log; without it, the one table at `<url>` as before | `node::model_node::model_export::each_scope_has_a_table_of_its_own_and_a_deleted_one_s_is_emptied` (failed first: every stream in the one table) |
 
 Core's own edition keeps no count and writes no batch, so a Core cell's log and what it applies
 are the same as before; no format or protocol version changes. Not verified here: what an edition

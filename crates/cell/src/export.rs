@@ -71,11 +71,24 @@ pub fn open(cfg: &NodeConfig) -> Result<Option<(Arc<Exporter>, Db)>> {
 }
 
 impl Export {
-    pub fn start((x, db): (Arc<Exporter>, Db), cfg: Arc<NodeConfig>, send: Post) -> Result<Export> {
+    /// `tables`: a table a scope (`edition::Local::tables`).
+    pub fn start(
+        (x, db): (Arc<Exporter>, Db),
+        cfg: Arc<NodeConfig>,
+        send: Post,
+        tables: bool,
+    ) -> Result<Export> {
         let fatal = Arc::new(AtomicBool::new(false));
         db.fence_with(fatal.clone());
         let stop = Arc::new(AtomicBool::new(false));
-        let cell = Cell::new(cfg, db, send);
+        let mut cell = Cell::new(cfg, db, send);
+        if tables {
+            let routes = Arc::new(Mutex::new(HashMap::new()));
+            let of = routes.clone();
+            let route = move |s: &str| of.lock().get(s).cloned();
+            _ = x.route.set(Box::new(route));
+            cell.routes = Some(routes);
+        }
         let (its, stopped) = (x.clone(), stop.clone());
         let every = Duration::from_millis(x.cfg().interval_ms.max(1));
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -97,9 +110,21 @@ impl Export {
 /// A pass, where this node is the one to make it. `led`: the term it made its last in.
 async fn step(x: &Exporter, cell: &Cell, led: &mut Option<u64>) {
     // (no answer: the node stops)
-    let Ok((term, deletes)) = cell.ask(|n| (n.exports_in(), n.core.table.gone)) else {
+    let tables = cell.routes.is_some();
+    let asked = cell.ask(move |n| {
+        let routes = tables.then(|| routes(n));
+        (n.exports_in(), n.core.table.gone, routes)
+    });
+    let Ok((term, deletes, routes)) = asked else {
         return;
     };
+    if let (Some(of), Some((routes, gone))) = (&cell.routes, routes) {
+        *of.lock() = routes;
+        // (a scope deleted: its streams' dedup ids go, as a deleted stream's do)
+        if std::mem::replace(&mut *cell.scopes_gone.lock(), gone) < gone {
+            x.deleted();
+        }
+    }
     if term != *led {
         // (what was read under another lead is another's by now)
         x.restart().await;
@@ -119,6 +144,30 @@ async fn step(x: &Exporter, cell: &Cell, led: &mut Option<u64>) {
     }
 }
 
+/// Each stream's scope, and whether it was deleted (`routes`).
+type Routes = HashMap<String, (String, bool)>;
+
+/// Where each stream is exported to (`Exporter::route`): its scope's table, and whether the scope was
+/// deleted, its table then emptied; `_`, of none. With how many scopes were deleted.
+// ponytail: every stream at each pass, a map of them all; by the streams that export if that is slow
+fn routes(n: &Node) -> (Routes, usize) {
+    let e = &n.core.table.edition;
+    let gone: std::collections::HashSet<String> = e.deleted().into_iter().collect();
+    let route = |s: &str| {
+        let t = e.tenant(s);
+        let deleted = t.is_some_and(|t| gone.contains(t));
+        (s.to_string(), (t.unwrap_or("_").to_string(), deleted))
+    };
+    let all = n
+        .core
+        .table
+        .streams
+        .iter()
+        .map(|s| route(&s.name))
+        .collect();
+    (all, gone.len())
+}
+
 /// `export::Host` of a cell's node.
 struct Cell {
     cfg: Arc<NodeConfig>,
@@ -127,6 +176,10 @@ struct Cell {
     /// How far each log went when it was last told of (`appended`).
     seen: Mutex<HashMap<LogId, u64>>,
     deletes: Mutex<u64>,
+    /// Where each stream goes (`routes`), where the export keeps a table a scope.
+    routes: Option<Arc<Mutex<Routes>>>,
+    /// How many scopes were deleted, when it last looked.
+    scopes_gone: Mutex<usize>,
 }
 
 /// A cell's host, which asks its node by `send`.
@@ -164,6 +217,8 @@ impl Cell {
             send,
             seen: Default::default(),
             deletes: Default::default(),
+            routes: None,
+            scopes_gone: Default::default(),
         }
     }
 

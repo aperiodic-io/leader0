@@ -363,3 +363,44 @@ fn an_export_s_config_is_refused_or_said_before_it_starts() {
     assert!(leader0_node::export::ids::short_logs(&c).is_some());
     assert!(crate::export::open(&c).unwrap().is_some());
 }
+
+/// Why: a scope's rows are its own: an edition that keeps a table a scope (`Local::tables`) has each
+/// scope's streams in its table (`<url>/<scope>`) and the rest at `<url>/_`, and once the scope is
+/// deleted (`State::deleted`) its table is emptied, though its streams are still in the log.
+#[test]
+fn each_scope_has_a_table_of_its_own_and_a_deleted_one_s_is_emptied() {
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |scope: &str| -> ExportConfig {
+        let url = format!("file://{}/{scope}", out.path().display());
+        let x = serde_json::json!({ "url": url, "interval_ms": 20, "max_delay_ms": 0 });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        // (the edition of the tests keeps a table a scope where the config says `control`)
+        c.control = true;
+        c.export = Some(at(""));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("acme/*".into(), of.clone()), ("x".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    assert_eq!(name_it(&mut to, "scope:acme"), None);
+    for s in ["acme/s", "x"] {
+        let b = Batch::encode(&log(s, "w", 1), 0, &[(0, s.as_bytes())]).unwrap();
+        assert_eq!(to.store(2, &b), AckStatus::Ok);
+    }
+    let rows =
+        |scope: &str| -> Vec<String> { table(&rt, &at(scope)).into_iter().map(|r| r.0).collect() };
+    until("each in its table", || {
+        rows("acme") == ["acme/s"] && rows("_") == ["x"]
+    });
+    assert_eq!(name_it(&mut to, "gone:acme"), None);
+    until("the deleted scope's table emptied", || {
+        rows("acme").is_empty()
+    });
+    assert_eq!(rows("_"), ["x"]);
+}
