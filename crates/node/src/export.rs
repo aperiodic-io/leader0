@@ -1854,11 +1854,13 @@ pub struct Exporter<X: Ext = NoExt> {
     looked: tokio::sync::Mutex<crate::store::Unread>,
     /// The node's upload limit (`obj::Uploads`, the object store's), which its PUTs wait for.
     pub uploads: Option<Arc<crate::obj::Uploads>>,
-    /// The table a stream goes to from this node now, by scope (`_`: the root's), or None: a
-    /// cluster's (`crates/cluster`) says a tenant's scope, and None where this node is not the
-    /// stream's archiver, the first of its list with a fresh heartbeat (the ExportTakeover
-    /// model's `lease`); unset (a node alone), every stream to the root table.
+    /// The table a stream goes to from this node now, by scope (`_`: the root's), or None: this
+    /// node does not export it now (a cell's: not yet in its map; a cluster's: not the stream's
+    /// archiver, the ExportTakeover model's `lease`); unset, every stream to the root table.
     pub route: std::sync::OnceLock<Route>,
+    /// The tables kept by scope though no log of this pass goes to one (a cell's, by its map):
+    /// each is passed, so what was deleted of it goes from it. Unset: those `route` names.
+    pub scopes: std::sync::OnceLock<Box<dyn Fn() -> Vec<String> + Send + Sync>>,
     /// Whether the node's peers have filled its logs (a cluster's; unset, a node alone): until
     /// then a log shorter than the table's watermark may be one still to come (`fill`).
     pub filled: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
@@ -1943,6 +1945,7 @@ impl<X: Ext> Exporter<X> {
             looked: Default::default(),
             uploads: None,
             route: Default::default(),
+            scopes: Default::default(),
             filled: Default::default(),
             waiting: Default::default(),
             away: Default::default(),
@@ -2027,6 +2030,9 @@ impl<X: Ext> Exporter<X> {
         // to each)
         if states.is_empty() && self.route.get().is_none() {
             scopes.insert("_".into(), Default::default());
+        }
+        for scope in self.scopes.get().map(|f| f()).unwrap_or_default() {
+            scopes.entry(scope).or_default();
         }
         let mut done = std::collections::BTreeSet::new();
         for log in logs {

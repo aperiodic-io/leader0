@@ -87,6 +87,13 @@ impl Export {
             let of = routes.clone();
             let route = move |s: &str| of.lock().get(s).cloned();
             _ = x.route.set(Box::new(route));
+            let of = routes.clone();
+            let scopes = move || {
+                let all: std::collections::BTreeSet<String> =
+                    of.lock().values().map(|r| r.0.clone()).collect();
+                all.into_iter().collect()
+            };
+            _ = x.scopes.set(Box::new(scopes));
             cell.routes = Some(routes);
         }
         let (its, stopped) = (x.clone(), stop.clone());
@@ -147,12 +154,17 @@ async fn step(x: &Exporter, cell: &Cell, led: &mut Option<u64>) {
 /// Each stream's scope, and whether it was deleted (`routes`).
 type Routes = HashMap<String, (String, bool)>;
 
-/// Where each stream is exported to (`Exporter::route`): its scope's table, and whether the scope was
-/// deleted, its table then emptied; `_`, of none. With how many scopes were deleted.
-// ponytail: every stream at each pass, a map of them all; by the streams that export if that is slow
+/// Where each stream of an export class is exported to (`Exporter::route`), on the node that exports:
+/// its scope's table, and whether the scope was deleted, its table then emptied; `_`, of none. With
+/// how many scopes were deleted.
+// ponytail: each stream at each pass, a map of them all; kept as streams are made if that is slow
 fn routes(n: &Node) -> (Routes, usize) {
     let e = &n.core.table.edition;
     let gone: std::collections::HashSet<String> = e.deleted().into_iter().collect();
+    if n.exports_in().is_none() {
+        return (Routes::new(), gone.len());
+    }
+    let exports = |s: &&crate::table::Stream| n.cfg.stream(&s.name).is_some_and(|c| c.1.export);
     let route = |s: &str| {
         let t = e.tenant(s);
         let deleted = t.is_some_and(|t| gone.contains(t));
@@ -163,6 +175,7 @@ fn routes(n: &Node) -> (Routes, usize) {
         .table
         .streams
         .iter()
+        .filter(exports)
         .map(|s| route(&s.name))
         .collect();
     (all, gone.len())
