@@ -1344,7 +1344,8 @@ static void model_an_append_costs_the_same_however_many_wait(void) {
  * the leader moves. */
 static void props_a_batch_that_may_be_stored_is_never_told_refused(void) {
     size_t refused = 0, unknown = 0, stored = 0;
-    for (uint64_t seed = 1; seed <= 150 / slow; seed++) {
+    /* (under valgrind each seed is slow, but 15 of them are too few to see 5 of each outcome) */
+    for (uint64_t seed = 1; seed <= (slow > 1 ? 50 : 150); seed++) {
         uint64_t rnd = seed * 7919;
         OPEN(3, 3, 40 * slow, 1000 * slow);
         for (size_t i = 0; i < 3; i++) {
