@@ -10,7 +10,7 @@ use leader0_node::node::{EntitlementConfig, NodeConfig, PeerConfig};
 use leader0_node::tier::ObjectStoreConfig;
 use leader0_wire::serve::{TlsConfig, TokenConfig};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -219,16 +219,30 @@ fn refused(v: &Value) -> Vec<String> {
     no
 }
 
-/// serde's `unknown field` said as a setting that is none, at `at`.
-fn unknown(e: serde_json::Error, at: &str) -> anyhow::Error {
+/// serde's `unknown field` said as a setting that is none, at `at`; any other refusal said with
+/// the setting it is of, `which`.
+fn unknown(e: serde_json::Error, at: &str, which: Option<String>) -> anyhow::Error {
     let said = e.to_string();
     match said
         .strip_prefix("unknown field `")
         .and_then(|r| r.split_once('`'))
     {
         Some((name, _)) => anyhow!("{at}{name}: not a setting of a cell's node"),
-        None => anyhow!(e),
+        None => match which {
+            Some(name) => anyhow!("{at}{name}: {e}"),
+            None => anyhow!(e),
+        },
     }
+}
+
+/// The first setting of `v` that does not read as a `T` on its own, over `least`, which has the rest.
+fn which<T: for<'de> Deserialize<'de>>(v: &Value, least: Value) -> Option<String> {
+    let setting = |(k, x): (&String, &Value)| {
+        let mut one = least.clone();
+        one[k] = x.clone();
+        T::deserialize(&one).is_err().then(|| k.clone())
+    };
+    v.as_object()?.iter().find_map(setting)
 }
 
 impl CellConfig {
@@ -245,13 +259,21 @@ impl CellConfig {
             .into_iter()
             .flatten();
         for (class, c) in classes {
-            CellClass::deserialize(c).map_err(|e| unknown(e, &format!("streams.{class}.")))?;
+            let named = |e| {
+                unknown(
+                    e,
+                    &format!("streams.{class}."),
+                    which::<CellClass>(c, json!({})),
+                )
+            };
+            CellClass::deserialize(c).map_err(named)?;
         }
         if let Some(shares) = v.get("log_shares") {
             share::Bytes::deserialize(shares)
                 .context("log_shares are bytes, by the prefix of a tenant's streams")?;
         }
-        serde_json::from_value(v).map_err(|e| unknown(e, ""))
+        let least = json!({ "id": 0, "domain": "", "data_dir": "", "token": "", "peers": [] });
+        CellConfig::deserialize(&v).map_err(|e| unknown(e, "", which::<CellConfig>(&v, least)))
     }
 
     /// The engine's config of the same settings, and the defaults of those left out.
@@ -382,6 +404,45 @@ mod props {
             let said = refused(json!({ name: 1 }));
             assert!(
                 said.contains(name) && said.contains("mesh"),
+                "{name}: {said:?}"
+            );
+        }
+    }
+
+    /// Why: a setting of the wrong kind (a word where a number goes) is refused saying which
+    /// setting it is, not only what serde expected.
+    #[test]
+    fn a_setting_of_the_wrong_kind_is_refused_by_its_name() {
+        for (name, more) in [
+            ("segment_size", json!({ "segment_size": "big" })),
+            ("peers", json!({ "peers": 3 })),
+            ("id", json!({ "id": -1 })),
+            ("tokens", json!({ "tokens": [{ "token": "t" }] })),
+            (
+                "streams.a/*.export",
+                json!({ "streams": { "a/*": { "retention_ms": 1, "export": "x" } } }),
+            ),
+        ] {
+            let said = refused(more);
+            assert!(
+                said.starts_with(&format!("the node's config: {name}: ")),
+                "{name}: {said:?}"
+            );
+        }
+    }
+
+    /// Why: a config without what every node needs (its token, its id) says which is missing.
+    #[test]
+    fn a_config_without_a_setting_every_node_needs_names_it() {
+        for name in ["id", "token", "data_dir", "peers"] {
+            let mut v: Value = serde_json::from_slice(&with(json!({}))).unwrap();
+            v.as_object_mut().unwrap().remove(name);
+            let said = read(&serde_json::to_vec(&v).unwrap())
+                .err()
+                .map(|e| format!("{e:#}"));
+            assert!(
+                said.as_ref()
+                    .is_some_and(|s| s.contains(&format!("missing field `{name}`"))),
                 "{name}: {said:?}"
             );
         }
