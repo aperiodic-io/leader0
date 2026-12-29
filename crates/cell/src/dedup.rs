@@ -695,6 +695,20 @@ mod model {
         assert_eq!(k.look, [(170, 2), (170, 0), (170, 1)]);
     }
 
+    /// Why: a stream whose keys all went past the window has no row left, and is asked of no more:
+    /// one shown since starts a row again, and nothing of the old one is let go of twice.
+    #[test]
+    fn a_stream_with_none_left_has_nothing_to_let_go_of() {
+        let mut k = Keys::new(WINDOW);
+        show(&mut k, 0, 0, 0, &[1]);
+        show(&mut k, 1, 0, 0, &[1]);
+        show(&mut k, 2, 0, 1_000, &[1]);
+        assert!(k.rows[0].is_none() && k.rows[1].is_none() && k.len == 1);
+        assert!(!k.pop(0, 1_000, true) && !k.pop(1, 1_000, false));
+        show(&mut k, 0, 1, 1_000, &[2]);
+        assert_eq!(k.len, 2);
+    }
+
     /// Why: the streams wait in a row to be looked at. One that a clock ten minutes ahead put there would
     /// keep all behind it from going till then.
     #[test]
