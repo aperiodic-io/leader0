@@ -420,6 +420,7 @@ the one read, and saying to start on an empty data directory:
 | A Community restore's `restoring` marker | 2 (`leader0-restore 2 blake3 <hex>`: the backup file's whole digest) | 1 (its size and its index's CRC-32C, which cannot tell two files of one length apart) and any other: refused, saying to empty the directory and restore again | `backup::props::a_restore_into_a_node_marked_by_the_older_marker_is_refused_saying_what_to_do` |
 | Storage manifest (`MANIFEST`) | 3 (how a write-caching log's active segment is written, `Manifest::caching`; written only with write caching) and 2 (written without it, and read as a log written without caching). Both list contiguous segments: a gap between two is refused as damage (`Corrupt`), not as an older format | 1, by name ("MANIFEST is format 1: this release reads only formats 2 and 3 ...: start on an empty data directory"), and a newer one ("MANIFEST is format N: this node reads format 3"), writing nothing | `log::props_manifest::a_manifest_says_how_its_active_segment_is_written_and_version_2_says_without_caching`, `log::props_manifest::a_lost_tail_under_a_manifest_of_version_2_is_refused`, `log::props_manifest::a_manifest_of_version_1_is_refused_by_name_and_left_as_it_was`, `log::props_manifest::a_manifest_that_lists_a_gap_is_refused_on_open`, `log::props_newer_format`, `features/formats.feature` |
 | Storage segment (its records) and its index | segment 3 (`PCR3`, its tag, the batch's identity, 64 bits, and its checksum over its magic too); index 4 | a newer segment or manifest, by name, writing nothing (`features/formats.feature`); a segment of format 1 or 2 (`PCR1`, `PCR2`, of the releases before), listed or a roll's successor, by name ("segment N is format 2: this release reads only format 3 ...: start on an empty data directory"), writing nothing (`features/formats.feature`); an index of another version is rebuilt from its segment, which is refused first | `log::props_older_format::a_log_of_a_format_before_this_one_is_refused_by_name_and_left_as_it_was`, `record::tests::a_record_carries_its_accept_time_and_one_of_format_1_is_none`, `record::tests::a_record_carries_a_64_bit_tag_and_one_of_format_2_is_none`, Kani `record::proofs::padded_record_roundtrips`, `log::props_newer_format` |
+| A cell's disk (`cell.json`'s `format`, `core::DISK`) | 2 (a vote's record holds its term, vote and commit in its `Meta`, which the segment's index holds too: `wal::hard_record`, `count` 2) | 0 (no format) and 1 (a vote in its record's payload alone) by name ("format 1: this one reads only format 2"), the disk left as it is; a vote's record of `count` 1 in a log, by name ("a vote's record of another format (1)") | `core::model_cell::a_disk_of_an_earlier_build_is_refused_by_name`, `core::model_cell::a_disk_of_format_1_is_refused_by_name`, `wal::model::a_log_that_is_not_one_is_refused` |
 | Batch (`proto::BATCH_MAGIC`) | `PCB4`, `PCZ6`, `PCZ7` (format 4: a 64-bit identity in the header, a batch's own `xxh3_64` of its body; a dropped event keeps its dedup key). A dedup rewrite keeps the batch's identity and each dropped event's key (`proto::props::a_rewrite_keeps_the_batch_s_identity_and_every_dropped_event_s_key`) | Formats 1 to 3 (`PCB1`; `PCB2`, `PCZ2`, `PCZ3`; `PCB3`, `PCZ4`, `PCZ5`) by name (`proto::props::a_batch_of_an_earlier_format_is_refused_by_name`, and each SDK's), `PCB5` and any other magic as a bad batch; a node whose log's oldest batch is of one refuses to start (`node::props_damage::the_oldest_batch_that_reads_says_whether_the_log_is_this_release_s`; `features/formats.feature`, failed first: it started), and a look at an object store that holds its chunks fails, never passed over as damage is (`archive::props::a_store_that_does_not_answer_is_never_passed_over`) | `proto::props::two_batches_of_one_crc_are_two_identities`, `proto::props::a_batch_s_own_identity_is_read_from_any_bytes_and_shorter_bytes_give_0` |
 
 The golden corpus (`clients/fixtures/`, its README; audit §7.2) pins these formats' bytes
@@ -4334,7 +4335,7 @@ alone).
 | The active segment's last record cut at byte 24, 37, 2000 or 4067 (zeros past the cut) | Starts; recovery cuts the torn group, logs "recovery truncated the end of the log" and counts the bytes, and no record that still read | Repair fills the batch from the peers: 600 of 600 |
 | The active segment's last 20 records lost (acknowledged ones), after a start's checkpoint | Refuses to start: "the streams database covers the log up to lsn ..." | Replaced empty, filled by repair |
 | An early record of the active segment damaged, later records after it | Refuses to start: "corrupt" (damage followed by a later group) | Replaced empty, filled by repair |
-| The oldest sealed segment cut short in a record's middle | Starts (the open reads the segment's index, not the segment); a read of each batch it lost fails, every other is served whole | A scrub restores each from a peer; a second finds nothing |
+| The oldest sealed segment cut short in a record's middle | Starts (the open reads the segment's index, not the segment, a vote's record too); a read of each batch it lost fails, every other is served whole | A scrub restores each from a peer; a second finds nothing |
 | The oldest sealed segment's index damaged | Starts: the index is rebuilt from its segment | A scrub finds nothing damaged |
 | One MANIFEST slot damaged; then both | Starts on the other slot; with both, refuses: "both manifest slots are invalid" | Replaced empty, filled by repair |
 | Nodes 1 and 2: an early record of each active segment damaged | Both refuse to start; node 0 serves every batch; a 3-copy append is not acknowledged | Both replaced, filled by repair |
@@ -4356,6 +4357,26 @@ the operator replaces the node empty or restores it. Test:
 `owned::props_owned::a_damaged_record_fails_the_start_s_reads` (any copy, any bit flipped,
 beside 0 to 2 good records; failed first: the damaged record read). No protocol changed: a node
 that refuses to start is a node down, which the `OwnedStreams` model has.
+
+**Found.** A cell's start read each vote's record (`wal::Wal::open`) from its segment, not its
+index: a sealed segment cut past one failed the start ("io: failed to fill whole buffer", the
+cut scenario above, now and then: only when an election or a change of members wrote a vote
+past the cut). A vote is now all in its record's `Meta` (term, vote, commit), which the index
+holds as well as the record's header, and the start takes the newest by its place in the log
+from the index alone (cell disk format 2). It is as durable as before: the record and its header
+are in the group the vote's answer waits on (`Wal::write`, rule `told`); an index not yet
+written or that does not read is made again from the headers, and a sealed segment that is cut
+and has no index that reads fails the start ("disagrees with MANIFEST"), never an older vote.
+Tests: `wal::props_vote::a_start_keeps_the_newest_vote_wherever_its_oldest_sealed_segment_is_cut`
+(every record's start and end, and inside its header and body; failed first: "failed to fill
+whole buffer"), `wal::props_vote::the_newest_vote_is_found_in_the_segment_when_its_index_is_gone_or_damaged`,
+`wal::props_vote::a_start_says_the_newest_vote_or_fails` (any votes, entries and seals, any
+sealed segment cut anywhere, its index removed or not: the newest vote and every entry, or a
+failed start; 64 cases), `wal::props_vote::a_torn_last_group_s_vote_was_never_answered_and_the_one_before_it_is_kept`
+(the newest vote's group torn at the active segment's end: the vote before it; with a later
+group after it: "corrupt"). Kani: `wal::proofs::a_vote_is_read_of_its_format_alone_and_never_panics`
+(`vote_of`, the turn of any `Meta` into a vote: only `count` 2, as `hard_record` wrote it); the
+index's own decoder is the storage proofs' (above).
 
 Not checked here: damage while a node runs (the scrub scenarios, `features/scrub.feature`, and
 the storage tests); redb's own pages damaged (redb's checksums); every node of three damaged on the same batch (`features/scrub.feature`'s
