@@ -2191,6 +2191,37 @@ pub async fn again_a_retry(w: &mut Mesh, i: usize) {
     );
 }
 
+/// (pipelined on one link: they come to the node at once, and the first is in the leader's log, not
+/// applied, as the others are given to it)
+#[when(regex = r#"^a writer sends a batch to stream "([\w/-]+)" (\d+) times at once through node (\d+)$"#)]
+pub async fn sends_a_batch_at_once(w: &mut Mesh, stream: String, n: usize, i: usize) {
+    let log = LogId {
+        stream,
+        writer: "w".into(),
+        epoch: 1,
+    };
+    let b = Batch::encode_keyed(&log, 0, &[(1, b"", b"the batch's own bytes")]).unwrap();
+    let c = one_node_client(w);
+    let all = (0..n).map(|_| c.call(i, Kind::Append, encode_append(1, &b)));
+    for f in futures::future::join_all(all).await {
+        let ack = leader0_wire::proto::parse_frame_ack(&f.unwrap()).unwrap();
+        assert!(
+            ack.is_success() && ack.crc == ack_crc(batch_ident(&b)),
+            "{ack:?}"
+        );
+    }
+    w.appended = Some(b);
+}
+
+#[then(regex = r"^the nodes' metrics count from 1 to (\d+) appends logged as aliases$")]
+pub async fn logged_as_aliases(w: &mut Mesh, most: u64) {
+    let mut all = 0;
+    for i in 0..w.n {
+        all += metric(w, i, "leader0_appends_logged_as_alias_total").await;
+    }
+    assert!((1..=most).contains(&all), "{all}");
+}
+
 #[then(regex = r"^node (\d+)'s last start rebuilt (a|no) dedup window$")]
 pub async fn rebuilt_window(w: &mut Mesh, i: usize, a: String) {
     let log = plain(&w.node_log(i));

@@ -3032,6 +3032,10 @@ impl Node {
         let waits = self.core.waits_for_peers();
         put("leader0_waits_for_peers", waits as u64);
         put("leader0_starts_without_a_peer_total", self.core.went_on);
+        put(
+            "leader0_appends_logged_as_alias_total",
+            self.core.twice.aliased,
+        );
         for (file, i, ends) in self.tls.iter().flat_map(|t| t.expiries()) {
             let left = u64::try_from(ends - (wall() / 1000) as i64).unwrap_or(0);
             let of = format!("{{file=\"{file}\",index=\"{i}\"}}");

@@ -46,6 +46,11 @@ pub enum Kind {
     /// `u64 share | u8 kind`: in the place of an op of that kind that would have its tenant over its share
     /// (`share::Tail`), whose number (`Shares::number`) it says.
     Full = 17,
+    /// `u8 kind | u64 ident | head`: in the place of an `Append` or `Own` whose identity the leader's log has
+    /// past what is applied (`twice::Twice`): its ident, and its body up to the end of its batch's head
+    /// (`Head::size`). It stores nothing, and is told what a copy would be, or that it is not known
+    /// (`Table::same`; `CellTwice` in crates/models/src/cell_twice.rs).
+    Same = 18,
 }
 
 impl Kind {
@@ -53,7 +58,7 @@ impl Kind {
         use Kind::*;
         [
             Append, Delete, Commit, Claim, Own, Drop, Move, Import, Command, Stored, Again,
-            Recorded, Full,
+            Recorded, Full, Same,
         ]
         .into_iter()
         .find(|&k| k as u8 == b)
@@ -128,6 +133,13 @@ pub fn recorded(b: &[u8], o: &Op) -> Option<(std::ops::Range<usize>, Op)> {
     Some((from..at, delete))
 }
 
+/// Of a `Same` op's body: the kind of what it stands for, the ident of that batch, and that body
+/// up to the end of its batch's head.
+pub fn same(body: &[u8]) -> Option<(Kind, u64, &[u8])> {
+    let kind = Kind::of(*body.first()?).filter(|k| matches!(k, Kind::Append | Kind::Own))?;
+    Some((kind, u64_at(body, 1)?, &body[9..]))
+}
+
 /// Every op of `b` from `at` on, or None if any byte of it is not one's.
 pub fn ops(b: &[u8], mut at: usize) -> Option<Vec<Op>> {
     let mut out = vec![];
@@ -174,6 +186,11 @@ impl<'a> Head<'a> {
     pub fn end(&self) -> u64 {
         self.first + self.count as u64
     }
+
+    /// How many bytes of its batch it was read from.
+    pub fn size(&self) -> usize {
+        4 + 2 + self.stream.len() + 2 + self.writer.len() + 20
+    }
 }
 
 /// A batch's identity (`Batch::ident`). One that names another's (`dedup::Keys::without`; a client's
@@ -200,7 +217,7 @@ mod props {
     use leader0_wire::proto::{Batch, LogId, MAX_BATCH_BYTES};
     use proptest::prelude::*;
 
-    const KINDS: [Kind; 13] = [
+    const KINDS: [Kind; 14] = [
         Kind::Append,
         Kind::Delete,
         Kind::Commit,
@@ -214,6 +231,7 @@ mod props {
         Kind::Again,
         Kind::Recorded,
         Kind::Full,
+        Kind::Same,
     ];
 
     /// Why: a length is off a disk or a peer, and one larger than any op's is damage, with the bytes
@@ -290,6 +308,9 @@ mod props {
                 }
             }
             let _ = Head::of(&b);
+            if let Some((kind, _, head)) = same(&b) {
+                prop_assert!(matches!(kind, Kind::Append | Kind::Own) && head.len() + 9 == b.len());
+            }
         }
 
         /// Why: the table goes by `Head`, the clients by `Batch::parse`: they must say the same.
@@ -308,6 +329,8 @@ mod props {
             prop_assert_eq!((h.stream, h.writer), (&*p.id.log.stream, &*p.id.log.writer));
             prop_assert_eq!((h.epoch, h.first, h.count, h.end()), (p.id.log.epoch, p.id.first_seq, p.count, p.end_seq()));
             prop_assert_eq!((ident(&b), named(&b)), (p.ident(), Some(0)));
+            prop_assert_eq!(Head::of(&b[..h.size()]), Some(h));
+            prop_assert_eq!(Head::of(&b[..h.size() - 1]), None);
         }
     }
 }
@@ -327,8 +350,8 @@ mod proofs {
     }
 
     #[kani::proof]
-    // (`Kind::of` looks through thirteen)
-    #[kani::unwind(14)]
+    // (`Kind::of` looks through fourteen)
+    #[kani::unwind(15)]
     fn ops_are_within_their_bytes_and_end_them() {
         // (two ops at most: each is 17 bytes or more)
         let b: [u8; 38] = kani::any();
@@ -355,7 +378,21 @@ mod proofs {
         kani::assume(n <= b.len());
         if let Some(h) = super::Head::of(&b[..n]) {
             assert!(h.count > 0 && h.first.checked_add(h.count as u64).is_some());
-            assert!(4 + 2 + h.stream.len() + 2 + h.writer.len() + 20 <= n);
+            assert!(h.size() <= n);
+        }
+    }
+
+    /// A `Same` op's body is off the disk or a peer: reading it never panics, and what it reads is
+    /// of an append or an owner's batch, within it.
+    #[kani::proof]
+    #[kani::unwind(15)]
+    fn an_alias_reads_within_its_bytes() {
+        let b: [u8; 12] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= b.len());
+        if let Some((kind, _, head)) = super::same(&b[..n]) {
+            assert!(matches!(kind, super::Kind::Append | super::Kind::Own));
+            assert!(n >= 9 && head.len() == n - 9);
         }
     }
 }

@@ -544,6 +544,24 @@ it, and then has it, is `who_makes_room_in_a_full_share_has_it_in_a_quiet_cell`,
 `who_is_full_may_write_what_makes_room` and
 `what_is_kept_counts_for_no_more_than_it_did_in_the_log`.
 
+## A batch logged once while it is unapplied: `CellTwice` (`crates/models/src/cell_twice.rs`)
+
+A copy of a batch identity `(stream, writer, epoch, first)` that comes to the leader while its log has
+one past what is applied (a client's resend, a follower's that gives it again) is logged as an alias
+(`Kind::Same`: the identity and the copy's ident, no bytes), answered as it is applied, by the node it
+came to (`twice::Twice`, `Table::same`).
+
+| Model | Invariant | Rules (each off fails it) | Bound |
+|---|---|---|---|
+| `CellTwice` | `OnceLogged`, `Answered`, `AliasHasFirst`, `AckedStored` | `aliases` (off: the engine before), `at_apply`, `reads_tail`, `per_term`, `till_applied`, `gives_again` | one identity, three requests with the first's bytes or others, a newer epoch between, a log of five, two leader changes that write over what was not committed (nightly: three) |
+
+The code against references: `twice::model` (the aliases a group gets, against a log that is looked
+through, across terms that keep part of it), `an_alias_is_told_what_a_copy_would_be_and_takes_nothing`
+(the alias's answer, against the copy applied), `a_batch_sent_again_before_it_is_applied_is_logged_once`
+(three nodes, a resend to the leader and to a follower). Kani: `an_alias_reads_within_its_bytes`.
+Not verified: a hash of two identities alike (64 bits) makes an alias of one that is not there, told
+unknown and sent again; no model has it.
+
 ## Storage: `crates/models/src/storage.rs`
 
 ### `SegmentLog`: one active segment

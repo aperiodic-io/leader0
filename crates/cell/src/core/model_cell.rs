@@ -166,6 +166,8 @@ struct Sim {
     /// What that was at each time, and how often a node was found that may show what it has.
     acks: BTreeMap<u64, u64>,
     leased: usize,
+    /// Answers that it is not known.
+    unknown: usize,
 }
 
 const N: u32 = 3;
@@ -349,6 +351,7 @@ impl Sim {
             }),
             acks: BTreeMap::new(),
             leased: 0,
+            unknown: 0,
             restarts: (0, 0),
         };
         for _ in 0..N {
@@ -506,7 +509,10 @@ impl Sim {
             self.met += 1;
         }
         for a in out.done.drain(..) {
-            let Some(done) = a.done else { continue };
+            let Some(done) = a.done else {
+                self.unknown += 1;
+                continue;
+            };
             if matches!(done, Done::Refused(Refusal::Share(_))) {
                 self.full[1] += 1; // (its writer has no answer, and sends it again)
                 continue;
@@ -1914,6 +1920,41 @@ fn an_op_of_more_than_a_round_goes_alone() {
     assert!(c.begin(now, &mut out).unwrap());
     c.sync(&mut out).unwrap();
     assert!(c.queue.is_empty() && c.last() > was);
+}
+
+/// Why: a batch that the leader has in its log and has not applied is logged once. A client that sends it
+/// again, to the leader or to a follower that gives it on, has an alias logged, and is told what the
+/// first copy was told: under load, each resend would be a write of its bytes again (`CellTwice` in
+/// crates/models/src/cell_twice.rs).
+#[test]
+fn a_batch_sent_again_before_it_is_applied_is_logged_once() {
+    let mut s = Sim::new(2);
+    let lead = s.settle();
+    let f = (lead + 1) % N;
+    let was = s.core(lead).last();
+    let send = |s: &mut Sim, n| s.offer(n, "once".into(), "w".into(), 0);
+    // (twice in one round, and again in the next one, before any of it is committed)
+    send(&mut s, lead);
+    send(&mut s, lead);
+    s.round(lead, false);
+    send(&mut s, lead);
+    s.round(lead, false);
+    send(&mut s, f);
+    for _ in 0..50 {
+        s.turn(&[]);
+    }
+    assert!(s.answered(), "every request is answered");
+    let key = ("once".to_string(), "w".to_string(), 0);
+    assert!(s.acked.contains_key(&key) && s.unknown == 0, "{}", s.unknown);
+    let c = s.core(lead);
+    let log = &c.raft.as_ref().unwrap().raft.raft_log;
+    let none = raft::GetEntriesContext::empty(false);
+    let entries = log.entries(was + 1, None, none).unwrap();
+    let ops = |e: &Entry| op::ops(&e.data, op::GROUP_HEAD).unwrap_or_default();
+    let kinds: Vec<Kind> = entries.iter().flat_map(ops).map(|o| o.kind).collect();
+    let copies = kinds.iter().filter(|&&k| k == Kind::Append).count();
+    assert_eq!(copies, 1, "{kinds:?}");
+    assert!(kinds.contains(&Kind::Same), "{kinds:?}");
 }
 
 /// Why: what a round leaves goes first in the next, in the order it came: a delete behind a write that did

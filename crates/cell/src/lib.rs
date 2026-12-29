@@ -10,6 +10,7 @@
 //!   the mover; `mover`: the mover.
 //! - `seg`: the indexes and snapshots each node makes of the log on its own; `read`: reads by them;
 //!   `copy`: them and the log, sent to a node that lost its disk or fell behind.
+//! - `twice`: what the leader has in its log and has not applied, so that it logs no batch twice.
 //! - `core`: the node without its sockets, which `core/model_cell` runs three of.
 //! - `node`, `serve`, `net`, `tls`: one thread that polls the sockets and does all of the above.
 //!
@@ -43,6 +44,7 @@ pub mod share;
 mod suspensions;
 pub mod table;
 pub mod tls;
+pub mod twice;
 pub mod wal;
 #[cfg(test)]
 mod world;

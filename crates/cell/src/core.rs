@@ -16,6 +16,7 @@ use crate::peer::{Peer, SPEAKS, Said};
 use crate::read::Damaged;
 use crate::seg::{self, Index, Segs, SnapHead};
 use crate::share::{Count, Shares, Tail};
+use crate::twice::Twice;
 use crate::table::{Done, Keep, Limits, Rec, Table};
 use crate::wal::{READ, Store, Wal};
 use anyhow::{Context, Result, ensure};
@@ -428,6 +429,8 @@ pub struct Core<R> {
     /// What the log has of each tenant's, and what this leader's has past what is applied.
     pub count: Count,
     tail: Tail,
+    /// The batch identities that its log has past what it applied, as it leads: none is logged twice.
+    pub twice: Twice,
     /// Entries through here are in a snapshot of the table.
     snapped: u64,
     /// The bytes on disk of the indexes, the log's own too, as the last segment was sealed.
@@ -717,6 +720,7 @@ impl<R> Core<R> {
             applied: head.upto,
             count: head.count.read(shares),
             tail: Tail::default(),
+            twice: Twice::default(),
             snapped: head.upto,
             unsealed: None,
             crowded: None,
@@ -2429,7 +2433,9 @@ impl<R> Core<R> {
                 .filter(|v| from + v.len() as u64 > log.last_index())?;
             Some(all.into_iter().map(|e| (e.index, e.data)).collect())
         };
-        if leader == self.me && !self.tail.begin(term, &self.cfg.shares, all) {
+        let known = leader != self.me
+            || self.tail.begin(term, &self.cfg.shares, all) && self.twice.begin(term, all);
+        if !known {
             return;
         }
         self.enqueue();
@@ -2490,6 +2496,9 @@ impl<R> Core<R> {
             }
             // (it may be before the last: a guess that was ahead is over with it, rule `stamp_afresh`)
             g[..op::GROUP_HEAD].copy_from_slice(&now_ms.to_le_bytes());
+            // (what the log has past what is applied goes in as an alias: rule `aliases` of `CellTwice`; and before
+            // what a share refuses, which counts the alias alone)
+            let copies = self.twice.admit(&mut g);
             // (before what is deduplicated: what is refused here is not there to be found)
             let of = self.tail.admit(&self.count, &mut g);
             if let Some(k) = &mut self.keys {
@@ -2500,6 +2509,7 @@ impl<R> Core<R> {
             gave += cost;
             if r.propose(vec![], g).is_ok() {
                 self.tail.logged(r.raft.raft_log.last_index(), of);
+                self.twice.logged(r.raft.raft_log.last_index(), copies);
             }
             if let Some(k) = &mut self.keys {
                 k.logged(r.raft.raft_log.last_index());
@@ -2555,6 +2565,7 @@ impl<R> Core<R> {
         );
         self.applied = idx;
         self.tail.applied(idx);
+        self.twice.applied(idx);
         if e.get_entry_type() != EntryType::EntryNormal {
             let r = self.raft.as_mut().context("an entry of no cell")?;
             let cc = crate::peer::change(&e.data)?;
@@ -2623,7 +2634,7 @@ impl<R> Core<R> {
                     req: w.req,
                     idx,
                     ident,
-                    done: Some(d),
+                    done: (d != Done::Unknown).then_some(d),
                 });
             }
         };

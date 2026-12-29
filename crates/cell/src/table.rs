@@ -144,6 +144,20 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// One with nothing, as a row is made.
+    fn empty(name: &str) -> Stream {
+        Stream {
+            name: name.into(),
+            floor: 0,
+            tail: (0, 0),
+            next_lid: 0,
+            logs: vec![],
+            own: None,
+            bytes: 0,
+            from: (0, 0),
+        }
+    }
+
     /// It is as `row` makes it: nothing that was logged is in it.
     fn unmade(&self) -> bool {
         let n = (self.floor, self.bytes, self.next_lid);
@@ -206,6 +220,9 @@ pub enum Done {
     Duplicate,
     /// Its range is taken: whether by the same batch, its index says.
     Taken,
+    /// An alias (`Kind::Same`) of a batch that a copy of would be taken: its first was not, and whether it
+    /// will be is not known. Its client sends it again.
+    Unknown,
     /// Refused, with nothing done.
     Refused(Refusal),
     /// The stream's floor after a delete (0: it held nothing).
@@ -682,18 +699,7 @@ impl Table {
 
     /// The row of `name`, made if there is none.
     pub fn row(&mut self, name: &str) -> u32 {
-        self.find(name).unwrap_or_else(|| {
-            self.put(Stream {
-                name: name.into(),
-                floor: 0,
-                tail: (0, 0),
-                next_lid: 0,
-                logs: vec![],
-                own: None,
-                bytes: 0,
-                from: (0, 0),
-            })
-        })
+        self.find(name).unwrap_or_else(|| self.put(Stream::empty(name)))
     }
 
     /// The logs that wait at a gap, each with its stream's row.
@@ -1025,6 +1031,10 @@ impl Table {
                 _ => bad,
             },
             Kind::Full => Done::Refused(Refusal::Share(u64_at(body, 0).unwrap_or(0))),
+            Kind::Same => match crate::op::same(body) {
+                Some((kind, ident, b)) => self.same(kind, ident, b, cell),
+                None => bad,
+            },
             Kind::Again => match u64_at(body, 0) {
                 Some(epoch) => {
                     self.left.again = self.left.again.max(epoch);
@@ -1069,8 +1079,22 @@ impl Table {
         show: &mut dyn FnMut(u32, &Rec),
     ) -> Done {
         let at = self.row(h.stream);
+        if let Some(done) = self.plain_kept(&self.streams[at as usize], h, rec.ident, no) {
+            return done;
+        }
         let s = &mut self.streams[at as usize];
-        let refused = |r| Done::Refused(r);
+        let sees = |s: &Stream| self.left.sees(s, self.edition.floor(&s.name));
+        let l = s.takes(h.writer, h.epoch, 0, sees);
+        self.take(at, l, rec, show);
+        match h.first < self.streams[at as usize].logs[l].next {
+            true => Done::Stored(h.first),
+            false => Done::Waits,
+        }
+    }
+
+    /// What a batch of `h` and `ident` comes to in `s` if it is not taken, or None: it is.
+    fn plain_kept(&self, s: &Stream, h: Head, ident: u64, no: Option<No>) -> Option<Done> {
+        let refused = |r| Some(Done::Refused(r));
         if h.epoch < s.floor {
             return refused(Refusal::Deleted(s.floor));
         }
@@ -1087,27 +1111,51 @@ impl Table {
             return refused(Refusal::Lost(next));
         }
         if let Some(l) = s.log_of(h.writer, h.epoch) {
-            if l.last.2 >= self.left.oldest && (l.last.0, l.last.1) == (h.first, rec.ident) {
-                return Done::Duplicate;
+            if l.last.2 >= self.left.oldest && (l.last.0, l.last.1) == (h.first, ident) {
+                return Some(Done::Duplicate);
             }
             let after = l.held.range(..h.end()).next_back();
             if h.first < l.next || after.is_some_and(|(_, r)| r.end() > h.first) {
-                return Done::Taken;
+                return Some(Done::Taken);
             }
             if h.first > l.next && l.held.len() >= HELD_MAX {
                 return refused(Refusal::Far);
             }
         }
-        if let Some(no) = no {
-            return refused(Refusal::Edition(no));
+        no.and_then(|no| refused(Refusal::Edition(no)))
+    }
+
+    /// What an alias of a batch of `kind` (`Kind::Same`) is told: what a copy would be, but for one that would
+    /// be taken, which is not known. `b` is the batch's body up to the end of its head, and `cell` whether the cell
+    /// wrote it. It changes nothing (`at_apply` of `CellTwice` in crates/models/src/cell_twice.rs).
+    pub fn same(&self, kind: Kind, ident: u64, b: &[u8], cell: bool) -> Done {
+        let skip = if kind == Kind::Own { 9 } else { 0 };
+        let Some(h) = b.get(skip..).and_then(Head::of) else {
+            return Done::Refused(Refusal::Malformed);
+        };
+        if !self.marks.writes(h.stream) {
+            return Done::Refused(Refusal::Moving);
         }
-        let sees = |s: &Stream| self.left.sees(s, self.edition.floor(&s.name));
-        let l = s.takes(h.writer, h.epoch, 0, sees);
-        self.take(at, l, rec, show);
-        match h.first < self.streams[at as usize].logs[l].next {
-            true => Done::Stored(h.first),
-            false => Done::Waits,
+        let no = self.edition.refuses(h.stream, kind, cell);
+        if let Some(no) = no.filter(|_| self.find(h.stream).is_none()) {
+            return Done::Refused(Refusal::Edition(no));
         }
+        let empty;
+        let s = match self.get(h.stream) {
+            Some(s) => s,
+            None => {
+                empty = Stream::empty(h.stream);
+                &empty
+            }
+        };
+        let kept = match kind {
+            Kind::Own => {
+                let how = (u64_at(b, 0).unwrap_or(0), b[8] != 0);
+                self.own_kept(s, h, ident, how, no)
+            }
+            _ => self.plain_kept(s, h, ident, no),
+        };
+        kept.unwrap_or(Done::Unknown)
     }
 
     /// What is said of batch `b` if it is stored already, a retry: the newest of its writer log, or, of a stream
@@ -1137,29 +1185,12 @@ impl Table {
         show: &mut dyn FnMut(u32, &Rec),
     ) -> Done {
         let at = self.row(h.stream);
+        let s = &self.streams[at as usize];
+        if let Some(done) = self.own_kept(s, h, rec.ident, (expect, ckpt), no) {
+            return done;
+        }
         let s = &mut self.streams[at as usize];
-        let refused = |r| Done::Refused(r);
-        if h.epoch < s.floor {
-            return refused(Refusal::Deleted(s.floor));
-        }
-        let Some(own) = s.own.as_deref_mut().filter(|o| h.epoch <= o.epoch) else {
-            // (never claimed, or a claim of no entry before this one)
-            return refused(Refusal::Fenced(0));
-        };
-        if h.epoch < own.epoch {
-            return refused(Refusal::Fenced(own.epoch));
-        }
-        // (sent again after its leader died: the very batch is stored already)
-        let l = s.logs.iter().find(|l| l.epoch == h.epoch);
-        if l.is_some_and(|l| (l.last.0, l.last.1) == (h.first, rec.ident)) {
-            return Done::Stored(h.first);
-        }
-        if let Some(no) = no {
-            return refused(Refusal::Edition(no));
-        }
-        if h.first != own.len || (expect != u64::MAX && expect != own.len) {
-            return refused(Refusal::NotNext(own.len));
-        }
+        let own = s.own.as_deref_mut().expect("a claim that stands");
         own.len = h.end();
         if ckpt {
             own.ckpt = Some(h.first);
@@ -1168,6 +1199,40 @@ impl Table {
         let l = s.takes(OWNER, h.epoch, h.first, sees);
         self.take(at, l, rec, show);
         Done::Stored(h.first)
+    }
+
+    /// What an owner's batch of `h` and `ident` comes to in `s` if it is not taken, or None: it is.
+    fn own_kept(
+        &self,
+        s: &Stream,
+        h: Head,
+        ident: u64,
+        (expect, _): (u64, bool),
+        no: Option<No>,
+    ) -> Option<Done> {
+        let refused = |r| Some(Done::Refused(r));
+        if h.epoch < s.floor {
+            return refused(Refusal::Deleted(s.floor));
+        }
+        let Some(own) = s.own.as_deref().filter(|o| h.epoch <= o.epoch) else {
+            // (never claimed, or a claim of no entry before this one)
+            return refused(Refusal::Fenced(0));
+        };
+        if h.epoch < own.epoch {
+            return refused(Refusal::Fenced(own.epoch));
+        }
+        // (sent again after its leader died: the very batch is stored already)
+        let l = s.logs.iter().find(|l| l.epoch == h.epoch);
+        if l.is_some_and(|l| (l.last.0, l.last.1) == (h.first, ident)) {
+            return Some(Done::Stored(h.first));
+        }
+        if let Some(no) = no {
+            return refused(Refusal::Edition(no));
+        }
+        if h.first != own.len || (expect != u64::MAX && expect != own.len) {
+            return refused(Refusal::NotNext(own.len));
+        }
+        None
     }
 
     /// Puts `rec` of log `l` of stream `at` after the stream's others: readers see it, or will once

@@ -216,6 +216,11 @@ fn stream(kind: Kind, body: &[u8]) -> Option<Cow<'_, str>> {
     let name = match kind {
         Kind::Append => head(0)?,
         Kind::Own => head(9)?,
+        // (an alias is of whose batch it stands for)
+        Kind::Same => {
+            let (kind, _, b) = op::same(body)?;
+            return stream(kind, b);
+        }
         Kind::Delete | Kind::Claim => std::str::from_utf8(body.get(8..)?).ok()?,
         Kind::Recorded => {
             let (kind, len) = (Kind::Recorded, body.len());

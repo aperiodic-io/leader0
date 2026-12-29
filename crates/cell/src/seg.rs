@@ -527,7 +527,11 @@ pub fn apply(
         let batch = skip
             .filter(|&s| s <= o.len)
             .map(|s| b.slice(o.at + s..o.at + o.len));
-        let ident = batch.as_ref().map_or(0, op::ident);
+        let ident = match o.kind {
+            // (an alias says the ident of the batch it stands for)
+            Kind::Same => op::same(&b[o.at..o.at + o.len]).map_or(0, |s| s.1),
+            _ => batch.as_ref().map_or(0, op::ident),
+        };
         let done = match o.kind {
             Kind::Command => {
                 let c = &b[o.at..o.at + o.len];
@@ -573,6 +577,10 @@ impl Touched {
         match o.kind {
             Kind::Append => self.keys.extend(one(Some(body))),
             Kind::Own => self.keys.extend(one(body.get(9..))),
+            Kind::Same => {
+                let of = op::same(body).and_then(|(k, _, b)| b.get((k == Kind::Own) as usize * 9..));
+                self.keys.extend(one(of));
+            }
             Kind::Delete | Kind::Claim => {
                 let name = body.get(8..).and_then(|n| std::str::from_utf8(n).ok());
                 self.keys.extend(name.map(key));

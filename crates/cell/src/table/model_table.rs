@@ -1571,3 +1571,72 @@ fn only_a_retry_of_who_may_write_is_told_it_is_stored() {
         assert_eq!(t.retried(kind, &b), None, "{kind:?}");
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 1000, ..Default::default() })]
+    /// Why: an alias (`Kind::Same`) is told what a copy of its batch would be, by its own ident, and takes
+    /// nothing; but where a copy would be taken, its first was not, and it is not known (`at_apply` of
+    /// `CellTwice` in crates/models/src/cell_twice.rs). The reference is the copy, applied.
+    #[test]
+    fn an_alias_is_told_what_a_copy_would_be_and_takes_nothing(steps in prop::collection::vec(step(), 1..40)) {
+        let mut t = Table::new(1);
+        let mut oldest = 0;
+        for (i, d) in steps.iter().enumerate() {
+            let idx = i as u64 + 1;
+            if matches!(d, Do::Cut) {
+                t.cut();
+                continue;
+            }
+            let len = |s: usize| t.get(STREAMS[s]).and_then(|s| s.own.as_ref()).map_or(0, |o| o.len);
+            let b: bytes::Bytes = encode(d, len, idx, &mut oldest).into();
+            let o = op::op_at(&b, GROUP_HEAD).unwrap();
+            let skip = match o.kind {
+                Kind::Append => Some(0),
+                Kind::Own => Some(9),
+                _ => None,
+            };
+            let mut alias = None;
+            let ident = match skip {
+                Some(skip) => {
+                    let batch = b.slice(o.at + skip..o.at + o.len);
+                    let ident = op::ident(&batch);
+                    let size = Head::of(&batch).unwrap().size();
+                    let body = &b[o.at..o.at + skip + size];
+                    let batches = t.batches;
+                    alias = Some(t.same(o.kind, ident, body, false));
+                    prop_assert_eq!(t.batches, batches);
+                    ident
+                }
+                None => 0,
+            };
+            let batches = t.batches;
+            let got = t.apply((idx, time(idx)), &b, &o, ident, &mut |_, _| {});
+            if let Some(alias) = alias {
+                match t.batches > batches {
+                    true => prop_assert_eq!(alias, Done::Unknown, "{:?} {:?}", d, got),
+                    false => prop_assert_eq!(alias, got, "{:?}", d),
+                }
+            }
+        }
+    }
+}
+
+/// Why: an alias of other bytes than those stored is told that its range is taken, as a copy is: its
+/// client is told that it conflicts.
+#[test]
+fn an_alias_of_other_bytes_is_told_its_range_is_taken() {
+    let mut t = Table::new(1);
+    let mut oldest = 0;
+    let d = Do::Append { s: 0, w: 0, epoch: 1, first: 0, n: 1, salt: 0 };
+    let b: bytes::Bytes = encode(&d, |_| 0, 1, &mut oldest).into();
+    let o = op::op_at(&b, GROUP_HEAD).unwrap();
+    let batch = b.slice(o.at..o.at + o.len);
+    let ident = op::ident(&batch);
+    let head = &b[o.at..o.at + Head::of(&batch).unwrap().size()];
+    assert_eq!(t.same(Kind::Append, ident, head, false), Done::Unknown);
+    t.apply((1, time(1)), &b, &o, ident, &mut |_, _| {});
+    assert_eq!(t.same(Kind::Append, ident, head, false), Done::Duplicate);
+    assert_eq!(t.same(Kind::Append, ident ^ 1, head, false), Done::Taken);
+    let cut = &head[..head.len() - 1];
+    assert_eq!(t.same(Kind::Append, ident, cut, false), Done::Refused(Refusal::Malformed));
+}
