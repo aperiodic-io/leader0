@@ -2906,4 +2906,6 @@ mod props {
 }
 
 #[cfg(test)]
+mod gaps;
+#[cfg(test)]
 mod model_cell;
