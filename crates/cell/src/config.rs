@@ -1,0 +1,448 @@
+//! A node's config file, as an operator writes it (`node-N.json`, `leader0-node init`'s): what a
+//! cell serves, and nothing else (docs/SIMPLIFICATION.md, step E2). A setting that a cell does
+//! not serve is refused by its name, with why: dropped, not built yet, the leaderless mesh's, or
+//! not a setting at all. The engine still takes the releases before's `NodeConfig`, which this
+//! one becomes (`CellConfig::node`) until it has its own.
+use crate::share;
+use anyhow::{Context, Result, anyhow, bail};
+use leader0_node::export::ExportConfig;
+use leader0_node::node::{EntitlementConfig, NodeConfig, PeerConfig};
+use leader0_node::tier::ObjectStoreConfig;
+use leader0_wire::serve::{TlsConfig, TokenConfig};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+/// What a node of a cell is configured with. Each field is the `NodeConfig` field of its name,
+/// and one left out has that one's default.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CellConfig {
+    pub id: u32,
+    pub domain: String,
+    pub data_dir: PathBuf,
+    pub token: String,
+    #[serde(default)]
+    pub tokens: Vec<TokenConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_tcp: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_metrics: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsConfig>,
+    pub peers: Vec<PeerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_copies: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_conns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallocate_spares: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_held_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_cache_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_window_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_max_entries: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_max_total_entries: Option<usize>,
+    #[serde(default)]
+    pub streams: BTreeMap<String, CellClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_held_batches_per_feed: Option<u64>,
+    /// (an edition's: refused by the node without one, `node::check`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_encrypted_volume: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_progress_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_reserve_bytes: Option<u64>,
+    /// The cell's archive (`bucket::archive`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_store: Option<ObjectStoreConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<ExportConfig>,
+    /// (an edition's, as `audit`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entitlement: Option<EntitlementConfig>,
+    /// A tenant's share of the log, by the prefix of its streams (`share::Shares`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_shares: Option<share::Bytes>,
+}
+
+/// A stream, or a class of them (`streams."acme/*"`): `StreamConfig`'s fields that a cell serves.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CellClass {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned: Option<bool>,
+}
+
+/// Dropped for good (docs/SIMPLIFICATION.md, "One engine"), and what holds instead.
+const DROPPED: [(&str, &str); 2] = [
+    (
+        "copy_ratio",
+        "dropped: a cell copies nothing forward in its log; what streams keep past the cap is in a \
+         file of its own, at most half the cap",
+    ),
+    (
+        "compacted_stream_bytes_max",
+        "dropped with compacted streams, which are not before 1.0",
+    ),
+];
+
+/// Not built in a cell yet (docs/ARCHITECTURE.md, "Not built yet"), whatever the value.
+const NOT_BUILT: [(&str, &str); 8] = [
+    (
+        "flush_delay_ms",
+        "write caching: every append waits for its sync",
+    ),
+    (
+        "delete_within_ms",
+        "a bound on when deleted bytes leave the disk and the store",
+    ),
+    (
+        "node_key",
+        "a key for each node: nodes are told apart by the peers' token",
+    ),
+    (
+        "require_node_keys",
+        "a key for each node: nodes are told apart by the peers' token",
+    ),
+    (
+        "max_writer_logs_per_stream",
+        "a cap on a stream's writer logs",
+    ),
+    ("memory_reserve_bytes", "a write gate on the memory"),
+    ("dormant_after_ms", "idle streams leaving memory"),
+    ("hot_streams_bytes", "idle streams leaving memory"),
+];
+
+/// The leaderless mesh's (the releases up to 0.10): what it tuned, a cell does not have.
+const MESH: [&str; 16] = [
+    "repair_interval_ms",
+    "peer_idle_ms",
+    "commit_delay_us",
+    "commit_siblings",
+    "replicate_frames_in_flight",
+    "summary_cache_bytes",
+    "control",
+    "control_voters",
+    "control_heartbeat_ms",
+    "control_election_ms",
+    "replace_after_ms",
+    "replace_voters_after_ms",
+    "place_through_log",
+    "flush_bytes",
+    "feed_wake_batch_ms",
+    "inflight_bytes",
+];
+
+/// A class's, as `DROPPED` and `NOT_BUILT`.
+const CLASS_DROPPED: [(&str, &str); 1] =
+    [("compacted", "dropped: compacted streams are not before 1.0")];
+const CLASS_NOT_BUILT: [(&str, &str); 4] = [
+    (
+        "copies",
+        "a number of copies of its own: every stream has the cell's",
+    ),
+    ("extents", "the agents' extents"),
+    ("tier", "tiered streams"),
+    ("remote_retention_ms", "tiered streams"),
+];
+
+/// Each setting of `v` that a cell refuses by name, with why.
+fn refused(v: &Value) -> Vec<String> {
+    let mut no = vec![];
+    let mut by = |at: &str,
+                  k: &str,
+                  dropped: &[(&str, &'static str)],
+                  not_built: &[(&str, &'static str)]| {
+        let named = |of: &[(&str, &'static str)]| of.iter().find(|d| d.0 == k).map(|d| d.1);
+        if let Some(why) = named(dropped) {
+            no.push(format!("{at}{k}: {why}"));
+        } else if let Some(what) = named(not_built) {
+            no.push(format!(
+                "{at}{k}: not built yet in a cell ({what}); leave it out"
+            ));
+        } else if at.is_empty() && MESH.contains(&k) {
+            no.push(format!(
+                "{k}: the mesh's (releases up to 0.10), which a cell has no use for; leave it out"
+            ));
+        }
+    };
+    for k in v.as_object().into_iter().flatten().map(|kv| kv.0) {
+        by("", k, &DROPPED, &NOT_BUILT);
+    }
+    let classes = v
+        .get("streams")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten();
+    for (class, c) in classes {
+        for k in c.as_object().into_iter().flatten().map(|kv| kv.0) {
+            by(
+                &format!("streams.{class}."),
+                k,
+                &CLASS_DROPPED,
+                &CLASS_NOT_BUILT,
+            );
+        }
+    }
+    no
+}
+
+/// serde's `unknown field` said as a setting that is none, at `at`.
+fn unknown(e: serde_json::Error, at: &str) -> anyhow::Error {
+    let said = e.to_string();
+    match said
+        .strip_prefix("unknown field `")
+        .and_then(|r| r.split_once('`'))
+    {
+        Some((name, _)) => anyhow!("{at}{name}: not a setting of a cell's node"),
+        None => anyhow!(e),
+    }
+}
+
+impl CellConfig {
+    /// The config of the file's bytes, or every setting it has that a cell refuses, by name.
+    pub fn parse(bytes: &[u8]) -> Result<CellConfig> {
+        let v: Value = serde_json::from_slice(bytes)?;
+        let no = refused(&v);
+        if !no.is_empty() {
+            bail!("{}", no.join("; "));
+        }
+        let classes = v
+            .get("streams")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten();
+        for (class, c) in classes {
+            CellClass::deserialize(c).map_err(|e| unknown(e, &format!("streams.{class}.")))?;
+        }
+        if let Some(shares) = v.get("log_shares") {
+            share::Bytes::deserialize(shares)
+                .context("log_shares are bytes, by the prefix of a tenant's streams")?;
+        }
+        serde_json::from_value(v).map_err(|e| unknown(e, ""))
+    }
+
+    /// The engine's config of the same settings, and the defaults of those left out.
+    pub fn node(&self) -> Result<NodeConfig> {
+        let mut v = serde_json::to_value(self)?;
+        v.as_object_mut().map(|m| m.remove("log_shares"));
+        NodeConfig::parse(&serde_json::to_vec(&v)?)
+    }
+}
+
+/// The node's config and its `log_shares` (`{ "<prefix>": bytes }`), from the file's bytes.
+pub fn read(bytes: &[u8]) -> Result<(NodeConfig, share::Bytes)> {
+    let c = CellConfig::parse(bytes).context("the node's config")?;
+    Ok((c.node()?, c.log_shares.clone().unwrap_or_default()))
+}
+
+#[cfg(test)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+    use serde_json::{Value, json};
+
+    /// A config of one node with `more` set over it, as an operator would write it.
+    fn with(more: Value) -> Vec<u8> {
+        let mut v = json!({
+            "id": 0, "domain": "d0", "data_dir": "/data", "token": "tok",
+            "listen_tcp": "127.0.0.1:7000", "peers": [], "retention_ms": 604_800_000u64,
+        });
+        for (k, x) in more.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        serde_json::to_vec(&v).unwrap()
+    }
+
+    /// What reading it says, if it is refused.
+    fn refused(more: Value) -> String {
+        read(&with(more))
+            .err()
+            .map_or_else(String::new, |e| format!("{e:#}"))
+    }
+
+    /// Why: an operator who sets a setting that was dropped (docs/SIMPLIFICATION.md) is told
+    /// it is gone, by its name, and not left to think the node keeps it.
+    #[test]
+    fn a_dropped_setting_is_refused_by_name_as_dropped() {
+        for (name, more) in [
+            ("copy_ratio", json!({ "copy_ratio": 0.5 })),
+            (
+                "compacted_stream_bytes_max",
+                json!({ "compacted_stream_bytes_max": 1 }),
+            ),
+            (
+                "streams.acme/*.compacted",
+                json!({ "streams": { "acme/*": { "compacted": true } } }),
+            ),
+        ] {
+            let said = refused(more);
+            assert!(
+                said.contains(name) && said.contains("dropped"),
+                "{name}: {said:?}"
+            );
+        }
+    }
+
+    /// Why: a setting a cell has not built yet asks for what the node would not do; it is
+    /// refused by its name, whatever its value, and says it is not built.
+    #[test]
+    fn a_setting_not_built_yet_is_refused_by_name() {
+        for (name, more) in [
+            ("flush_delay_ms", json!({ "flush_delay_ms": 0 })),
+            ("delete_within_ms", json!({ "delete_within_ms": 60_000 })),
+            ("node_key", json!({ "node_key": "k" })),
+            ("require_node_keys", json!({ "require_node_keys": false })),
+            (
+                "max_writer_logs_per_stream",
+                json!({ "max_writer_logs_per_stream": 9 }),
+            ),
+            ("memory_reserve_bytes", json!({ "memory_reserve_bytes": 0 })),
+            ("dormant_after_ms", json!({ "dormant_after_ms": 1 })),
+            ("hot_streams_bytes", json!({ "hot_streams_bytes": 1 })),
+            (
+                "streams.a/*.copies",
+                json!({ "streams": { "a/*": { "copies": 1 } } }),
+            ),
+            (
+                "streams.a/*.extents",
+                json!({ "streams": { "a/*": { "extents": true } } }),
+            ),
+            (
+                "streams.a/*.tier",
+                json!({ "streams": { "a/*": { "tier": true } } }),
+            ),
+            (
+                "streams.a/*.remote_retention_ms",
+                json!({ "streams": { "a/*": { "remote_retention_ms": 1 } } }),
+            ),
+        ] {
+            let said = refused(more);
+            assert!(
+                said.contains(name) && said.contains("not built"),
+                "{name}: {said:?}"
+            );
+        }
+    }
+
+    /// Why: the leaderless mesh's settings tune what a cell does not have: one that is set is
+    /// refused by its name, and says so, not read and ignored.
+    #[test]
+    fn a_setting_of_the_mesh_is_refused_by_name() {
+        for name in [
+            "repair_interval_ms",
+            "peer_idle_ms",
+            "commit_delay_us",
+            "commit_siblings",
+            "replicate_frames_in_flight",
+            "summary_cache_bytes",
+            "control",
+            "control_voters",
+            "control_heartbeat_ms",
+            "control_election_ms",
+            "replace_after_ms",
+            "replace_voters_after_ms",
+            "place_through_log",
+            "flush_bytes",
+            "feed_wake_batch_ms",
+            "inflight_bytes",
+        ] {
+            let said = refused(json!({ name: 1 }));
+            assert!(
+                said.contains(name) && said.contains("mesh"),
+                "{name}: {said:?}"
+            );
+        }
+    }
+
+    /// Why: an operator with several settings a cell lacks learns of all of them at once, not
+    /// one a start.
+    #[test]
+    fn every_setting_refused_is_named_not_the_first_alone() {
+        let said = refused(json!({
+            "replace_after_ms": 1, "copy_ratio": 0.5, "streams": { "a": { "tier": true } },
+        }));
+        for name in ["replace_after_ms", "copy_ratio", "streams.a.tier"] {
+            assert!(said.contains(name), "{name}: {said:?}");
+        }
+    }
+
+    proptest! {
+        /// Why: a misspelt or made-up field would otherwise be dropped in silence, and the
+        /// node run without what the operator meant; it is refused, by its name.
+        #[test]
+        fn an_unknown_field_is_refused_by_its_name(name in "zz_[a-z]{1,12}", at_class in any::<bool>()) {
+            let more = match at_class {
+                false => json!({ name.clone(): 1 }),
+                true => json!({ "streams": { "a/*": { name.clone(): 1 } } }),
+            };
+            let said = refused(more);
+            prop_assert!(said.contains(&name), "{}: {:?}", name, said);
+        }
+
+        /// Why: what a cell serves is read as today's node reads it: this change refuses
+        /// settings, it does not change what a served one means.
+        #[test]
+        fn a_served_config_is_read_as_the_node_reads_it(
+            segment in 1u64..1 << 40,
+            bytes in proptest::option::of(1u64..1 << 50),
+            dedup in proptest::option::of(1u64..1 << 30),
+            rpc in 1u64..1 << 20,
+            copies in 1u8..=3,
+            class in proptest::option::of((1u64..1 << 30, any::<bool>(), any::<bool>())),
+        ) {
+            let mut more = json!({
+                "segment_size": segment, "retention_bytes": bytes, "dedup_window_ms": dedup,
+                "rpc_timeout_ms": rpc, "target_copies": copies,
+            });
+            if let Some((ms, export, owned)) = class {
+                more["streams"] = json!({ "a/*": { "retention_ms": ms, "export": export, "owned": owned } });
+            }
+            let b = with(more);
+            let (got, _) = read(&b).unwrap();
+            let want = NodeConfig::parse(&b).unwrap();
+            prop_assert_eq!(serde_json::to_value(got).unwrap(), serde_json::to_value(want).unwrap());
+        }
+    }
+
+    /// Why: a tenant's share of the log is the config's too, and one that does not read is
+    /// refused with what it should be.
+    #[test]
+    fn log_shares_are_read_and_a_bad_one_refused() {
+        let (_, shares) = read(&with(json!({ "log_shares": { "acme/": 1024 } }))).unwrap();
+        assert_eq!(shares.get("acme/"), Some(&1024));
+        assert!(refused(json!({ "log_shares": { "acme/": "x" } })).contains("log_shares"));
+    }
+}

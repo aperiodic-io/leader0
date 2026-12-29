@@ -3975,17 +3975,8 @@ fn a_config_it_cannot_keep_is_refused() {
         let e = check(&c).unwrap_err().to_string();
         assert!(e.contains(why), "{e}, not {why}");
     }
-    // (every setting it lacks is named, not the first alone; `control` and `audit`, which go by whether
-    // the process has an edition, are `tests/node.rs`'s)
-    let mut c = base();
-    c.replace_after_ms = Some(1);
-    c.streams = [(
-        "a".into(),
-        serde_json::from_str(r#"{"tier": true}"#).unwrap(),
-    )]
-    .into();
-    let e = check(&c).unwrap_err().to_string();
-    assert!(e.ends_with(": replace_after_ms, streams.a.tier"), "{e}");
+    // (a setting it lacks is the config file's to refuse: `config::props`; `audit`, which goes by
+    // whether the process has an edition, is `tests/node.rs`'s)
     // (off a device mapper's volume, or where none can be told)
     let mut c = base();
     c.require_encrypted_volume = true;
@@ -7457,7 +7448,7 @@ fn a_feed_ends_with_the_entry_that_hides_its_stream() {
 fn a_node_of_core_suspends_a_prefix_and_resumes_it() {
     use leader0_wire::control::Level;
     // (the mesh's `control` is taken: a cell's control plane is its log)
-    let mut cfg = NodeConfig::single(0, "", PathBuf::new(), "own".into());
+    let mut cfg = NodeConfig::single(0, "", std::path::PathBuf::new(), "own".into());
     (cfg.control, cfg.retention_ms, cfg.target_copies) = (true, Some(1000), 1);
     crate::node::check(&cfg).unwrap();
     let (_dir, mut n, mut to, t) = lone(|_| {});
@@ -8890,15 +8881,6 @@ fn a_client_that_holds_nothing_is_not_closed_for_it() {
     }
     n.shed();
     assert_eq!(n.conns.keys().copied().collect::<Vec<_>>(), [idle]);
-}
-
-/// Why: an operator who sets a number of voters counts on which nodes vote, and every node of a
-/// cell does.
-#[test]
-fn a_number_of_voters_is_refused_by_name() {
-    let mut cfg = NodeConfig::single(0, "127.0.0.1:0", "d".into(), "t".into());
-    cfg.control_voters = Some(5);
-    assert_eq!(unserved(&cfg), ["control_voters"]);
 }
 
 /// Why: an operator reads how many streams there are in `status`: one that is not written to now is

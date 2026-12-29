@@ -25,6 +25,7 @@ pub use std::time::{Duration, Instant};
 
 pub mod archive;
 pub mod churn;
+pub mod config;
 pub mod conns;
 pub mod damage;
 pub mod drain;
@@ -690,6 +691,9 @@ pub async fn cluster(
         if dedup {
             v["dedup_window_ms"] = 300_000.into();
         }
+        // (the releases before's settings, which a cell refuses by name: written only for a node
+        // whose init writes them, the one-node binary's)
+        let old = v.get("repair_interval_ms").is_some();
         // (each "holds at most N ..." clause: the cap it names)
         for m in flags.split("holds at most ").skip(1) {
             let mut words = m.split(' ');
@@ -699,47 +703,49 @@ pub async fn cluster(
                 Some("batches") => "max_held_batches_per_feed",
                 _ => "compacted_stream_bytes_max",
             };
-            v[field] = max.into();
+            if old || field == "max_held_batches_per_feed" {
+                v[field] = max.into();
+            }
         }
-        if caching {
+        if caching && old {
             v["flush_delay_ms"] = 50.into();
         }
-        if flags.contains("its copies are not bounded") {
+        if flags.contains("its copies are not bounded") && old {
             v["copy_ratio"] = 1e300.into();
         }
-        if dormant {
+        if dormant && old {
             v["dormant_after_ms"] = 0.into();
         }
-        if let Ok(kib) = hot_kib.parse::<u64>() {
+        if let (Ok(kib), true) = (hot_kib.parse::<u64>(), old) {
             v["hot_streams_bytes"] = (kib << 10).into();
         }
-        if control {
+        if control && old {
             v["control"] = true.into();
         }
-        if flags.contains("give lists through the control plane's log") {
+        if flags.contains("give lists through the control plane's log") && old {
             v["place_through_log"] = true.into();
         }
         // (five: every node of a cluster of five, as a cluster before the fixed set had)
-        if flags.contains("every node votes in the control plane") {
+        if flags.contains("every node votes in the control plane") && old {
             v["control"] = true.into();
             v["control_voters"] = 5.into();
         }
         if audit {
             v["audit"] = true.into();
         }
-        if let Some((who, secs)) = replace_s.split_once(" unreachable for ") {
+        if let Some((who, secs)) = replace_s.split_once(" unreachable for ").filter(|_| old) {
             let field = match who {
                 "voter" => "replace_voters_after_ms",
                 _ => "replace_after_ms",
             };
             v[field] = (secs.parse::<u64>().unwrap() * 1000).into();
         }
-        if w.lossy.is_some() || flags.contains("only a scenario's repair runs") {
+        if old && (w.lossy.is_some() || flags.contains("only a scenario's repair runs")) {
             // a copy a node lost is not quietly brought back, nor a stream handed off or a
             // list settled under: only a scenario's repair runs
             v["repair_interval_ms"] = 3_600_000.into();
         }
-        if w.feed_wake_ms > 0 {
+        if w.feed_wake_ms > 0 && old {
             v["feed_wake_batch_ms"] = w.feed_wake_ms.into();
         }
         // (scraped by the metrics scenarios)
