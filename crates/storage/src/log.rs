@@ -4042,14 +4042,14 @@ mod proofs {
     #[kani::unwind(7)]
     fn unwritten_run_passes_only_steps_with_no_header() {
         let b: [u8; 40] = kani::any();
-        let (rel, magic): (usize, u32) = (kani::any(), kani::any());
+        let rel: usize = kani::any();
         kani::assume(rel <= b.len());
-        let r = unwritten_run(&b, rel, magic);
+        let r = unwritten_run(&b, rel);
         assert!(r >= 8 && r % 8 == 0);
         let p: u64 = kani::any();
         kani::assume(p >= 8 && p < r && p % 8 == 0);
         let at = rel + p as usize;
-        assert!(at + 8 <= b.len() && u32_at(&b, at) != magic);
+        assert!(at + 8 <= b.len() && u32_at(&b, at) != record::MAGIC);
     }
 
     #[kani::proof]
@@ -4060,7 +4060,7 @@ mod proofs {
         let b: [u8; 24 + 28 + 49 + 24] = kani::any();
         let n: usize = kani::any();
         kani::assume(n <= b.len());
-        // (an accepted one is of a format this build reads, 1 to 3, under its magic, and says
+        // (an accepted one is of a format this build reads, 2 and 3, under its magic, and says
         // write caching only in 3)
         if let Some(m) = Manifest::decode(&b[..n]) {
             assert!(u32_at(&b, 0) == MF_MAGIC);
