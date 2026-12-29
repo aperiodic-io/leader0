@@ -7100,9 +7100,9 @@ fn what_the_archive_lacks_is_counted_from_an_entry_that_rotted_after_it_was_read
     // (one whose next has another time: else what comes after it would say the same)
     let at = of.windows(2).find(|w| w[0].1 != w[1].1).unwrap()[0];
     c.table.left.stored = at.0 - 1;
-    assert_eq!(c.unstored(), Some(at.1));
+    assert_eq!(c.unstored(), Some(at));
     rot(&s, 0, at.0);
-    assert_eq!(s.core(0).unstored(), Some(at.1));
+    assert_eq!(s.core(0).unstored(), Some(at));
 }
 
 /// Why: a leader's op joins the group that it fits in: one of its own is another entry, and a sync on
