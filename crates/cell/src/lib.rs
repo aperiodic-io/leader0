@@ -25,6 +25,8 @@ pub mod dedup;
 mod disk;
 pub mod edition;
 pub mod export;
+mod jobs;
+mod logs;
 pub mod mover;
 mod moves;
 pub mod mv;

@@ -538,6 +538,13 @@ fn a_tenant_of_many_streams_moves_page_by_page() {
         }
     }
     assert!(pages > 3, "{pages}");
+    // (each name is a view of the stream: one named again and again is refused, not read so often)
+    let twice = asks(&crate::moves::Ask::Pull {
+        streams: vec![(of(0).stream.to_string(), (0, 0)); 2],
+        most: 4 << 10,
+    });
+    let e = format!("{:?}", to.ask(Kind::Raft, &twice));
+    assert!(e.contains("named twice"), "{e}");
     let mut steps = vec![];
     let told = &mut |what: &str| {
         steps.push(what.to_string());
@@ -664,6 +671,7 @@ fn moved_in_one_group(
         step,
     };
     let row = crate::mv::Row {
+        forgot: false,
         name: s.clone(),
         floor: 0,
         newest: (5, 0),

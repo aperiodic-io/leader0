@@ -249,6 +249,14 @@ impl Bucket for Store {
 
 impl Store {
     fn open(cfg: &ObjectStoreConfig) -> Result<(Store, tokio::runtime::Runtime)> {
+        // (its errors name the url)
+        // (a secret may have a `/`, so an `@` anywhere is taken for its end; a path of this machine may have one)
+        let (scheme, rest) = cfg.url.split_once("://").unwrap_or(("", &cfg.url));
+        let user = rest.contains('@') && (scheme != "file" || !rest.starts_with('/'));
+        anyhow::ensure!(
+            !user && !cfg.url.contains('?'),
+            "object_store.url has a user, a password or a query in it: a credential goes in object_store.options"
+        );
         let (store, prefix) = obj::open_store(&cfg.url, &cfg.options)?;
         let deadline = Duration::from_millis(cfg.timeout_ms);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -635,6 +643,31 @@ mod props {
             assert!(e.contains(&format!("object_store.{name}")), "{e}");
         }
     }
+
+    /// Why: what cannot be opened is named in an error, which goes to the node's log and to who reads that.
+    #[test]
+    fn a_credential_in_a_store_s_url_is_refused_and_not_said() {
+        for url in [
+            "s3://key:s3cret@bucket/a",
+            "s3://s3cret@bucket",
+            "s3://key:s3/cret@bucket/a",
+            "https://host/bucket?sig=s3cret",
+        ] {
+            let cfg = serde_json::json!({ "url": url });
+            let e = Store::open(&serde_json::from_value(cfg).unwrap())
+                .err()
+                .unwrap();
+            let e = format!("{e:#}");
+            assert!(
+                e.contains("object_store.options") && !e.contains("cret@") && !e.contains("s3cret"),
+                "{e}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}/a@b", dir.path().display());
+        let cfg = serde_json::json!({ "url": url });
+        assert!(Store::open(&serde_json::from_value(cfg).unwrap()).is_ok());
+    }
     use proptest::prelude::*;
 
     /// Batches of a few writer logs, some of them with a gap before them.
@@ -671,6 +704,7 @@ mod props {
         ) {
             let names = ["a/x", "a/y", "plain"];
             let row = |name: &str| Row {
+                forgot: false,
                 name: name.into(), floor: 0, newest: (0, 0), logs: vec![], own: None,
                 aged: Default::default(),
             };
@@ -719,6 +753,7 @@ mod props {
             phase: Phase::Gone,
         };
         let row = Row {
+            forgot: false,
             name: "a/x".into(),
             aged: Default::default(),
             floor: 0,
