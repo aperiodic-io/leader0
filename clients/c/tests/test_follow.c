@@ -1073,6 +1073,7 @@ static void model_a_move_or_a_pause_forgets_what_another_node_took(void) {
     SET(k, 1, says = 3);
     SET(k, 1, slow = 300);
     elects(k, 1, 2, 6);
+    sleep_ms(2); /* (the clock is of ms: kept, those before were as old as this one) */
     CHECK(put(p) == L0_OK && l0_producer_sync(p) == L0_OK);
     follow_stores st = producer_stores(p);
     CHECK(got(k, 2) == 1 && st.away && st.away_since > was.away_since);
