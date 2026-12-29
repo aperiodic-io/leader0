@@ -285,7 +285,7 @@ mod tests {
                 ("router_lease", router_lease::cases().len(), 3),
                 ("session", session::cases().len(), 8),
                 ("session_store", session_store::cases().len(), 10),
-                ("checkpoint_saver", checkpoint_saver::cases().len(), 10),
+                ("checkpoint_saver", checkpoint_saver::cases().len(), 14),
                 ("stream_state", stream_state::cases().len(), 9),
                 ("tasks", tasks::cases().len(), 7),
             ],
