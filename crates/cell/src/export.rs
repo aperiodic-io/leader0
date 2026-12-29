@@ -129,6 +129,12 @@ struct Cell {
     deletes: Mutex<u64>,
 }
 
+/// A cell's host, which asks its node by `send`.
+#[cfg(test)]
+pub(crate) fn host(cfg: Arc<NodeConfig>, db: Db, send: Post) -> impl Host {
+    Cell::new(cfg, db, send)
+}
+
 /// The logs of the streams that `of` takes, as far as readers see them.
 fn frontiers(n: &Node, of: impl Fn(&str) -> bool) -> Vec<Frontier> {
     let t = &n.core.table;

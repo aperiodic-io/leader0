@@ -205,3 +205,78 @@ fn an_export_that_retention_overtook_goes_on_from_what_is_left() {
         "each event is in the table or counted"
     );
 }
+
+/// Why: the exporter asks a cell's node as it asks a lone one. A log of a stream with two writers
+/// is read alone, a stream that is not there gives nothing, and a node that stops says nothing
+/// that a pass would take for the logs' end.
+#[test]
+fn a_cell_s_host_reads_one_log_at_a_time_and_nothing_of_a_node_that_stops() {
+    use leader0_node::export::Host;
+    let x = StreamConfig {
+        export: true,
+        ..Default::default()
+    };
+    let (dir, mut n, mut to, _) = lone(|c| c.streams = [("x".into(), x.clone())].into());
+    for w in ["w1", "w2"] {
+        let b = encode_append(1, &batch(&log("x", w, 1), 0, 2, 0));
+        to.put(Kind::Append, &b).unwrap();
+    }
+    until("both are applied", || {
+        n.turn().unwrap();
+        let t = &n.core.table;
+        t.get("x")
+            .is_some_and(|s| s.logs.iter().all(|l| l.next == 2) && s.logs.len() == 2)
+    });
+    let cfg = n.cfg.clone();
+    let db = |name: &str| leader0_node::summary::Db::open(&dir.path().join(name), 1 << 20).unwrap();
+    // (a node is its loop's: the host's asks are run by this thread, the host's calls by another)
+    let (tx, asks) = std::sync::mpsc::channel::<crate::export::Ask>();
+    let tx = parking_lot::Mutex::new(tx);
+    let send = Box::new(move |f| tx.lock().send(f).is_ok());
+    let host = crate::export::host(cfg.clone(), db("a.redb"), send);
+    let calls = std::thread::spawn(move || {
+        let w1 = log("x", "w1", 1);
+        let got = host.batches(&w1, 0, 1 << 20).unwrap();
+        assert_eq!(
+            got.iter().map(|b| &b.0).collect::<Vec<_>>(),
+            [&batch(&w1, 0, 2, 0)]
+        );
+        assert_eq!(host.past_gone(&w1, 0), u64::MAX);
+        assert!(host.cursor_at("none", 0).unwrap().is_empty());
+        assert_eq!(host.appended().len(), 2);
+    });
+    while !calls.is_finished() {
+        if let Ok(f) = asks.recv_timeout(Duration::from_millis(10)) {
+            f(&n);
+        }
+    }
+    calls.join().unwrap();
+    let gone = crate::export::host(cfg, db("b.redb"), Box::new(|_| false));
+    assert!(gone.appended().is_empty() && gone.deleted_below("x") == 0);
+    let (held, e) = gone.held(&mut Default::default());
+    assert!(held.is_empty() && e.is_some());
+}
+
+/// Why: a stream to export and nothing to export it to is refused before anything is written, and
+/// one that keeps its log for less than the dedup window is said to start with.
+#[test]
+fn an_export_s_config_is_refused_or_said_before_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = NodeConfig::single(0, "d", dir.path().join("n"), "own".into());
+    let x = StreamConfig {
+        export: true,
+        retention_ms: Some(1),
+        ..Default::default()
+    };
+    c.streams = [("x".into(), x)].into();
+    let e = crate::export::check(&c).unwrap_err().to_string();
+    assert!(e.contains("\"x\" export"), "{e}");
+    let export = serde_json::json!({
+        "url": format!("file://{}", dir.path().join("t").display()), "dedup_window_ms": 1000,
+    });
+    c.export = Some(serde_json::from_value(export).unwrap());
+    std::fs::create_dir_all(&c.data_dir).unwrap();
+    crate::export::check(&c).unwrap();
+    assert!(leader0_node::export::ids::short_logs(&c).is_some());
+    assert!(crate::export::open(&c).unwrap().is_some());
+}
