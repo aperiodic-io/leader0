@@ -111,8 +111,23 @@ pub fn place_if(
     };
     made().inspect_err(|_| _ = std::fs::remove_file(&tmp))?;
     std::fs::rename(&tmp, to)?;
-    File::open(to.parent().context("a file of no directory")?)?.sync_all()?;
+    sync_dir(to)
+}
+
+/// Syncs the directory of `p`, so that what was added, renamed or removed there stays so.
+fn sync_dir(p: &Path) -> Result<()> {
+    File::open(p.parent().context("a file of no directory")?)?.sync_all()?;
     Ok(())
+}
+
+/// Removes the files, and syncs their directory if any was there.
+fn remove(files: impl IntoIterator<Item = PathBuf>) -> Result<()> {
+    let mut last = None;
+    for p in files {
+        std::fs::remove_file(&p)?;
+        last = Some(p);
+    }
+    last.map_or(Ok(()), |p| sync_dir(&p))
 }
 
 /// Why bytes off a disk or the network were not read. A plain string, and no `anyhow`: CBMC does
@@ -738,12 +753,9 @@ pub fn seal(
             _ = std::fs::remove_file(name(dir, "old", h.old));
         }
     })?;
-    if let Some(p) = old {
-        std::fs::remove_file(p)?;
-    }
-    if was != h.old && was > 0 {
-        std::fs::remove_file(name(dir, "old", was))?;
-    }
+    // (a power loss would bring them back, for the next start to remove)
+    let was = (was != h.old && was > 0).then(|| name(dir, "old", was));
+    remove(old.into_iter().chain(was))?;
     Ok((Index::open(&p)?, kept))
 }
 
@@ -1024,6 +1036,7 @@ impl Segs {
     pub fn open(dir: &Path, h: &SnapHead, oldest: u64) -> Result<Segs> {
         let (upto, mut s) = (h.seg, SegsIn::default());
         // (what a crash left: files half made, and those that the newest snapshot takes the place of)
+        let mut gone = vec![];
         for e in std::fs::read_dir(dir)? {
             let p = e?.path();
             let is = |kind| {
@@ -1032,12 +1045,12 @@ impl Segs {
             };
             if p.extension().is_some_and(|x| x == "tmp") && ["idx-", "old-", "snap-"].iter().any(is)
             {
-                std::fs::remove_file(p)?;
+                gone.push(p);
             }
         }
         for (kind, there) in [("old", h.old), ("snap", h.seg)] {
             for n in list(dir, kind)?.into_iter().filter(|&n| n != there) {
-                std::fs::remove_file(name(dir, kind, n))?;
+                gone.push(name(dir, kind, n));
             }
         }
         if h.old > 0 {
@@ -1051,9 +1064,10 @@ impl Segs {
                         .done
                         .insert(n, Arc::new(Index::open(&name(dir, "idx", n))?))
                 }
-                false => std::fs::remove_file(name(dir, "idx", n))?,
+                false => gone.push(name(dir, "idx", n)),
             }
         }
+        remove(gone)?;
         // (a reader takes a segment without an index for one that retention took)
         let mut next = oldest.max(1);
         for i in s.done.values().filter(|i| i.to >= oldest) {
@@ -1157,11 +1171,12 @@ impl Segs {
     /// Those whose every entry is below `oldest` go. A reader that has one open reads it still.
     pub fn drop_to(&self, oldest: u64) -> Result<()> {
         let mut s = self.0.write();
+        let mut gone = None;
         while let Some(e) = s.done.first_entry().filter(|e| e.get().to < oldest) {
             std::fs::remove_file(&e.get().path)?;
-            e.remove();
+            gone = Some(e.remove().path.clone());
         }
-        Ok(())
+        gone.map_or(Ok(()), |p| sync_dir(&p))
     }
     /// The batches, events and bytes of the segments with an index.
     pub fn held(&self) -> (u64, u64, u64) {
@@ -1254,6 +1269,35 @@ mod model {
             .unwrap()
             .0;
         assert_eq!(snap.count.kept, of);
+    }
+
+    /// Why: a file a start removes (one half made, a snapshot that a newer one took the place of,
+    /// an index past the newest snapshot) is removed for good: a power loss after the start must
+    /// not bring it back ("Directory entries are durable").
+    #[test]
+    fn what_a_start_removes_a_power_loss_does_not_bring_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = [
+            "idx-00000001.tmp",
+            "snap-00000003",
+            "old-00000002",
+            "idx-00000005",
+        ];
+        for n in gone {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        std::fs::File::open(dir.path()).unwrap().sync_all().unwrap();
+        let r = crate::disk::Recorder::new(dir.path());
+        Segs::open(dir.path(), &SnapHead::default(), 0).unwrap();
+        assert_eq!(r.differs(), None);
+        let mut rng = rand::SeedableRng::seed_from_u64(0);
+        let i = r.now().lost(crate::disk::Order::Any, 0.0, &mut rng);
+        for n in gone {
+            assert!(
+                !i.contains_key(Path::new(n)),
+                "{n} is back after a power loss"
+            );
+        }
     }
 
     /// A row but for what only the node that filled a segment knows: a record's place in it.
