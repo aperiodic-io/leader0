@@ -1747,7 +1747,8 @@ impl<R> Core<R> {
         // before `young` is of segments older than patience)
         let patience = Some(now_ms.saturating_sub(crate::carry::PATIENCE_MS));
         let young = self.wal.retire(None, patience).unwrap_or(0);
-        // (one whose entry cannot be read is taken for a copy's, and kept till it is read)
+        // (one whose entry cannot be read is taken for a copy's: kept while it is young, or while
+        // its stream is under a copy's suspension, read or not)
         let mut known = self.by_copy.borrow_mut();
         let oldest = self.table.left.oldest;
         known.retain(|k, _| k.0 >= oldest);
