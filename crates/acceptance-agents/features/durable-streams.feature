@@ -127,6 +127,23 @@ Feature: A client of the Durable Streams protocol reads and writes through the g
     Then client "b" appending "B1" to durable stream "thread" at the end it read is answered 204
     And tenant "acme" reads "A1B1" from durable stream "thread"
 
+  Scenario: A writer that read a stream deleted and created again since is refused as the producer it read, though the new one ends where it read the old one to end
+    The new stream's offsets start again, so the end alone does not tell it from the old one: the
+    producer of the old one's last batch does, as the new one does not know it. The LangGraph
+    checkpoint savers append so (docs/LANGGRAPH.md).
+    Given a 1-node cluster with 1 MiB segments
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    When tenant "acme" creates durable stream "turns" with content type "text/plain"
+    Then producer "p" of tenant "acme" sending batch 0 of epoch 0, "a", to durable stream "turns" is answered 200
+    When client "a" of tenant "acme" reads the end of durable stream "turns"
+    And tenant "acme" deletes durable stream "turns"
+    And tenant "acme" creates durable stream "turns" with content type "text/plain"
+    Then producer "q" of tenant "acme" sending batch 0 of epoch 0, "b", to durable stream "turns" is answered 200
+    And client "a" appending "c" to durable stream "turns" at the end it read, as batch 1 of producer "p", is answered 400
+    And tenant "acme" reads "b" from durable stream "turns"
+    And client "a" appending "c" to durable stream "turns" at the end it read is answered 204
+    And tenant "acme" reads "bc" from durable stream "turns"
+
   Scenario: Messages are read by their number, and the last few
     Given a 1-node cluster with 1 MiB segments
     And the service's gateway where tenant "acme" holds a token for "acme/"

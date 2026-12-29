@@ -282,6 +282,39 @@ class Saver(unittest.TestCase):
             put(a, "t", number(3), number(1), values={"x": (1, "x" * 2000)})
         self.assertEqual(self.saver().get_tuple(config("t")).checkpoint["channel_values"], {"x": "x" * 2000})
 
+    def test_a_process_that_held_a_thread_deleted_and_written_again_does_not_store_on_what_it_held(self):
+        # Why: a stream created again starts its offsets again, so the end this process read of the
+        # one deleted may be where the new one ends. Its records, judged against what it held, and
+        # its state record would go on the new one, and every reader would open the thread without
+        # what was written to it (model rule `producer`, checkpoint_saver/MC_saver_deleted_offset_alone).
+        self.tiny()
+        a, b = self.saver(), self.saver()
+        a.put_writes(config("t", id=number(1)), [("x", 0)], "t1")
+        b.delete_thread("t")
+        b.put_writes(config("t", id=number(5)), [("x", 0)], "t1")
+        a.put_writes(config("t", id=number(1)), [("x", 0)], "t1")
+        put(b, "t", number(5))
+        for each in (a, b, self.saver()):
+            self.assertEqual(each.get_tuple(config("t", id=number(5))).pending_writes, [("t1", "x", 0)])
+
+    def test_a_thread_deleted_and_written_again_after_a_process_read_it_before_it_appends_keeps_what_was_written(self):
+        # Why: reading the thread before each append does not close it: the stream may be deleted
+        # and written again between that read and the append (checkpoint_saver/MC_saver_deleted_read_first).
+        self.tiny()
+        a, b = self.saver(), self.saver()
+        a.put_writes(config("t", id=number(1)), [("x", 0)], "t1")
+        a.get_tuple(config("t"))
+
+        def again():
+            b.delete_thread("t")
+            b.put_writes(config("t", id=number(5)), [("x", 0)], "t1")
+
+        self.between(a, again)
+        a.put_writes(config("t", id=number(1)), [("x", 0)], "t1")
+        put(b, "t", number(5))
+        for each in (a, b, self.saver()):
+            self.assertEqual(each.get_tuple(config("t", id=number(5))).pending_writes, [("t1", "x", 0)])
+
     def test_a_checkpoint_of_a_clock_that_is_behind_is_refused(self):
         # Why (model rule `newer`): the latest is the one with the greatest id, a time. An older
         # one stored on the latest would leave it the latest, and another run would go on from it too.

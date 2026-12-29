@@ -21,20 +21,22 @@ class Moved(Leader0Error):
 
 @dataclass
 class Read:
-    """Messages; the offset after them, and whether the stream ended there; and the first one's
-    number, if they were asked for by number."""
+    """Messages; the offset after them, and whether the stream ended there; the first one's
+    number, if they were asked for by number; and the answer's status."""
 
     messages: list[Any]
     next: str
     end: bool
     first: int | None
+    status: int = 200
 
 
 def _read(res: Any) -> dict[str, Any]:
     h = res.headers
     first = h["Stream-Message"]
     messages = json.loads(res.read() or b"[]")
-    return {"read": Read(messages, h["Stream-Next-Offset"], h["Stream-Up-To-Date"] == "true", first and int(first))}
+    up = h["Stream-Up-To-Date"] == "true"
+    return {"read": Read(messages, h["Stream-Next-Offset"], up, first and int(first), res.status)}
 
 
 class DurableStream:
@@ -79,16 +81,27 @@ class DurableStream:
         expected: str | None = None,
         headers: Mapping[str, str] | None = None,
         deadline: float | None = None,
+        producer: tuple[str, int] | None = None,
     ) -> str:
         """Appends the JSON array `body`, all of its messages or none: where the stream ends then.
-        `expected`: only if it ends there, else `Moved`."""
+        `expected`: only if it ends there, else `Moved`. `producer`: `(id, seq)`, as the producer
+        `id`'s batch `seq` (epoch 0), which is `Moved` too if a copy of it was stored before (204),
+        or if it is refused as a bad request: a stream that does not know `id` refuses a `seq` past
+        0 so, as one deleted and created again since that producer's last batch does."""
         at = {} if expected is None else {"Stream-Expected-Offset": expected}
+        if producer is not None:
+            at |= {"Producer-Id": producer[0], "Producer-Epoch": "0", "Producer-Seq": str(producer[1])}
         try:
-            return self._ask("POST", "", body, {**(headers or {}), **at}, deadline).next
+            got = self._ask("POST", "", body, {**(headers or {}), **at}, deadline)
         except Leader0Error as e:
             if expected is not None and e.status == 409 and e.headers.get("Stream-Closed") is None:
                 raise Moved(e.status, str(e), e.code) from None
+            if producer is not None and e.status == 400:
+                raise Moved(e.status, str(e), e.code) from None
             raise
+        if producer is not None and got.status == 204:
+            raise Moved(204, "the batch was stored before", "duplicate")
+        return got.next
 
     def read(self, at: str = "offset=-1") -> Read:
         """About a MiB of messages from `at`: `offset=<offset>`, `message=<number>` or `last=<n>`."""

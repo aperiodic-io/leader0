@@ -95,6 +95,13 @@ long, or has other characters than letters, digits, `.`, `_` and `-`, is there a
   there, not from its start.
 - Every append names the end this process read, so what it holds of a thread is what the stream
   says. An append whose answer was lost is looked for before it is sent again.
+- Every append is also the next batch of the producer whose batch this process read last
+  (`Producer-Id`, `Producer-Seq`; its id and seq are in each message). A thread deleted and begun
+  again is a new stream, whose offsets start again and which knows none of the old one's
+  producers: a process that still holds the old one is refused, though the new one ends where it
+  read the old one to end, and reads the thread again. A thread whose records were all written by an
+  older release of the saver has no producer to go on from: until a process of this one has
+  written to it, the offset alone stands for it.
 
 ## What it does not
 

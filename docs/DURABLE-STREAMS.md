@@ -65,7 +65,13 @@ reads what it missed, then decides again.
 - **Upgrade every gateway first.** One of a release before 0.10 does not know the header, and stores
   the append wherever the stream ends.
 - A stream deleted and created again starts its offsets again: an append that expects one of the
-  old stream's is stored if the new one ends there.
+  old stream's is stored if the new one ends there. To be refused then, send each append as the
+  next batch of the producer of the last batch you read (`Producer-Id`, `Producer-Epoch: 0`,
+  `Producer-Seq` one past its): the new stream knows none of the old one's producers, and refuses
+  one past seq 0 with `400`. A batch stored before (the copy of one whose answer was lost) is
+  `204`, not `200`: read on, as after a `409`. Writers that take turns this way share the producer, and each keeps
+  its id and seq in the messages it writes, for the next to read. The checkpoint savers
+  ([LANGGRAPH.md](LANGGRAPH.md)) do this.
 
 ## Read by message number
 

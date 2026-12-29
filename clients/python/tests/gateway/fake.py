@@ -176,21 +176,24 @@ class Fake:
                 del self.durable[name]
             else:
                 end, id = f"{len(s['messages']):020}", h.headers["Producer-Id"]
-                if h.headers["Stream-Expected-Offset"] not in (None, end):
-                    return h.say(409, {"code": "conflict", "error": "the stream does not end there"})
                 seq = int(h.headers["Producer-Seq"] or 0)
                 if seq and id not in s["producers"]:
                     return h.say(
                         400, {"code": "bad_request", "error": "a producer's new epoch starts at Producer-Seq 0"}
                     )
-                # (one with no identity is stored each time it is sent)
-                had = s["producers"].setdefault(id, []) if id else []
+                # (one with no identity is stored each time it is sent; one with is judged by it
+                # first, as the door does)
+                had = s["producers"].get(id, []) if id else []
                 if seq < len(had):
                     if had[seq] != body:
                         return h.say(409, {"code": "conflict", "error": "stored with other bytes"})
-                    return say(204)
+                    return say(204, Stream_Next_Offset=end)
                 if seq > len(had):
                     return h.say(409, {"code": "conflict", "error": "a gap in the producer's batches"})
+                if h.headers["Stream-Expected-Offset"] not in (None, end):
+                    return h.say(409, {"code": "conflict", "error": "the stream does not end there"})
+                if id:
+                    s["producers"][id] = had
                 had.append(body)
                 s["messages"] += [json.dumps(m).encode() for m in json.loads(body)]
             if fault == "503-stored":
