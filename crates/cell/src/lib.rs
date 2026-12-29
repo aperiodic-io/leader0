@@ -16,8 +16,10 @@
 //! The rules named in the comments are those of `crates/models/src/cell_log.rs`.
 pub mod archive;
 pub mod bucket;
+pub mod carry;
 pub mod cli;
 pub mod clock;
+pub mod copier;
 pub mod copy;
 pub mod core;
 pub mod dedup;

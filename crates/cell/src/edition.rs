@@ -82,6 +82,10 @@ pub trait State: Send {
     fn gone(&self, _stream: &str) -> bool {
         false
     }
+    /// The token of the suspension that `stream` is under, by which a copy's requests are taken.
+    fn suspended_by(&self, _stream: &str) -> Option<u64> {
+        None
+    }
     /// Another number whenever `gone` says so of more streams.
     fn goes(&self) -> usize {
         0
@@ -295,6 +299,9 @@ impl State for Core {
     }
     fn carry(&mut self, held: &[(String, Suspension)]) -> bool {
         self.0.carry(held)
+    }
+    fn suspended_by(&self, stream: &str) -> Option<u64> {
+        self.0.of(stream).map(|s| s.token)
     }
     fn refuses(&self, stream: &str, _: Kind, cell: bool) -> Option<No> {
         let why = SUSPENDED;

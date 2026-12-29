@@ -456,6 +456,9 @@ pub struct Core<R> {
     sealed_drop: (u64, u64),
     /// The log's end and the tick when this node put its last drop in the log.
     dropping: Option<(u64, usize)>,
+    /// Whether the batch at `(entry, offset)` that waits at a gap is a copy's, as the leader read
+    /// it once (`Table::by_copy`): an entry's bytes do not change.
+    by_copy: std::cell::RefCell<FxHashMap<(u64, u32), bool>>,
     noting: Noting,
     /// The terms it led in, the last of them, and the edition's batches of its that were stored.
     pub led: (u64, u64),
@@ -729,6 +732,7 @@ impl<R> Core<R> {
             unlinked: 0,
             sealed_drop: (0, 0),
             dropping: None,
+            by_copy: Default::default(),
             noting: Noting::default(),
             led: (0, 0),
             noted: 0,
@@ -1739,6 +1743,39 @@ impl<R> Core<R> {
         // (rule `stored_first`)
         let archived = self.cfg.archive.map(|_| self.table.left.stored + 1);
         let most = archived.unwrap_or(u64::MAX).min(self.snapped + 1);
+        // (nor a copy's batches that wait for its Settle: `waits` and `patience` of `CellCopy`; all
+        // before `young` is of segments older than patience)
+        let patience = Some(now_ms.saturating_sub(crate::carry::PATIENCE_MS));
+        let young = self.wal.retire(None, patience).unwrap_or(0);
+        // (one whose entry cannot be read is not known to be a copy's: it waits for patience)
+        let mut known = self.by_copy.borrow_mut();
+        let oldest = self.table.left.oldest;
+        known.retain(|k, _| k.0 >= oldest);
+        let known = std::cell::RefCell::new(&mut *known);
+        let by_copy = |r: &Rec| {
+            let key = (r.idx, r.off);
+            if let Some(&is) = known.borrow().get(&key) {
+                return is;
+            }
+            // (a read that failed is not kept: it is read again next time)
+            let e = self.wal.store.entry(r.idx).ok().flatten();
+            let is = e.map(|e| Table::by_copy(&e, r));
+            is.inspect(|&is| _ = known.borrow_mut().insert(key, is));
+            is.unwrap_or(false)
+        };
+        // (whether an entry has a copy's batch: of a log's last shown, at `(entry, u32::MAX)`)
+        let copied_at = |idx: u64| {
+            let key = (idx, u32::MAX);
+            if let Some(&is) = known.borrow().get(&key) {
+                return is;
+            }
+            let e = self.wal.store.entry(idx).ok().flatten();
+            let is = e.map(|e| Table::has_copy(&e));
+            is.inspect(|&is| _ = known.borrow_mut().insert(key, is));
+            is.unwrap_or(false)
+        };
+        let held = self.table.copied_from_by(young, &by_copy, &copied_at);
+        let most = most.min(held.unwrap_or(u64::MAX));
         Some(to.min(most)).filter(|&to| to > self.table.left.oldest)
     }
 

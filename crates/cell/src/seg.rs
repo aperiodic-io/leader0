@@ -522,6 +522,7 @@ pub fn apply(
         let skip = match o.kind {
             Kind::Append => Some(0),
             Kind::Own => Some(9),
+            Kind::Copy => crate::carry::batch_at(&b[o.at..o.at + o.len]),
             _ => None,
         };
         let batch = skip
@@ -582,6 +583,9 @@ impl Touched {
                     self.by(b, &delete);
                 }
             }
+            Kind::Copy => self
+                .keys
+                .extend(crate::carry::stream_of(body).map(|s| key(&s))),
             Kind::Import => {
                 let of = mv::import(body).into_iter().flat_map(|i| i.2);
                 self.keys.extend(of.map(|c| key(c.stream)));

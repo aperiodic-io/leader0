@@ -514,6 +514,8 @@ pub struct Node {
     looking: std::collections::BTreeSet<u32>,
     scratch: Vec<u8>,
     pub frames: FxHashMap<u64, Frame1>,
+    /// The copy's requests whose ops are not all applied.
+    pub copies: FxHashMap<u64, crate::carry::Copying>,
     /// The bytes decompressed in this turn.
     pub inflated: usize,
     /// Those with no hello yet, and where they are from, the oldest first.
@@ -1375,6 +1377,7 @@ impl Node {
             looking: Default::default(),
             scratch: vec![0; 1 << 20],
             frames: FxHashMap::default(),
+            copies: FxHashMap::default(),
             inflated: 0,
             strangers: Strangers::default(),
             comes: [false; 2],

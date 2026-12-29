@@ -46,6 +46,8 @@ pub enum Kind {
     /// `u64 share | u8 kind`: in the place of an op of that kind that would have its tenant over its share
     /// (`share::Tail`), whose number (`Shares::number`) it says.
     Full = 17,
+    /// A request of `leader0-node copy`'s (`carry`).
+    Copy = 18,
 }
 
 impl Kind {
@@ -53,7 +55,7 @@ impl Kind {
         use Kind::*;
         [
             Append, Delete, Commit, Claim, Own, Drop, Move, Import, Command, Stored, Again,
-            Recorded, Full,
+            Recorded, Full, Copy,
         ]
         .into_iter()
         .find(|&k| k as u8 == b)
@@ -200,7 +202,7 @@ mod props {
     use leader0_wire::proto::{Batch, LogId, MAX_BATCH_BYTES};
     use proptest::prelude::*;
 
-    const KINDS: [Kind; 13] = [
+    const KINDS: [Kind; 14] = [
         Kind::Append,
         Kind::Delete,
         Kind::Commit,
@@ -214,6 +216,7 @@ mod props {
         Kind::Again,
         Kind::Recorded,
         Kind::Full,
+        Kind::Copy,
     ];
 
     /// Why: a length is off a disk or a peer, and one larger than any op's is damage, with the bytes

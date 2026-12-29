@@ -1027,6 +1027,7 @@ impl Table {
                 Err(_) => Done::Moved(Err(Why::Malformed)),
             },
             Kind::Import => self.import(b, op, idx),
+            Kind::Copy => self.carry(b, op, (idx, accept_ms), ident, show),
             // (one of a run that began past what is stored leaves a hole)
             Kind::Stored => match (u64_at(body, 0), u64_at(body, 8)) {
                 (Some(first), Some(last)) if first <= self.left.stored + 1 && last < idx => {
@@ -1213,7 +1214,7 @@ impl Table {
     }
 
     /// Log `l` of stream `at` has `rec`: it, and what waited for it, shows.
-    fn take(&mut self, at: u32, l: usize, rec: Rec, show: &mut dyn FnMut(u32, &Rec)) {
+    pub(crate) fn take(&mut self, at: u32, l: usize, rec: Rec, show: &mut dyn FnMut(u32, &Rec)) {
         self.count();
         if rec.first != self.streams[at as usize].logs[l].next {
             return self.hold(at, l, rec);
@@ -1292,7 +1293,7 @@ impl Table {
         }
     }
 
-    fn commit(
+    pub(crate) fn commit(
         &mut self,
         key: (String, String),
         p: (u64, WireCursor),

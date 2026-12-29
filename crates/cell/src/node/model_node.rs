@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::thread::JoinHandle;
 
 #[cfg(test)]
+mod model_copy;
+#[cfg(test)]
 mod model_lease;
 #[cfg(test)]
 mod model_move;

@@ -75,6 +75,8 @@ pub enum Req {
     Own(To, usize, Bytes),
     /// A step of a tenant's move, or batches of it, of so many bytes.
     Move(To, usize),
+    /// An op of the copy's request `copies[id]`, of so many bytes, with its batch.
+    Copy(u64, usize, Option<Bytes>),
     /// A command of the edition's.
     Command(To),
     /// As `Command`, one that suspends: answered as that is asked.
@@ -90,7 +92,8 @@ impl Req {
             | Req::Commit(_, n)
             | Req::Claim(_, _, n)
             | Req::Own(_, n, _)
-            | Req::Move(_, n) => *n,
+            | Req::Move(_, n)
+            | Req::Copy(_, n, _) => *n,
             Req::Command(_) | Req::Suspend(_) => 0,
         }
     }
@@ -214,6 +217,8 @@ pub enum Ask {
     Early(Frame),
     Repair,
     Mover(crate::moves::Ask),
+    /// A read of `leader0-node copy`'s.
+    Copy(crate::carry::Read),
     /// Whether the edition has the key that a connection's hello gave.
     Key(Presented),
     /// Which nodes there are, held till this node knows the cell (`knows_cell`).
@@ -228,6 +233,8 @@ pub enum Who {
     /// A client's read, and the streams that its answer is of.
     Client(To, Vec<String>),
     Feed(u64),
+    /// A copy's batch whose range is taken: whether by the same one.
+    Copy(u64),
     /// An append whose range is taken: whether by the same batch.
     Same {
         frame: u64,
@@ -373,7 +380,7 @@ fn ruled(r: Refusal) -> Got {
 }
 
 /// A cursor names as many logs as today's node takes in one.
-fn few(cursor: &WireCursor) -> Result<()> {
+pub(crate) fn few(cursor: &WireCursor) -> Result<()> {
     ensure!(
         cursor.len() <= MAX_CURSOR_LOGS,
         "a cursor names at most {MAX_CURSOR_LOGS} writer logs"
@@ -486,6 +493,7 @@ impl Node {
                 Ok(())
             }
             Kind::Raft => self.mover(to, f.body),
+            Kind::Import => self.copy_asks(to, f.body),
             Kind::HashOnly => Err(anyhow::anyhow!(HASH_ONLY_REMOVED)),
             Kind::ReplicateMany => Err(anyhow::anyhow!(REPLICATE_MANY_REMOVED)),
             k => Err(anyhow::anyhow!("a client sends no {k:?}")),
@@ -1044,6 +1052,10 @@ impl Node {
             Some(_) => Ok(ControlResp::Committed),
         };
         match a.req {
+            Req::Copy(id, _, batch) => match (&a.done, batch) {
+                (Some(Done::Taken), Some(batch)) => self.same(Who::Copy(id), &batch, a.ident),
+                (done, _) => self.copied(id, crate::carry::not_done(done.as_ref(), unknown)),
+            },
             Req::Append {
                 frame,
                 at,
@@ -1198,7 +1210,7 @@ impl Node {
     }
 
     /// An answer of the log's, or of the node itself: it shows nothing that may be deleted since.
-    fn told(&mut self, (t, id): To, g: Got) {
+    pub(crate) fn told(&mut self, (t, id): To, g: Got) {
         if let Got::Frame(kind, parts) = g {
             self.count.asked[(kind == Kind::Error) as usize] += 1;
             self.send(t, kind, id, &parts);
@@ -1274,6 +1286,8 @@ impl Node {
                 self.ack(frame, at, ack);
             }
             (Who::Feed(f), got) => self.fed(f, got),
+            // (none of it there: retention took its place, which a copy does not undo)
+            (Who::Copy(id), got) => self.copied(id, crate::carry::not_same(&got)),
         }
     }
 
@@ -1374,9 +1388,12 @@ impl Node {
                 }
                 Ask::Owner(r) if ok => self.owner_read(p.to, r),
                 Ask::Mover(r) if ok => self.mover_read(p.to, r),
+                Ask::Copy(r) if ok => self.copy_read(p.to, r)?,
                 Ask::Key(k) => self.keyed(p.to, k, ok),
                 Ask::Owner(_) => self.told(p.to, refused(OwnerCode::Unknown, 0, late)),
-                Ask::Control(_) | Ask::Early(_) | Ask::Mover(_) => self.error(p.to, late),
+                Ask::Control(_) | Ask::Early(_) | Ask::Mover(_) | Ask::Copy(_) => {
+                    self.error(p.to, late)
+                }
                 Ask::Repair => {
                     let errors = match ok {
                         true => vec![],
@@ -2017,6 +2034,26 @@ impl Node {
         })?;
         let l = t.get(&log.stream)?.log_of(&log.writer, log.epoch)?;
         Some((v, l.held.values().copied().collect()))
+    }
+
+    /// A copy's read of a log from `from` on: each batch with when it was accepted. (A prefix
+    /// that readers are suspended from is copied all the same.)
+    pub fn fetch_for_copy(&mut self, to: To, log: &LogId, from: u64) {
+        let v = self.batches_of(log, from, u64::MAX);
+        let held = v.as_ref().map_or(0, |v| v.0.held());
+        let run = move |segs: &_, store: &_| {
+            let got = match &v {
+                Some((v, _)) => {
+                    let recs = v.clone().records(segs)?.0;
+                    batches(place(v, segs, store), &recs, FETCH_MOST / 2)?
+                }
+                None => vec![],
+            };
+            let ms: Vec<u64> = got.iter().map(|b| b.1).collect();
+            let body = encode_timed_batches(&ms, &framed(&got));
+            Ok(Got::Frame(Kind::TimedBatches, vec![body]))
+        };
+        self.job(Who::Client(to, vec![]), held, Box::new(run));
     }
 
     fn delete(&mut self, to: To, stream: String, epoch: u64) -> Result<()> {

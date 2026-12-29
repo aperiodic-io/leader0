@@ -298,6 +298,7 @@ impl Keys {
                 Kind::Delete
                     | Kind::Recorded
                     | Kind::Move
+                    | Kind::Copy
                     | Kind::Command
                     | Kind::Drop
                     | Kind::Stored

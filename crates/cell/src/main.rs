@@ -24,12 +24,12 @@ const USAGE: &str = "leader0-node init --dir D [--nodes 3 | --hosts a,b,c] [--ba
 leader0-node serve --config F [--member-from-hostname]\n\
 leader0-node check --config F  (this node stopped: whether this build reads its files; serves nothing)\n\
 leader0-node form --config F   (this node stopped, the others' disks lost: its disk alone is the cell)\n\
-leader0-node status|streams|owner|stored|read|demo|repair|scrub|suspend|resume --cluster F \n\
+leader0-node status|streams|owner|stored|read|demo|repair|scrub|suspend|resume|copy --cluster F \n\
 leader0-node restore --config F --cluster F (--leave T [--leave T]... | --no-moves) [--keep T]... [--missing-start]\n\
 (the bucket of the node config F, into the empty cell of the cluster F)";
 
 /// The commands that only ask a node over the wire (`cli`).
-const ASKS: [&str; 11] = [
+const ASKS: [&str; 12] = [
     "status",
     "streams",
     "owner",
@@ -40,6 +40,7 @@ const ASKS: [&str; 11] = [
     "scrub",
     "suspend",
     "resume",
+    "copy",
     "--version",
 ];
 

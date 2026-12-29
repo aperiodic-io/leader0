@@ -1,6 +1,6 @@
 //! The commands that only ask a cell's nodes, over the wire: what an operator of leader0 knew as
 //! `leader0-node status`, `streams`, `owner`, `stored`, `read`, `demo`, `repair`, `scrub`,
-//! `suspend` and `resume`, which the binary `leader0-node` runs (`main_of`).
+//! `suspend`, `resume` and `copy`, which the binary `leader0-node` runs (`main_of`).
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use leader0_wire::client::{MeshClient, Writer};
@@ -106,6 +106,24 @@ enum Cmd {
         cluster: PathBuf,
         #[arg(long, required = true)]
         prefix: Vec<String>,
+        #[arg(long)]
+        token: Option<u64>,
+    },
+    /// Copy every stream of a prefix, and the readers' positions in them, from one cell (or a
+    /// cluster of releases up to 0.10) into a cell: the same batches, under the same sequences and
+    /// with their accept times. Copied again it goes on from what the target has. Suspend the
+    /// prefix's writes in the source (`suspend`) before the last copy, or what it takes meanwhile
+    /// may stay behind.
+    Copy {
+        /// The source's client config, which names every node of it.
+        #[arg(long)]
+        from: PathBuf,
+        /// The target's.
+        #[arg(long)]
+        cluster: PathBuf,
+        #[arg(long, required = true)]
+        prefix: Vec<String>,
+        /// The token of the target's suspension of the prefix (`suspend`), if it is under one.
         #[arg(long)]
         token: Option<u64>,
     },
@@ -265,6 +283,25 @@ fn client_from(path: &std::path::Path) -> Result<std::sync::Arc<MeshClient>> {
     MeshClient::new(addrs, c.token)
 }
 
+/// The clients of `paths`, each trusting the CA of every one (a copy's two may each have its own).
+fn clients_from(paths: &[&std::path::Path]) -> Result<Vec<std::sync::Arc<MeshClient>>> {
+    let (mut all, mut cas) = (vec![], vec![]);
+    for path in paths {
+        let mut c = client_from(path)?;
+        let own = std::sync::Arc::get_mut(&mut c).expect("not shared");
+        // (a copy's request carries many batches)
+        own.rpc_timeout = std::time::Duration::from_secs(30);
+        all.push(c);
+        let text = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        cas.extend(serde_json::from_slice::<ClusterFile>(&text)?.ca);
+    }
+    if !cas.is_empty() {
+        let cas: Vec<&std::path::Path> = cas.iter().map(|c| c.as_ref()).collect();
+        leader0_wire::transport::trust_all(&cas)?;
+    }
+    Ok(all)
+}
+
 async fn run(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Status { cluster, node } => {
@@ -297,6 +334,21 @@ async fn run(cmd: Cmd) -> Result<()> {
             let token = token.unwrap_or_else(now_ms);
             let c = client_from(&cluster)?;
             suspend(&c, &prefix, None, token, false).await
+        }
+        Cmd::Copy {
+            from,
+            cluster,
+            prefix,
+            token,
+        } => {
+            let [from, to] = &clients_from(&[&from, &cluster])?[..] else {
+                unreachable!("two paths, two clients")
+            };
+            for p in prefix {
+                let c = crate::copier::copy(from, to, &p, token).await?;
+                print!("{}", c.said(&p));
+            }
+            Ok(())
         }
         Cmd::Streams { cluster, prefix } => {
             for name in client_from(&cluster)?.streams(&prefix, 0).await? {
