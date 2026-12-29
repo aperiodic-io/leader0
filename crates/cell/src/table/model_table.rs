@@ -1571,3 +1571,76 @@ fn only_a_retry_of_who_may_write_is_told_it_is_stored() {
         assert_eq!(t.retried(kind, &b), None, "{kind:?}");
     }
 }
+
+/// Why: an edition that keeps a count of what the log takes (`edition::State::stored`) hears of each
+/// batch once, on every node alike, as the entry is applied: not of a retry, whether it comes as a
+/// duplicate or as an owner's batch that is stored already; of one that waits at a gap, once the gap is
+/// filled; and never of the cell's own writes. And it is told the cell's own batch as it was stored.
+#[test]
+fn an_edition_hears_of_each_batch_the_log_takes_once() {
+    #[derive(Default)]
+    struct Counted(BTreeMap<String, (u64, u64)>, Vec<(String, u64, usize)>);
+    impl crate::edition::State for Counted {
+        fn apply(&mut self, _: &[u8], _: (u64, u64)) -> anyhow::Result<Result<(), String>> {
+            Ok(Ok(()))
+        }
+        fn save(&self) -> Vec<u8> {
+            vec![]
+        }
+        fn any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn stored(&mut self, stream: &str, events: u64, bytes: u64, _: u64) {
+            let c = self.0.entry(stream.into()).or_default();
+            *c = (c.0 + events, c.1 + bytes);
+        }
+        fn wrote(&mut self, stream: &str, first: u64, batch: &[u8]) {
+            self.1.push((stream.into(), first, batch.len()));
+        }
+    }
+    let mut t = Table::new(1);
+    t.edition = Box::new(Counted::default());
+    // (`ident`: the same for an op sent again)
+    let sent = |t: &mut Table, idx, ident, kind, (origin, tag), body: &[u8]| {
+        let mut b = 5u64.to_le_bytes().to_vec();
+        op::put(&mut b, kind, origin, tag, &[body]);
+        let o = op::op_at(&b, GROUP_HEAD).unwrap();
+        t.apply((idx, 5), &b, &o, ident, &mut |_, _| {})
+    };
+    let put = |t: &mut Table, idx, kind, by, body: &[u8]| sent(t, idx, idx, kind, by, body);
+    fn counted(t: &Table) -> &Counted {
+        t.edition.any().downcast_ref::<Counted>().unwrap()
+    }
+    let of = |t: &Table, s: &str| counted(t).0.get(s).copied().unwrap_or_default();
+    let client = (1, 1);
+    let [b0, b1, b2] = [0, 1, 2].map(|n| batch("s", "w", 1, n * 2, 2, 0));
+    let len = |b: &bytes::Bytes| b.len() as u64;
+    assert_eq!(put(&mut t, 1, Kind::Append, client, &b0), Done::Stored(0));
+    assert!(!matches!(
+        put(&mut t, 2, Kind::Append, client, &b0),
+        Done::Stored(_)
+    ));
+    assert_eq!(of(&t, "s"), (2, len(&b0)));
+    // (one past a gap waits, and is counted with the one that fills it)
+    put(&mut t, 3, Kind::Append, client, &b2);
+    assert_eq!(of(&t, "s"), (2, len(&b0)));
+    assert_eq!(put(&mut t, 4, Kind::Append, client, &b1), Done::Stored(2));
+    assert_eq!(of(&t, "s"), (6, len(&b0) + len(&b1) + len(&b2)));
+    // an owner's batch sent again after its leader died: stored already, and not counted again
+    let claim = [&1u64.to_le_bytes()[..], b"o"].concat();
+    put(&mut t, 5, Kind::Claim, client, &claim);
+    let head = [&u64::MAX.to_le_bytes()[..], &[0]].concat();
+    let own = [&head[..], &batch("o", OWNER, 1, 0, 3, 0)].concat();
+    for idx in [6, 7] {
+        assert_eq!(
+            sent(&mut t, idx, 99, Kind::Own, client, &own),
+            Done::Stored(0)
+        );
+    }
+    assert_eq!(of(&t, "o").0, 3);
+    // (the cell's own: `Op::is_cell_s`), told as it was stored and not counted
+    let c = batch("c", "w", 1, 0, 1, 0);
+    put(&mut t, 8, Kind::Append, (0, 0), &c);
+    assert_eq!(of(&t, "c"), (0, 0));
+    assert_eq!(counted(&t).1, [("c".to_string(), 0, c.len())]);
+}
