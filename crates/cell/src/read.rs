@@ -456,6 +456,23 @@ mod model {
     use proptest::prelude::*;
     use raft::eraftpb::{ConfState, Entry};
 
+    proptest! {
+        /// Why: a read by time stops at what one answer's JSON holds, by `said`: one that counts
+        /// a byte for less than its escape makes an answer that no frame holds.
+        #[test]
+        fn what_an_event_takes_of_an_answer_is_what_its_json_takes(
+            payload in prop::collection::vec(prop_oneof![any::<u8>(), 0..40u8, Just(b'"'), Just(b'\\')], 0..64),
+        ) {
+            let e = Event {
+                stream: "s".into(), writer: "w".into(), epoch: 1, seq: 0, event_time_us: 0,
+                payload: payload.into(),
+            };
+            let json = serde_json::to_string(&String::from_utf8_lossy(&e.payload)).unwrap();
+            // (the string's, without its quotes)
+            prop_assert_eq!(said(&e), 128 + e.stream.len() + e.writer.len() + json.len() - 2);
+        }
+    }
+
     /// Why: an entry may be stamped before the last (a guess that was ahead is over). A reader that
     /// asks for a time then gets more than it asked for, and misses nothing accepted since.
     #[test]
