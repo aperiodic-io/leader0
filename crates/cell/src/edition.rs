@@ -242,8 +242,16 @@ fn suspension_of(command: &[u8]) -> Option<Command> {
 
 impl State for Core {
     fn apply(&mut self, c: &[u8], _: (u64, u64)) -> Result<Result<(), String>> {
-        let c = suspension_of(c).context(NOT_HERE)?;
-        Ok(self.0.apply(&c).map_err(String::from))
+        let Some(Command::Suspend {
+            prefixes,
+            level,
+            token,
+            take,
+        }) = suspension_of(c)
+        else {
+            anyhow::bail!(NOT_HERE)
+        };
+        Ok((self.0.apply(&prefixes, level, token, take)).map_err(String::from))
     }
     fn save(&self) -> Vec<u8> {
         // (nothing, of one that never suspended: a build before reads it)
@@ -323,7 +331,13 @@ pub mod model {
         assert!(b.suspension("a").is_none() && b.suspended().is_empty());
         assert!(b.refuses("a/s", Kind::Append, false).is_none() && b.hides("a/s").is_none());
         assert!(b.carry(&[]));
-        let held = [("a".to_string(), Suspension { token: 1, level: None })];
+        let held = [(
+            "a".to_string(),
+            Suspension {
+                token: 1,
+                level: None,
+            },
+        )];
         assert!(!b.carry(&held));
         let core = load_of(None, b"").unwrap();
         assert!(core.any().downcast_ref::<Core>().is_some());

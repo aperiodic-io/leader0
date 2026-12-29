@@ -1,6 +1,6 @@
 //! What an operator suspended (`Command::Suspend`): all that Core's build keeps beside the
 //! streams, made by ops of the log (`edition`). The rules are the Suspend model's.
-use leader0_wire::control::{Command, Level, Suspension};
+use leader0_wire::control::{Level, Suspension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -26,19 +26,6 @@ pub struct Suspensions {
 }
 
 impl Suspensions {
-    /// Takes `c`, a `Command::Suspend`, or says why not and changes nothing.
-    pub fn apply(&mut self, c: &Command) -> Result<(), &'static str> {
-        match c {
-            Command::Suspend {
-                prefixes,
-                level,
-                token,
-                take,
-            } => self.suspend(prefixes, *level, *token, *take),
-            _ => Err("a tenant's command needs the Enterprise edition"),
-        }
-    }
-
     pub fn encode(&self) -> Vec<u8> {
         let mut out = vec![FORMAT];
         serde_json::to_writer(&mut out, self).expect("a state is JSON");
@@ -68,8 +55,9 @@ impl Suspensions {
         self.suspended.keys().map(|p| suspension_bytes(p)).sum()
     }
 
-    /// `Command::Suspend` (the Suspend model, Commit).
-    fn suspend(
+    /// Takes a `Command::Suspend` of these, or says why not and changes nothing (the Suspend
+    /// model, Commit).
+    pub fn apply(
         &mut self,
         prefixes: &[String],
         level: Option<Level>,
@@ -182,6 +170,33 @@ mod props {
             let cut = &bytes[..at.min(bytes.len() - 1)];
             prop_assert!(Suspensions::load(cut).is_err());
         }
+    }
+
+    /// Why: a state is in every snapshot of the cell, and the prefixes a command adds past its
+    /// bound are refused whole, none of them taken; one that changes those it has is taken.
+    #[test]
+    fn a_suspension_past_the_most_prefixes_is_refused_whole() {
+        let names = |from: usize, n: usize| {
+            (from..from + n)
+                .map(|i| format!("p{i}/"))
+                .collect::<Vec<_>>()
+        };
+        let mut state = Suspensions::default();
+        let on = Some(Level::Writes);
+        state.apply(&names(0, PREFIXES - 1), on, 1, false).unwrap();
+        let was = state.encode();
+        let e = state
+            .apply(&names(PREFIXES - 1, 2), on, 1, false)
+            .unwrap_err();
+        assert_eq!(
+            (e, state.encode()),
+            ("too many prefixes were suspended", was)
+        );
+        state.apply(&names(PREFIXES - 1, 1), on, 1, false).unwrap();
+        state
+            .apply(&names(0, 2), Some(Level::Reads), 1, false)
+            .unwrap();
+        assert_eq!(state.suspension("p0/").unwrap().level, Some(Level::Reads));
     }
 
     #[test]
