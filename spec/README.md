@@ -265,6 +265,35 @@ and after it:
 The gate applies to new code; the "not reached" column is what the next model extensions
 should take (node restarts in the cluster model need a `Node` that can stop).
 
+### The cell engine's lines no formal check runs (`crates/cell`)
+
+Not verified, and why. The cell's model tests (`core::model_cell`, `node::model_node` and the
+modules under them, `mv::model_mv`) are themselves in `src/` and gated, but a module under them
+is not declared under `cfg(test)` by its own parent, so the gate counts its lines too. Left:
+
+- **A model's own report of a failure**: the `panic!`/`assert!` arms of `model_sim`,
+  `model_cell::model_power`, `model_node::model_power`, `model_move` and `model_export` that fire
+  only when an invariant (`Copies`, `Order`, `Owner`, `Content`, `Deleted`, `Acked`, `Moved`, a
+  disk's notes that lack a call) breaks, the disks a failing seed keeps for its report, the panic
+  hook that names a failed seed and the runner that names it again. Driving them would take a
+  build that breaks the invariant: they are what the models check, not code that they check.
+- **Branches a seed reaches or not**: in `model_sim`, a node past its time to leave, a tenant
+  that stays where it was, the leader's applied entry that all nodes reach, a torn disk renewed
+  at a heal, and the arms for what retention took meanwhile (`takes`); in `model_node::model_power`
+  and `model_cell::model_power`, a read a lost majority does not answer, a read that names a
+  damaged file, and the `CELL_ORDER` switch of a run by hand. The PR job's seeds reach some of
+  them in one run and not in another; `CELL_SIM`, `CELL_SEEDS` and the nightly bounds run more.
+- **An answer of another kind than asked** (`not what was asked`) in `mover.rs` and
+  `restore.rs`: a node of this build answers each ask with its own kind (`moves.rs`); a cell of
+  another build could do otherwise. `model_move::a_run_ends_at_an_answer_it_cannot_go_on_from`
+  has some of them.
+- **Faults the tests do not make**: a thread the system will not start (`node.rs`, a peer's name
+  looked up), a Raft step error other than the ones it drops (`core.rs`), the export's database
+  fenced under a running node (`node.rs`: the node stops with `Error::Fatal`), the wait for a directory that the node's last run still holds,
+  the recovery's report of how far it is, and a scrub's races with retention (`scrub.rs`: an
+  entry or a kept batch that retention took, or that waits at a gap in the log, between the look
+  and the restore).
+
 ### The C and C++ SDKs (`clients/c`, `clients/cpp`)
 
 The C client implements the wire again, natively, so it is held to the same corpus and rules as
