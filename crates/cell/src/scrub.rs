@@ -42,6 +42,7 @@ pub struct Found {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Is {
     Back,
     /// Retention took it meanwhile, here or there.
@@ -65,13 +66,7 @@ impl Scrub {
             f.errors.extend(i.check().err().map(|e| format!("{e:#}")));
         }
         let (segs, store) = (self.segs.clone(), self.store.clone());
-        self.restore(&mut f, &bad, ask, &|i| {
-            Ok(match store.on_disk(bad[i].0) {
-                Ok(Some(_)) => Is::Back,
-                Ok(None) => Is::Gone,
-                Err(_) => Is::Waits,
-            })
-        })?;
+        self.restore(&mut f, &bad, ask, &|i| Ok(logged(&store, bad[i].0)))?;
 
         let Some(old) = segs.old() else {
             return Ok(f);
@@ -107,17 +102,8 @@ impl Scrub {
         self.restore(&mut f, &of, ask, &|i| {
             let (name, (r, at)) = &bad[i];
             same()?;
-            let b = match segs.mended(name, r) {
-                Some(Some(b)) => b,
-                Some(None) => return Ok(Is::Gone),
-                // (one that waited at a gap is in the log too, for as long as what showed it)
-                None => match in_log(&store, r) {
-                    Some(b) => b,
-                    None => return Ok(Is::Waits),
-                },
-            };
-            old.put(*at, &b)?;
-            Ok(Is::Back)
+            let put = |b: bytes::Bytes| old.put(*at, &b).map(|()| Is::Back);
+            mended(&segs, &store, name, r).map_or_else(Ok, put)
         })?;
         // (a seal under way may have read a batch as it was before it was put, and its file is next)
         same()?;
@@ -182,6 +168,27 @@ impl Scrub {
 fn batches(b: &[u8]) -> u64 {
     let ops = op::ops(b, GROUP_HEAD).unwrap_or_default();
     ops.iter().filter(|o| o.kind == Kind::Append).count() as u64
+}
+
+/// Whether entry `idx` is on the disk again: retention may have taken it since it was looked at,
+/// here or at the peers.
+fn logged(store: &Store, idx: u64) -> Is {
+    match store.on_disk(idx) {
+        Ok(Some(_)) => Is::Back,
+        Ok(None) => Is::Gone,
+        Err(_) => Is::Waits,
+    }
+}
+
+/// Batch `r` of `name`, which its stream keeps, as a peer gave it, or as the log has it still (one
+/// that waited at a gap is in the log too, for as long as what showed it); or why there is none.
+fn mended(segs: &Segs, store: &Store, name: &str, r: &Rec) -> Result<bytes::Bytes, Is> {
+    match segs.mended(name, r) {
+        Some(Some(b)) => Ok(b),
+        // (the peer had it no more: retention took it)
+        Some(None) => Err(Is::Gone),
+        None => in_log(store, r).ok_or(Is::Waits),
+    }
 }
 
 fn in_log(store: &Store, r: &Rec) -> Option<bytes::Bytes> {
@@ -266,5 +273,63 @@ mod model {
         })
         .unwrap();
         assert_eq!((f.damaged, f.restored), (AT_ONCE as u64 + 1, 1));
+        // (and one that retention took meanwhile is neither put back nor lost)
+        let mut f = Found::default();
+        s.restore(&mut f, &entries(2), &|_| {}, &|_| Ok(Is::Gone))
+            .unwrap();
+        assert_eq!(f, Found::default());
+    }
+
+    /// Why: between the look that found an entry or a kept batch bad and its peers' answer,
+    /// retention may take it, here or there: that is no loss, and not what was put back. A batch
+    /// that waited at a gap is in the log too, as long as what showed it is: it is put back from
+    /// there, the very batch.
+    #[test]
+    fn what_retention_took_meanwhile_is_gone_and_the_log_s_copy_is_back() {
+        use crate::read::View;
+        use crate::table::{Table, model_table::*};
+        use bytes::Bytes;
+        use raft::eraftpb::Entry;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = leader0_storage::Config::new(dir.path().join("log"));
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let mut t = Table::new(1);
+        let d = Do::Append {
+            s: 0,
+            w: 0,
+            epoch: 1,
+            first: 0,
+            n: 1,
+            salt: 0,
+        };
+        let b: Bytes = encode(&d, |_| 0, 1, &mut 0).into();
+        let e = Entry {
+            index: 1,
+            term: 1,
+            data: b.clone(),
+            ..Entry::default()
+        };
+        wal.write(&[e], None, 0, false).unwrap();
+        seg::apply(&mut t, 1, &b, &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+        let (store, segs) = (&wal.store, Segs::default());
+        assert_eq!(logged(store, 1), Is::Back);
+        assert_eq!(logged(store, 2), Is::Gone);
+        let v = View::of(&t, "a", |l| (0, l.next)).unwrap();
+        let r = v.records(&segs).unwrap().0[0];
+        let batch = &b[r.off as usize..(r.off + r.len) as usize];
+        assert_eq!(mended(&segs, store, "a", &r).as_deref(), Ok(batch));
+        // (not one of another identity at its place, nor what is not in the log any more)
+        let other = Rec {
+            ident: r.ident ^ 1,
+            ..r
+        };
+        assert_eq!(mended(&segs, store, "a", &other), Err(Is::Waits));
+        let gone = Rec { idx: 2, ..r };
+        assert_eq!(mended(&segs, store, "a", &gone), Err(Is::Waits));
+        // (a peer that had it no more, or had it)
+        segs.mend(1, vec!["a".into()], vec![]);
+        assert_eq!(mended(&segs, store, "a", &r), Err(Is::Gone));
+        segs.mend_whole(1, b.clone());
+        assert_eq!(mended(&segs, store, "a", &r).as_deref(), Ok(batch));
     }
 }

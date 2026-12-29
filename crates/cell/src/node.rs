@@ -663,10 +663,10 @@ fn hello(cfg: &NodeConfig, incarnation: Option<u64>) -> Bytes {
 }
 
 /// Holds the node's directory, once whoever held it (its own run before) lets go.
-fn hold(cfg: &Config, patience: Duration) -> Result<File> {
+fn hold(dir: &Path, patience: Duration) -> Result<File> {
     let until = now() + patience;
     loop {
-        match crate::core::lock(&cfg.dir) {
+        match crate::core::lock(dir) {
             Err(e) if matches!(e.downcast_ref(), Some(leader0_storage::Error::Locked(_))) => {
                 if now() >= until {
                     bail!("another node holds this data directory: {e:#}");
@@ -680,7 +680,7 @@ fn hold(cfg: &Config, patience: Duration) -> Result<File> {
 
 /// Opens the node's files (`hold`).
 fn open(cfg: &Config, patience: Duration) -> Result<Core<Req>> {
-    let held = hold(cfg, patience)?;
+    let held = hold(&cfg.dir, patience)?;
     Core::open_held(cfg.clone(), rand::random(), held, &Recovery::default())
 }
 
@@ -1202,7 +1202,7 @@ impl Node {
         let mut core_cfg = core_cfg(&cfg, shares)?;
         core_cfg.archive = archive.as_ref().map(|a| a.0);
         // (the directory is held from here on, and no port before it is)
-        let held = hold(&core_cfg, Duration::from_secs(1))?;
+        let held = hold(&core_cfg.dir, Duration::from_secs(1))?;
         let rec = Arc::<Recovery>::default();
         let ticks = report(rec.clone(), Duration::from_millis(cfg.recovery_progress_ms));
         // (the metrics port answers from here on: a node that recovers is alive, and not ready)
