@@ -7,7 +7,7 @@
 //! leader0's crates/models/src/editions.rs): it would hold another state than its peers.
 use crate::op::Kind;
 use crate::suspensions::Suspensions;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytes::Bytes;
 use leader0_node::node::NodeConfig;
 use leader0_wire::control::{Command, Level, Scope, Suspension};
