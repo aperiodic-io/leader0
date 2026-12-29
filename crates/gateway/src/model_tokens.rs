@@ -189,6 +189,14 @@ fn a_gateway_holds_one_client_a_forwarded_token_and_a_bounded_number_of_them() {
         assert!(same(&first, &shared.client_of("pk_acme_k1_a")));
         assert_eq!(same(&first, &shared.client), !forward);
         assert_eq!(same(&first, &shared.client_of("pk_acme_k1_b")), !forward);
+        // (`FORWARDED` are held, the first among them)
+        for i in 0..crate::frames::FORWARDED - 2 {
+            shared.client_of(&format!("pk_acme_k{i}_d"));
+        }
+        assert!(
+            same(&first, &shared.client_of("pk_acme_k1_a")),
+            "forward {forward}"
+        );
         for i in 0..crate::frames::FORWARDED {
             shared.client_of(&format!("pk_acme_k{i}_c"));
         }

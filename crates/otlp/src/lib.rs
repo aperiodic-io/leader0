@@ -4728,6 +4728,16 @@ mod model {
         }
     }
 
+    /// Why: a span whose stream the nodes did not take, and that no owner holds, is told to
+    /// come back (503), never answered as stored or as another owner's: with no node to ask,
+    /// its exporter retries it and loses nothing.
+    #[tokio::test]
+    async fn a_span_no_node_took_is_told_to_come_back() {
+        let (_door, at) = door_to("127.0.0.1:1".parse().unwrap(), |_| {}).await;
+        let sent = protobuf(&[span(1, 2, Some("c-1"))]);
+        assert_eq!(post(at, "acme", PB, &sent).await.0, 503);
+    }
+
     /// The events of `stream`, as the read route gives them.
     async fn events(at: SocketAddr, stream: &str) -> Vec<serde_json::Value> {
         let head =
