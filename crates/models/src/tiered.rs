@@ -2,12 +2,13 @@
 //! archive. A log of a `tier: true` class keeps its bytes in the store past local retention and
 //! serves them online by a ranged GET of the pack its node's `REMOTE` table names. Modelled
 //! before it is built, as AGENTS.md asks: each rule of the design has a switch, and a config that
-//! turns it off must fail. What it adds is the live reader: a cold read in flight while
+//! turns it off must fail. What it adds to `ArchivePack` (and to `Packs`, the model of the PCPK
+//! packs store it replaced, gone in U6) is the live reader: a cold read in flight while
 //! compaction rewrites the pack it reads, local and remote retention as two floors, and a node
 //! that holds nothing of a log but what its table says.
 //!
 //! One log of one node (its peers' copies of the unconfirmed tail are where its local bytes come
-//! back from after a replacement), packs of a single log, each with
+//! back from after a replacement), packs as `ArchivePack`'s objects of a single log, each with
 //! one chunk and the marks of its put: the local floor (`Floor`), the remote floor
 //! (`RemoteFloor`) and a tomb.
 //!
@@ -44,11 +45,11 @@
 //!   of the log locally deletes below nothing, and its packed bytes come back.
 //! - `compact_confirms`: compaction deletes an old pack only once its rewrite reads back whole
 //!   (`Packer::compact`, `REMOTE` moved by `Uploader::moved`, the old pack removed by
-//!   `Packer::reap`). Otherwise a torn rewrite loses the live chunk.
+//!   `Packer::reap`, as `ArchivePack`). Otherwise a torn rewrite loses the live chunk.
 //!
-//! Not modelled again here (one log, one compactor: they need two):
+//! Carried from `ArchivePack` and not again here (one log, one compactor: they need two):
 //! `by_record`, `owners`, `marks_kept`, `dedupe`. `tier: false` is the archive's mirror,
-//! `Archive` as it is: no cold reads, a fail-open trim and delete.
+//! `Archive` and `ArchivePack` as they are: no cold reads, a fail-open trim and delete.
 //!
 //! Invariants. `NoDataLoss`: every sequence of the log not deleted, at or above the remote
 //! floor and acknowledged is on the node's disk or in a pack that reads whole. `Readable`: a cold

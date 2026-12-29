@@ -93,6 +93,7 @@ Of `crates/models`' 50.6k lines:
 | The old engine (`store`, `deletes`, `owned_replica`, `owned_group`, `owned_local`, `sync`, `wal`, `dedup_gap`, `gate`, `import`, `restore`) | 8,368 | 11 |
 | The old engine's tiering (`tiered`), the reference for its port to the cell (section 4, T) | 543 | 1 |
 | Kept for the code they check, whichever engine (`storage`, `identity`, `seed`, `suspend`, `archive`, `export`, `export_compactor`, `livefeed`, `append_many`, `start_time`, `latest`, `dedup_read`) | ~12,000 | 12 |
+| Kept for code built or in flight (`archive_pack`: the archive's packs and their compaction, `tier.rs` and `archive.rs`; `db_log`: #216's store) | 1,873 | 2 |
 | Gateway products, clients, checker | ~15,000 | 28 |
 
 ### Acceptance
@@ -138,7 +139,7 @@ AGENTS.md. The last column of the summary says what holds them once the code is 
 | 1 | **The old engine, `crates/node`, less what the cell keeps** (section 4) | ~65,000 | high, staged | 12–15 | section 4's steps |
 | 2 | **Old-engine models** | 8,368 | low, once #1 lands | 1 | 1 |
 | 3 | **`crates/node-agents`**, ported to the cell (section 4, E3) | ~4,000 net | medium | (in 1) | E1 |
-| 4 | **Dead models and the dead archive-manifest codec** (section 4) | 4,914 | none | done | #311 |
+| 4 | **Models of things never built or already dead** (`traces_reader`, `manifest_chain` and its dead codec `manifest.rs`, `emptiest`) | 1,742 | none | done | #311 for `emptiest` |
 | 5 | **The SDKs' mesh layer** (quorum reads, hash routing, hedging, `missed`) in all five SDKs | ~4,000 (estimate) | medium | 5 (one a SDK) | wire v2's `NotLeader` (section 5), or the cell's forwarding as it is |
 | 6 | **Mesh-era docs**: `docs/ARCHITECTURE.md` rewritten for the cell alone; `spec/OWNED.md` and `OWNED-CONFIG.md` shrunk to the cell's owned streams; finished proposals (`cell.md`, `one-node-binary.md`, `scale-out.md`, `dependency-rewrites.md`) moved to `docs/proposals/done/` or deleted | ~3,000 (estimate) | none | 2 | 1 |
 | 7 | **The cell's own config**: a `CellConfig` with only what the cell serves, `deny_unknown_fields`, and no `unserved()` list | ~700 | low | 1 | E1 |
@@ -184,9 +185,12 @@ name, or unknown once item 7 lands.
 
 ### 4. Models of nothing
 
-**What went:** the models of protocols never built and the model of the dead archive-manifest
-codec, with the middle-of-log drop model removed by #311. Their files, configs in `pr` and `nightly`,
-and rows in `spec/README.md` are deleted, as are the dead codec and its tests.
+**What went:** `traces_reader` (modelled before it was built; nothing built it), `manifest_chain`
+and the dead codec it modelled (`manifest.rs`, its tests and `scripts/verify-archive.py`), and
+`emptiest`, with the holes #311 deleted: their files, configs in `pr` and `nightly`, and rows in
+`spec/README.md`. **Kept:** `archive_pack`, which the archive's code is checked against (`tier.rs`'s
+`Packs::kept` and `compacts`, `archive.rs`'s `Stored`), and `db_log`, the model of #216's store,
+which goes only if #216 does not land.
 
 **What stays:** a proposal that is built later brings its model back with its first PR, as AGENTS.md asks.
 
@@ -383,8 +387,8 @@ the server, plus one per SDK. Old peers and clients are refused by name at the h
 - **Hold #223** (a Parquet writer of our own) and **#280** (an S3 store of our own) until E7. Each
   adds ~3k lines to replace a dependency that works. Take them only with a measured reason (build
   time, a bug, size), and then delete the dependency in the same PR.
-- **Hold #222** (klaw search in the models). It rewrites 36 model files that item 2 deletes and
-  item 4 has deleted. Rebase it onto what remains after E7.
+- **Hold #222** (klaw search in the models). It rewrites 36 model files that items 2 and 4
+  then delete. Rebase it onto what remains after E7.
 
 #199 (the S3 client proof of concept) stays open: the owner keeps it. #216 and #218 are handled
 outside this plan. #320 is merging.

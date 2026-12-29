@@ -369,11 +369,11 @@ and `log.rs` (frames, recovery, `drop_cached`), and the models `OwnedGroup`, `Do
   what is not yet flushed;
 - a random `get` is under 10 µs from the page cache.
 
-**The POC met them** (#200, its numbers there). The store in step 2 was never built.
+**The POC met them** (#200, its numbers there). The model of step 2 is `DbLog` (`crates/models/src/db_log.rs`).
 
 **Steps.**
 1. A seam: `Db` and `Log` stop handing out `redb` types. A pure refactor, on its own.
-2. A model, before the store, with commit, flush, a merge, a manifest
+2. The model, before the store: `DbLog` in `crates/models`, with commit, flush, a merge, a manifest
    change, a removal and a crash between any two of them, and a switch for each rule: the frame is
    synced before the answer; a sorted file and its directory are synced before the manifest names it;
    the manifest is synced before a log is dropped; a file is removed only when no manifest names it.
@@ -477,8 +477,8 @@ the stand-in store of `crates/acceptance/src/object_store.rs`, and the `object_s
 **Tests.** Property tests of the request encoder and the response reader (split at every byte, cut,
 chunked, a length that lies); the canonical request against the vectors and random names; a list
 document read or refused; the file store against the memory one, with crashes. **Kani:** the status
-line, header and chunk-size decoders. **Fuzz:** a response, a list. **Models:** `Tiered` and
-`Archive` stay as they are; add the lost answer of a conditional PUT if none has it.
+line, header and chunk-size decoders. **Fuzz:** a response, a list. **Models:** `Tiered`,
+`Archive` and `ArchivePack` stay as they are; add the lost answer of a conditional PUT if none has it.
 **Scenarios:** the object store ones, over TLS too, and a store that cuts a response.
 
 **Must not break.** A PUT is answered only when the object is stored, and on a file store synced with
