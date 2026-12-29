@@ -1872,7 +1872,11 @@ impl Node {
                 let all = |t: &crate::table::Table, s: &Stream| {
                     let held = s.logs.iter().flat_map(|l| l.held.values());
                     let held = held.fold((0, 0), |n, r| (n.0 + 1, n.1 + r.len as u64));
-                    Some((View::of(t, &s.name, |l| (l.start, l.next))?, held))
+                    // (what is in memory is counted here, and let go of: a view of each stream waits,
+                    // that names its logs alone)
+                    let mut v = View::of(t, &s.name, |l| (l.start, l.next))?;
+                    let (n, bytes) = v.tally();
+                    Some((v.on_disk().then_some(v), (held.0 + n, held.1 + bytes)))
                 };
                 let size = self.size + HELD;
                 self.waits_for(to.0, size);
@@ -1899,8 +1903,10 @@ impl Node {
                         let run = move |segs: &_, _: &_| {
                             let (_one, mut streams, mut bytes) = (&one, 0, 0);
                             for (v, held) in &views {
-                                let recs = v.clone().records(segs)?.0;
-                                streams += (recs.len() + held.0 > 0) as u64;
+                                let recs =
+                                    v.as_ref().map(|v| v.clone().records(segs)).transpose()?;
+                                let recs = recs.map_or(vec![], |r| r.0);
+                                streams += (recs.len() as u64 + held.0 > 0) as u64;
                                 bytes += held.1 + recs.iter().map(|r| r.len as u64).sum::<u64>();
                             }
                             Ok(json(&ControlResp::Stored { streams, bytes }))

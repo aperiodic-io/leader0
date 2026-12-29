@@ -174,6 +174,12 @@ impl View {
         }
     }
 
+    /// How many records it holds and their bytes, which it lets go of: what it reads after is the rest.
+    pub fn tally(&mut self) -> (u64, u64) {
+        let bytes = self.recs.iter().map(|r| r.len as u64).sum();
+        (std::mem::take(&mut self.recs).len() as u64, bytes)
+    }
+
     /// The bytes that it holds.
     pub fn held(&self) -> usize {
         let logs = self.logs.iter().map(|l| size_of::<Want>() + l.writer.len());
@@ -926,6 +932,49 @@ mod model {
         }
     }
 
+    /// Why: a read that has all it wants is answered on the loop, with no look at the disk; one that went on
+    /// back through every older segment would read files for nothing, and wait for a thread to.
+    #[test]
+    fn a_read_that_has_all_it_wants_goes_back_no_further() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = leader0_storage::Config::new(dir.path().join("log"));
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let (segs, mut t) = (Segs::default(), Table::new(1));
+        let mut put = |t: &mut Table, first: u64| {
+            let d = Do::Append {
+                s: 0,
+                w: 0,
+                epoch: 1,
+                first,
+                n: 1,
+                salt: 0,
+            };
+            let b: Bytes = encode(&d, |_| 0, first + 1, &mut 0).into();
+            let e = Entry {
+                index: first + 1,
+                term: 1,
+                data: b.clone(),
+                ..Entry::default()
+            };
+            wal.write(&[e], None, 0, false).unwrap();
+            apply(t, first + 1, &b, &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+        };
+        (0..3).for_each(|first| put(&mut t, first));
+        segs.sealing(Arc::new(t.cut()));
+        put(&mut t, 3);
+        // (the newest alone, which the segment being filled has)
+        let v = View::of(&t, "a", |l| (l.next - 1, l.next)).unwrap();
+        assert!(!v.on_disk());
+        let (recs, _) = v.records(&segs).unwrap();
+        assert_eq!(recs.iter().map(|r| r.first).collect::<Vec<_>>(), [3]);
+        // (and one that wants an older one goes on to it)
+        assert!(
+            View::of(&t, "a", |l| (l.next - 2, l.next))
+                .unwrap()
+                .on_disk()
+        );
+    }
+
     /// Why: a segment's index is done while reads go through its records in memory. One that is in
     /// the middle of them goes on in the index: what it has, it must not take again, or an owner
     /// that replays its log has an event twice.
@@ -1000,6 +1049,28 @@ mod model {
             let bytes: usize = some.iter().map(|r| r.len as usize).sum();
             let last = some.last().map_or(0, |r| r.len as usize);
             prop_assert!(bytes - last <= most, "{} keeps {} for {}", n, bytes, most);
+            // one tallied as it is begun holds no record, and counts the same with the rest
+            let mut v = View::of(t, n, range).unwrap();
+            let had = v.tally();
+            prop_assert_eq!(
+                v.held(),
+                View {
+                    recs: VecDeque::new(),
+                    ..v.clone()
+                }
+                .held()
+            );
+            prop_assert!(v.recs.is_empty());
+            let rest = v.records(segs).unwrap().0;
+            let rest = (
+                rest.len() as u64,
+                rest.iter().map(|r| r.len as u64).sum::<u64>(),
+            );
+            let whole = (
+                all.len() as u64,
+                all.iter().map(|r| r.len as u64).sum::<u64>(),
+            );
+            prop_assert_eq!((had.0 + rest.0, had.1 + rest.1), whole, "{}", n);
         }
         Ok(())
     }

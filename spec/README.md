@@ -3858,7 +3858,8 @@ stands for all requests that came before it was asked: what `CellAsks` says of o
 was acknowledged by then was too when it was asked (`node::model_node`: `a_node_asks_for_each_that_waits_and_no_more`).
 
 **A cell's read of a page (`View::paged`).** It keeps only the records its page takes, and the page and whether there
-is more are those of a read that keeps all (`read::model`: `a_read_is_every_batch_past_its_cursor`, `check_paged`). Not
+is more are those of a read that keeps all (`read::model`: `a_read_is_every_batch_past_its_cursor`, `check_paged`); a view tallied as it is begun counts the
+same (`View::tally`, what `stored` keeps of each stream as it walks them). Not
 verified: a read of a whole stream (by time, `ends`, `cursor_at`, `latest`) holds all of its records, one at a time a
 thread.
 
