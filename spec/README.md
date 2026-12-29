@@ -267,40 +267,27 @@ should take (node restarts in the cluster model need a `Node` that can stop).
 
 ### The cell engine's lines no formal check runs (`crates/cell`)
 
-Not verified, and why. The cell's model tests (`core::model_cell`, `node::model_node` and the
-modules under them, `mv::model_mv`) are themselves in `src/` and gated, but a module under them
-is not declared under `cfg(test)` by its own parent, so the gate counts its lines too. Left:
+Not verified, and why. The cell's test models (`core::model_cell`, `node::model_node` and the
+modules under them, `mv::model_mv`) are test code, as their parents declare them. What their
+model tests reach of the product: each answer of another kind than asked (`mover.rs`,
+`restore.rs`: `model_move::a_run_ends_at_an_answer_it_cannot_go_on_from`,
+`restore::props::each_ask_refuses_an_answer_of_another_kind`), a move that carries the source's
+suspensions or stops at a target that holds no more (`model_move::a_run_carries_the_source_s_
+suspensions_or_stops_at_a_target_that_holds_no_more`), a suspension of a shorter prefix than the
+tenant's (`model_node::a_node_of_core_suspends_a_prefix_and_resumes_it`), an export's read of a log
+whose start retention took (`model_export`), a record read twice by time (`read::model`), a
+restore's part the cell has and a hold it refuses (`restore::props`), a suspension, a command or a
+scrub that ends in an error (`model_node::each_outcome_has_its_answer`), a peer's message that Raft
+takes from no peer (`model_cell`), the export's database fenced under a running node, the wait for
+a directory the node's last run holds and a replay's report of how far it is (`model_node`), a
+scrub's races with retention (`scrub::model`), a stream summary whose unused word is not 0
+(`node/src/summary.rs`) and an index rebuilt from a segment that does not read
+(`storage/src/log.rs`). Left:
 
-- **A model's own report of a failure**: the `panic!`/`assert!` arms of `model_sim`,
-  `model_cell::model_power`, `model_node::model_power`, `model_move` and `model_export` that fire
-  only when an invariant (`Copies`, `Order`, `Owner`, `Content`, `Deleted`, `Acked`, `Moved`, a
-  disk's notes that lack a call) breaks, the disks a failing seed keeps for its report, the panic
-  hook that names a failed seed and the runner that names it again. Driving them would take a
-  build that breaks the invariant: they are what the models check, not code that they check.
-- **Branches a seed reaches or not**: in `model_sim`, a node past its time to leave, a tenant
-  that stays where it was, the leader's applied entry that all nodes reach, a torn disk renewed
-  at a heal, and the arms for what retention took meanwhile (`takes`); in `model_node::model_power`
-  and `model_cell::model_power`, a read a lost majority does not answer, a read that names a
-  damaged file, and the `CELL_ORDER` switch of a run by hand. The PR job's seeds reach some of
-  them in one run and not in another; `CELL_SIM`, `CELL_SEEDS` and the nightly bounds run more.
-- **An answer of another kind than asked** (`not what was asked`) in `mover.rs` and
-  `restore.rs`: a node of this build answers each ask with its own kind (`moves.rs`); a cell of
-  another build could do otherwise. `model_move::a_run_ends_at_an_answer_it_cannot_go_on_from`
-  has some of them.
-- **Faults the tests do not make**: a thread the system will not start (`node.rs`, a peer's name
-  looked up), a Raft step error other than the ones it drops (`core.rs`), the export's database
-  fenced under a running node (`node.rs`: the node stops with `Error::Fatal`), the wait for a directory that the node's last run still holds,
-  the recovery's report of how far it is, and a scrub's races with retention (`scrub.rs`: an
-  entry or a kept batch that retention took, or that waits at a gap in the log, between the look
-  and the restore).
-- **Paths no test reaches yet**: a move whose source holds suspensions to carry, and a target
-  that refuses them as full (`mover.rs`: the table's side is `mv::model_mv`'s
-  `suspensions_go_along_and_a_target_that_holds_no_more_takes_none`), a source's suspension of a
-  shorter prefix than the tenant's (`moves.rs`), an export read of a log whose start retention
-  took (`export.rs`), an event read twice in one read by time (`read.rs`), a restore's part
-  that the cell has already, or that it refuses (`restore.rs`), a suspension or a scrub that ends
-  in an error (`serve.rs`), a stream summary whose retired word is not 0 (`summary.rs`), and a
-  segment's index rebuilt from records that do not scan (`storage/src/log.rs`).
+- **A thread the system will not start** (`node.rs`: the one that looks a peer's name up, a
+  scrub's, and the others the node starts as it needs them). The standard library has no seam to
+  refuse a spawn, and a node that ran out of threads is one the tests would have to starve of
+  them: the node says so (a peer unlinked, an operator's ask answered with the error).
 
 ### The C and C++ SDKs (`clients/c`, `clients/cpp`)
 
