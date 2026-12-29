@@ -1166,7 +1166,7 @@ mod props {
         let of = |f: Vec<crate::proto::Frontier>| f.into_iter().map(|f| f.log).collect::<Vec<_>>();
         let logs = of(Host::logs_of(both, "s").unwrap());
         assert_eq!(logs, of(Host::logs_of(one, "s").unwrap()));
-        assert_eq!(logs, [log.clone()]);
+        assert_eq!(logs, std::slice::from_ref(&log));
         let got = Host::batches(both, &log, 0, 1 << 20).unwrap();
         assert_eq!(got.len(), 2);
         assert_eq!(got, Host::batches(one, &log, 0, 1 << 20).unwrap());

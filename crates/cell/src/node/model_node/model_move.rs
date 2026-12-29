@@ -1289,7 +1289,10 @@ fn a_run_ends_at_an_answer_it_cannot_go_on_from() {
             json(Said::Mark(2, Some(copy), 1 << 22)),
             json(Said::List(vec![])),
         ]),
-        told: &mut |what| Ok(asked.push(what.to_string())),
+        told: &mut |what| {
+            asked.push(what.to_string());
+            Ok(())
+        },
     }
     .reopen()
     .unwrap();
