@@ -191,6 +191,12 @@ impl Owner {
         self.epoch
     }
 
+    /// Whether it took the stream over through `client`'s connections (`Client::own`), so its
+    /// requests reach the nodes with the token `client` presents.
+    pub fn is_of(&self, client: &crate::Client) -> bool {
+        Arc::ptr_eq(&self.mc, &client.mc)
+    }
+
     /// Whether this owner still holds the stream, as its nodes answer a read that promises
     /// nothing: a majority answers, none promised a newer owner, and none deleted the stream
     /// above this owner. Asking writes nothing and fences no one.

@@ -32,3 +32,13 @@ Feature: A tenant's appends are held to its rate, and no one else's
     When node 2 is killed
     And the tenant "acme" appends batches of 1000 bytes through nodes 0 and 1 at once for 4 seconds
     Then what was acknowledged in those seconds is at most 40 KiB a second with its burst, and at least half of that
+
+  @cluster
+  Scenario: A tenant behind two gateways that forward its token is held to the one rate the nodes give it
+    The operator gives the tenant's token its rate in the nodes' config, and has each gateway
+    forward the token a tenant presents (`forward_tokens`): the nodes count the tenant once,
+    however many gateways its requests come through.
+    Given a 3-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" at 40 KiB a second and peers have their own token
+    And two gateways before the nodes, each forwarding the token tenant "acme" presents for "acme/"
+    When clients with no SDK post events of 1 KiB as tenant "acme" through both gateways at once for 4 seconds
+    Then what was acknowledged in those seconds is at most 40 KiB a second with its burst, and at least half of that

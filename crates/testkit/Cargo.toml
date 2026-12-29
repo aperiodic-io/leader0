@@ -10,6 +10,9 @@ version.workspace = true
 
 [dependencies]
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
+# (`seen_by`: a hello's frame and its token)
+leader0-wire = { path = "../wire", default-features = false }
+bytes = "1"
 libc = "0.2"
 serde_json = "1"
 tempfile = "3"

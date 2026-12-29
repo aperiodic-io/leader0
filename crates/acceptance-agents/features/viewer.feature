@@ -52,3 +52,17 @@ Feature: A page follows a stream through a share link
     And the service's gateway where tenant "acme" holds a token for "acme/", giving share links and answering pages from "https://app.example"
     Then a preflight from "https://app.example" is answered 204, allowing that origin
     And a preflight from "https://evil.example" is answered 403, allowing no origin
+
+  Scenario: Share links are read with a token of their own, which the nodes let read the shared streams alone
+    The operator gives share links' reads a token of their own (`node_tokens.shares`), scoped in
+    the nodes' config to the streams its tenants share: a link to one of them reads it, and a
+    link to any other stream reads nothing, whatever the gateway signed.
+    Given a 1-node cluster with 1 MiB segments
+    And the nodes also take token "tok-shares", which reads "acme/public/" alone
+    And the service's gateway where tenant "acme" holds a token for "acme/", giving share links and answering pages from "https://app.example", reading them with token "tok-shares"
+    When a client with no SDK posts a session of 2 requests to stream "acme/public/session-1" as tenant "acme"
+    And a client with no SDK posts a session of 1 requests to stream "acme/session-2" as tenant "acme"
+    And tenant "acme" shares stream "acme/public/session-1" for 3600 seconds as link "p"
+    And tenant "acme" shares stream "acme/session-2" for 3600 seconds as link "s"
+    Then a page from "https://app.example" reads 2 events of stream "acme/public/session-1" with link "p"
+    And link "s" is refused 502 reading stream "acme/session-2"

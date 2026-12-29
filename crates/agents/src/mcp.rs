@@ -940,8 +940,8 @@ impl crate::AgentDoor {
                         return Ok(page(&events, &next));
                     }
                     // (the read after says why, if no node is left)
-                    let from = self.reader(&stream, &next)?;
-                    self.wait_live(&stream, from.cursor(), left, &mut woke)
+                    let from = self.reader(tenant, &stream, &next)?;
+                    self.wait_live(tenant, &stream, from.cursor(), left, &mut woke)
                         .await;
                     cursor = next;
                 }

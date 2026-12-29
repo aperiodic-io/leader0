@@ -6398,6 +6398,51 @@ pub async fn gateway(w: &mut Mesh, tenant: String, prefix: String) {
     w.tenants.insert(tenant, Arc::new(t));
 }
 
+/// Two Community gateways' HTTP doors before the nodes, each with `tenant`'s token for
+/// `prefix`, forwarding the token a tenant presents to the nodes (`forward_tokens`), as an
+/// operator writes their configs.
+#[given(
+    regex = r#"^two gateways before the nodes, each forwarding the token tenant "(\w+)" presents for "([\w/]+)"$"#
+)]
+pub async fn forwarding_gateways(w: &mut Mesh, tenant: String, prefix: String) {
+    w.community_gateway = true;
+    for (i, name) in ["gateway", "gateway-2"].into_iter().enumerate() {
+        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+        let cfg = serde_json::json!({
+            "listen_http": format!("127.0.0.1:{port}"),
+            "nodes": w.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "node_token": w.token,
+            "forward_tokens": true,
+            "tokens": [{"token": format!("tok-{tenant}"), "prefixes": [prefix]}],
+        });
+        let file = w.root().join(format!("{name}.json"));
+        std::fs::write(&file, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        if i == 0 {
+            w.http_port = Some(port);
+            w.start_gateway().await;
+            continue;
+        }
+        let log = std::fs::File::create(w.root().join(format!("{name}.log"))).unwrap();
+        let child = Command::new(community_gateway_bin())
+            .arg("--config")
+            .arg(file)
+            .env("RUST_LOG", "warn")
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .expect("spawn the second gateway");
+        w.more_gateways.push((child, port));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "the second gateway is not up");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 #[then(regex = r#"^the gateway's log warns that token prefix "([^"]+)" reaches past its name$"#)]
 pub async fn gateway_warns_prefix(w: &mut Mesh, prefix: String) {
     let log = std::fs::read_to_string(w.root().join("gateway.log")).unwrap();
@@ -6413,8 +6458,6 @@ pub async fn post_through_both(w: &mut Mesh, tenant: String, secs: u64) {
         .chain(w.more_gateways.iter().map(|g| g.1))
         .collect();
     assert_eq!(ports.len(), 2);
-    let file = w.root().join("event.bin");
-    std::fs::write(&file, vec![7u8; 1024]).unwrap();
     let end = Instant::now() + Duration::from_secs(secs);
     let acked = Arc::new(std::sync::atomic::AtomicU64::new(0));
     // four clients a gateway, each posting back to back to a stream of its own
@@ -6422,11 +6465,16 @@ pub async fn post_through_both(w: &mut Mesh, tenant: String, secs: u64) {
         (ports.iter().enumerate()).flat_map(|(g, port)| (0..4).map(move |c| (g, c, *port)));
     let threads: Vec<_> = posting
         .map(|(g, c, port)| {
+            let file = w.root().join(format!("event-{g}-{c}.bin"));
             let (acked, data) = (acked.clone(), format!("@{}", file.display()));
             let auth = format!("Authorization: Bearer tok-{tenant}");
             let url = format!("http://127.0.0.1:{port}/v1/streams/{tenant}/g{g}-c{c}/events");
             std::thread::spawn(move || {
                 while Instant::now() < end {
+                    // (bytes of its own each, which do not compress: a node counts a token's
+                    // rate in the bytes it stores)
+                    let event: Vec<u8> = (0..1024).map(|_| rand::random::<u8>()).collect();
+                    std::fs::write(&file, event).unwrap();
                     let out = Command::new("curl")
                         .args(["-sS", "-o", "/dev/null", "-w", "%{http_code}"])
                         .args(["--max-time", "10", "-H", &auth, "-X", "POST"])
