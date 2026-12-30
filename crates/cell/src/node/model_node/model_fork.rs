@@ -1000,3 +1000,123 @@ fn a_fork_whose_stream_is_written_again_as_it_claims_is_told_to_ask_again() {
         "{r:?}"
     );
 }
+
+/// Why: the copy reads only the A it compared (the model's rule `same_from`): A deleted after the
+/// look and written again holds other events at the same numbers, and a copy that went on would
+/// put them after the old ones. It is told to ask again.
+#[test]
+fn a_fork_whose_source_is_deleted_as_it_copies_is_told_to_ask_again() {
+    let (_dir, mut n, mut to, t) = lone(|_| {});
+    let mut id = 0;
+    let mut ask = |n: &mut Node, kind: Kind, body: Bytes| {
+        id += 1;
+        n.frame(t, Frame::new(kind, id, body));
+        until("it is answered", || {
+            n.turn().unwrap();
+            n.inflight == 0 && n.parked.is_empty() && n.conns[&t].wire.queued == 0
+        });
+        assert_eq!(to.frame().unwrap().kind, Kind::Owner);
+    };
+    let claim = |stream: &str, epoch| {
+        encode_owner(
+            &OwnerReq::Claim {
+                stream: stream.into(),
+                epoch,
+            },
+            &[],
+        )
+    };
+    let put = |epoch, first, p: &[u8]| {
+        let r = OwnerReq::Append {
+            stream: A.into(),
+            epoch,
+            expect: Some(first),
+            ckpt: false,
+            told: false,
+        };
+        let b = Batch::encode(&log(A, OWNER, epoch), first, &[(first + 1, p)]).unwrap();
+        encode_owner(&r, &b)
+    };
+    ask(&mut n, Kind::Owner, claim(A, 1));
+    ask(&mut n, Kind::Owner, put(1, 0, b"a0"));
+    ask(&mut n, Kind::Owner, put(1, 1, b"a1"));
+    // the fork looks (B is empty: it claims at once), then A is deleted and written again
+    n.fork((t, 50), fork(A, 2, "fork/b", 9));
+    let delete = Control::DeleteOwned {
+        stream: A.into(),
+        epoch: 2,
+    };
+    let again = [
+        (
+            Kind::Control,
+            Bytes::from(serde_json::to_vec(&delete).unwrap()),
+        ),
+        (Kind::Owner, claim(A, 3)),
+        (Kind::Owner, put(3, 0, b"z0")),
+        (Kind::Owner, put(3, 1, b"z1")),
+    ];
+    for (i, (kind, body)) in again.into_iter().enumerate() {
+        n.frame(t, Frame::new(kind, 60 + i as u64, body));
+    }
+    until("the fork is answered", || {
+        n.turn().unwrap();
+        n.forks.running() == 0 && n.inflight == 0 && n.conns[&t].wire.queued == 0
+    });
+    let f = loop {
+        let f = to.frame().unwrap();
+        if f.req_id == 50 {
+            break f;
+        }
+    };
+    let r = said(Ok(f));
+    let why = "fork/b changed as it was compared: ask again";
+    assert!(
+        matches!(&r, Said::Owner(OwnerResp::Refused { code: OwnerCode::Unknown, why: w, .. }) if w == why),
+        "{r:?}"
+    );
+}
+
+/// Why: a fork asked again at an epoch at or below its stream's owner's (an `OwnerReq::Fork` sent
+/// again names the same one; a slow clock's is below) is refused fenced (the table's rule
+/// `claim_above`), and the owner writes on (`at_len`: at its own length alone).
+#[test]
+fn a_fork_at_or_below_its_stream_s_owner_s_epoch_is_fenced() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    let a = small(3);
+    owned(&mut to, A, &a);
+    assert_eq!(claim(&mut to, "fork/b", 5), Ok(Some(0)));
+    assert_eq!(append(&mut to, "fork/b", 5, 0, &[(a[0].0, &a[0].1)]), Ok(0));
+    for epoch in [5, 3] {
+        let r = forked(&mut to, &fork(A, 3, "fork/b", epoch));
+        assert!(
+            matches!(
+                r,
+                OwnerResp::Refused {
+                    code: OwnerCode::Fenced,
+                    at: 5,
+                    ..
+                }
+            ),
+            "{epoch}: {r:?}"
+        );
+    }
+    assert_eq!(append(&mut to, "fork/b", 5, 1, &[(a[1].0, &a[1].1)]), Ok(1));
+    let r = forked(&mut to, &fork(A, 3, "fork/b", 6));
+    assert!(
+        matches!(
+            r,
+            OwnerResp::Forked {
+                whole: false,
+                epoch: 6,
+                len: 4,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
+    // the same ask sent again: whole, nothing claimed
+    let r = forked(&mut to, &fork(A, 3, "fork/b", 6));
+    assert!(matches!(r, OwnerResp::Forked { whole: true, .. }), "{r:?}");
+    assert_eq!(append(&mut to, "fork/b", 6, 4, &[(9, b"own")]), Ok(4));
+}

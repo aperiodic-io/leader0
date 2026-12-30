@@ -36,6 +36,8 @@ pub struct Fork {
     /// B's length as the table held it when the fork began, and its delete floor and owners' runs.
     len: u64,
     seen: (u64, Vec<(u64, u64)>),
+    /// A's delete floor as the fork read it.
+    from_floor: u64,
     /// B's next number: compared so far, then copied.
     k: u64,
     /// Of A's events copied.
@@ -149,6 +151,7 @@ impl Node {
             }
         }
         let t = &self.core.table;
+        let from_floor = t.get(&from).map_or(0, |s| s.floor);
         let Some(a) = t.get(&from).and_then(|s| s.own.as_deref()) else {
             return self.reply(to, no(ForkRefused::NotOwned));
         };
@@ -174,6 +177,7 @@ impl Node {
             epoch,
             len,
             seen,
+            from_floor,
             k: 0,
             bytes: 0,
             step: Step::Look,
@@ -255,6 +259,11 @@ impl Node {
             len: at + 1,
             bytes: 0,
         };
+        if let Ok(Seen::Read(_)) = seen
+            && let Some(g) = self.fork_moved(id)
+        {
+            return self.fork_ended(id, g);
+        }
         let f = self.forks.on.get_mut(&id).expect("just seen");
         match seen {
             Err(g) => self.fork_ended(id, g),
@@ -289,7 +298,8 @@ impl Node {
         }
     }
 
-    /// `Start(c)`'s claim of B at the ask's epoch (rule `claim_new`).
+    /// `Claim(c)`: B claimed at the ask's epoch (rule `claim_new`), which `Table::claim` takes only
+    /// above B's owner's (rule `claim_above`: a stale or repeated ask's is refused fenced).
     fn fork_claim(&mut self, id: u64) {
         let f = self.forks.on.get_mut(&id).expect("a fork");
         // (as a claim's: `own`)
@@ -303,7 +313,8 @@ impl Node {
         self.put(t, Op::Claim, head, body, req);
     }
 
-    /// An `Op::Own` of the fork's epoch at `first` (rule `fence`: refused below B's owner's).
+    /// An `Op::Own` of the fork's epoch at `first`, which `Table::own` refuses below B's owner's
+    /// epoch (rule `fence`) and anywhere but at B's length, the number it expects (rule `at_len`).
     fn fork_write(&mut self, id: u64, first: u64, batch: Bytes) {
         let f = &self.forks.on[&id];
         let mut head = first.to_le_bytes().to_vec();
@@ -315,6 +326,9 @@ impl Node {
     /// `Copy(c)` of A's next events from B's length (rule `resume_len`), up to `at` (rule
     /// `stop_at`); `Finish(c)` there.
     fn fork_copy(&mut self, id: u64) {
+        if let Some(g) = self.fork_moved(id) {
+            return self.fork_ended(id, g);
+        }
         let f = self.forks.on.get_mut(&id).expect("a fork");
         if f.k < f.at {
             let (k, at) = (f.k, f.at);
@@ -343,6 +357,15 @@ impl Node {
             Ok(b) => self.fork_write(id, at, b),
             Err(e) => self.fork_ended(id, Got::Frame(Kind::Error, vec![e.to_string().into()])),
         }
+    }
+
+    /// Rule `same_from`: the copy reads only the A it compared; A deleted since (its floor moved)
+    /// is another, and the fork is told to ask again.
+    fn fork_moved(&self, id: u64) -> Option<Got> {
+        let f = &self.forks.on[&id];
+        let floor = self.core.table.get(&f.from).map_or(0, |s| s.floor);
+        let why = format!("{} changed as it was compared: ask again", f.into);
+        (floor != f.from_floor).then(|| refused(OwnerCode::Unknown, 0, why))
     }
 
     /// A fork's op applied (`done`), or not known to be (`unknown`, why).
