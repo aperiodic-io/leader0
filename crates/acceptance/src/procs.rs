@@ -185,6 +185,9 @@ mod tests {
             crate::terminate(child, 1);
         }));
         assert!(result.is_err(), "terminate did not panic on the timeout");
-        assert!(!alive(pid), "process {pid} is still present (zombie) after terminate");
+        assert!(
+            !alive(pid),
+            "process {pid} is still present (zombie) after terminate"
+        );
     }
 }
