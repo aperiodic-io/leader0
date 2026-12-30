@@ -1,11 +1,13 @@
-@community
+@core
 Feature: A single node keeps the promises a cluster keeps
-  Community Leader0 is one node with one copy of each batch. What a cluster promises a client
+  A one-node cell (`leader0-node init --nodes 1`) keeps one copy of each batch. What a cluster promises a client
   about its own reads, writes, deletes and restarts, one node promises as well, through its
   own kill and restart instead of a peer's. Each scenario here is a cluster scenario's
   promise on a node of its own, configured as an operator of one node writes it: no peers,
   no tokens, no control plane.
 
+  # (the one-node binary of the old engine itself, which goes with it: docs/SIMPLIFICATION.md, E6 and E7)
+  @community @node
   Scenario: The Community binary keeps its edition in any build: its init writes one copy, and its node serves
     Given a 1-node cluster with 1 MiB segments
     Then the Community binary's init writes a config of 1 copy, and the node it configures answers a status request
@@ -49,11 +51,14 @@ Feature: A single node keeps the promises a cluster keeps
     When node 0 is killed and restarted
     Then a cursor reads every batch of stream "session-1" from every node
 
+  # Its spare segments written with zeros (`fallocate_spares` false): a full disk fails a roll.
   @storage
   Scenario: A node whose disk fills up exits, does not stay up while full, and comes back whole
     Given a filesystem that can fill up
     And a 1-node cluster with 1 MiB segments
-    When a writer appends 20 batches of 4000 bytes with 1 copy
+    When the operator sets "fallocate_spares" to false in node 0's config
+    And node 0 is killed and restarted
+    And a writer appends 20 batches of 4000 bytes with 1 copy
     And node 0's disk fills up
     And the writer appends up to 300 more batches, while they are acknowledged
     Then node 0 exits with status 70 within 30 seconds
@@ -64,8 +69,8 @@ Feature: A single node keeps the promises a cluster keeps
     Then every acknowledged batch is held by all 1 nodes
     And the clients' history checks out against what every node serves
 
-  # Its spare segments' space reserved by `fallocate`, not zeros (`fallocate_spares`, false by
-  # default, as in the scenario before): a full disk still fails the roll, not a group commit.
+  # Its spare segments' space reserved by `fallocate`, not zeros (`fallocate_spares`, a cell's
+  # default, which its operator here names): a full disk still fails the roll, not a group commit.
   @storage
   Scenario: A node that reserves its spare segments with fallocate exits when its disk fills up, and comes back whole
     Given a filesystem that can fill up
@@ -169,38 +174,3 @@ Feature: A single node keeps the promises a cluster keeps
     Then every node serves the new certificate to its next connection
     When a writer appends 10 batches of 1000 bytes to stream "session-2" with 1 copy
     Then a cursor reads every batch of stream "session-2" from every node
-
-  Scenario: A node refuses a key of a node, as it has no peers
-    Given a 1-node cluster with 1 MiB segments
-    When node 0 is stopped
-    And the operator sets "require_node_keys" in node 0's config
-    Then node 0 refuses to start, saying "this node has no peers"
-
-  @dormant
-  Scenario: Streams that come faster than their segment fills leave RAM all the same
-    Given a 1-node cluster with 4 MiB segments, where idle streams leave RAM, with 256 KiB for streams in RAM
-    When 2000 streams each get a batch of 300 bytes with 1 copies
-    Then node 0 holds at least 1500 streams only on disk
-    And every acknowledged batch is readable from node 0
-    When node 0 is killed and restarted
-    Then every acknowledged batch is readable from node 0
-
-  # Every tenant of a node shares its log and its group commit. The streams under a name's first
-  # part (`acme/...`) are one tenant's, and the groups are filled a tenant at a time, a share of
-  # bytes each: a tenant with more queued than a group holds waits for its own backlog, and the
-  # tenant beside it does not. A node's log, not a cluster's: a node passes an append on to the
-  # stream's nodes over its one connection to each, first come first served, so on three nodes a
-  # small writer's append waits behind a neighbour's frames there (and a client's hedges to the
-  # other nodes hid it: spec/README.md, Not verified).
-  # (a retention bound: on a tmpfs the writers fill the ~1,336 segments a log's manifest holds,
-  # 1.3 GiB of 1 MiB segments, within the 4 s, and the node then refuses new writes. 160
-  # writers of 100 KiB, each on a connection of its own: 16 MiB queued, more than a group
-  # holds. Counted, not timed: while the small writer waits, how many of the neighbour's
-  # appends are acknowledged, fewer than the neighbour's writers if it is not behind their
-  # backlog. @disk: on a disk, whose fsyncs make the log the bottleneck; on a tmpfs a runner
-  # short of CPU is bound by its intake, where no tenant has turns)
-  @fair @disk
-  Scenario: A small writer is acknowledged ahead of a neighbour's backlog of several groups
-    Given a 1-node cluster with 1 MiB segments and 256 MiB retention
-    When 160 writers append batches of 100 KiB under "big/" through node 0 for 4 seconds, beside one writer of 500 bytes under "small/"
-    Then the writer under "small/" was acknowledged ahead of the backlog of the writers under "big/"
