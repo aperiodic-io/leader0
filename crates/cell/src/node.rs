@@ -527,6 +527,9 @@ pub struct Node {
     comes: [bool; 2],
     /// Appends applied, and not on all the disks their clients asked for.
     pub pend: Vec<Pend>,
+    /// Deletes applied here, and their answers, till every member that may show the stream applied them
+    /// too (`answer_deletes`).
+    pub deleting: Vec<crate::serve::Deleting>,
     pub parked: BTreeMap<u64, Parked>,
     /// Some of those wait for a barrier that is to be asked (`ask`).
     asks: bool,
@@ -1324,6 +1327,7 @@ impl Node {
             strangers: Strangers::default(),
             comes: [false; 2],
             pend: vec![],
+            deleting: vec![],
             parked: BTreeMap::new(),
             asks: false,
             made: 0,
@@ -1470,6 +1474,7 @@ impl Node {
                 self.walks.push_back(w);
             }
             self.settle();
+            self.answer_deletes();
             self.catch_up();
             self.flush();
             self.lap(4);

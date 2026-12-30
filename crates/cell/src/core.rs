@@ -54,9 +54,13 @@ pub const ALONE: usize = 1000;
 pub const TICK_MS: u64 = 10;
 /// For how many ms after this node asked how far the log is committed, and was answered for a
 /// majority, it shows what it has (rule `lease` of `CellLease`, crates/models/src/cell_lease.rs).
-/// Longer than an election with a silent leader takes; what is deleted, and a token that is taken
-/// back, may be seen on a node that is cut off for so long, by a clock that may be 1% slow.
+/// Longer than an election with a silent leader takes; a token that is taken back may be seen on a
+/// node that is cut off for so long, by a clock that may be 1% slow. A delete is answered only once
+/// no node shows the stream (`SILENT`, `Node::answer_deletes`).
 pub const LEASE: u64 = 3000;
+/// A member that the leader heard nothing of for longer than this (ms) shows no reader what it has: its
+/// lease is over, by a clock a little slower than the leader's too (rule `lease_over` of `CellDeleteAck`).
+pub const SILENT: u64 = LEASE + LEASE / 10;
 /// What streams keep is written again for a checkpoint or a delete (`Core::frees`) no more often than this,
 /// and for no more than so many bytes a second.
 const FREED_MS: u64 = if cfg!(test) { 100 } else { 60_000 };
@@ -519,6 +523,13 @@ pub struct Core<R> {
     said: (u64, u64),
     /// And as this node said it last, as a leader.
     says: (u64, u64),
+    /// As the leader said it: through which entry every member that may show what it has applied the log
+    /// (`done_by_all`, rule `every` of `CellDeleteAck`).
+    said_done: u64,
+    /// As a leader: how far each member, by its Raft id, said it applied the log, and when it was last heard
+    /// (by `mono`); and the term it leads in, and since when.
+    heard_done: BTreeMap<u64, (u64, u64)>,
+    leads_since: (u64, u64),
     /// Whom this node handed the lead to last.
     handed: Option<u64>,
     /// The last tick at which a majority was known to have room (`open`), or it did not lead.
@@ -770,6 +781,9 @@ impl<R> Core<R> {
             alone: ALONE,
             said: (0, 0),
             says: (0, 0),
+            said_done: 0,
+            heard_done: BTreeMap::new(),
+            leads_since: (0, 0),
             handed: None,
             changed: false,
             sure: 0,
@@ -1069,6 +1083,34 @@ impl<R> Core<R> {
         v.sort_unstable();
         v.dedup();
         v
+    }
+
+    /// Through which entry every member that may show a reader what it has applied the log (rules `every`,
+    /// `lease_over` of `CellDeleteAck`, crates/models/src/cell_delete_ack.rs): as a leader, by what each
+    /// said, leaving out one it heard nothing of for longer than a lease, whose lease is over (each
+    /// counted as heard when this node began to lead); else as the leader said it. Never more than
+    /// this node applied.
+    pub fn done_by_all(&self) -> u64 {
+        let Some(r) = &self.raft else {
+            return self.applied;
+        };
+        if r.raft.state != StateRole::Leader {
+            return self.said_done.min(self.applied);
+        }
+        // (what one said in an earlier term it still applied; but it was not heard in this one)
+        let since = match self.leads_since.0 == r.raft.term {
+            true => self.leads_since.1,
+            false => self.mono,
+        };
+        let ids = r.raft.prs().iter().map(|(&id, _)| id);
+        let mut all = self.applied;
+        for id in ids.filter(|&id| id != self.me) {
+            let (done, at) = self.heard_done.get(&id).copied().unwrap_or((0, since));
+            if self.mono.saturating_sub(at.max(since)) <= SILENT {
+                all = all.min(done);
+            }
+        }
+        all
     }
 
     /// Asks the cell for `kind` of `head` and `body`: answered in a later round's `done`.
@@ -2001,7 +2043,7 @@ impl<R> Core<R> {
                 self.look(out)?;
                 self.learn();
             }
-            Peer::Raft(mut m, synced, full) => {
+            Peer::Raft(mut m, synced, full, done) => {
                 // (rules `quiet`, `hears`: it answers nobody, one that leads in an old term neither)
                 let asks = matches!(
                     m.get_msg_type(),
@@ -2092,6 +2134,13 @@ impl<R> Core<R> {
                 }
                 if r.raft.leader_id == from {
                     self.said = (synced, full);
+                    self.said_done = done;
+                }
+                // (rule `after_apply`: what a member says it applied. One that leads says what all did, never
+                // more than it applied)
+                if r.raft.state == StateRole::Leader {
+                    let was = self.heard_done.get(&from).map_or(0, |h| h.0);
+                    self.heard_done.insert(from, (was.max(done), self.mono));
                 }
                 let free = r.raft.leader_id == 0 && r.raft.state != StateRole::Candidate;
                 if older && free && self.dead.is_some() {
@@ -2377,6 +2426,7 @@ impl<R> Core<R> {
         let Some(r) = self.raft.as_ref().filter(|_| self.leads()) else {
             return vec![];
         };
+        let done = self.done_by_all();
         let of = |&to: &u64| {
             let mut m = Message {
                 from: self.me,
@@ -2387,7 +2437,7 @@ impl<R> Core<R> {
             m.set_msg_type(MessageType::MsgHeartbeat);
             (
                 node_of(to),
-                Peer::Raft(Box::new(m), self.says.0, self.says.1),
+                Peer::Raft(Box::new(m), self.says.0, self.says.1, done),
             )
         };
         let c = self.members();
@@ -2544,6 +2594,14 @@ impl<R> Core<R> {
 
     fn post(&mut self, msgs: Vec<Message>, out: &mut Out<R>) {
         let Some(r) = &self.raft else { return };
+        if r.raft.state == StateRole::Leader && self.leads_since.0 != r.raft.term {
+            self.leads_since = (r.raft.term, self.mono);
+        }
+        let done = match r.raft.state == StateRole::Leader {
+            true => self.done_by_all(),
+            false => self.applied,
+        };
+        let Some(r) = &self.raft else { return };
         let (synced, full) = match r.raft.state == StateRole::Leader {
             true => {
                 let prs = r.raft.prs();
@@ -2572,7 +2630,7 @@ impl<R> Core<R> {
                 self.snapshots.push((m.to, 4 * ELECTION_TICKS));
             }
             out.send
-                .push((node_of(m.to), Peer::Raft(Box::new(m), synced, full)));
+                .push((node_of(m.to), Peer::Raft(Box::new(m), synced, full, done)));
         }
     }
 

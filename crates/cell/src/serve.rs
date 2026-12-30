@@ -158,6 +158,14 @@ pub struct Pend {
     until: Instant,
 }
 
+/// A delete applied at `idx`, whose answer waits till no member shows the stream (`Node::answer_deletes`).
+pub struct Deleting {
+    pub to: To,
+    pub idx: u64,
+    pub answer: Got,
+    pub until: Instant,
+}
+
 /// A request that waits for this node to have applied entry `at` (None: the leader is asked).
 pub struct Parked {
     pub at: Option<u64>,
@@ -951,6 +959,35 @@ impl Node {
         !t.gapped.is_empty() && Head::of(batch).and_then(is) == Some(true)
     }
 
+    /// Answers the deletes that every member applied, as far as the leader said, or that this node
+    /// applied a lease and more ago: by then a member that did not has no lease it began before them,
+    /// and begins none before it applies them (rules `every`, `lease_over` of `CellDeleteAck`).
+    fn wait_unseen(&mut self, to: To, idx: u64, answer: Got) {
+        let wait = std::time::Duration::from_millis(crate::core::SILENT);
+        let until = self.now + wait;
+        self.deleting.push(Deleting {
+            to,
+            idx,
+            answer,
+            until,
+        });
+        self.answer_deletes();
+    }
+
+    pub fn answer_deletes(&mut self) {
+        if self.deleting.is_empty() {
+            return;
+        }
+        let all = self.core.done_by_all();
+        for d in std::mem::take(&mut self.deleting) {
+            if d.idx <= all || d.until <= self.now {
+                self.told(d.to, d.answer);
+            } else {
+                self.deleting.push(d);
+            }
+        }
+    }
+
     /// Answers the appends that readers see and enough disks have.
     // Limitation: each that waits at a gap is looked for in every turn; wake them by their log if
     // there are ever a great many
@@ -1106,6 +1143,14 @@ impl Node {
                         self.count.lost += lost as u64;
                     }
                 }
+            }
+            // (rule `every` of `CellDeleteAck`: a reader takes what any node it asks has. One that deleted
+            // nothing waits too: it may be sent again, of a delete that some node does not show yet)
+            Req::Delete(to, _) if matches!(a.done, Some(Done::Deleted(_))) => {
+                let Ok(r) = committed(&a.done) else {
+                    unreachable!("a delete that was done")
+                };
+                self.wait_unseen(to, a.idx, json(&r));
             }
             Req::Delete(to, _) | Req::Commit(to, _) => match committed(&a.done) {
                 Ok(r) => self.told(to, json(&r)),
@@ -1948,9 +1993,17 @@ impl Node {
                     floor: s.map_or(0, |s| s.floor),
                 }
             }
-            Control::Floor { stream } => ControlResp::Deleted {
-                epoch: t.get(&stream).map_or(0, |s| s.floor),
-            },
+            Control::Floor { stream } => {
+                let epoch = t.get(&stream).map_or(0, |s| s.floor);
+                // (a floor says that a delete took effect: as its answer, once no node shows the stream,
+                // rule `every` of `CellDeleteAck`)
+                if epoch > 0 {
+                    let answer = self.encoded(&ControlResp::Deleted { epoch });
+                    self.wait_unseen(to, self.core.applied, answer);
+                    return Ok(());
+                }
+                ControlResp::Deleted { epoch }
+            }
             Control::Streams {
                 prefix,
                 after,

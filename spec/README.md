@@ -543,6 +543,32 @@ is `NoLostAck` of `crates/models/src/cell_log.rs`; what was proposed before its 
 in the log, as before (a slow disk's backlog of rounds, which no rule here bounds); and a commit of
 a group's position goes by no time.
 
+## When a delete is answered: `CellDeleteAck` (`crates/models/src/cell_delete_ack.rs`)
+
+A reader asks more than one node and takes what any of them has (R11 of clients/ARCHITECTURE.md).
+The node asked answered a delete once it had applied it, and a follower that had not learnt of the
+commit yet still served the stream under its lease: a read right after the answer showed the deleted
+events (the TypeScript client's acceptance scenario C05, about one round in a hundred under load).
+Now each node says how far it applied the log in `Peer::Raft` (peer protocol 35), the leader says
+how far every member did (`Core::done_by_all`), leaving out one it heard nothing of for a lease and
+more (`SILENT`), and the node asked answers once that covers the delete, or once it applied it a lease
+and more ago (`Node::answer_deletes`); so too a delete sent again, and a floor above 0
+(`Control::Floor`), each of which says that a delete took effect.
+
+| Model | Invariant | Rules (each off fails it) | Bound |
+|---|---|---|---|
+| `CellDeleteAck` | `Unseen`: no node shows the stream to a reader once the delete was answered | `every`, `after_apply`, `lease_over`, `lapsed` | a leader and two followers, either of whom may be cut off and back, the answer at the leader or at a follower, a lease of three steps (six nightly) |
+
+The code's checks: the simulator's scene `deleted_everywhere` (`model_sim.rs`: a stream written,
+deleted and read of every node at once, thirty times, the leader's word late to one follower; it
+failed on every seed before), `cut_off_and_read` (a node cut off shows nothing after the answer),
+and `leased` in `core::model_cell` (no node that shows what it has applied less than another node
+says every member did, after every step of every seed). Not in it: a change of leader (a new leader
+counts each member as heard when it began to lead, and what an old one said is of its time); clocks
+of other rates than the leader's (the margin of `SILENT` is a tenth of a lease, `CellLease` has the
+lease's own); and what a member applied is said at its next message to the leader, so a delete is
+answered a heartbeat or two later than before (a tick, 10 ms, each).
+
 ## What an edition hears of the cell's log: `edition::State`
 
 An edition may keep a count of what the log takes, and write batches of its own under the cell's

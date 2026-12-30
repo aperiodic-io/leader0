@@ -4184,6 +4184,36 @@ pub async fn freeze(w: &mut Mesh, node: usize) {
     signal(w, node, "STOP");
 }
 
+/// A follower that is not `node`: by whom `node` says it follows, and each node's id.
+#[when(regex = r"^a node that neither leads nor is node (\d+) is frozen$")]
+pub async fn freeze_a_follower(w: &mut Mesh, node: usize) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ask = Control::Nodes {
+        stream: "any".into(),
+    };
+    let leader = loop {
+        let r = w.client().control(node, &ask).await;
+        if let Ok(ControlResp::Nodes {
+            follows:
+                Some(leader0_wire::proto::Follows {
+                    leader: Some(l), ..
+                }),
+            ..
+        }) = r
+        {
+            break l;
+        }
+        assert!(Instant::now() < deadline, "nobody leads: {r:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let mut ids = vec![];
+    for i in 0..w.n {
+        ids.push(w.status(i).await.map(|s| s.node_id));
+    }
+    let i = (0..w.n).find(|&i| i != node && ids[i] != Some(leader));
+    signal(w, i.expect("a follower that is not node {node}"), "STOP");
+}
+
 /// Producers that each send batch after batch, every one to `node` first (as the gateway
 /// does: `MeshClient::append`), with the shared client (its 1.5 s timeout); `w.waits` is
 /// the longest wait for an acknowledgement and the 99th percentile.
@@ -4512,6 +4542,33 @@ pub async fn thaw(w: &mut Mesh) {
         .for_each(|i| signal(w, i, "CONT"));
 }
 
+/// Every node is sent a read of `stream`, a frozen one too, which takes it before anything else as it
+/// runs again: what each answers holds no batch of it.
+#[then(
+    regex = r#"^every node, read as the frozen nodes run again, holds no batch of stream "([\w/-]+)"$"#
+)]
+pub async fn read_as_thawed(w: &mut Mesh, stream: String) {
+    let mc = w.client();
+    let reads: Vec<_> = (0..w.n)
+        .map(|i| {
+            let (mc, stream) = (mc.clone(), stream.clone());
+            tokio::spawn(async move { tenant_read(&mc, i, &stream).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    thaw(w).await;
+    for (i, r) in reads.into_iter().enumerate() {
+        let held = r.await.unwrap();
+        // (a node that cannot say yet shows nothing either)
+        if let Ok(held) = held {
+            assert!(
+                held.is_empty(),
+                "node {i} serves {held:?} of {stream} after its delete was answered"
+            );
+        }
+    }
+}
+
 #[then(regex = r#"^node (\d+)'s log says "([^"]+)"$"#)]
 pub async fn log_says(w: &mut Mesh, node: usize, what: String) {
     let log = w.node_log(node);
@@ -4733,6 +4790,36 @@ pub async fn tenant_delete_unknown(w: &mut Mesh, tenant: String, stream: String)
     let c = Control::Delete { stream };
     let e = mc.unwrap().control(0, &c).await.unwrap_err();
     assert!(format!("{e:#}").contains("outcome unknown"), "{e:#}");
+}
+
+/// A reader asks more than one node and takes what any of them has: once a delete is answered,
+/// every node is read at once, none of them asked again (`CellDeleteAck`, crates/models).
+#[then(
+    regex = r"^(\d+) streams, each written with (\d+) copies and deleted through node (\d+), hold no batch on any node as their deletes are answered$"
+)]
+pub async fn deleted_at_once(w: &mut Mesh, k: usize, copies: u8, node: usize) {
+    for n in 0..k {
+        let stream = format!("gone-at-once-{node}-{n}");
+        let i = new_writer(w, 200, copies);
+        w.writers[i].stream = stream.clone();
+        w.append(i, 3).await;
+        delete_stream(w, stream.clone(), node).await;
+        let mc = w.client();
+        let reads = (0..w.n).map(|i| tenant_read(&mc, i, &stream));
+        for (i, held) in futures::future::join_all(reads)
+            .await
+            .into_iter()
+            .enumerate()
+        {
+            // (a node that cannot answer yet shows nothing either)
+            if let Ok(held) = held {
+                assert!(
+                    held.is_empty(),
+                    "node {i} serves {held:?} of {stream} after its delete was answered"
+                );
+            }
+        }
+    }
 }
 
 #[then(regex = r#"^within (\d+) seconds stream "([\w/-]+)" holds no batch on any node$"#)]

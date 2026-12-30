@@ -25,6 +25,16 @@ Feature: A deleted stream is gone from every node, for good
     Then stream "session-1" holds no batch on any node
     And a cursor reads every batch of stream "session-2" from every node
 
+  @cluster
+  Scenario: A deleted stream is shown by no node once its delete is answered
+    Given a 3-node cluster with 1 MiB segments
+    Then 30 streams, each written with 3 copies and deleted through node 0, hold no batch on any node as their deletes are answered
+    When a writer appends 3 batches of 200 bytes to stream "gone-behind" with 3 copies
+    And a node that neither leads nor is node 0 is frozen
+    And stream "gone-behind" is deleted through node 0
+    Then every node, read as the frozen nodes run again, holds no batch of stream "gone-behind"
+    And stream "gone-behind" holds no batch on any node
+
   @node
   Scenario: A tenant deletes its own streams and no one else's
     Given a 1-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token

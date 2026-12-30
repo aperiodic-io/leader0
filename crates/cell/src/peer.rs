@@ -61,14 +61,15 @@ pub struct Rate {
 
 /// Raised with each change of what nodes say to each other, or make of an entry: two that differ in
 /// it have no link.
-pub const SPEAKS: u32 = 34;
+pub const SPEAKS: u32 = 35;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Peer {
     Said(Said),
     /// Raft's, with how far the sender's disk has the log and how far every member's has, as
-    /// it knows (a leader).
-    Raft(Box<Message>, u64, u64),
+    /// it knows (a leader); and how far it applied the log, or a leader how far every member that
+    /// may show a reader what it has did (`Core::done_by_all`).
+    Raft(Box<Message>, u64, u64, u64),
     /// Ops of a follower's clients, for the leader to put in the log: a delete and a command only
     /// before its `mono` is this, and all of them only while it leads in this term.
     Ops(u64, u64, Bytes),
@@ -89,7 +90,7 @@ pub enum Peer {
 /// A frame's body in pieces, so that an entry's bytes are not copied.
 pub type Parts = Vec<Bytes>;
 
-const MSG: usize = 1 + 4 + 1 + 13 * 8 + 1;
+const MSG: usize = 1 + 4 + 1 + 14 * 8 + 1;
 
 fn put_entry(head: &mut Vec<u8>, e: &Entry) {
     head.push(e.get_entry_type() as u8);
@@ -108,7 +109,7 @@ impl Peer {
                 h.push(0);
                 h.extend(serde_json::to_vec(s).expect("JSON"));
             }
-            Peer::Raft(m, synced, full) => {
+            Peer::Raft(m, synced, full, done) => {
                 h.reserve(MSG + 4 + m.context.len() + m.entries.len() * 21);
                 h.extend([1, 0, 0, 0, 0, m.get_msg_type() as u8]);
                 let s = m.get_snapshot().get_metadata();
@@ -126,6 +127,7 @@ impl Peer {
                     m.reject_hint,
                     *synced,
                     *full,
+                    *done,
                 ]
                 .iter()
                 .for_each(|x| h.extend(x.to_le_bytes()));
@@ -202,7 +204,7 @@ impl Peer {
                 let mut m = Message::default();
                 let t = g.u8()? as i32;
                 m.set_msg_type(kind_of(t).context("a message of an unknown kind")?);
-                let mut x = [0; 13];
+                let mut x = [0; 14];
                 for x in &mut x {
                     *x = g.u64()?;
                 }
@@ -229,7 +231,7 @@ impl Peer {
                 }
                 ensure!(at == b.len(), "more than a peer's message");
                 m.entries = es.into();
-                Peer::Raft(Box::new(m), x[11], x[12])
+                Peer::Raft(Box::new(m), x[11], x[12], x[13])
             }
             2 => {
                 checked(5)?;
@@ -407,7 +409,7 @@ mod props {
             }).collect();
             m.entries = es.clone().into();
             let p = match which {
-                0 => Peer::Raft(Box::new(m), x[0], x[1]),
+                0 => Peer::Raft(Box::new(m), x[0], x[1], x[2]),
                 1 => Peer::Have(es.into_iter().next().unwrap_or_default()),
                 // (a part of no bytes is a frame's piece of none)
                 2 => Peer::Kept(x[0], streams, es.into_iter().map(|e| (e.index as u32, e.data)).collect()),

@@ -12,7 +12,8 @@
 //!   one event for good; no owner stores once a later one's claim was answered.
 //! - `Content`: of two batches of one number one is there, and all are told the same one.
 //! - `Deleted`: a deleted stream takes nothing of the epochs that were deleted.
-//! - `Lease`: what was deleted is shown by no node to who asks `LEASE` after the delete was answered.
+//! - `Lease`: what was deleted is shown by no node to who asks `LEASE` after the delete was answered;
+//!   and, in the scenes `deleted_everywhere` and `cut_off_and_read`, `Unseen`: by no node once it was.
 //! - `Place`: a reader's position, once committed, is not one before it.
 //! - `OneLead`: no two nodes lead in one term.
 //! - `Alive`: once the faults end every client goes on within `HEALS`, and the nodes come to say the same.
@@ -1684,15 +1685,17 @@ type Client = Box<dyn FnOnce(&Shared, u64) + Send>;
 /// Scenes: not a seed's faults but the ones of a defect a seed found, in the same world.
 /// Its name, what the log keeps, and what is done.
 type Scene = (&'static str, Option<u64>, fn(&mut Cells));
-const SCENES: [Scene; 4] = [
+const SCENES: [Scene; 5] = [
     ("clock_set_back", None, clock_set_back),
     ("cut_off_and_read", None, cut_off_and_read),
+    ("deleted_everywhere", None, deleted_everywhere),
     ("disk_waits", None, disk_waits),
     ("disk_lets_go", Some(4 << 20), disk_lets_go),
 ];
 
 /// Why: a node that is cut off does not hear of a delete. Whoever still reaches it was shown what was
-/// deleted for as long as it was alone; now for `LEASE`, and it is read again once it is back.
+/// deleted for as long as it was alone; then for `LEASE` after the delete was answered; now the delete
+/// is answered once the node's lease is over, and it is read again once it is back.
 /// (Not a seed's: few of them delete while a node is alone, and read it so long after)
 fn cut_off_and_read(cell: &mut Cells) {
     let read = |n: usize| {
@@ -1720,25 +1723,90 @@ fn cut_off_and_read(cell: &mut Cells) {
         matches!(r, Some(ControlResp::Deleted { .. }))
     });
     let since = world::now();
-    let mut shown = 0;
     loop {
         let at = (world::now() - since) / MS;
         if at > 3 * crate::core::LEASE {
             break;
         }
         match read(0) {
-            Some(n) if n > 0 => {
-                assert!(at < crate::core::LEASE, "Lease: shown {at} ms after");
-                shown += 1;
-            }
+            Some(n) if n > 0 => panic!("Unseen: shown {at} ms after the delete was answered"),
             Some(_) => panic!("it cannot know that it is deleted"),
             None => {}
         }
         nap(20);
     }
-    assert!(shown > 0, "it was not read while it might be");
     cell.links(|_, _| false);
     until("it is read again", || read(0) == Some(0));
+}
+
+/// Why: a reader asks more than one node, and takes what any of them has (R11 of clients/ARCHITECTURE.md):
+/// once a delete is answered, no node that is read shows the stream, the one a moment behind
+/// included (the `Unseen` invariant of `CellDeleteAck`, crates/models/src/cell_delete_ack.rs).
+/// (Not a seed's: a seed reads what was deleted `LEASE` ago)
+fn deleted_everywhere(cell: &mut Cells) {
+    let read = |n: usize, s: &str| {
+        let c = Control::ReadCursor {
+            stream: s.into(),
+            cursor: vec![],
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        let f = reach_at(n, 5_000)?.control(&c).ok()?;
+        (f.kind == Kind::Batches).then(|| unframed(f.body).len())
+    };
+    // (what the leader says reaches one node later than the other)
+    for n in 0..NODES {
+        world::lag(
+            cell.base + n + 1,
+            cell.base + (n + 2) % NODES + 1,
+            MS,
+            30 * MS,
+        );
+    }
+    for k in 0..30 {
+        let s = format!("gone{k}");
+        let l = log(&s, "w", 1);
+        until("it takes writes", || {
+            let to = reach_at(k % NODES, 10_000);
+            to.is_some_and(|mut to| to.append(1, &big(&l, 0, 100)).status == AckStatus::Ok)
+        });
+        let c = Control::Delete { stream: s.clone() };
+        let f = reach_at(k % NODES, 10_000).and_then(|mut to| to.control(&c).ok());
+        let r = f.and_then(|f| ControlResp::decode(&f.body).ok());
+        let Some(ControlResp::Deleted { epoch }) = r else {
+            continue;
+        };
+        assert!(epoch > 1, "the floor is {epoch}");
+        for n in 0..NODES {
+            let shown = read(n, &s);
+            assert!(
+                shown.is_none_or(|b| b == 0),
+                "Unseen: node {n} shows {s} after its delete was answered by node {}",
+                k % NODES
+            );
+        }
+        // (and so once a floor, or a delete sent again, says that it took effect)
+        let n = (k + 1) % NODES;
+        let floor = Control::Floor { stream: s.clone() };
+        let ask = |c: &Control| {
+            let f = reach_at(n, 10_000).and_then(|mut to| to.control(c).ok());
+            f.and_then(|f| ControlResp::decode(&f.body).ok())
+        };
+        if k % 2 == 0 {
+            let said = ask(&floor);
+            assert!(
+                said.as_ref()
+                    .is_none_or(|r| matches!(r, ControlResp::Deleted { epoch: e } if *e == epoch)),
+                "{said:?}"
+            );
+        } else {
+            let said = ask(&c);
+            assert!(
+                matches!(said, None | Some(ControlResp::Deleted { epoch: 0 })),
+                "{said:?}"
+            );
+        }
+    }
 }
 
 /// Writes `n` batches of about `size` bytes, `rest` ms apart, to a leader whose syncs take `ms` more:
