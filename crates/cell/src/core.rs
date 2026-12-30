@@ -542,9 +542,9 @@ pub struct Core<R> {
     /// The leader's term and this node's commit when it last answered an offer of a copy with
     /// where its log is.
     offered: (u64, u64),
-    /// The leader's: a peer that answered that its log ends before what it had said it has, in
-    /// which term and since which tick (rule `keeps_match`).
-    lost: BTreeMap<u64, (u64, usize)>,
+    /// The leader's: a peer that answered, in a term, that its log ends before what it had said it
+    /// has, and since which tick (rule `keeps_match`).
+    lost: BTreeMap<(u64, u64), usize>,
     ticks: usize,
     /// The leader this node took for dead, till another leads, and at which tick.
     dead: Option<(u64, usize)>,
@@ -965,27 +965,21 @@ impl<R> Core<R> {
     /// end, and the peer ends (`Short`; rule `keeps_match` of `CellRewind`). Only for a while: a
     /// log that is other there rather than shorter no heartbeat ends, and is filled (`ends_first`).
     fn keeps_match(&mut self, m: &Message) -> bool {
-        let Some(r) = self.raft.as_ref().map(|r| &r.raft) else {
-            return false;
-        };
         let answers = m.get_msg_type() == MessageType::MsgAppendResponse;
-        if !answers || r.state != StateRole::Leader || m.term != r.term {
-            return false;
-        }
-        let Some(p) = r.prs().get(m.from) else {
+        let r = self.raft.as_ref().map(|r| &r.raft);
+        let leads = r.filter(|r| answers && r.state == StateRole::Leader && m.term == r.term);
+        let Some((r, p)) = leads.and_then(|r| Some((r, r.prs().get(m.from)?))) else {
             return false;
         };
         if !m.reject || m.reject_hint >= p.matched.min(r.raft_log.committed) {
-            self.lost.remove(&m.from);
+            // (and what an earlier term left)
+            let term = r.term;
+            self.lost.retain(|&(t, f), _| t == term && f != m.from);
             return false;
         }
         // (from its first such answer in this term)
-        let first = (r.term, self.ticks);
-        let at = self.lost.entry(m.from).or_insert(first);
-        if at.0 != r.term {
-            *at = first;
-        }
-        self.ticks - at.1 < KEEPS_MATCH
+        let at = *self.lost.entry((r.term, m.from)).or_insert(self.ticks);
+        self.ticks - at < KEEPS_MATCH
     }
 
     /// Whether a log that ends there may lack what this node once said it has (rule `takes_end`).
