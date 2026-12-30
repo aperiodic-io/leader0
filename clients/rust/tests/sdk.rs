@@ -280,8 +280,12 @@ async fn a_new_group_can_start_at_a_time_and_compacted_state_is_served() {
     let mut p = client.producer("raw.trades.x", "producer-a");
     p.send(1, b"old", b"old");
     p.sync().await.unwrap();
+    // (a margin either side of `since`: a start at a time reads what the cell stamped at or after
+    // it, and the cell's time, the middle of its nodes' clocks, may trail this one's by a little:
+    // R20 in clients/ARCHITECTURE.md, issue 347)
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     let since = leader0_client::now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     p.send(2, b"new", b"new");
     p.sync().await.unwrap();
     let mut r = client

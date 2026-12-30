@@ -2869,6 +2869,16 @@ What a cell provides:
   its writer (`Refusal::Fenced`).
 * A batch that returned `Unknown` may still be stored. The client sends the same bytes again, and
   they are a duplicate if they are.
+* **A start at a time is by the cell's clock.** A reader that starts at time `T` (`cursor_at`)
+  starts, per writer log, at the first batch the cell stamped at or after `T` (`read::at_time`).
+  The leader stamps an entry by the middle of its nodes' clocks as it knows them (`clock.rs`),
+  never by its own and never ahead of the true time (`NotAhead` of `Clock` in
+  crates/models/src/cell_log.rs). It knows each peer's clock a little late: the peer's message
+  took time to arrive, and both clocks are counted in ms. So a stamp can trail a client's clock by
+  that error: about 1 ms on one machine, and more across machines by the clocks' own difference.
+  No model or code bounds it. A batch sent just after a client read `T` on its own clock may be
+  stamped before `T`, and a start at `T` then begins past it. The batch is stored like any other,
+  and a reader from before it reads it.
 * **An owned stream has one owner at a time.** A claim (`Client::own`) is an op of the log: it
   raises the owner's epoch, and is refused while a plain writer's batches are in the stream. The
   owner appends at the stream's next number, an older owner is refused at its next batch, and the

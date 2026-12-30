@@ -462,8 +462,12 @@ func TestANewGroupStartsAtATime(t *testing.T) {
 	if err := p.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// (a margin either side of `since`: a start at a time reads what the cell stamped at or after
+	// it, and the cell's time, the middle of its nodes' clocks, may trail this one's by a little:
+	// R20 in clients/ARCHITECTURE.md, issue 347)
 	time.Sleep(30 * time.Millisecond)
 	since := uint64(time.Now().UnixMilli())
+	time.Sleep(30 * time.Millisecond)
 	p.Send(2, []byte("new"), []byte("new"))
 	if err := p.Sync(ctx); err != nil {
 		t.Fatal(err)
