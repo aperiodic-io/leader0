@@ -329,6 +329,19 @@ test('a thread copied back to its id after a delete is written again', async (t)
   assert.deepEqual(await idsOf(saver().list(config('t'))), [number(3), number(2), number(1)]);
 });
 
+test("a bad request of a state record fails the put, and is not taken for another stream's", async (t) => {
+  // Why: a 400 is the stream's having moved only when it is the door's answer to a producer it
+  // does not know. Any other, read as moved, would be dropped with the state record, a put told
+  // stored though every state record after it is refused the same way.
+  const [s, saver] = await door(t);
+  tiny();
+  const a = saver();
+  await put(a, 't', number(1));
+  s.faults = ['400'];
+  await assert.rejects(put(a, 't', number(2), number(1)), (e) => e.status === 400 && e.message === 'refused: 400');
+  await put(a, 't', number(2), number(1));
+});
+
 test('a checkpoint of a clock that is behind is refused', async (t) => {
   // Why (model rule `newer`): the latest is the one with the greatest id, a time. An older one
   // stored on the latest would leave it the latest, and another run would go on from it too.

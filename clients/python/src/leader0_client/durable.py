@@ -14,6 +14,10 @@ from urllib.parse import quote
 from .gateway import Leader0, Leader0Error, _Expired
 
 
+# What the door says (400) to a producer that a stream does not know, past its first batch.
+_UNKNOWN = "Producer-Seq 0"
+
+
 class Moved(Leader0Error):
     """The stream does not end where the append expected: nothing was stored, unless it is the
     same append sent again after its answer was lost."""
@@ -86,8 +90,8 @@ class DurableStream:
         """Appends the JSON array `body`, all of its messages or none: where the stream ends then.
         `expected`: only if it ends there, else `Moved`. `producer`: `(id, seq)`, as the producer
         `id`'s batch `seq` (epoch 0), which is `Moved` too if a copy of it was stored before (204),
-        or if it is refused as a bad request: a stream that does not know `id` refuses a `seq` past
-        0 so, as one deleted and created again since that producer's last batch does."""
+        or if the stream does not know `id` and `seq` is past 0 (400, which says so: any other
+        400 is the request's), as one deleted and created again since that producer's last batch."""
         at = {} if expected is None else {"Stream-Expected-Offset": expected}
         if producer is not None:
             at |= {"Producer-Id": producer[0], "Producer-Epoch": "0", "Producer-Seq": str(producer[1])}
@@ -96,7 +100,7 @@ class DurableStream:
         except Leader0Error as e:
             if expected is not None and e.status == 409 and e.headers.get("Stream-Closed") is None:
                 raise Moved(e.status, str(e), e.code) from None
-            if producer is not None and e.status == 400:
+            if producer is not None and e.status == 400 and _UNKNOWN in str(e):
                 raise Moved(e.status, str(e), e.code) from None
             raise
         if producer is not None and got.status == 204:

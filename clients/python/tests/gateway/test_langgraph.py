@@ -331,6 +331,19 @@ class Saver(unittest.TestCase):
             [c.checkpoint["id"] for c in self.saver().list(config("t"))], [number(3), number(2), number(1)]
         )
 
+    def test_a_bad_request_of_a_state_record_fails_the_put_and_is_not_taken_for_another_stream_s(self):
+        # Why: a 400 is the stream's having moved only when it is the door's answer to a producer
+        # it does not know. Any other, read as moved, would be dropped with the state record, a put
+        # told stored though every state record after it is refused the same way.
+        self.tiny()
+        a = self.saver()
+        put(a, "t", number(1))
+        self.door.faults = ["400"]
+        with self.assertRaises(Leader0Error) as e:
+            put(a, "t", number(2), number(1))
+        self.assertEqual((e.exception.status, type(e.exception)), (400, Leader0Error))
+        put(a, "t", number(2), number(1))
+
     def test_a_checkpoint_of_a_clock_that_is_behind_is_refused(self):
         # Why (model rule `newer`): the latest is the one with the greatest id, a time. An older
         # one stored on the latest would leave it the latest, and another run would go on from it too.
