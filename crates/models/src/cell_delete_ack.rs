@@ -306,3 +306,41 @@ pub fn cases() -> Vec<Case> {
         "MC_delete_ack_waits_for_all", Some("InTime"), false, DeleteAck { skips: false, falls_back: false, ..ACK };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each config's verdict, and the states it went through to it: a step or an invariant
+    /// changed changes one of them (a config with a rule off takes steps the others do not).
+    #[test]
+    fn each_config_finds_what_it_found() {
+        let got: Vec<_> = (cases().iter().filter(|c| !c.nightly))
+            .map(|c| {
+                let r = (c.run)();
+                (c.name, r.violated, r.distinct)
+            })
+            .collect();
+        let seen = Some("Unseen");
+        assert_eq!(
+            got,
+            [
+                ("cell_delete_ack/MC_delete_ack", None, 2_116_944),
+                ("cell_delete_ack/MC_delete_ack_by_one", seen, 2_021),
+                (
+                    "cell_delete_ack/MC_delete_ack_said_on_commit",
+                    seen,
+                    109_124
+                ),
+                ("cell_delete_ack/MC_delete_ack_silent_short", seen, 40_687),
+                ("cell_delete_ack/MC_delete_ack_by_heartbeat", seen, 125_049),
+                ("cell_delete_ack/MC_delete_ack_lapsed_short", seen, 40_214),
+                (
+                    "cell_delete_ack/MC_delete_ack_waits_for_all",
+                    Some("InTime"),
+                    12_389
+                ),
+            ]
+        );
+    }
+}
