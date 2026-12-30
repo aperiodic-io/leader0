@@ -251,7 +251,8 @@ jobs:
       fail-fast: false
       matrix: { sdks: ["C, C++, TypeScript", "Python, Go"] }
     name: clients (${{ matrix.sdks }})
-    env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node" }
+    # (LEADER0_BIN_DIR: the node and gateway the SDKs' live tests run, tests/gateway/community.*)
+    env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node", LEADER0_BIN_DIR: "${{ github.workspace }}/target/release" }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -271,7 +272,9 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
             cmake clang libclang-rt-dev g++ pkg-config libssl-dev libzstd-dev valgrind gcovr openssl
       - id: node
-        run: cargo build --release --locked --bin leader0-node
+        run: |
+          cargo build --release --locked -p leader0-cell --bin leader0-node \
+            -p leader0-node-agents --bin leader0-node-single-agents -p leader0-gateway-community --bin leader0-gateway-community
       - name: C and C++
         if: matrix.sdks != 'Python, Go'
         env: { C_FUZZ_SECONDS: "30" }

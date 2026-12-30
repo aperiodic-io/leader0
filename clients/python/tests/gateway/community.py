@@ -1,7 +1,8 @@
 """A node and the HTTP gateway in front of it, as real processes, for the tests that need the
 real gateway. These are live tests: they run when `LEADER0_BIN_DIR` names a directory that holds
-`leader0-node` and `leader0-gateway-community`, and are skipped without it (the gateway is not
-built from this repository yet). As the TypeScript SDK's community.js."""
+`leader0-node-single-agents` (the one-node binary with the agents' addon, whose forks the tests
+read) and `leader0-gateway-community`, and are skipped without it: CI's clients job builds both.
+As the TypeScript SDK's community.js."""
 
 import json
 import os
@@ -47,7 +48,7 @@ def community(test) -> str:
     d = tempfile.mkdtemp(prefix="leader0-py-")
     node_port, http_port = _port(), _port()
     subprocess.run(
-        [_bin("leader0-node"), "init", "--nodes", "1", "--segment-mb", "1", "--base-port", str(node_port), "--dir", d],
+        [_bin("leader0-node-single-agents"), "init", "--nodes", "1", "--segment-mb", "1", "--base-port", str(node_port), "--dir", d],
         check=True,
         capture_output=True,
     )
@@ -73,7 +74,7 @@ def community(test) -> str:
         return p
 
     test.addCleanup(shutil.rmtree, d, True)
-    node = run("leader0-node", "serve", "--config", os.path.join(d, "node-0.json"))
+    node = run("leader0-node-single-agents", "serve", "--config", os.path.join(d, "node-0.json"))
     gateway = run("leader0-gateway-community", "--config", os.path.join(d, "gateway.json"))
     _listening(node_port, node)
     _listening(http_port, gateway)
