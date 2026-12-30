@@ -13,6 +13,12 @@ Feature: A reader catching up does not hold back the live feeds
   read and encode both made there (`a_cursor_read_is_read_off_the_thread_that_serves`), and
   here the latency is held to its bound.
 
+  A follower far behind reads its feed on the node's own threads, and on a runner whose cores
+  are taken the live batches wait for a core while it reads (tens of milliseconds at the 99th
+  percentile). What it must not do is hold the node: no read of it holds the node's store,
+  which every append and every feed's read waits for, for long. The node's metrics say how long
+  each place in the code held it, and the third scenario holds those to 50 ms.
+
   @node
   Scenario: A live feed keeps its latency while a reader replays a backlog from its start
     Given a 1-node cluster with 1 MiB segments
@@ -40,4 +46,5 @@ Feature: A reader catching up does not hold back the live feeds
     And a client follows stream "live" with one feed
     Then batches appended to the followed stream for 3 seconds reach the feed, 99 of every 100 within 250 milliseconds
     When that client reads its feed, 10 batches every millisecond
-    Then batches appended to the followed stream for 5 seconds reach the feed, 99 of every 100 within 50 milliseconds or 2 times as long as before the reader, whichever is more, and half of them within 2 times as long as before the reader or 2000 microseconds longer, whichever is more
+    Then batches appended to the followed stream for 5 seconds reach the feed, 99 of every 100 within 250 milliseconds, and half of them within 2 times as long as before the reader or 2000 microseconds longer, whichever is more
+    And while it read, nothing held node 0's store for 50 milliseconds or more

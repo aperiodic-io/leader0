@@ -4326,6 +4326,8 @@ pub async fn follows_unread(w: &mut Mesh, stream: String) {
 #[when(regex = r"^that client reads its feed, (\d+) batches every millisecond$")]
 pub async fn reads_slowly(w: &mut Mesh, n: u64) {
     let (mc, mut many) = w.unread.take().expect("a client that does not read");
+    // (a scrape takes the longest holds of the store's lock: those after it are while it reads)
+    scrape(w, 0).await;
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     let task = tokio::spawn(async move {
@@ -4360,20 +4362,15 @@ pub async fn reads_slowly(w: &mut Mesh, n: u64) {
 /// raises this latency by 2 to 3.9 ms, too near a busy runner to fail here every time:
 /// `leader0-node`'s `a_cursor_read_is_read_off_the_thread_that_serves` fails on it. A median
 /// does not see stalls of under half the batches; the 99th percentile sees those of over 1 in
-/// 100 that are longer than the step's bound. That bound may also be a ratio of the feed alone's:
-/// 50 ms was crossed on CI (69 to 88 ms, four times) with nothing saying what the feed did without
-/// the reader, and never here (5 to 10 ms). The failure now says both.
+/// 100 that are longer than the step's bound, which is the runner's noise at most: on 4 cores
+/// kept busy by other work, a follower reading far behind takes cores that the live batches
+/// then wait for, 60 to 92 ms at the 99th percentile (15 to 17 ms before it; 10.7 ms with the
+/// cores free), as on CI (53 to 113 ms). What holds the node is held to its own step
+/// (`no_long_store_hold`).
 #[then(
-    regex = r"^batches appended to the followed stream for (\d+) seconds reach the feed, 99 of every 100 within (\d+) milliseconds(?: or (\d+) times as long as before the reader, whichever is more)?(?:, and half of them within (\d+) times as long as before the reader or (\d+) microseconds longer, whichever is more)?$"
+    regex = r"^batches appended to the followed stream for (\d+) seconds reach the feed, 99 of every 100 within (\d+) milliseconds(?:, and half of them within (\d+) times as long as before the reader or (\d+) microseconds longer, whichever is more)?$"
 )]
-pub async fn followed_within_p99(
-    w: &mut Mesh,
-    secs: u64,
-    ms: u64,
-    p99_times: String,
-    times: String,
-    us: String,
-) {
+pub async fn followed_within_p99(w: &mut Mesh, secs: u64, ms: u64, times: String, us: String) {
     let writer = w.client();
     let (_, many, streams) = w.follow.as_mut().unwrap();
     let (stream, seq) = streams.first_mut().unwrap();
@@ -4423,10 +4420,7 @@ pub async fn followed_within_p99(
             "half of them within {median:?}, against {before:?} before (at most {bound:?})"
         );
     }
-    let ms = Duration::from_millis(ms);
-    let bound = p99_times.parse::<u32>().map_or(ms, |times| {
-        ms.max(w.followed.expect("measured before the reader").1 * times)
-    });
+    let bound = Duration::from_millis(ms);
     assert!(
         p99 <= bound,
         "the 99th percentile: {p99:?} of {} (at most {bound:?}), half within {median:?}; (half, \
@@ -4435,6 +4429,25 @@ pub async fn followed_within_p99(
         w.followed,
     );
     w.followed = Some((median, p99));
+}
+
+/// Nothing held node `node`'s store (`leader0_lock_hold_max_seconds{lock="store"}`, whose
+/// scrape takes what it read) for `ms` or more since the reader began (`reads_slowly`): every
+/// append and every feed's read waits while one does. A feed far behind that read its
+/// stream's runs whole (`tail_picks`'s `RUN_READ`, unbounded) held it 136 to 295 ms a read
+/// here, on free cores and busy ones, while the 99th percentile of the live feed stayed at
+/// 11 to 43 ms on free cores: a latency bound did not see it. Reading from where it is, the
+/// longest hold of any caller was 14 ms, on 4 busy cores.
+#[then(regex = r"^while it read, nothing held node (\d+)'s store for (\d+) milliseconds or more$")]
+pub async fn no_long_store_hold(w: &mut Mesh, node: usize, ms: u64) {
+    let m = scrape(w, node).await;
+    let held = r#"leader0_lock_hold_max_seconds{lock="store","#;
+    let holds: Vec<(&str, f64)> = (series_of(&m).into_iter())
+        .filter_map(|l| l.strip_prefix(held)?.rsplit_once(' '))
+        .map(|(by, s)| (by, s.parse().unwrap()))
+        .collect();
+    let long = (holds.iter()).filter(|h| h.1 * 1000.0 >= ms as f64);
+    assert_eq!(long.count(), 0, "the longest holds, in seconds: {holds:?}");
 }
 
 /// The promise of a failover: no append waits out its client's timeout at a node that does not
