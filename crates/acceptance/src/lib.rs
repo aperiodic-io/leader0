@@ -1393,6 +1393,7 @@ pub fn terminate(mut c: Child, secs: u64) -> std::process::ExitStatus {
         }
         if Instant::now() > deadline {
             let _ = c.kill();
+            let _ = c.wait();
             panic!("still running {secs} seconds after SIGTERM");
         }
         std::thread::sleep(Duration::from_millis(50));
