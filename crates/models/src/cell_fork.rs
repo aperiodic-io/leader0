@@ -5,46 +5,65 @@
 //! crates/wire-agents/src/fork.rs), unchanged; what is new is where it runs. Modelled before it is
 //! built (AGENTS.md, Formal verification 5). The code will be a `serve::fork` on the leader of B,
 //! taking `OwnerReq::Fork` (today refused by name in `serve::own`): it reads A and B as `owner_read`
-//! does (the table: what is committed and applied), and writes the copy as the cell's own ops, as
-//! `serve::own` puts them: `Op::Claim` (`u64 epoch | stream`) and `Op::Own`
-//! (`u64 expect | ckpt | batch`), applied by `Table::claim` and `Table::own`, which answer the
-//! request's origin as they apply it.
+//! does (the table: what is committed and applied), off the cell's loop, so ops commit between
+//! its reads and its ops; and it writes the copy as the cell's own ops, as `serve::own` puts them:
+//! `Op::Claim` (`u64 epoch | stream`) and `Op::Own` (`u64 expect | ckpt | batch`), applied by
+//! `Table::claim` and `Table::own`, which answer the request's origin as they apply it.
 //!
 //! The cell's log: a leader proposes ops (the tail), and applies one only once it is committed
 //! (`Commit`), answering its origin then. A leader that dies leaves its tail, of which the next
 //! leader commits a prefix and loses the rest, answering nobody (`LeaderDie(k)`); every fork
-//! attempt it ran dies with it, and its client asks again on the next. B's table is
-//! `Table::claim` (an epoch above the owner's, else refused) and `Table::own` (refused below the
-//! owner's epoch, rule `fence`, and anywhere but at the owner's length: nothing is ever taken back).
+//! attempt it ran dies with it, and its client asks again on the next. B's table (crates/cell's
+//! `Table`): `claim` takes an epoch not below B's delete floor and above its owner's (rule
+//! `claim_above`), and answers B's length; `own` refuses an op below the floor or the owner's
+//! epoch (rule `fence`), and anywhere but at the owner's length (rule `at_len`); `delete`, by an
+//! epoch not below the owner's, sets the floor above the newest epoch and clears B (its owner's
+//! events are taken back; nothing else takes one back).
 //!
 //! A is kept as `fork.rs` has it, at a small bound: `AAppend`, `ACommit`, `ATakeover` (its owner
-//! appends, the cell commits, a new owner supersedes the uncommitted tail its leader lost). That
-//! its ops share the cell's log with B's is left out: the copy reads A only as applied.
+//! appends, the cell commits, a new owner supersedes the uncommitted tail its leader lost), and
+//! `ADelete` (`Table::delete` of A, once: its events are taken back, and its next owner writes
+//! from seq 0 at an epoch above the floor). That its ops share the cell's log with B's is left
+//! out: the copy reads A only as applied.
 //!
 //! Actions (the step of `serve::fork` each will be):
 //! - `Start(c)`: ask `c` (a request, or one asked again after its leader died or while an earlier
 //!   one still copies; any `at` up to A's committed end, past it `BeyondEnd`) reads B as the table
 //!   holds it and compares it with A (`fork_resume`): this fork whole answers done and takes nothing
 //!   over, a prefix of A's committed events resumes, anything else is `Exists` / `Conflict`. To
-//!   resume it proposes `Op::Claim` at the ask's epoch (each ask a new one).
-//! - `Claimed(c)` (in `Commit`): `Table::claim`'s `Claimed { len }` is the length it compared, or
-//!   it is refused (ask again), as the old engine's `next_seq(&o) == k`.
-//! - `Copy(c)`: proposes A's next committed event at B's next seq (`Op::Own`), without waiting for
-//!   the one before (a leader's rounds are pipelined).
+//!   resume it keeps B's length and floor, and A's, as it read them.
+//! - `Claim(c)`: proposes `Op::Claim` at the ask's epoch, any of `1..=EPOCHS` (an `OwnerReq::Fork`
+//!   sent again names the same one; a slow clock's is below the owner's); ops of others commit
+//!   between its `Start` and this.
+//! - `Claimed(c)` (in `Commit`): `Table::claim`'s `Claimed { len }` is the length it compared (rule
+//!   `same_len`, the old engine's `next_seq(&o) == k`) of the B it compared (rule `unchanged`);
+//!   else, or refused (`Fenced`, `Deleted`), it asks again (the old engine's "{to} changed as it
+//!   was compared: ask again").
+//! - `Copy(c)`: proposes A's next committed event, of the A it compared (rule `same_from`: A
+//!   deleted since, it asks again), at B's next seq (`Op::Own`), without waiting for the one
+//!   before (a leader's rounds are pipelined).
 //! - `Finish(c)`: proposes the fork event at `at`; the ask is answered done (`OwnerResp::Forked`)
 //!   when it is applied.
 //! - `Own(c)`: the caller then appends B's own events at that epoch (`serve::own`).
-//! - `Claim`, `Write`: another client claims B and appends at its epoch, mid-copy.
+//! - `Claim`, `Write`: another client claims B, at any epoch, and appends at it, mid-copy;
+//!   `Delete`: B is deleted (`Table::delete`, by the top epoch: one below the owner's is refused and
+//!   changes nothing).
 //! - `Commit`, `LeaderDie(k)`: above.
 //!
-//! Invariants: `ForkExact` (a fork answered done: B's first `at` are A's committed events at their
-//! seqs, the fork event at `at`, and nothing copied past it), `AckKept` (every append B's table
-//! acknowledged is there, at its seq, once), and `fork.rs`'s `CommittedOnly`, `NoSuperseded`,
-//! `PrefixIntact`, `Provenance`, `Fenced`.
+//! Invariants: `ForkExact` (a fork answered done, B not deleted since: B's first `at` are the
+//! committed events of one A, as it is or as it was before its delete, at their seqs, the fork
+//! event at `at`, and nothing copied past it), `AckKept` (every append B's table acknowledged since
+//! B's delete, a fork event included, is there, at its seq, once), and `fork.rs`'s
+//! `CommittedOnly`, `NoSuperseded`, `PrefixIntact`, `Provenance`, `Fenced`. `Resumed` is no
+//! invariant: `MC_cell_fork_resumed` shows an ask that resumed over a prefix is answered done
+//! (it fails as one is).
 //!
 //! Its rules, a switch each; each off fails:
 //! - `fence`: `Table::own` refuses an op from below the owner's epoch (off: a stale attempt's op
 //!   is taken after a newer claim; `Fenced`).
+//! - `claim_above`: `Table::claim` takes only an epoch above the owner's (off: another client's
+//!   claim at the ask's epoch is taken, its event lands at seq 0 and the ask's pipelined fork event
+//!   after it; `Provenance`).
 //! - `committed_only`: `at` is checked against A's committed end, and A is read only below it, from
 //!   the table (off: an uncommitted event is copied; `CommittedOnly`).
 //! - `stop_at`: the copy stops at `at`, and the fork event goes there (off: `Provenance`).
@@ -52,35 +71,50 @@
 //! - `check_prefix`: it resumes only over a prefix of A's committed events, or answers done on its
 //!   own fork whole (off: over another client's events; `Provenance`).
 //! - `read_committed`: B is read as the table holds it, not with the leader's proposed ops (off: an
-//!   ask answers done on a fork event its leader proposed, and lost; `ForkExact`).
+//!   ask answers done on a fork event another ask proposed, before B holds it; `ForkExact`).
 //! - `claim_new`: an ask claims B at its own epoch before it copies (off: it writes at B's owner's
 //!   epoch as it read it, beside that owner, whose event lands under the copy; `Provenance`).
 //! - `same_len`: it copies only once its claim is applied at the length it compared (off: its copy,
 //!   pipelined after the claim, goes on past another owner's event appended between; `Provenance`).
-//! - `ack_committed`: done is answered when the fork event is applied (off: when proposed, and the
-//!   leader dies with it; `ForkExact`).
+//! - `unchanged`: it copies only if its claim is applied to the B it compared: B's floor as it read
+//!   it (in the code its floor and runs, or B compared with A again under the claimed epoch) (off:
+//!   B, A's seq 0 at its look, is deleted, another client claims it and writes one event, and the
+//!   claim answers length 1; the copy goes on over it; `Provenance`).
+//! - `same_from`: it copies from the A it compared: A's floor as it read it (off: A deleted
+//!   mid-copy and written again, its new events copied after its old; `Provenance`).
+//! - `ack_committed`: done is answered when the fork event is applied (off: when proposed, before B
+//!   holds it; `ForkExact`).
 //!
-//! `AckKept` has no rule of the fork's that keeps it: it holds by `Table::own` taking an op only at
-//! the owner's length and nothing in the cell taking one back. Reading B from the committed length,
-//! not a dead leader's proposed tail, needs no switch of its own: a new leader never holds a dead
-//! one's lost ops (they are lost to every node), and what it holds past its table is `read_committed`.
-//! A's superseded events (`fork.rs`'s `hide_superseded`) are no rule here: the table holds none.
+//! `AckKept` is `at_len`'s, and `fence`, `claim_above` and `same_len` keep it as well: an op below
+//! the owner's length comes only from an owner fenced off, one beside another at its epoch, or one
+//! that compared a shorter B; so `at_len` off alone passes, and with `claim_above` off too it
+//! fails (`MC_cell_fork_overwrite`: the other client's event at the ask's epoch written over its
+//! fork event). Reading B from the committed length, not a dead leader's
+//! proposed tail, needs no switch of its own: a new leader never holds a dead one's lost ops (they
+//! are lost to every node), and what it holds past its table is `read_committed`. A's superseded
+//! events (`fork.rs`'s `hide_superseded`) are no rule here: the table holds none.
 //!
-//! Not modelled: a plain A, or `from == to` (refused before anything is read); a tenant moved
-//! between cells mid-fork (A and B are a tenant's, in its one cell); a copy op of more than one
-//! event (one at a time is the finer interleaving); the duplicate answer of `Table::own` for a
-//! batch sent again (each attempt's ops are its own epoch's).
+//! Not modelled: a plain A, or `from == to` (refused before anything is read); a plain
+//! (non-owner) append to B (`Table` refuses it on an owned stream, `Refusal::Other`); a tenant
+//! moved between cells mid-fork (A and B are a tenant's, in its one cell); a copy op of more than
+//! one event (one at a time is the finer interleaving); the duplicate answer of `Table::own` for a
+//! batch sent again (each attempt's ops are its own epoch's); retention or a trim of A or B
+//! mid-copy (it takes events off a stream's front and moves neither its length nor its floor: a
+//! copy that reads a trimmed event of A finds none and fails, `BeyondEnd`; B's front was compared
+//! already, and the copy writes only past its length).
 
-use crate::checker::{Case, CheckResult, Model, check_safety};
+use crate::checker::{Case, Model, check_safety};
 
-/// A's seqs at most, and its owners' epochs (1..=).
+/// A's seqs at most, and its owners' epochs (1..=, and one more after its delete).
 const A_LEN: usize = 2;
 const A_EPOCHS: u8 = 2;
 /// A's events, its fork event, and one of B's own.
 const B_LEN: usize = A_LEN + 2;
-/// Asks at most, and ops a leader holds proposed.
-const COPIERS: usize = 3;
+/// Asks at most, ops a leader holds proposed, and the epochs a claim or a delete of B names
+/// (1..=, each picked freely: a repeated ask's, a slow clock's).
+const COPIERS: usize = 2;
 const TAIL: usize = 3;
+const EPOCHS: u8 = 3;
 
 // B's entries: 0 none; a copy of A's seq `src` written by A's owner of epoch `v`; the fork
 // event naming `at`; another client's event; ask `c`'s caller's own event.
@@ -88,6 +122,8 @@ const COPY: u8 = 0x10;
 const FORK: u8 = 0x80;
 const FOREIGN: u8 = 0x40;
 const OWN: u8 = 0x20;
+/// An op's `e`: `Op::Claim` 0, `Op::Delete` this, else `Op::Own` of entry `e`.
+const DEL: u8 = 1;
 
 fn copy(src: usize, v: u8) -> u8 {
     COPY | (src as u8) << 2 | v
@@ -98,8 +134,9 @@ fn copied(e: u8) -> Option<(usize, u8)> {
     (e & 0xF0 == COPY).then_some(((e >> 2 & 3) as usize, e & 3))
 }
 
-/// An op in the leader's tail: `Op::Claim` (`e` 0) or `Op::Own` of entry `e` at `first`, from
-/// `who` (an ask or its caller, `COPIERS` the other client).
+/// An op in the leader's tail: `Op::Claim` (`e` 0), `Op::Delete` (`e` `DEL`, by `epoch`) or
+/// `Op::Own` of entry `e` at `first`, from `who` (an ask or its caller, `COPIERS` the other
+/// client).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 struct Op {
     epoch: u8,
@@ -108,27 +145,35 @@ struct Op {
     who: u8,
 }
 
-// Phases of an ask: not asked, claim proposed, copying, fork event proposed, its caller owning B,
-// over (refused, died with its leader, or its caller refused).
+// Phases of an ask: not asked, compared (its claim not proposed), claim proposed, copying, fork
+// event proposed, its caller owning B, over (refused, asked again, died with its leader, or its
+// caller refused).
 const IDLE: u8 = 0;
-const CLAIMING: u8 = 1;
-const COPYING: u8 = 2;
-const FINISHING: u8 = 3;
-const OWNING: u8 = 4;
-const OVER: u8 = 5;
+const READ: u8 = 1;
+const CLAIMING: u8 = 2;
+const COPYING: u8 = 3;
+const FINISHING: u8 = 4;
+const OWNING: u8 = 5;
+const OVER: u8 = 6;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 struct Copier {
     phase: u8,
-    /// Answered done (`ForkExact` holds of it from then on).
-    done: bool,
+    /// Answered done: 1, or 2 as B's table applied its fork event (`ForkExact` holds of it from
+    /// then on, and `AckKept` of that event, until B is deleted).
+    done: u8,
     epoch: u8,
     at: u8,
-    /// B's seq of its next op, A's seq it copies next, and the length it compared.
+    /// B's seq of its next op, A's seq it copies next, and B's length, B's floor and A's deletes
+    /// as it compared them.
     pos: u8,
     src: u8,
     k: u8,
-    /// Its caller's own events acknowledged (from `at + 1`).
+    bf: u8,
+    ag: u8,
+    /// B's seq its fork event was applied at (`at` until it is), and its caller's own events
+    /// acknowledged (from the one after).
+    fat: u8,
     acked: u8,
 }
 
@@ -140,20 +185,26 @@ struct State {
     a_len: u8,
     a_committed: u8,
     a_epoch: u8,
-    /// B as the table holds it: its events, its owner's length, and its owner's epoch (0: none).
+    /// A's committed events before its delete, and its deletes (0 or 1).
+    a_old: [u8; A_LEN],
+    a_old_committed: u8,
+    a_gen: u8,
+    /// B as the table holds it: its events, its owner's length, its owner's epoch (0: none), and
+    /// its delete floor.
     b_log: [u8; B_LEN],
     b_len: u8,
     b_epoch: u8,
+    b_floor: u8,
     /// The leader's proposed ops, and leaders that died.
     tail: [Op; TAIL],
     tail_len: u8,
     deaths: u8,
-    /// Epochs asked so far (each ask's and claim's a new one).
-    epochs: u8,
     copiers: [Copier; COPIERS],
     /// The other client: 0 not started, 1 claim proposed, 2 owning, 3 over; its epoch, next seq,
     /// the length its claim was answered, and its events acknowledged.
     claimant: (u8, u8, u8, u8, u8),
+    /// B's delete proposed.
+    b_del: bool,
     /// An op from below B's owner's epoch was taken.
     zombie: bool,
 }
@@ -161,6 +212,8 @@ struct State {
 #[derive(Clone, Copy)]
 struct Rules {
     fence: bool,
+    at_len: bool,
+    claim_above: bool,
     committed_only: bool,
     stop_at: bool,
     resume_len: bool,
@@ -168,11 +221,15 @@ struct Rules {
     read_committed: bool,
     claim_new: bool,
     same_len: bool,
+    unchanged: bool,
+    same_from: bool,
     ack_committed: bool,
 }
 
 const ALL: Rules = Rules {
     fence: true,
+    at_len: true,
+    claim_above: true,
     committed_only: true,
     stop_at: true,
     resume_len: true,
@@ -180,19 +237,50 @@ const ALL: Rules = Rules {
     read_committed: true,
     claim_new: true,
     same_len: true,
+    unchanged: true,
+    same_from: true,
     ack_committed: true,
 };
 
+#[derive(Clone, Copy)]
 struct CellFork {
     r: Rules,
     copiers: usize,
     claimant: bool,
     deaths: u8,
+    /// A deleted (and owned again), B deleted, once each.
+    del_a: bool,
+    del_b: bool,
+    /// Check that an ask that resumed over a prefix answers done (`Resumed` is that it did).
+    reach: bool,
 }
 
-/// B's seq `k` of `log` holds A's committed event `k`.
-fn holds_a(s: &State, log: &[u8; B_LEN], k: usize) -> bool {
-    k < s.a_committed as usize && log[k] == copy(k, s.a_log[k])
+/// One ask, nothing else.
+const ONE: CellFork = CellFork {
+    r: ALL,
+    copiers: 1,
+    claimant: false,
+    deaths: 0,
+    del_a: false,
+    del_b: false,
+    reach: false,
+};
+
+/// B's seq `k` of `log` holds A's committed event `k`: of A as it is, or (`old`) as it was
+/// before its delete.
+fn holds_a(s: &State, log: &[u8; B_LEN], k: usize, old: bool) -> bool {
+    let (a, n) = match old {
+        false => (&s.a_log, s.a_committed),
+        true => (&s.a_old, s.a_old_committed),
+    };
+    k < n as usize && log[k] == copy(k, a[k])
+}
+
+/// `log`'s first `n` are the first `n` committed events of one A: as it is, or as it was before
+/// its delete.
+fn prefix(s: &State, log: &[u8; B_LEN], n: usize) -> bool {
+    let of = |old| (0..n).all(|k| holds_a(s, log, k, old));
+    of(false) || (s.a_gen > 0 && of(true))
 }
 
 impl CellFork {
@@ -201,10 +289,32 @@ impl CellFork {
         s.tail_len += 1;
     }
 
-    /// `Table::claim` / `Table::own` of `op`: Some(len) if taken (a claim's `Claimed { len }`).
+    /// `Table::claim` / `Table::delete` / `Table::own` of `op`: Some(len) if taken (a claim's
+    /// `Claimed { len }`).
     fn apply(&self, s: &mut State, op: Op) -> Option<u8> {
+        if op.e == DEL {
+            // (never owned, or deleted since: `Deleted(0)`, nothing changes)
+            if s.b_epoch == 0 {
+                return Some(0);
+            }
+            if op.epoch < s.b_epoch {
+                return None;
+            }
+            s.b_floor = s.b_epoch + 1;
+            (s.b_log, s.b_len, s.b_epoch) = ([0; B_LEN], 0, 0);
+            // (what B acknowledged, and a fork answered done of it, are taken back with it)
+            for cp in &mut s.copiers {
+                (cp.done, cp.acked) = (0, 0);
+            }
+            (s.claimant.3, s.claimant.4) = (0, 0);
+            return Some(s.b_floor);
+        }
+        // (`Refusal::Deleted`)
+        if op.epoch < s.b_floor {
+            return None;
+        }
         if op.e == 0 {
-            if op.epoch <= s.b_epoch {
+            if self.r.claim_above && op.epoch <= s.b_epoch {
                 return None;
             }
             s.b_epoch = op.epoch;
@@ -219,11 +329,16 @@ impl CellFork {
             }
             s.zombie = true;
         }
-        if op.first != s.b_len || op.first as usize >= B_LEN {
+        let next = if self.r.at_len {
+            op.first == s.b_len
+        } else {
+            op.first <= s.b_len
+        };
+        if !next || op.first as usize >= B_LEN {
             return None;
         }
         s.b_log[op.first as usize] = op.e;
-        s.b_len += 1;
+        s.b_len = s.b_len.max(op.first + 1);
         Some(op.first)
     }
 
@@ -234,7 +349,7 @@ impl CellFork {
         s.tail[TAIL - 1] = Op::default();
         s.tail_len -= 1;
         let got = self.apply(s, op);
-        if !answer {
+        if !answer || op.e == DEL {
             return;
         }
         let w = op.who as usize;
@@ -248,14 +363,17 @@ impl CellFork {
             }
             return;
         }
+        let (r, floor) = (self.r, s.b_floor);
         let cp = &mut s.copiers[w];
         match cp.phase {
             CLAIMING | COPYING | FINISHING => match (op.e, got) {
                 (_, None) => cp.phase = OVER,
-                (0, Some(len)) if self.r.same_len && len != cp.k => cp.phase = OVER,
+                // "{to} changed as it was compared: ask again"
+                (0, Some(len)) if r.same_len && len != cp.k => cp.phase = OVER,
+                (0, Some(_)) if r.unchanged && floor != cp.bf => cp.phase = OVER,
                 (0, Some(_)) if cp.phase == CLAIMING => cp.phase = COPYING,
-                (e, Some(_)) if e & FORK != 0 && cp.phase == FINISHING => {
-                    (cp.phase, cp.done) = (OWNING, true)
+                (e, Some(seq)) if e & FORK != 0 && cp.phase == FINISHING => {
+                    (cp.phase, cp.done, cp.fat) = (OWNING, 2, seq)
                 }
                 _ => {}
             },
@@ -287,7 +405,7 @@ impl CellFork {
         if !self.r.check_prefix {
             return Some(done);
         }
-        let prefix = |n| (0..n).all(|k| holds_a(s, &log, k));
+        let prefix = |n| (0..n).all(|k| holds_a(s, &log, k, false));
         if done && prefix(at) {
             Some(true)
         } else if len <= at && prefix(len) {
@@ -330,6 +448,14 @@ impl Model for CellFork {
             ns.a_len = s.a_committed;
             out.push(ns);
         }
+        // ADelete: A's events are taken back, and its next owner claims above the floor
+        if self.del_a && s.a_gen == 0 {
+            let mut ns = *s;
+            (ns.a_old, ns.a_old_committed, ns.a_gen) = (s.a_log, s.a_committed, 1);
+            (ns.a_log, ns.a_len, ns.a_committed) = ([0; A_LEN], 0, 0);
+            ns.a_epoch += 1;
+            out.push(ns);
+        }
         // Commit
         if s.tail_len > 0 {
             let mut ns = *s;
@@ -347,7 +473,7 @@ impl Model for CellFork {
                 ns.tail_len = 0;
                 ns.deaths += 1;
                 for cp in &mut ns.copiers {
-                    if matches!(cp.phase, CLAIMING | COPYING | FINISHING) {
+                    if matches!(cp.phase, READ | CLAIMING | COPYING | FINISHING) {
                         cp.phase = OVER;
                     }
                 }
@@ -365,30 +491,20 @@ impl Model for CellFork {
             let who = c as u8;
             match cp.phase {
                 // Start(c): asks come in turn (one asked again follows the one before)
-                IDLE if room && (c == 0 || s.copiers[c - 1].phase != IDLE) => {
+                IDLE if c == 0 || s.copiers[c - 1].phase != IDLE => {
                     let b = self.view(s);
                     for at in 0..=readable {
                         let mut ns = *s;
                         let w = &mut ns.copiers[c];
-                        w.at = at;
+                        (w.at, w.fat) = (at, at);
                         match self.resume(s, b, at) {
-                            Some(true) => (w.phase, w.done) = (OVER, true),
+                            Some(true) => (w.phase, w.done) = (OVER, 1),
                             None => w.phase = OVER,
                             Some(false) => {
-                                (w.pos, w.k) = (b.1, b.1);
+                                (w.pos, w.k, w.bf, w.ag) = (b.1, b.1, s.b_floor, s.a_gen);
                                 w.src = if r.resume_len { b.1 } else { 0 };
                                 if r.claim_new {
-                                    ns.epochs += 1;
-                                    let epoch = ns.epochs;
-                                    (w.epoch, w.phase) = (epoch, CLAIMING);
-                                    Self::propose(
-                                        &mut ns,
-                                        Op {
-                                            epoch,
-                                            who,
-                                            ..Op::default()
-                                        },
-                                    );
+                                    w.phase = READ;
                                 } else {
                                     (w.epoch, w.phase) = (s.b_epoch, COPYING);
                                 }
@@ -397,12 +513,33 @@ impl Model for CellFork {
                         out.push(ns);
                     }
                 }
+                // Claim(c): at any epoch
+                READ if room => {
+                    for epoch in 1..=EPOCHS {
+                        let mut ns = *s;
+                        (ns.copiers[c].epoch, ns.copiers[c].phase) = (epoch, CLAIMING);
+                        Self::propose(
+                            &mut ns,
+                            Op {
+                                epoch,
+                                who,
+                                ..Op::default()
+                            },
+                        );
+                        out.push(ns);
+                    }
+                }
                 CLAIMING | COPYING if cp.phase == COPYING || !r.same_len => {
                     let (epoch, first) = (cp.epoch, cp.pos);
                     let fits = room && (cp.pos as usize) < B_LEN;
-                    // Copy(c)
                     let more = !r.stop_at || cp.src < cp.at;
-                    if fits && more && cp.src < readable {
+                    if more && r.same_from && s.a_gen != cp.ag {
+                        // Copy(c) of an A deleted since it compared: ask again
+                        let mut ns = *s;
+                        ns.copiers[c].phase = OVER;
+                        out.push(ns);
+                    } else if fits && more && cp.src < readable {
+                        // Copy(c)
                         let mut ns = *s;
                         let e = copy(cp.src as usize, s.a_log[cp.src as usize]);
                         Self::propose(
@@ -441,7 +578,7 @@ impl Model for CellFork {
                         if r.ack_committed {
                             w.phase = FINISHING;
                         } else {
-                            (w.phase, w.done) = (OWNING, true);
+                            (w.phase, w.done) = (OWNING, 1);
                         }
                         out.push(ns);
                     }
@@ -465,27 +602,45 @@ impl Model for CellFork {
                 _ => {}
             }
         }
-        if !self.claimant || !room {
+        if !room {
             return;
         }
         let who = COPIERS as u8;
-        let (phase, epoch, pos, ..) = s.claimant;
-        // Claim
-        if phase == 0 {
+        // Delete: B's, by the top epoch (one below the owner's is refused, and changes nothing)
+        if self.del_b && !s.b_del {
             let mut ns = *s;
-            ns.epochs += 1;
-            ns.claimant.0 = 1;
-            let epoch = ns.epochs;
-            ns.claimant.1 = epoch;
+            ns.b_del = true;
+            let (epoch, e) = (EPOCHS, DEL);
             Self::propose(
                 &mut ns,
                 Op {
                     epoch,
+                    e,
                     who,
                     ..Op::default()
                 },
             );
             out.push(ns);
+        }
+        if !self.claimant {
+            return;
+        }
+        let (phase, epoch, pos, ..) = s.claimant;
+        // Claim: at any epoch
+        if phase == 0 {
+            for epoch in 1..=EPOCHS {
+                let mut ns = *s;
+                (ns.claimant.0, ns.claimant.1) = (1, epoch);
+                Self::propose(
+                    &mut ns,
+                    Op {
+                        epoch,
+                        who,
+                        ..Op::default()
+                    },
+                );
+                out.push(ns);
+            }
         }
         // Write
         if phase == 2 && (pos as usize) < B_LEN {
@@ -506,18 +661,33 @@ impl Model for CellFork {
     }
 
     fn check_inv(&self, s: &State, _has_next: bool) -> Result<(), &'static str> {
+        let (b, len) = (&s.b_log, s.b_len as usize);
+        let holds =
+            |from: usize, n: u8, e: u8| (from..from + n as usize).all(|k| k < len && b[k] == e);
+        let (_, _, _, from, n) = s.claimant;
+        let mine = |(c, cp): (usize, &Copier)| {
+            let at = cp.fat as usize;
+            holds(at, (cp.done == 2) as u8, FORK | cp.at) && holds(at + 1, cp.acked, OWN | c as u8)
+        };
+        if !holds(from as usize, n, FOREIGN) || !s.copiers.iter().enumerate().all(mine) {
+            return Err("AckKept");
+        }
         if s.zombie {
             return Err("Fenced");
         }
-        let b = &s.b_log;
-        for k in 0..s.b_len as usize {
+        for k in 0..len {
             let e = b[k];
             if let Some((src, v)) = copied(e) {
-                if src >= s.a_committed as usize {
-                    return Err("CommittedOnly");
-                }
-                if v != s.a_log[src] {
-                    return Err("NoSuperseded");
+                let of = |a: &[u8; A_LEN], n: u8| src < n as usize && v == a[src];
+                let old = s.a_gen > 0;
+                if !of(&s.a_log, s.a_committed) && !(old && of(&s.a_old, s.a_old_committed)) {
+                    let held =
+                        src < s.a_committed as usize || (old && src < s.a_old_committed as usize);
+                    return Err(if held {
+                        "NoSuperseded"
+                    } else {
+                        "CommittedOnly"
+                    });
                 }
                 if src != k {
                     return Err("PrefixIntact");
@@ -525,42 +695,23 @@ impl Model for CellFork {
             }
             if e & FORK != 0 {
                 let at = (e & !FORK) as usize;
-                if at != k || !(0..at).all(|j| holds_a(s, b, j)) {
+                if at != k || !prefix(s, b, at) {
                     return Err("Provenance");
                 }
             }
         }
-        let len = s.b_len as usize;
-        let holds =
-            |from: usize, n: u8, e: u8| (from..from + n as usize).all(|k| k < len && b[k] == e);
-        for (c, cp) in s.copiers.iter().enumerate() {
+        for cp in s.copiers.iter().filter(|cp| cp.done > 0) {
             let at = cp.at as usize;
-            if !cp.done {
-                continue;
-            }
             let past = (at + 1..len).any(|k| copied(b[k]).is_some() || b[k] & FORK != 0);
-            if len <= at || b[at] != FORK | cp.at || !(0..at).all(|k| holds_a(s, b, k)) || past {
+            if len <= at || b[at] != FORK | cp.at || !prefix(s, b, at) || past {
                 return Err("ForkExact");
             }
-            if !holds(at + 1, cp.acked, OWN | c as u8) {
-                return Err("AckKept");
+            if self.reach && cp.k > 0 {
+                return Err("Resumed");
             }
-        }
-        let (_, _, _, from, n) = s.claimant;
-        if !holds(from as usize, n, FOREIGN) {
-            return Err("AckKept");
         }
         Ok(())
     }
-}
-
-fn run(r: Rules, copiers: usize, claimant: bool, deaths: u8) -> CheckResult {
-    check_safety(&CellFork {
-        r,
-        copiers,
-        claimant,
-        deaths,
-    })
 }
 
 /// `ALL` with the rules `f` turns off.
@@ -580,78 +731,232 @@ pub fn cases() -> Vec<Case> {
         run,
     };
     vec![
-        // a request and one asked again (each with any `at`), another client claiming B, and a
-        // leader that dies
+        // a request and one asked again (each with any `at` and epoch), another client claiming
+        // B, and a leader that dies
         case("cell_fork/MC_cell_fork", None, false, || {
-            run(ALL, 2, true, 1)
+            check_safety(&CellFork {
+                copiers: 2,
+                claimant: true,
+                deaths: 1,
+                ..ONE
+            })
         }),
-        // three asks, and two leaders that die
+        // the same with B deleted once, and no leader dying
+        case("cell_fork/MC_cell_fork_deletes", None, false, || {
+            check_safety(&CellFork {
+                copiers: 2,
+                claimant: true,
+                del_b: true,
+                ..ONE
+            })
+        }),
+        // two asks with A deleted once, and a leader that dies
+        case("cell_fork/MC_cell_fork_a_deleted", None, false, || {
+            check_safety(&CellFork {
+                copiers: 2,
+                deaths: 1,
+                del_a: true,
+                ..ONE
+            })
+        }),
+        // two asks, the other client, B deleted, and a leader that dies
         case("cell_fork/Nightly_cell_fork", None, true, || {
-            run(ALL, COPIERS, true, 2)
+            check_safety(&CellFork {
+                copiers: 2,
+                claimant: true,
+                deaths: 1,
+                del_b: true,
+                ..ONE
+            })
         }),
         // the other client's claim applied between a stale attempt's claim and its copy
         case(
             "cell_fork/MC_cell_fork_no_fence",
             Some("Fenced"),
             false,
-            || run(off(|r| r.fence = false), 1, true, 0),
+            || {
+                check_safety(&CellFork {
+                    r: off(|r| r.fence = false),
+                    claimant: true,
+                    ..ONE
+                })
+            },
+        ),
+        // the other client's claim at the ask's epoch taken: its event lands at seq 0, the ask's
+        // copy there is refused, and its pipelined fork event lands after it
+        case(
+            "cell_fork/MC_cell_fork_claim_below",
+            Some("Provenance"),
+            false,
+            || {
+                check_safety(&CellFork {
+                    r: off(|r| r.claim_above = false),
+                    claimant: true,
+                    ..ONE
+                })
+            },
+        ),
+        // with the claim's check off as well, the other client's event at the ask's epoch is
+        // written over the fork event B acknowledged
+        case(
+            "cell_fork/MC_cell_fork_overwrite",
+            Some("AckKept"),
+            false,
+            || {
+                check_safety(&CellFork {
+                    r: off(|r| (r.at_len, r.claim_above) = (false, false)),
+                    claimant: true,
+                    ..ONE
+                })
+            },
         ),
         // A's uncommitted event copied
         case(
             "cell_fork/MC_cell_fork_uncommitted",
             Some("CommittedOnly"),
             false,
-            || run(off(|r| r.committed_only = false), 1, false, 0),
+            || {
+                check_safety(&CellFork {
+                    r: off(|r| r.committed_only = false),
+                    ..ONE
+                })
+            },
         ),
         // A's seq `at` copied, and the fork event after it
         case(
             "cell_fork/MC_cell_fork_past_at",
             Some("Provenance"),
             false,
-            || run(off(|r| r.stop_at = false), 1, false, 0),
+            || {
+                check_safety(&CellFork {
+                    r: off(|r| r.stop_at = false),
+                    ..ONE
+                })
+            },
         ),
         // asked again, it copies A's seq 0 at B's seq 1
         case(
             "cell_fork/MC_cell_fork_restart",
             Some("PrefixIntact"),
             false,
-            || run(off(|r| r.resume_len = false), 2, false, 1),
+            || {
+                check_safety(&CellFork {
+                    r: off(|r| r.resume_len = false),
+                    copiers: 2,
+                    deaths: 1,
+                    ..ONE
+                })
+            },
         ),
         // the other client's event at B's seq 0, and the fork resumed over it
         case(
             "cell_fork/MC_cell_fork_blind_resume",
             Some("Provenance"),
             false,
-            || run(off(|r| r.check_prefix = false), 1, true, 0),
+            || {
+                check_safety(&CellFork {
+                    r: off(|r| r.check_prefix = false),
+                    claimant: true,
+                    ..ONE
+                })
+            },
         ),
-        // asked again, it reads the fork event its leader proposed, answers done, and the leader
-        // dies with it
+        // asked again while the first ask copies, it reads the fork event the first proposed
+        // and answers done before B holds it
         case(
             "cell_fork/MC_cell_fork_proposed",
             Some("ForkExact"),
             false,
-            || run(off(|r| r.read_committed = false), 2, false, 1),
+            || {
+                check_safety(&CellFork {
+                    r: off(|r| r.read_committed = false),
+                    copiers: 2,
+                    ..ONE
+                })
+            },
         ),
         // it writes at the other client's epoch, whose event lands at seq 0 before its fork event
         case(
             "cell_fork/MC_cell_fork_no_claim",
             Some("Provenance"),
             false,
-            || run(off(|r| r.claim_new = false), 1, true, 0),
+            || {
+                check_safety(&CellFork {
+                    r: off(|r| r.claim_new = false),
+                    claimant: true,
+                    ..ONE
+                })
+            },
         ),
         // the other client's event between its look and its claim, and its copy pipelined past it
         case(
             "cell_fork/MC_cell_fork_moved_under",
             Some("Provenance"),
             false,
-            || run(off(|r| r.same_len = false), 1, true, 0),
+            || {
+                check_safety(&CellFork {
+                    r: off(|r| r.same_len = false),
+                    claimant: true,
+                    ..ONE
+                })
+            },
         ),
-        // done answered as the fork event is proposed, and the leader dies with it
+        // asked again over the first ask's copy of A's seq 0, B is deleted between its look and
+        // its claim, the other client claims it and writes one event, and the claim answers
+        // length 1: the copy goes on over it
+        case(
+            "cell_fork/MC_cell_fork_deleted_under",
+            Some("Provenance"),
+            false,
+            || {
+                check_safety(&CellFork {
+                    r: off(|r| r.unchanged = false),
+                    copiers: 2,
+                    claimant: true,
+                    del_b: true,
+                    ..ONE
+                })
+            },
+        ),
+        // A deleted mid-copy and written again: its new seq 1 copied after its old seq 0
+        case(
+            "cell_fork/MC_cell_fork_from_gone",
+            Some("Provenance"),
+            false,
+            || {
+                check_safety(&CellFork {
+                    r: off(|r| r.same_from = false),
+                    del_a: true,
+                    ..ONE
+                })
+            },
+        ),
+        // done answered as the fork event is proposed, before B holds it
         case(
             "cell_fork/MC_cell_fork_early_done",
             Some("ForkExact"),
             false,
-            || run(off(|r| r.ack_committed = false), 1, false, 1),
+            || {
+                check_safety(&CellFork {
+                    r: off(|r| r.ack_committed = false),
+                    ..ONE
+                })
+            },
+        ),
+        // asked again after its leader died, over the copy the next leader committed, it is
+        // answered done (`Resumed` is that it is reached)
+        case(
+            "cell_fork/MC_cell_fork_resumed",
+            Some("Resumed"),
+            false,
+            || {
+                check_safety(&CellFork {
+                    copiers: 2,
+                    deaths: 1,
+                    reach: true,
+                    ..ONE
+                })
+            },
         ),
     ]
 }

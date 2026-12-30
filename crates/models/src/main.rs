@@ -243,7 +243,7 @@ mod tests {
                 ("cell_bucket", cell_bucket::cases().len(), 10),
                 ("cell_cut", cell_cut::cases().len(), 25),
                 ("cell_dedup", cell_dedup::cases().len(), 7),
-                ("cell_fork", cell_fork::cases().len(), 11),
+                ("cell_fork", cell_fork::cases().len(), 18),
                 ("cell_disk", cell_disk::cases().len(), 11),
                 ("cell_gap", cell_gap::cases().len(), 7),
                 ("cell_late", cell_late::cases().len(), 6),
