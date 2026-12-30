@@ -3789,6 +3789,15 @@ with its leader killed (its disk kept or lost) and streams deleted (6 random run
 fails if a new leader takes no id from its log, and one where retention overtakes the export). Not verified: a kill in the middle of a commit
 there (the scenarios of `features/export*.feature` do that), and Iceberg (the same reading side).
 
+**A cell's config (`crates/cell/src/config.rs`).** What an operator writes is read into `CellConfig`, which
+holds only what a cell serves (`deny_unknown_fields`, of its classes too). `config::props`: each setting that was
+dropped, each not built yet, and each of the mesh is refused by its name, saying which, whatever its value;
+an unknown field is refused by its name, at the top or in a class (256 random names each); and a config of
+what a cell serves becomes the engine's `NodeConfig` as the releases before's parse made it (256 random
+configs of the served fields, a class among them), so the change refuses settings and changes no served
+one. Not verified: that `CellConfig` names every `NodeConfig` field the engine reads (read, at the code: each
+field it reads is one of `CellConfig`'s, `node::check` the rest).
+
 **A stream's writer logs in a cell (`crates/cell/src/logs.rs`).** A writer's log is found at once, as by looking through
 them all (`logs::props`); a stream has 10,000 at most, a writer past that is refused, and those let go of to stay under it
 are the same on a node that starts from a snapshot (`seg::model`: `a_stream_has_so_many_logs_and_the_same_after_a_restart`).
