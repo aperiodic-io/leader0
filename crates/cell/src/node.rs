@@ -68,10 +68,8 @@ const ALL_OUT: usize = if cfg!(test) { 128 << 20 } else { 1 << 30 };
 /// each of many connections may claim one the size of a frame.
 fn all_out() -> usize {
     static OUT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *OUT.get_or_init(|| match cfg!(test) {
-        true => ALL_OUT,
-        false => budget(leader0_export::config::cgroup_limit()),
-    })
+    // (a test's node has no limit of its own: the bound its scenarios know)
+    *OUT.get_or_init(|| budget(leader0_export::config::cgroup_limit().filter(|_| !cfg!(test))))
 }
 
 fn budget(limit: Option<u64>) -> usize {
