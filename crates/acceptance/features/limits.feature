@@ -10,9 +10,9 @@ Feature: A tenant's appends are held to its rate, and no one else's
     Given a 3-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" at 40 KiB a second and peers have their own token
     When the tenant "acme" appends 16 batches of 10000 bytes to stream "acme/session-1" through node 0, one at a time
     Then that took at least 800 ms
-    And node 0's metrics count appends under "acme/" that waited for its rate
+    And the nodes' metrics count appends under "acme/" that waited for its rate
     When the tenant "acme" appends 150 batches of 1000 bytes to stream "acme/session-2" through node 0, all at once
-    Then node 0's metrics count appends under "acme/" that were refused for its rate
+    Then the nodes' metrics count appends under "acme/" that were refused for its rate
     And the tenant "acme" reads 16 batches of stream "acme/session-1" from every node
     And the tenant "acme" reads 150 batches of stream "acme/session-2" from every node
 
@@ -21,7 +21,7 @@ Feature: A tenant's appends are held to its rate, and no one else's
     Given a 3-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" at 40 KiB a second and peers have their own token
     When the tenant "acme" appends 150 batches of 1000 bytes to stream "acme/session-1" through node 0, all at once
     And a writer appends 100 batches of 1000 bytes to stream "other/session-9" with 2 copies
-    Then node 0's metrics count appends under "*" that neither waited for nor were refused for a rate
+    Then the nodes' metrics count appends under "*" that neither waited for nor were refused for a rate
     # (acknowledged on 2 nodes: the third has it once its copy arrives or repair brings it)
     When repair has run on every node
     Then a cursor reads every batch of stream "other/session-9" from every node

@@ -5628,16 +5628,31 @@ pub async fn token_counter(w: &Mesh, node: usize, what: &str, token: &str) -> u6
         .unwrap()
 }
 
+/// What the nodes' metrics count of a token's rate, summed over the nodes: the node that counts
+/// a wait or a refusal is the one that took the append, and a client's appends leave the node
+/// they were sent through for the leader once it kept them 50 ms (R21), and take one it refused
+/// to the next node. Read at node 0 alone, a loaded runner's appends that all went to
+/// node 1 counted no wait (CI, twice: `[(0, 0, 0), (1, 3412470, 0), (2, 0, 0)]` here, under
+/// load). The failure names each node's.
 #[then(
-    regex = r#"^node (\d+)'s metrics count appends under "([\w/*]+)" that (waited for|were refused for|neither waited for nor were refused for) (?:its|a) rate$"#
+    regex = r#"^the nodes' metrics count appends under "([\w/*]+)" that (waited for|were refused for|neither waited for nor were refused for) (?:its|a) rate$"#
 )]
-pub async fn rate_counters(w: &mut Mesh, node: usize, token: String, what: String) {
-    let waited = token_counter(w, node, "rate_wait_microseconds_total", &token).await;
-    let refused = token_counter(w, node, "over_rate_total", &token).await;
+pub async fn rate_counters(w: &mut Mesh, token: String, what: String) {
+    let mut each = vec![];
+    for i in 0..w.n {
+        let waited = token_counter(w, i, "rate_wait_microseconds_total", &token).await;
+        each.push((
+            i,
+            waited,
+            token_counter(w, i, "over_rate_total", &token).await,
+        ));
+    }
+    let (waited, refused) = (each.iter()).fold((0, 0), |(a, b), &(_, w, r)| (a + w, b + r));
+    let each = format!("(node, waited µs, refused): {each:?}");
     match what.as_str() {
-        "waited for" => assert!(waited > 0),
-        "were refused for" => assert!(refused > 0),
-        _ => assert_eq!((waited, refused), (0, 0)),
+        "waited for" => assert!(waited > 0, "{each}"),
+        "were refused for" => assert!(refused > 0, "{each}"),
+        _ => assert_eq!((waited, refused), (0, 0), "{each}"),
     }
 }
 
