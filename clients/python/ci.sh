@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # The Python SDK's gate, as CI's clients job runs it: from anywhere, with
 # $LEADER0_NODE the node the acceptance scenarios run and $PYTHON the interpreter uv finds or
-# fetches (default 3.12).
+# fetches (default 3.12). Dev dependencies are installed from ci-requirements-$PYTHON.txt, pinned
+# per Python version so a dependency release reaches CI only when someone bumps it in a PR.
 #   clients/python/ci.sh [work dir]
 #   codec  the trace codec's library built beside the module (clients/codec/build.sh: Rust, clang)
-#   lint   ruff (lint and format) and mypy --strict
+#   lint   ruff (lint and format) and mypy --strict, against the Python this run tests
 #   test   every test: the corpus and the conformance suite (clients/conformance), property, model
 #          and fuzz tests (hypothesis), the client against fake nodes, the acceptance scenarios
 #          (scenarios.json's, each by id) against real nodes; under coverage, at its floors
@@ -26,13 +27,21 @@ done_
 
 uv venv -q -p "${PYTHON:-3.12}" "$w/venv"
 py="$w/venv/bin"
-VIRTUAL_ENV="$w/venv" uv pip install -q -e "$here[dev]"
+pyver=$("$py/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+constraints="$here/ci-requirements-$pyver.txt"
+if [[ ! -f "$constraints" ]]; then
+    echo "error: no CI constraints for Python $pyver: $constraints" >&2
+    echo "generate it with: $here/ci-requirements.sh $pyver" >&2
+    exit 1
+fi
+VIRTUAL_ENV="$w/venv" uv pip install -q -e "$here" --no-deps
+VIRTUAL_ENV="$w/venv" uv pip install -q -r "$constraints"
 cd "$here"
 
 step lint
 "$py/ruff" check src tests
 "$py/ruff" format --check src tests
-"$py/mypy"
+"$py/mypy" --python-version "$pyver"
 done_
 
 step test
