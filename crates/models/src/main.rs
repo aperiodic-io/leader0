@@ -249,7 +249,7 @@ mod tests {
                 ("cell_dedup", cell_dedup::cases().len(), 7),
                 ("cell_disk", cell_disk::cases().len(), 11),
                 ("cell_gap", cell_gap::cases().len(), 7),
-                ("cell_late", cell_late::cases().len(), 4),
+                ("cell_late", cell_late::cases().len(), 6),
                 ("cell_give", cell_give::cases().len(), 8),
                 ("cell_groups", cell_groups::cases().len(), 15),
                 ("cell_held", cell_held::cases().len(), 8),

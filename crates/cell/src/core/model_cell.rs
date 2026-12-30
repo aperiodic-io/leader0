@@ -6628,6 +6628,41 @@ fn a_group_goes_by_the_first_of_its_deletes_and_commands() {
     }
 }
 
+/// Why: an append a follower was asked for goes to the leader with its time, and the leader holds it to
+/// that time as it does its own (CellLate's `Forward`): it is not proposed after its client was told that
+/// nobody knows. Without it, clients of a follower filled the log of a cell slow for its load as before.
+#[test]
+fn an_append_a_follower_gave_its_leader_is_not_proposed_past_its_client_s_time() {
+    let (mut s, l, rest) = Sim::led(3);
+    // (it does not know yet what room the others have, and holds what it has)
+    let peers = std::mem::take(&mut s.core(l).peers);
+    let n = rest[0];
+    let at = s.clock(n);
+    s.append(n);
+    s.round(n, false);
+    s.arrive(&[n, l]);
+    s.round(l, false);
+    let (last, waits) = (s.core(l).last(), s.core(l).cfg.waits_ms);
+    assert_eq!(s.core(l).queue.len(), 1);
+    let ops = |c: &mut Core<Req>| -> Vec<Kind> {
+        let ops = |g: &Vec<u8>| op::ops(g, op::GROUP_HEAD).unwrap();
+        c.queue.iter().flat_map(ops).map(|o| o.kind).collect()
+    };
+    assert_eq!(ops(s.core(l)), [Kind::Append]);
+    s.now += waits;
+    assert_eq!(s.core(n).expire(at + 1, at + 1).len(), 1);
+    s.core(l).peers = peers;
+    (0..5).for_each(|_| s.beat(&[0, 1, 2]));
+    let c = s.core(l);
+    let of = |i| c.wal.store.whole(i).unwrap().unwrap().data;
+    let kinds: Vec<Kind> = (last + 1..=c.applied)
+        .flat_map(|i| op::ops(&of(i), op::GROUP_HEAD).unwrap())
+        .map(|o| o.kind)
+        .filter(|k| *k == Kind::Append)
+        .collect();
+    assert_eq!(kinds, []);
+}
+
 /// Why: a follower that does not know the leader's clock cannot give a time the leader reads: it sends
 /// no delete or command, which who asked for may be told is not known while the leader still takes it,
 /// and its appends with no time, as before they had one (CellLate covers clocks known to a tick).

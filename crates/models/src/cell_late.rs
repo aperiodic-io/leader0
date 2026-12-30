@@ -6,25 +6,36 @@
 //! twice and more). The code is crates/cell's `Core::enqueue` (each group's time, `sooner`),
 //! `Core::round` (a late group's ops left out, `without`, before it is proposed) and `Node::expired`.
 //!
-//! A leader and a follower, whose clocks the leader knows to within a tick (`Core::ahead`). A client
-//! asks either; the follower sends what it is asked to the leader (`Peer::Ops`, its time by the
-//! leader's clock). A round takes what is queued at the leader, any part of it from the front (a
-//! round takes so much: `a_round`), and proposes it; what is proposed is applied, in order, and a
-//! copy applied acknowledges its client if it still waits (a second copy of a batch applied is a
-//! duplicate, `Table`). A client that waited `WAIT` ticks is told that nothing is known, and may send
-//! its batch again.
+//! A leader and a follower. The leader reads a time of the follower's a tick off at most
+//! (`Core::ahead`, what a peer's clock was when it was heard, which errs early: a time read so comes
+//! no later than it was meant). A client asks either; the follower sends what it is asked to the
+//! leader with its time by the leader's clock (`Core::round`, `Peer::Ops`). A round takes what is
+//! queued at the leader, any part of it from the front (a round takes so much: `a_round`), and
+//! proposes it; what is proposed is applied, in order, and a copy applied acknowledges its client if
+//! it still waits. A client that waited `WAIT` ticks is told that nothing is known, and may send its
+//! batch again.
 //!
 //! `NotAfterUnknown`: nothing is proposed after its client was told that nothing is known of it.
-//! `NoLostAck`: what was acknowledged is in the log. `OnceUnlessResent`: a batch sent once is in the
-//! log once at most. `KeptOnceProposed`: what was proposed stays in the log (nothing is taken out of a
-//! round once it took it: the round decides, `Core::round`, and nothing else takes from the queue).
+//! `KeptOnceProposed`: what was proposed stays in the log, in its place: nothing takes a copy back
+//! from a round that took it.
 //!   - `late_appends`: an append's group goes by its time too, as a delete's and a command's do
 //!     (`sooner` in `Core::enqueue`; off: only theirs, and an append's waits for ever).
 //!   - `margin`: its time is the client's less an eighth, for clocks that do not run alike (off: the
-//!     client's own, and a leader whose clock is behind the follower's proposes it after the answer).
+//!     client's own, and a leader that reads the follower's time a tick late proposes it after the
+//!     answer).
+//!   - `keeps_time`: the leader keeps the time a follower's append came with (`timed` in
+//!     `Core::heard`'s `Peer::Ops`; off: it is queued with none, and proposed whenever).
 //!   - `at_leader`: the round leaves out what is late by the leader's clock (`without` in
-//!     `Core::round`), the queue there holds it; (off: the node the client asked takes it out of its own
+//!     `Core::round`), the queue there holds it (off: the node the client asked takes it out of its own
 //!     queue as it answers, `Core::expire`, and one it sent the leader is out of its reach).
+//!   - `round_decides`: the round is all that takes from the queue, and decides as it proposes (`give`
+//!     and `Core::expire` are steps of the node's one loop: none runs in another); off: the answer takes
+//!     the copy back wherever it is, from what a round proposed too, and fails `KeptOnceProposed`.
+//!
+//! Not in it, and why: a leader that changes, and a node that starts again, give a new leader what
+//! the old one may have had (`Core::give`); a copy then is logged twice, and the second applied is a
+//! duplicate by its batch's identity (`Table`). That what was acknowledged stays in the log through
+//! that is `NoLostAck` of crates/models/src/cell_log.rs.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -76,13 +87,17 @@ struct State {
 struct Late {
     late_appends: bool,
     margin: bool,
+    keeps_time: bool,
     at_leader: bool,
+    round_decides: bool,
 }
 
 const LATE: Late = Late {
     late_appends: true,
     margin: true,
+    keeps_time: true,
     at_leader: true,
+    round_decides: true,
 };
 
 fn push<const N: usize>(v: &mut [Option<Op>; N], o: Op) -> bool {
@@ -188,6 +203,15 @@ impl Model for Late {
                         shift(&mut ns.sent);
                         shift(&mut ns.queue);
                     }
+                    if !self.round_decides {
+                        // (and from what a round proposed, not yet applied)
+                        let from = s.applied as usize;
+                        let mine = |o: &Option<Op>| {
+                            o.is_some_and(|o| o.batch == b as u8 && o.copy == c as u8)
+                        };
+                        (ns.log[from..].iter_mut().filter(|o| mine(o))).for_each(|o| *o = None);
+                        shift(&mut ns.log);
+                    }
                     out.push(ns);
                 }
             }
@@ -198,7 +222,11 @@ impl Model for Late {
             ns.sent[0] = None;
             shift(&mut ns.sent);
             let by = (o.by as i16 + s.skew as i16).clamp(0, u8::MAX as i16) as u8;
-            let by = if o.by == u8::MAX { o.by } else { by };
+            let by = if o.by == u8::MAX || !self.keeps_time {
+                u8::MAX
+            } else {
+                by
+            };
             if push(&mut ns.queue, Op { by, ..o }) {
                 out.push(ns);
             }
@@ -239,29 +267,10 @@ impl Model for Late {
     }
 
     fn check_inv(&self, s: &State, _: bool) -> Result<(), &'static str> {
-        if s.late {
-            return Err("NotAfterUnknown");
+        match s.late {
+            true => Err("NotAfterUnknown"),
+            false => Ok(()),
         }
-        for b in 0..BATCHES {
-            let logged = |c: usize| {
-                s.log
-                    .iter()
-                    .flatten()
-                    .filter(|o| o.batch == b as u8 && o.copy == c as u8)
-                    .count()
-            };
-            for c in 0..COPIES {
-                if s.copies[b][c] == Copy::Acked && logged(c) == 0 {
-                    return Err("NoLostAck");
-                }
-            }
-            let resent = s.copies[b][1] != Copy::Unsent;
-            let all: usize = (0..COPIES).map(logged).sum();
-            if !resent && all > 1 {
-                return Err("OnceUnlessResent");
-            }
-        }
-        Ok(())
     }
 
     fn check_step(&self, prev: &State, next: &State) -> Result<(), &'static str> {
@@ -297,6 +306,8 @@ pub fn cases() -> Vec<Case> {
         "MC_late", None, false, LATE;
         "MC_late_appends_wait", Some("NotAfterUnknown"), false, Late { late_appends: false, ..LATE };
         "MC_late_no_margin", Some("NotAfterUnknown"), false, Late { margin: false, ..LATE };
+        "MC_late_forgets_time", Some("NotAfterUnknown"), false, Late { keeps_time: false, ..LATE };
         "MC_late_asked_node", Some("NotAfterUnknown"), false, Late { at_leader: false, ..LATE };
+        "MC_late_answer_takes_back", Some("KeptOnceProposed"), false, Late { round_decides: false, ..LATE };
     }
 }

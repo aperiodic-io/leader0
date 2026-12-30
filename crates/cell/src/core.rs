@@ -308,7 +308,8 @@ fn once(k: Kind) -> bool {
 
 /// Whether an op of kind `k` goes by its group's time (`by`): a delete's and a command's, and an
 /// append's, whose client is told at its time that nobody knows what became of it, and sends it again
-/// (rule `late_appends` of `CellLate`, crates/models/src/cell_late.rs).
+/// (rule `late_appends` of `CellLate`, crates/models/src/cell_late.rs). A commit of a group's position
+/// is answered so too (`expire`) and goes by none here: it is a few bytes, and fills no log.
 fn timed(k: Kind) -> bool {
     once(k) || k == Kind::Append
 }
@@ -2109,11 +2110,13 @@ impl<R> Core<R> {
                 let late = self.mono >= by;
                 let ops = op::ops(&b, 0).context("a peer's ops cut short")?;
                 if self.leads() && term == self.term() {
-                    for o in ops.iter().filter(|o| !(late && once(o.kind))) {
+                    // (an append too goes by the time it came with: rule `late_appends` of `CellLate`,
+                    // its `Forward`)
+                    for o in ops.iter().filter(|o| !(late && timed(o.kind))) {
                         let end = o.at + o.len;
                         let g = self.group(end - o.at + op::OP_HEAD);
                         g.extend_from_slice(&b[o.at - op::OP_HEAD..end]);
-                        if once(o.kind) {
+                        if timed(o.kind) {
                             sooner(g, by);
                         }
                     }
