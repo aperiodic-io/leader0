@@ -5,7 +5,7 @@
 //! it is what the model's invariants say of the reference's steps; the old engine's fork tests
 //! (crates/node-agents/src/fork.rs, tests/agents/fork.rs) follow, as a cell's.
 use super::*;
-use leader0_wire_agents::fork::{ForkRefused, fork_event};
+use leader0_wire::fork::{ForkRefused, fork_event};
 
 const A: &str = "fork/a";
 
@@ -967,7 +967,7 @@ fn a_fork_whose_stream_is_written_again_as_it_claims_is_told_to_ask_again() {
     ask(&mut n, Kind::Owner, claim("fork/b", 1));
     ask(&mut n, Kind::Owner, put("fork/b", 1, 0, b"a0"));
     // the fork reads B (A's first event), and before its claim B is deleted and written again
-    n.fork((t, 50), fork(A, 2, "fork/b", 9));
+    n.fork((t, 50), (A.into(), 2, "fork/b".into(), 9));
     let delete = Control::DeleteOwned {
         stream: "fork/b".into(),
         epoch: 2,
@@ -1041,7 +1041,7 @@ fn a_fork_whose_source_is_deleted_as_it_copies_is_told_to_ask_again() {
     ask(&mut n, Kind::Owner, put(1, 0, b"a0"));
     ask(&mut n, Kind::Owner, put(1, 1, b"a1"));
     // the fork looks (B is empty: it claims at once), then A is deleted and written again
-    n.fork((t, 50), fork(A, 2, "fork/b", 9));
+    n.fork((t, 50), (A.into(), 2, "fork/b".into(), 9));
     let delete = Control::DeleteOwned {
         stream: A.into(),
         epoch: 2,
@@ -1119,4 +1119,220 @@ fn a_fork_at_or_below_its_stream_s_owner_s_epoch_is_fenced() {
     let r = forked(&mut to, &fork(A, 3, "fork/b", 6));
     assert!(matches!(r, OwnerResp::Forked { whole: true, .. }), "{r:?}");
     assert_eq!(append(&mut to, "fork/b", 6, 4, &[(9, b"own")]), Ok(4));
+}
+
+/// Why: what goes wrong for a fork on its way is said to its client as a read's or an owner's
+/// request's is, and the fork ends: its stream hidden or moved as it begins or as a thread reads
+/// it, a read that saw a delete or failed, B read short of what the table said or A's events gone
+/// under the copy, a copy batch the log cannot take, an epoch no owner has, an op whose outcome is
+/// not known. (The threads' reads are done when the test says.)
+#[test]
+fn a_fork_that_cannot_go_on_says_why_and_ends() {
+    use crate::edition::model::Names;
+    use crate::mv::Marks;
+    use crate::serve::MOVING;
+    use crate::serve::fork::Seen;
+    crate::edition::model::of_the_tests();
+    let (_dir, mut n, mut to, t) = lone(|_| {});
+    let flush = |n: &mut Node| {
+        until("it is answered", || {
+            n.turn().unwrap();
+            n.inflight == 0 && n.parked.is_empty() && n.conns[&t].wire.queued == 0
+        })
+    };
+    let mut id = 100;
+    let mut ask = |n: &mut Node, to: &mut To, r: OwnerReq, tail: &[u8]| {
+        id += 1;
+        n.frame(t, Frame::new(Kind::Owner, id, encode_owner(&r, tail)));
+        flush(n);
+        said(to.answer(id))
+    };
+    let claim = |s: &str| OwnerReq::Claim {
+        stream: s.into(),
+        epoch: 1,
+    };
+    let put = |s: &str, first: u64, p: &[u8]| {
+        let r = OwnerReq::Append {
+            stream: s.into(),
+            epoch: 1,
+            expect: Some(first),
+            ckpt: false,
+            told: false,
+        };
+        let b = Batch::encode(&log(s, OWNER, 1), first, &[(first + 1, p)]).unwrap();
+        (r, b)
+    };
+    // A, and B streams each with A's first event (a fork's look reads them on a thread)
+    let streams = [
+        "fork/b1", "fork/b2", "fork/b3", "fork/b4", "fork/b5", "fork/b6", "fork/b7",
+    ];
+    for s in [A].into_iter().chain(streams) {
+        assert!(matches!(
+            ask(&mut n, &mut to, claim(s), &[]),
+            Said::Owner(OwnerResp::Claimed { .. })
+        ));
+        let (r, b) = put(s, 0, b"a0");
+        assert!(matches!(
+            ask(&mut n, &mut to, r, &b),
+            Said::Owner(OwnerResp::Stored { .. })
+        ));
+    }
+    let (r, b) = put(A, 1, b"a1");
+    assert!(matches!(
+        ask(&mut n, &mut to, r, &b),
+        Said::Owner(OwnerResp::Stored { .. })
+    ));
+    let (tx, jobs) = std::sync::mpsc::channel();
+    n.jobs[0] = Jobs::new();
+    let taker = n.jobs[0].taker();
+    std::thread::spawn(move || while taker.take(|j| drop(tx.send(j))) {});
+    let job = |n: &mut Node| {
+        let mut job = None;
+        until("a thread has the fork's read", || {
+            n.turn().unwrap();
+            job = jobs.try_recv().ok();
+            job.is_some()
+        });
+        n.away -= 1;
+        job.unwrap().0
+    };
+    let mut asked = 0;
+    let mut fork_ = |n: &mut Node, b: &str, epoch| {
+        asked += 1;
+        n.fork((t, asked), (A.into(), 2, b.into(), epoch));
+        asked
+    };
+    let told = |n: &mut Node, to: &mut To, id| {
+        flush(n);
+        said(to.answer(id))
+    };
+    let unknown = |s: &Said, why: &str| matches!(s, Said::Owner(OwnerResp::Refused { code: OwnerCode::Unknown, why: w, .. }) if w.contains(why));
+    let error = |s: &Said, why: &str| matches!(s, Said::Error(e) if e.contains(why));
+    let clear = |n: &mut Node| {
+        n.core.table.edition = Box::new(Names::default());
+        n.core.table.marks = Marks::default();
+    };
+    // hidden, or on its way to another cell, as it begins
+    hide_of(&mut n, "fork/b1");
+    let i = fork_(&mut n, "fork/b1", 9);
+    assert!(error(&told(&mut n, &mut to, i), "the edition hides it"));
+    moving_of(&mut n, A);
+    let i = fork_(&mut n, "fork/b1", 9);
+    assert!(unknown(&told(&mut n, &mut to, i), MOVING));
+    clear(&mut n);
+    // and as a thread reads it; a read that saw a delete; one that failed
+    type Then = fn(&mut Node);
+    let cases: [(&str, Then, bool, &str); 4] = [
+        (
+            "fork/b1",
+            |n| hide_of(n, "fork/b1"),
+            false,
+            "the edition hides it",
+        ),
+        ("fork/b2", |n| moving_of(n, "fork/b2"), false, MOVING),
+        (
+            "fork/b3",
+            |_| {},
+            true,
+            "something was deleted while this was read",
+        ),
+        ("fork/b4", |_| {}, false, "its index does not read"),
+    ];
+    for (b, then, late, why) in cases {
+        let i = fork_(&mut n, b, 9);
+        let j = job(&mut n);
+        then(&mut n);
+        let got = match b {
+            "fork/b4" => Err(anyhow::anyhow!("its index does not read")),
+            _ => (j.run)(&n.core.segs.clone(), &n.core.wal.store.clone()),
+        };
+        // (one that saw what is gone since)
+        let gone = By {
+            until: 0,
+            seen: (u64::MAX, 0, 0),
+        };
+        let by = if late { gone } else { j.by };
+        n.got(j.who, by, got);
+        let s = told(&mut n, &mut to, i);
+        assert!(error(&s, why) || unknown(&s, why), "{b}: {s:?}");
+        clear(&mut n);
+    }
+    // B read short of what the table said: its claim finds it changed
+    let i = fork_(&mut n, "fork/b5", 9);
+    let j = job(&mut n);
+    n.got(j.who, j.by, Ok(Got::Fork(Seen::Looked(0, None))));
+    let changed = "fork/b5 changed as it was compared: ask again";
+    assert!(unknown(&told(&mut n, &mut to, i), changed));
+    // an op whose outcome is not known
+    let i = fork_(&mut n, "fork/b6", 9);
+    let Who::Fork(f, _) = job(&mut n).who else {
+        panic!("no fork's read")
+    };
+    n.expired(Req::Fork(f, 0));
+    assert!(unknown(&told(&mut n, &mut to, i), "no majority answered"));
+    // (and what is no fork's read ends it too, the node going on)
+    let i = fork_(&mut n, "fork/b7", 9);
+    let j = job(&mut n);
+    n.got(j.who, j.by, Ok(Got::Same(None)));
+    assert!(error(&told(&mut n, &mut to, i), "no fork's read"));
+    // an epoch no owner has
+    let i = fork_(&mut n, "fork/c0", 0);
+    assert!(error(&told(&mut n, &mut to, i), "no owner's epoch"));
+    // A's events gone under the copy, and a batch too large for the log
+    let huge = vec![0u8; 9 << 20];
+    let reads: [(&str, Vec<_>, &str); 2] = [
+        ("fork/c1", vec![], "past the stream's end: it has 0 events"),
+        ("fork/c2", vec![(1, huge.into())], "too large"),
+    ];
+    for (b, read, why) in reads {
+        let i = fork_(&mut n, b, 9);
+        let j = job(&mut n);
+        n.got(j.who, j.by, Ok(Got::Fork(Seen::Read(read))));
+        let s = told(&mut n, &mut to, i);
+        assert!(
+            error(&s, why)
+                || matches!(&s, Said::Owner(OwnerResp::Refused { why: w, .. }) if w.contains(why)),
+            "{b}: {s:?}"
+        );
+    }
+    // A deleted while a thread read it for the copy (rule `same_from`)
+    let i = fork_(&mut n, "fork/c3", 9);
+    let j = job(&mut n);
+    let delete = Control::DeleteOwned {
+        stream: A.into(),
+        epoch: 2,
+    };
+    n.frame(
+        t,
+        Frame::new(
+            Kind::Control,
+            99,
+            serde_json::to_vec(&delete).unwrap().into(),
+        ),
+    );
+    flush(&mut n);
+    let got = (j.run)(&n.core.segs.clone(), &n.core.wal.store.clone());
+    n.got(j.who, j.by, got);
+    let s = told(&mut n, &mut to, i);
+    assert!(unknown(&s, "fork/c3 changed as it was compared"), "{s:?}");
+}
+
+fn hide_of(n: &mut Node, of: &str) {
+    use crate::edition::{State as _, model::Names};
+    let mut names = Names::default();
+    names
+        .apply(format!("hide:{of}").as_bytes(), (1, 1))
+        .unwrap()
+        .unwrap();
+    n.core.table.edition = Box::new(names);
+}
+
+fn moving_of(n: &mut Node, of: &str) {
+    use crate::mv::{Mark, Marks, Phase};
+    let mark = Mark {
+        prefixes: vec![of.into()],
+        token: 1,
+        phase: Phase::Closed { born: 0 },
+    };
+    n.core.table.marks = Marks::from([(of.into(), mark)].into());
 }

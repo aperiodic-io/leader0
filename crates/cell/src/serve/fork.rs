@@ -1,17 +1,19 @@
 //! `OwnerReq::Fork { from: A, at, to: B, epoch }` on a cell: A's first `at` events copied into B,
 //! each at its number and time, then the fork event at `at`, as the old engine does it
-//! (crates/node-agents/src/fork.rs; `resume_step`, crates/wire-agents/src/fork.rs). The model is
+//! (crates/node-agents/src/fork.rs; `resume_step`, crates/wire/src/fork.rs). The model is
 //! crates/models/src/cell_fork.rs (`CellFork`); each check names the rule of it that it keeps.
 //! A and B are read from the table (what is committed and applied), B claimed with `Op::Claim` and
 //! written with `Op::Own`, each answered as this node applies it (`said_of`).
 use super::*;
-use leader0_wire_agents::fork::{ForkRefused, fork_event, resume_step};
+use leader0_wire::fork::{ForkRefused, fork_event, resume_step};
 use std::collections::VecDeque;
 
 /// A's events' bytes an append of the copy takes at most (the old engine's `FORK_BATCH_BYTES`).
 const BATCH: usize = 256 << 10;
 /// What a look at B reads of it at once, and of A.
 const LOOK: usize = 1 << 20;
+/// What a read is told that saw something deleted (as a client's: `got`).
+const DELETED: &str = "something was deleted while this was read: ask again";
 
 /// What a fork waits for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,7 +52,7 @@ pub struct Forks {
     on: HashMap<u64, Fork>,
     /// Asked of a stream that a fork copies into: each waits for the one before (the old engine's
     /// lock of `to`, `Copying`).
-    waits: VecDeque<(To, OwnerReq)>,
+    waits: VecDeque<(To, Asked)>,
 }
 
 /// A stream's owners' runs that hold an event (a claim that wrote nothing leaves none).
@@ -68,6 +70,9 @@ impl Forks {
         self.on.len()
     }
 }
+
+/// A fork asked: from, at, to, epoch.
+pub type Asked = (String, u64, String, u64);
 
 /// What a fork's read found.
 pub enum Seen {
@@ -89,6 +94,30 @@ fn no(r: ForkRefused) -> Got {
         ForkRefused::Exists => OwnerCode::Exists,
     };
     refused(code, at, r)
+}
+
+/// `fork_resume` of B's events from `k` (`b`) against A's (`a`), for a fork at `at`: how many of
+/// them are A's, and Some: B is this fork whole (Ok), or refused; None: the rest at the next look.
+fn compare((k, at): (u64, u64), a: &[(u64, Bytes)], b: &[(u64, Bytes)], fork: &[u8]) -> Seen {
+    let mut n = 0;
+    for e in b {
+        let s = k + n;
+        let x = match (s < at, a.get(n as usize)) {
+            (false, _) => None,
+            (true, Some(x)) => Some(x),
+            // (A's readers read no further: rule `committed_only`)
+            (true, None) if n == 0 => return Seen::Looked(0, Some(Err(ForkRefused::BeyondEnd(s)))),
+            // (the rest at the next look)
+            (true, None) => break,
+        };
+        // rule `check_prefix`: on over A's own first events alone, done on this fork whole
+        match resume_step(s, x, e, fork) {
+            Ok(true) => return Seen::Looked(n, Some(Ok(()))),
+            Ok(false) => n += 1,
+            Err(r) => return Seen::Looked(n, Some(Err(r))),
+        }
+    }
+    Seen::Looked(n, None)
 }
 
 /// Of each of a stream's logs, numbers `from..end`.
@@ -119,29 +148,14 @@ fn events(
 
 impl Node {
     /// `OwnerReq::Fork`, once this node applied what was committed when it was asked.
-    pub(crate) fn fork(&mut self, to: To, r: OwnerReq) {
-        let OwnerReq::Fork {
-            from,
-            at,
-            to: into,
-            epoch,
-        } = r
-        else {
-            return;
-        };
+    pub(crate) fn fork(&mut self, to: To, (from, at, into, epoch): Asked) {
         // (a stream is a whole prefix of itself: its live owner would be fenced for it)
         if from == into {
             return self.reply(to, no(ForkRefused::Exists));
         }
         // (one at a time of a stream: one asked again waits for the one that copies)
         if self.forks.on.values().any(|f| f.into == into) {
-            let r = OwnerReq::Fork {
-                from,
-                at,
-                to: into,
-                epoch,
-            };
-            return self.forks.waits.push_back((to, r));
+            return self.forks.waits.push_back((to, (from, at, into, epoch)));
         }
         for s in [&from, &into] {
             match self.hidden(s) {
@@ -199,30 +213,9 @@ impl Node {
         let fork = fork_event(&f.from, at);
         let held = [&a, &b].into_iter().flatten().map(View::held).sum();
         let run = move |segs: &Segs, store: &Store| {
-            let looked = |n, r| Ok(Got::Fork(Seen::Looked(n, r)));
             let b = events(b.as_ref(), (segs, store), (k, end), LOOK)?;
             let a = events(a.as_ref(), (segs, store), (k, end.min(at)), LOOK)?;
-            let mut n = 0;
-            for e in &b {
-                let s = k + n;
-                let x = match (s < at, a.get(n as usize)) {
-                    (false, _) => None,
-                    (true, Some(x)) => Some(x),
-                    // (A's readers read no further: rule `committed_only`)
-                    (true, None) if n == 0 => {
-                        return looked(0, Some(Err(ForkRefused::BeyondEnd(s))));
-                    }
-                    // (the rest at the next look)
-                    (true, None) => break,
-                };
-                // rule `check_prefix`: on over A's own first events alone, done on this fork whole
-                match resume_step(s, x, e, &fork) {
-                    Ok(true) => return looked(n, Some(Ok(()))),
-                    Ok(false) => n += 1,
-                    Err(r) => return looked(n, Some(Err(r))),
-                }
-            }
-            looked(n, None)
+            Ok(Got::Fork(compare((k, at), &a, &b, &fork)))
         };
         let t = f.to.0;
         self.job(Who::Fork(id, t), held, Box::new(run));
@@ -230,27 +223,26 @@ impl Node {
 
     /// What a fork's read found, of what this node showed by `late`.
     pub(super) fn fork_read(&mut self, id: u64, late: bool, got: Result<Got>) {
-        let Some(f) = self.forks.on.get(&id) else {
-            return;
-        };
+        // (a fork waits for one read or op at a time, and ends on its answer)
+        let f = self.forks.on.get(&id).expect("a fork");
         let (to, at) = (f.to, f.at);
         let streams = [f.from.clone(), f.into.clone()];
         // (as a client's read: `got`)
-        let seen = match got {
+        let fork = |g| match g {
+            Got::Fork(s) => Ok(s),
+            _ => Err(anyhow::anyhow!("no fork's read")),
+        };
+        let seen = match got.and_then(fork) {
             Ok(_) if !self.still(to.0) => Err(Got::Frame(Kind::Error, vec!["forbidden".into()])),
             Ok(_) if let Some(why) = self.hides(&streams) => Err(match why {
                 MOVING => refused(OwnerCode::Unknown, 0, MOVING),
                 why => Got::Frame(Kind::Error, vec![why.into()]),
             }),
             Ok(_) if late => {
-                let why = match self.core.fresh() {
-                    true => "something was deleted while this was read: ask again",
-                    false => CUT,
-                };
+                let why = [CUT, DELETED][self.core.fresh() as usize];
                 Err(Got::Frame(Kind::Error, vec![why.into()]))
             }
-            Ok(Got::Fork(s)) => Ok(s),
-            Ok(_) => return,
+            Ok(s) => Ok(s),
             Err(e) => Err(Got::Frame(Kind::Error, vec![format!("{e:#}").into()])),
         };
         let whole = OwnerResp::Forked {
@@ -287,13 +279,8 @@ impl Node {
                 let bytes = e.iter().map(|e| e.1.len() as u64).sum();
                 f.step = Step::Copy(e.len() as u64, bytes);
                 let refs: Vec<(u64, &[u8])> = e.iter().map(|e| (e.0, &e.1[..])).collect();
-                let (k, epoch, into) = (f.k, f.epoch, f.into.clone());
-                match Batch::encode(&log_id(&into, OWNER, epoch), k, &refs) {
-                    Ok(b) => self.fork_write(id, k, b),
-                    Err(e) => {
-                        self.fork_ended(id, Got::Frame(Kind::Error, vec![e.to_string().into()]))
-                    }
-                }
+                let k = f.k;
+                self.fork_write(id, k, &refs)
             }
         }
     }
@@ -315,8 +302,21 @@ impl Node {
 
     /// An `Op::Own` of the fork's epoch at `first`, which `Table::own` refuses below B's owner's
     /// epoch (rule `fence`) and anywhere but at B's length, the number it expects (rule `at_len`).
-    fn fork_write(&mut self, id: u64, first: u64, batch: Bytes) {
+    fn fork_write(&mut self, id: u64, first: u64, events: &[(u64, &[u8])]) {
         let f = &self.forks.on[&id];
+        // (A's event under B's name, which may be longer: past what the log takes, as an append's)
+        let b = Batch::encode(&log_id(&f.into, OWNER, f.epoch), first, events);
+        let most = self.core.batch_most();
+        let b = b.and_then(|b| {
+            ensure!(b.len() <= most, "a batch of the fork is too large");
+            Ok(b)
+        });
+        let batch = match b {
+            Ok(b) => b,
+            Err(e) => {
+                return self.fork_ended(id, Got::Frame(Kind::Error, vec![e.to_string().into()]));
+            }
+        };
         let mut head = first.to_le_bytes().to_vec();
         head.push(0);
         let (t, req) = (f.to.0, Req::Fork(id, logged(&head, &batch)));
@@ -351,12 +351,8 @@ impl Node {
         }
         f.step = Step::Finish;
         let fe = fork_event(&f.from, f.at);
-        let event = [(self.now_ms * 1000, &fe[..])];
-        let (at, epoch, into) = (f.at, f.epoch, f.into.clone());
-        match Batch::encode(&log_id(&into, OWNER, epoch), at, &event) {
-            Ok(b) => self.fork_write(id, at, b),
-            Err(e) => self.fork_ended(id, Got::Frame(Kind::Error, vec![e.to_string().into()])),
-        }
+        let at = f.at;
+        self.fork_write(id, at, &[(self.now_ms * 1000, &fe[..])]);
     }
 
     /// Rule `same_from`: the copy reads only the A it compared; A deleted since (its floor moved)
@@ -370,9 +366,7 @@ impl Node {
 
     /// A fork's op applied (`done`), or not known to be (`unknown`, why).
     pub(super) fn fork_done(&mut self, id: u64, done: Option<Done>, unknown: &str) {
-        let Some(f) = self.forks.on.get_mut(&id) else {
-            return;
-        };
+        let f = self.forks.on.get_mut(&id).expect("a fork");
         match (f.step, done) {
             // rule `same_len`: B's owner holds what was compared, no more and no less
             (Step::Claim, Some(Done::Claimed { len, .. })) if len != f.k => {
@@ -417,13 +411,52 @@ impl Node {
 
     /// Fork `id` is answered `g`: the next asked of its stream begins.
     fn fork_ended(&mut self, id: u64, g: Got) {
-        let Some(f) = self.forks.on.remove(&id) else {
-            return;
-        };
+        let f = self.forks.on.remove(&id).expect("a fork");
         self.told(f.to, g);
-        let next = self.forks.waits.iter().position(|w| w.1.stream() == f.into);
+        let next = self.forks.waits.iter().position(|w| w.1.2 == f.into);
         if let Some((to, r)) = next.and_then(|i| self.forks.waits.remove(i)) {
             self.fork(to, r);
         }
+    }
+}
+
+#[cfg(test)]
+mod props {
+    use super::*;
+
+    fn evs(p: &[&str]) -> Vec<(u64, Bytes)> {
+        p.iter().map(|p| (1, Bytes::from(p.to_string()))).collect()
+    }
+
+    fn looked(s: Seen) -> (u64, Option<std::result::Result<(), ForkRefused>>) {
+        match s {
+            Seen::Looked(n, r) => (n, r),
+            Seen::Read(_) => panic!("a read"),
+        }
+    }
+
+    /// Why: a look goes on over B's events only as far as they are A's (rule `check_prefix`), says
+    /// B is the fork whole on its own fork event, refuses another's, says `BeyondEnd` where A's
+    /// readers read no further, and leaves to the next look what A's page did not reach.
+    #[test]
+    fn a_look_compares_as_far_as_both_pages_go() {
+        let fe = fork_event("a", 2);
+        let fork = Bytes::from(fe.clone());
+        let a = evs(&["x", "y"]);
+        let at = |k, a: &[(u64, Bytes)], b: &[(u64, Bytes)]| looked(compare((k, 2), a, b, &fe));
+        assert_eq!(at(0, &a, &a), (2, None));
+        let mut whole = a.clone();
+        whole.push((9, fork.clone()));
+        assert_eq!(at(0, &a, &whole), (2, Some(Ok(()))));
+        assert_eq!(at(0, &a, &evs(&["z"])), (0, Some(Err(ForkRefused::Exists))));
+        assert_eq!(
+            at(0, &a, &evs(&["x", "z"])),
+            (1, Some(Err(ForkRefused::Conflict)))
+        );
+        assert_eq!(
+            at(1, &[], &evs(&["y"])),
+            (0, Some(Err(ForkRefused::BeyondEnd(1))))
+        );
+        assert_eq!(at(0, &a[..1], &a), (1, None));
     }
 }

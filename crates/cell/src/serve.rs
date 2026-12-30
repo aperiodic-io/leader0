@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-mod fork;
+pub(crate) mod fork;
 pub use fork::Forks;
 
 /// Queued to a client's socket: past it its feeds read from the log what they have not sent.
@@ -1397,7 +1397,12 @@ impl Node {
                         self.error(p.to, format!("{e:#}"));
                     }
                 }
-                Ask::Owner(r @ OwnerReq::Fork { .. }) if ok => self.fork(p.to, r),
+                Ask::Owner(OwnerReq::Fork {
+                    from,
+                    at,
+                    to: into,
+                    epoch,
+                }) if ok => self.fork(p.to, (from, at, into, epoch)),
                 Ask::Owner(r) if ok => self.owner_read(p.to, r),
                 Ask::Mover(r) if ok => self.mover_read(p.to, r),
                 Ask::Key(k) => self.keyed(p.to, k, ok),

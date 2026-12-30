@@ -2,7 +2,7 @@
 //! first `at` committed events into B, each at its own seq, then the fork event `{from: A, at}` at
 //! seq `at`; B's own events follow from `at + 1`. The protocol is the old engine's (`fork.rs` here,
 //! `fork::fork` in crates/node-agents/src/fork.rs, `fork_resume` / `resume_step` in
-//! crates/wire-agents/src/fork.rs), unchanged; what is new is where it runs. Modelled before it is
+//! crates/wire/src/fork.rs), unchanged; what is new is where it runs. Modelled before it is
 //! built (AGENTS.md, Formal verification 5). The code is `serve::fork` (crates/cell/src/serve/fork.rs),
 //! on the node asked (its ops go to the leader), taking `OwnerReq::Fork` after `serve::own`'s checks
 //! and a barrier: `Node::fork` is `Start(c)`'s read, `fork_look` its compare, `fork_claim` `Claim(c)`,

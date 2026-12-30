@@ -23,8 +23,6 @@ leader0-export = { path = "../export", features = ["export"] }
 leader0-node = { path = "../node", features = ["export"] }
 leader0-storage = { path = "../storage" }
 leader0-wire = { path = "../wire", features = ["serve"] }
-# (a fork's event, and how a fork asked again goes on: `serve::fork`)
-leader0-wire-agents = { path = "../wire-agents" }
 object_store = { path = "../object", package = "leader0-object" }
 tokio = { version = "1", features = ["net", "rt", "time"] }
 parking_lot = "0.12"
