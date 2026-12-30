@@ -3,7 +3,7 @@ Feature: A node refuses new writes before its disk fills, and takes them again o
   The write gate (docs/ARCHITECTURE.md, "The write gate"): while the data directory's volume has
   less free than `disk_reserve_bytes` (two segments unless the config says), the node refuses
   clients' appends with the answer a client retries, before anything of them is stored, rather
-  than write until the disk is full, which is fatal (diskfull.feature). Retention and deletes
+  than write until the disk is full, which is fatal (single-node.feature). Retention and deletes
   still run, and free the room that reopens it: here a delete, whose rewrite copies forward what
   the other streams keep in the segments it drops. (The disk here is the shim of `lostwrites.c`
   with a size: the volume is that many bytes, of which the data directory holds what its files

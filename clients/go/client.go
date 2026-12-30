@@ -1916,6 +1916,12 @@ func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) 
 		return
 	}
 	if home := node % len(cl.addrs); g.busy == 0 || g.home != home {
+		if at := cl.from(home); at != g.at {
+			// (a move, as gate.move's: what another node took at the one before is forgotten, and none
+			// of the new one's own is stored yet)
+			g.stored.moved()
+			g.own = false
+		}
 		g.home, g.at, g.since, g.conn = home, cl.from(home), o.start, nil
 	}
 	g.wait(o)

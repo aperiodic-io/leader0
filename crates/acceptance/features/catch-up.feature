@@ -19,7 +19,7 @@ Feature: A reader catching up does not hold back the live feeds
   which every append and every feed's read waits for, for long. The node's metrics say how long
   each place in the code held it, and the third scenario holds those to 50 ms.
 
-  @node
+  @core
   Scenario: A live feed keeps its latency while a reader replays a backlog from its start
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 20000 batches of 4000 bytes to stream "history" with 1 copy
@@ -28,7 +28,7 @@ Feature: A reader catching up does not hold back the live feeds
     When a reader reads stream "history" from its start, over and over
     Then batches appended to the followed stream for 5 seconds reach the feed, 99 of every 100 within 250 milliseconds, and half of them within 2 times as long as before the reader or 2000 microseconds longer, whichever is more
 
-  @node
+  @core
   Scenario: A live feed keeps its latency while another follower reads a stream far behind its end
     Given a 1-node cluster with 64 MiB segments
     When another client follows stream "history" and does not read it
@@ -38,7 +38,7 @@ Feature: A reader catching up does not hold back the live feeds
     When that client reads its feed, 10 batches every millisecond
     Then batches appended to the followed stream for 5 seconds reach the feed, 99 of every 100 within 250 milliseconds, and half of them within 2 times as long as before the reader or 2000 microseconds longer, whichever is more
 
-  @node
+  @core
   Scenario: A live feed keeps its latency while another follower reads far behind in segments its stream fills
     Given a 1-node cluster with 16 MiB segments
     When another client follows stream "history" and does not read it

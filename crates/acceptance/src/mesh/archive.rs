@@ -4,7 +4,7 @@
 
 pub use crate::archive::{gauge, reconfigure, series, start_all, up};
 use crate::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn store(w: &Mesh) -> PathBuf {
     w.root().join("archive")
@@ -271,7 +271,14 @@ pub async fn restored_cell(w: &mut Mesh) {
     for i in 0..w.n {
         for ws in &w.writers {
             let seqs: Vec<u64> = (0..ws.acked).collect();
-            assert_eq!(w.fetch(i, ws, &seqs).await.len() as u64, ws.acked);
+            let got = w.fetch(i, ws, &seqs).await;
+            assert_eq!(got.len() as u64, ws.acked, "node {i}: {:?}", ws.name);
+            // (byte for byte: each batch's event is what its writer sent)
+            for b in got {
+                let e = b.events().next().unwrap();
+                let want = crate::payload(&ws.name, b.id.first_seq, ws.size);
+                assert_eq!(&e.payload[..], &want[..], "{} {}", ws.name, b.id.first_seq);
+            }
             let s = w.status(i).await.unwrap();
             let log = s
                 .logs
@@ -321,7 +328,8 @@ pub struct Packed {
 }
 
 /// The live chunks of each writer log under a destination's directory (or a scope of it), in
-/// order, by the packs' indexes and marks as a restore judges them (`Stored::dead`).
+/// order, by the packs' indexes and marks as a restore judges them (`Stored::dead`); of a cell's,
+/// only a stored run's.
 pub fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
     use leader0_node::archive::{Entry, Held, Stored, pack_index};
     let (mut packs, mut dirs) = (vec![], vec![dir.to_path_buf()]);
@@ -341,11 +349,21 @@ pub fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
         run.is_some_and(|n| n.to_string_lossy().starts_with("run"))
             && p.extension().is_none_or(|x| x != "state")
     };
+    // (`<first>-<last>-<node>-<run>.<scope>.<n>` is of the run whose state is `<...>.state`)
+    let stored = |p: &Path| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        let run = name.split('.').next().unwrap_or_default();
+        p.with_file_name(format!("{run}.state")).exists()
+    };
     packs.retain(|p| p.components().any(|c| c.as_os_str() == "pack") || cells(p));
     packs.retain(|p| {
         !p.file_name()
             .is_some_and(|n| n.to_string_lossy().contains('#'))
     });
+    // (a cell's run puts its packs, then its state, and is stored once that is there: a restore
+    // takes only the packs of a run whose state is (`bucket::Store::read`), and a run cut short
+    // before it is stored again by the next leader)
+    packs.retain(|p| !cells(p) || stored(p));
     packs.sort();
     let mut view: BTreeMap<LogId, (Stored, Vec<Packed>)> = BTreeMap::new();
     for (at, pack) in packs.iter().enumerate() {
@@ -398,6 +416,12 @@ pub fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
     out
 }
 
+/// Each acknowledged batch is in the archive, and nothing more, as a restore takes it: every run's
+/// batches, each once (`bucket::merged`). Two runs may hold some of the same: a leader whose last
+/// run's `Stored` is not applied 500 ticks on begins the next where that one began (`to_store`),
+/// and one that led and does not know it no longer does begins further back (the `CellBucket`
+/// model's two puts). Counted by chunk, CI saw 309 sequences for 300 batches with nothing lost or doubled to
+/// a restore. The bytes are held to one copy.
 #[then(
     regex = r"^the archive holds every acknowledged batch once: its bytes are the batches', not one copy a node$"
 )]
@@ -410,7 +434,7 @@ pub async fn once(w: &mut Mesh) {
     let logical: u64 = batches.iter().map(|b| b.bytes.len() as u64).sum();
     let files: Vec<Packed> = chunks_in(&store(w)).into_values().flatten().collect();
     let stored: u64 = files.iter().map(|c| c.len).sum();
-    let named: u64 = files.iter().map(|c| c.to - c.from).sum();
+    let named: BTreeSet<u64> = files.iter().flat_map(|c| c.from..c.to).collect();
     println!(
         "      ({} batches of {logical} bytes on each of {} nodes; the archive: {} chunks of {stored} bytes, {:.3} of one copy)",
         ws.acked,
@@ -418,7 +442,14 @@ pub async fn once(w: &mut Mesh) {
         files.len(),
         stored as f64 / logical as f64
     );
-    assert_eq!(named, ws.acked, "each sequence in one chunk");
+    let each: Vec<_> = (files.iter())
+        .map(|c| format!("{}: {}..{}", c.pack.display(), c.from, c.to))
+        .collect();
+    let acked: BTreeSet<u64> = (0..ws.acked).collect();
+    assert_eq!(
+        named, acked,
+        "every acknowledged sequence, no other: {each:#?}"
+    );
     assert!(
         stored < logical + logical / 20,
         "{stored} bytes for {logical}"

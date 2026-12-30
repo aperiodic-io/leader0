@@ -135,5 +135,35 @@
    {"at": 30, "stored": [0, "home"]},
    {"at": 31, "waits": 28, "from": 30}
   ]}
+ ],
+ "first_what": "Whether a producer's home stays when a node's answer names a leader and lists another node first (clients/ARCHITECTURE.md, R21, rule 6): a home that stored one of its own appends since it became the home stays, and any other gives way to the node listed first. Of `nodes` nodes, the home first `home`. Steps: stored, an append of the home's is stored by the home (\"home\") or by another node (\"other\"); fails, the home fails the appends and is left for the next node in turn (R21's failure rules, which a store does not hold back); listed, an answer that names a leader lists that node first. to: the home after the step.",
+ "first": [
+  {"name": "a home that stored one of its own appends stays", "nodes": 3, "home": 0, "steps": [
+   {"stored": "home"},
+   {"listed": 1, "to": 0}
+  ]},
+  {"name": "a home whose appends only another node stored gives way", "nodes": 3, "home": 0, "steps": [
+   {"stored": "other"},
+   {"listed": 1, "to": 1}
+  ]},
+  {"name": "a home that stored none gives way", "nodes": 3, "home": 0, "steps": [
+   {"listed": 2, "to": 2}
+  ]},
+  {"name": "a home that stored one of its own stays, though another node took one since", "nodes": 3, "home": 0, "steps": [
+   {"stored": "home"},
+   {"stored": "other"},
+   {"listed": 1, "to": 0}
+  ]},
+  {"name": "a home that stored and then fails is left, and the next, which stored none, gives way", "nodes": 3, "home": 0, "steps": [
+   {"stored": "home"},
+   {"fails": true, "to": 1},
+   {"listed": 2, "to": 2}
+  ]},
+  {"name": "the next home stays once it stored one of its own", "nodes": 3, "home": 0, "steps": [
+   {"stored": "home"},
+   {"fails": true, "to": 1},
+   {"stored": "home"},
+   {"listed": 2, "to": 1}
+  ]}
  ]
 }

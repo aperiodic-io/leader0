@@ -7301,3 +7301,59 @@ fn an_edition_is_asked_for_the_cell_s_batch_with_the_leader_s_clock_and_the_cell
         "{asked:?}"
     );
 }
+
+/// Why: an operator sees by a node's count of passes that retention runs on it. Only the leader
+/// says what goes, by its own log's bytes, and a follower's are not quite the same (its seals, its
+/// last segment): it may be a little past its cap when the leader is not, and no drop comes in a
+/// quiet cell. Were its pass to wait for its own log to be under the cap, its count would stop
+/// for good (storage.feature, the cluster whose logs fill).
+#[test]
+fn every_node_counts_a_pass_once_it_applied_the_cell_s_drop_by_cap() {
+    for seed in 0..4u64 {
+        let mut s = Sim::new(seed);
+        (0..N).for_each(|n| s.stop(n));
+        (s.segment, s.retains, s.bulk) = (32 << 10, Some(256 << 10), 1000);
+        s.in_order = true;
+        (0..N).for_each(|n| s.start(n));
+        // (no pass counts while a drop the node applied is not done, nor at the leader while its
+        // log is past its bounds; each of those is seen)
+        let mut seen = [false; 2];
+        let mut check = |s: &mut Sim| {
+            let now = s.now;
+            for n in 0..N {
+                let c = s.core(n);
+                let to = c.sealed_drop.0;
+                let undone = to < c.table.left.oldest || to > c.unlinked;
+                let over = c.leads() && c.over(now).is_some();
+                let retained = c.retained(now);
+                assert!(!(retained && (undone || over)), "seed {seed}, node {n}");
+                seen[0] |= undone;
+                seen[1] |= over && !undone;
+            }
+        };
+        for i in 0..6000 {
+            turn(&mut s);
+            s.append(i % N);
+            check(&mut s);
+        }
+        let mut passed = [false; N as usize];
+        for _ in 0..3000 {
+            turn(&mut s);
+            check(&mut s);
+            let now = s.now;
+            (0..N).for_each(|n| passed[n as usize] |= s.core(n).retained(now));
+        }
+        assert!(seen.iter().all(|&s| s), "seed {seed}: {seen:?}");
+        let leader = s.core(0).leader();
+        let oldest: Vec<u64> = (0..N).map(|n| s.core(n).table.left.oldest).collect();
+        assert!(oldest[0] > 1, "seed {seed}: nothing was dropped");
+        assert!(
+            oldest.iter().all(|&o| o == oldest[0]),
+            "seed {seed}: {oldest:?}"
+        );
+        assert!(
+            passed.iter().all(|&p| p),
+            "seed {seed}: {passed:?}, {leader:?} leads"
+        );
+    }
+}

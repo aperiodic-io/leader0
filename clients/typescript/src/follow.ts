@@ -32,11 +32,6 @@ function turn(last: number, but: number, n: number): number {
 /** A wait that keeps no process alive: whoever waits for an append does. */
 const later = (ms: number, f: () => void): void => void setTimeout(f, Math.max(ms, 0)).unref();
 
-/**
- * What the asks of one home gave, with no clock and no connection of its own: whom to ask next, and
- * where its appends go. Times are ms on any one clock. Every SDK has it, held to the runs of
- * conformance/follow.json.
- */
 /** Since when a home's appends have waited, none stored by the home (R21; the `late` runs of conformance/follow.json): from the oldest that waits, or the oldest that another node took since the home last stored one, whichever is older; and from no earlier than that store. One that another node took was not stored by the home: counted so, appends that other nodes took never waited LATE, and a frozen home was never left. Those another node took are forgotten when the home moves, and when an append begins with none waiting (`begins`). */
 export class Stores {
   /** when the home last stored one */
@@ -68,6 +63,11 @@ export class Stores {
   }
 }
 
+/**
+ * What the asks of one home gave, with no clock and no connection of its own: whom to ask next, and
+ * where its appends go. Times are ms on any one clock. Every SDK has it, held to the runs of
+ * conformance/follow.json.
+ */
 export class Asking {
   readonly #home: number;
   #other: number;
@@ -346,6 +346,8 @@ export class Home {
   readonly out = new Set<Out>();
   /** when the home last stored one, and since when those another node took waited */
   readonly #stored = new Stores();
+  /** it stored one of its own appends since it became the home (`listed`) */
+  #own = false;
   /** the connection they go out on, once one did */
   #conn: Conn | undefined;
   /** how many homes in a row failed them, none answering one, and the last that `#next` chose */
@@ -369,6 +371,8 @@ export class Home {
   begin(at: number): void {
     this.at = this.#turn = at;
     this.count++;
+    this.#stored.moved(); // (a home of its own, as `go` makes one: what another node took then is not its own)
+    this.#own = false;
     this.#conn = undefined;
     this.#owes = false;
   }
@@ -382,6 +386,7 @@ export class Home {
     const count = ++this.count;
     this.since = performance.now();
     this.#stored.moved();
+    this.#own = false;
     this.#conn = undefined;
     this.#owes = true;
     const send = (): void => {
@@ -393,8 +398,19 @@ export class Home {
     else setImmediate(send);
   }
 
+  /** An append that waited since `since` was stored at `now`, by the home or by another node. */
+  took(byHome: boolean, since: number, now: number): void {
+    this.#stored.stored(byHome, since, now);
+    this.#own ||= byHome;
+  }
+
+  /** The node the appends are to go to, now that an answer that names a leader lists `first` first: the home if it stored one of its own appends since it became the home, else `first` (R21, rule 6). A home that fails is left by the rules of failure all the same. */
+  listed(first: number): number {
+    return this.#own ? this.at : first;
+  }
+
   /** The home failed its appends: the next node in turn is the home, whoever leads, after the last that this chose, not after the home. */
-  #next(): void {
+  next(): void {
     const n = this.#c.count;
     this.#turn = turn(this.#turn, this.at, n);
     this.go(this.#turn, ++this.#failed % n ? 0 : backoffMs(this.#failed / n));
@@ -410,7 +426,7 @@ export class Home {
       const k = ++t.attempt;
       o.flying++;
       void first.then(({ f, err }) => this.#ended(o, k, at, count, f, err));
-    } else if (this.#conn?.lost && this.#c.following.leads()) this.#next();
+    } else if (this.#conn?.lost && this.#c.following.leads()) this.next();
     else if (!this.#owes) this.#attempt(o, this.at, this.count);
     if (!this.#watched) {
       this.#watched = true;
@@ -466,9 +482,9 @@ export class Home {
       } else if (k === o.t.attempt && !left) void this.#alone(o, k, node);
     } else if (byHome && settle(o.t, f, err) === null) {
       const now = performance.now(); // (another node's ack told it first)
-      this.#stored.stored(true, now, now);
+      this.took(true, now, now);
     }
-    if (left) this.#next();
+    if (left) this.next();
   }
 
   /** `o` goes on by itself to the node after `node`, where attempt `k` ended, the same bytes; each round of the nodes is waited after. */
@@ -483,7 +499,7 @@ export class Home {
   #tell(o: Out, out: Leader0Error | null, byHome = false): void {
     this.out.delete(o);
     o.done = true;
-    if (!out) this.#stored.stored(byHome, o.since, performance.now());
+    if (!out) this.took(byHome, o.since, performance.now());
     else if (o.t.unknown && !(out instanceof OutcomeUnknownError)) {
       out = new OutcomeUnknownError(`${out.message}, after an attempt whose outcome was unknown`, { cause: out, refused: out instanceof RefusedError ? out.reason : undefined });
     }

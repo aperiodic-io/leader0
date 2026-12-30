@@ -207,6 +207,60 @@ func TestModelAMoveOrAPauseForgetsWhatAnotherNodeTook(t *testing.T) {
 	}
 }
 
+// Why (R21, rule 6): a home that stored one of its own appends since it became the home stays when
+// an answer that names a leader lists another first; any other gives way. A home that fails is left
+// all the same, and the next starts with none of its own stored. The runs every SDK takes (`first`).
+func TestModelAListedNodeTakesAHomeThatStoredNoneOfItsOwnAsEverySDKDoes(t *testing.T) {
+	b, err := os.ReadFile("../conformance/follow.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		First []struct {
+			Name        string
+			Nodes, Home int
+			Steps       []struct {
+				Stored string
+				Fails  bool
+				Listed *int
+				To     *int
+			}
+		}
+	}
+	if err := json.Unmarshal(b, &file); err != nil {
+		t.Fatal(err)
+	}
+	if len(file.First) == 0 {
+		t.Fatal("no runs")
+	}
+	k := newFollowers(t, 3)
+	cl := k.connect()
+	cl.follow.heard(true)
+	for _, run := range file.First {
+		g := &gate{}
+		g.mu.Lock()
+		g.move(run.Home)
+		g.turn = run.Home
+		for _, s := range run.Steps {
+			now := time.Now()
+			if s.Stored != "" {
+				g.took(s.Stored == "home", now, now)
+			}
+			if s.Fails {
+				g.next(cl)
+			}
+			if s.Listed != nil {
+				g.start(cl, *s.Listed)
+			}
+			if s.To != nil && g.at != *s.To {
+				t.Errorf("%s: home %d, not %d", run.Name, g.at, *s.To)
+			}
+		}
+		g.forget()
+		g.mu.Unlock()
+	}
+}
+
 // Why: which moves are safe is the Follow model's to say (crates/models/src/follow.rs), and every
 // SDK takes the same steps: whom it asks and where its appends go, on the shared runs.
 func TestModelAskingTakesTheStepsEverySDKTakes(t *testing.T) {
@@ -1919,6 +1973,50 @@ func TestModelAHomeFromBeforeAnyLeaderStays(t *testing.T) {
 	r := <-sends(t, cl, g, 1, 0, 1)
 	if at, n := g.homeNow(); r.err != nil || at != 0 || n != 1 {
 		t.Fatalf("%v; home %d, the %d-th", r.err, at, n)
+	}
+}
+
+// Why (rule 6): a home stays because it stored an append itself. One whose appends another node
+// stored did not, whether or not a pause has made the gate forget those since: the first node a
+// leader's list names is the home.
+func TestModelAHomeWhoseAppendsAnotherNodeStoredIsNotKept(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	cl.follow.names.Store(0)
+	k.freeze(0)
+	_ = sends(t, cl, g, 0, 0, 0)
+	g.mu.Lock()
+	now := time.Now()
+	g.stored.store(false, now, now) // (a hedge's ack, from node 2)
+	cl.follow.heard(true)
+	g.start(cl, 1)
+	at := g.at
+	g.mu.Unlock()
+	if at != 1 {
+		t.Fatalf("home %d", at)
+	}
+}
+
+// Why: where no node names a leader, a producer's appends going to another node is a move too: what
+// another node took at the one before says nothing of it (kept, once the nodes name a leader its
+// appends were late at once).
+func TestModelAnUnledMoveForgetsWhatAnotherNodeTook(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	cl.follow.names.Store(0)
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil {
+		t.Fatal(r.err)
+	}
+	g.mu.Lock()
+	now := time.Now()
+	g.stored.store(false, now, now)
+	g.mu.Unlock()
+	k.freeze(1) // (what it is told when it answers says nothing of this)
+	_ = sends(t, cl, g, 1, 0, 1)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.stored.elsewhere.IsZero() || !g.stored.took.IsZero() {
+		t.Fatalf("%+v", g.stored)
 	}
 }
 

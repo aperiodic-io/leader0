@@ -59,6 +59,8 @@ jobs:
   # changed line a formal check runs), then the rest over the same counts, for the line-coverage
   # gate. A line may be run in one shard alone, so both gates are the `gates` job's, over the
   # shards' reports.
+  # A pull request runs the packages its diff reaches alone (the `scope` step; a push to main and a
+  # dispatch run all): 36 minutes of the formal tests were of crates it did not touch.
   # The formal ones check logic against a reference, each append waiting for its fsync: 34 to 53
   # of the job's minutes were those waits. They run on a tmpfs (scripts/tmpdir.sh; on disk where
   # it has no room), but for the ones about the disk itself (DISK: the segment log and the WAL,
@@ -72,44 +74,77 @@ jobs:
       fail-fast: false
       matrix: { shard: [1, 2, 3] }
     env:
-      RUN: "cargo llvm-cov nextest --workspace --exclude leader0-models --no-report --no-fail-fast --partition hash:${{ matrix.shard }}/3"
+      RUN: "cargo llvm-cov nextest --no-report --no-fail-fast --no-tests=pass --partition hash:${{ matrix.shard }}/3"
       FORMAL: "test(/(^|::)(props|model)(_[a-z_]+)?::/)"
       DISK: "package(leader0-storage) | (package(leader0-export) & test(/^(summary|disk)::/)) | (package(leader0-node) & test(/^(wal|owned::model_group|node::props_metrics|node::props_volume)::/))"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { fetch-depth: 2 }
+      # (a pull request: the packages its diff reaches, by scripts/ci-paths.py, from the merge
+      # commit and its first parent; anything else, and what the reach does not know: all)
+      - id: scope
+        env: { EVENT: "${{ github.event_name }}" }
+        run: |
+          if [ "$EVENT" = pull_request ]; then scripts/ci-paths.py ci-scope 'HEAD^1...HEAD' >> "$GITHUB_OUTPUT"
+          else printf '%s\n' mode=all 'cargo=--workspace --exclude leader0-models' node=true fuzz=true >> "$GITHUB_OUTPUT"; fi
+          cat "$GITHUB_OUTPUT"
+      - if: steps.scope.outputs.mode == 'none'
+        run: echo "::notice::the change reaches no package (documentation, or what no crate tests run), so there is nothing to test"
+      - if: ${{ steps.scope.outputs.mode != 'none' }}
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: llvm-cov }
-      - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+      - if: ${{ steps.scope.outputs.mode != 'none' }}
+        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with: { tool: "cargo-nextest,cargo-llvm-cov" }
       # (the restored cache holds the workspace's test binaries as main built them: a report
       # over them maps main's lines onto this tree's, each 0, and the gates count a declaration
       # the change added where main had code as a line no test runs)
-      - run: cargo llvm-cov clean --workspace
+      - if: ${{ steps.scope.outputs.mode != 'none' }}
+        run: cargo llvm-cov clean --workspace
+      # (the node process that some tests start: a run of the whole workspace builds it beside the
+      # tests, one of some packages does not; scripts/test-node.sh builds it if theirs start it)
+      - if: ${{ steps.scope.outputs.mode == 'some' }}
+        env: { PACKAGES: "${{ steps.scope.outputs.packages }}" }
+        run: |
+          node=$(scripts/test-node.sh $PACKAGES)
+          [ -z "$node" ] || echo "LEADER0_NODE_BIN=$node" >> "$GITHUB_ENV"
       # (each run says what fails in it, whatever the one before said)
-      - run: $RUN -E "($FORMAL) and ($DISK)"
+      - if: ${{ steps.scope.outputs.mode != 'none' }}
+        run: $RUN ${{ steps.scope.outputs.cargo }} -E "($FORMAL) and ($DISK)"
       # (four tests at a time, each with 1 to 4 GB of preallocated log at its most: 5 to 9 GB seen)
-      - if: ${{ !cancelled() }}
+      - if: ${{ steps.scope.outputs.mode != 'none' && !cancelled() }}
         run: scripts/tmpdir.sh set formal 11264
-      - if: ${{ !cancelled() }}
-        run: $RUN -E "($FORMAL) and not ($DISK)"
-      - if: always()
+      - if: ${{ steps.scope.outputs.mode != 'none' && !cancelled() }}
+        run: $RUN ${{ steps.scope.outputs.cargo }} -E "($FORMAL) and not ($DISK)"
+      - if: ${{ steps.scope.outputs.mode != 'none' && always() }}
         run: scripts/tmpdir.sh clean formal
-      - run: mkdir lcov-${{ matrix.shard }} && cargo llvm-cov report --lcov --output-path lcov-${{ matrix.shard }}/formal
-      - if: ${{ !cancelled() }}
-        run: $RUN -E "not ($FORMAL)"
-      - run: cargo llvm-cov report --lcov --output-path lcov-${{ matrix.shard }}/all
+      - if: ${{ steps.scope.outputs.mode != 'none' }}
+        env: { MODE: "${{ steps.scope.outputs.mode }}" }
+        run: |
+          mkdir lcov-${{ matrix.shard }}
+          # (of some packages, a shard that none of their tests hash to has no profile to report: an empty one)
+          cargo llvm-cov report --lcov --output-path lcov-${{ matrix.shard }}/formal || { [ "$MODE" = some ] && : > lcov-${{ matrix.shard }}/formal; }
+      - if: ${{ steps.scope.outputs.mode != 'none' && !cancelled() }}
+        run: $RUN ${{ steps.scope.outputs.cargo }} -E "not ($FORMAL)"
+      - if: ${{ steps.scope.outputs.mode != 'none' }}
+        env: { MODE: "${{ steps.scope.outputs.mode }}" }
+        run: |
+          cargo llvm-cov report --lcov --output-path lcov-${{ matrix.shard }}/all || { [ "$MODE" = some ] && : > lcov-${{ matrix.shard }}/all; }
       # (the tests of a node built without `enterprise`, which is on by default)
-      - if: ${{ !cancelled() && matrix.shard == 1 }}
+      - if: ${{ steps.scope.outputs.mode != 'none' && steps.scope.outputs.node == 'true' && !cancelled() && matrix.shard == 1 }}
         run: cargo nextest run --locked -p leader0-node --no-default-features -E 'test(/a_community_node_refuses/)'
       # (what the gates read, whether each line ran: 2.3 MB, 0.4 compressed, of 25)
-      - run: sed -i -nE '/^(SF:|end_of_record)/p; s/^(DA:[0-9]+,)0$/\10/p; s/^(DA:[0-9]+,)[1-9][0-9]*$/\11/p' lcov-${{ matrix.shard }}/*
+      - if: ${{ steps.scope.outputs.mode != 'none' }}
+        run: sed -i -nE '/^(SF:|end_of_record)/p; s/^(DA:[0-9]+,)0$/\10/p; s/^(DA:[0-9]+,)[1-9][0-9]*$/\11/p' lcov-${{ matrix.shard }}/*
       # (through the cache, not an artifact: the repository's artifacts have a quota)
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - if: ${{ steps.scope.outputs.mode != 'none' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with: { path: "lcov-${{ matrix.shard }}", key: "lcov-${{ github.run_id }}-${{ matrix.shard }}-${{ github.run_attempt }}" }
 
   # The formal-coverage and line-coverage gates, over the `test` shards' reports (without one of
   # them it does not run, and the run is red). A dispatched run of a branch is gated as its pull
-  # request is.
+  # request is. A pull request's shards ran the packages it reaches (`scope`), none for a change
+  # that reaches none: no gate then has a line to judge.
   gates:
     needs: test
     runs-on: ubuntu-latest
@@ -118,23 +153,45 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: { fetch-depth: 0 }
       - run: scripts/formal-gate.py test && scripts/coverage-gate.sh test
+      # (as `test` has it)
+      - id: scope
+        env: { EVENT: "${{ github.event_name }}" }
+        run: |
+          if [ "$EVENT" = pull_request ]; then scripts/ci-paths.py ci-scope 'HEAD^1...HEAD' >> "$GITHUB_OUTPUT"
+          else echo mode=all >> "$GITHUB_OUTPUT"; fi
+          cat "$GITHUB_OUTPUT"
+      - if: steps.scope.outputs.mode == 'none'
+        run: echo "::notice::the change reaches no package, so no changed line is gated"
       # (this run's alone. The attempt's own, or the newest: a run again of what failed leaves the
       # shard that passed as it was)
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - if: steps.scope.outputs.mode != 'none'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with: { path: lcov-1, key: "lcov-${{ github.run_id }}-1-${{ github.run_attempt }}", restore-keys: "lcov-${{ github.run_id }}-1-" }
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - if: steps.scope.outputs.mode != 'none'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with: { path: lcov-2, key: "lcov-${{ github.run_id }}-2-${{ github.run_attempt }}", restore-keys: "lcov-${{ github.run_id }}-2-" }
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - if: steps.scope.outputs.mode != 'none'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with: { path: lcov-3, key: "lcov-${{ github.run_id }}-3-${{ github.run_attempt }}", restore-keys: "lcov-${{ github.run_id }}-3-" }
-      - run: |
+      - if: steps.scope.outputs.mode != 'none'
+        run: |
           for f in lcov-{1,2,3}/{formal,all}; do
-            [ -s "$f" ] || { echo "::error::a shard's coverage report is not in the cache (evicted, or the shard did not pass): re-run the whole workflow ($f)"; exit 1; }
+            [ -e "$f" ] || { echo "::error::a shard's coverage report is not in the cache (evicted, or the shard did not pass): re-run the whole workflow ($f)"; exit 1; }
           done
-      - if: github.ref != 'refs/heads/main'
+      - if: github.ref != 'refs/heads/main' && steps.scope.outputs.mode != 'none'
         run: |
           cat lcov-{1,2,3}/formal > formal.lcov
           scripts/formal-gate.py formal.lcov "origin/${{ github.base_ref || 'main' }}"
-      - run: scripts/coverage-gate.sh lcov-{1,2,3}/all
+      # (a pull request's shards ran the packages it reaches, a changed crate and all that is built
+      # from it, so the gates of the paths it changes are whole, and the others would fall: it runs
+      # those alone. Main's push and a dispatch run every gate)
+      - if: steps.scope.outputs.mode != 'none'
+        env: { EVENT: "${{ github.event_name }}" }
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            git diff --name-only 'HEAD^1...HEAD' > changed
+            scripts/coverage-gate.sh --changed changed lcov-{1,2,3}/all
+          else scripts/coverage-gate.sh lcov-{1,2,3}/all; fi
 
   # The WAL's and the segment log's real threads under shuttle's scheduler
   shuttle:
@@ -206,6 +263,9 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with: { path: target/kani-passes, key: "kani-passes-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}" }
 
+  # A push to main and a dispatch fuzz whole; a pull request only if its diff reaches fuzz/ or a
+  # crate a target is built from (scripts/ci-paths.py ci-scope): the job's 13 minutes were
+  # spent on pull requests that touched none of them.
   fuzz:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
@@ -213,22 +273,36 @@ jobs:
     env: { FUZZ_SECONDS: 20 }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+        with: { fetch-depth: 2 }
+      - id: scope
+        env: { EVENT: "${{ github.event_name }}" }
+        run: |
+          if [ "$EVENT" = pull_request ]; then scripts/ci-paths.py ci-scope 'HEAD^1...HEAD' >> "$GITHUB_OUTPUT"
+          else echo fuzz=true >> "$GITHUB_OUTPUT"; fi
+          cat "$GITHUB_OUTPUT"
+      - if: steps.scope.outputs.fuzz != 'true'
+        run: echo "::notice::the change reaches no fuzz target, so there is nothing to fuzz"
+      - if: steps.scope.outputs.fuzz == 'true'
+        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with: { tool: cargo-fuzz }
       - id: nightly
+        if: steps.scope.outputs.fuzz == 'true'
         run: |
           rustup toolchain install nightly --profile minimal --no-self-update
           echo "rustc=$(rustc +nightly --version | tr -c 'a-z0-9.\n' -)" >> "$GITHUB_OUTPUT"
       # (the nightly in the key: a cache of an older one's is restored whole, is never saved again,
       # and every dependency builds anyway)
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - if: steps.scope.outputs.fuzz == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: "fuzz-${{ steps.nightly.outputs.rustc }}", workspaces: "fuzz\ncrates/cell/fuzz" }
       # Every target built once, then two at a time (a runner's 4 CPUs are 2 cores), each for its
       # whole FUZZ_SECONDS
-      - working-directory: fuzz
+      - if: steps.scope.outputs.fuzz == 'true'
+        working-directory: fuzz
         run: ../scripts/fuzz-targets.sh
       # The cell engine's targets, a workspace of their own, run the same way
-      - working-directory: crates/cell/fuzz
+      - if: steps.scope.outputs.fuzz == 'true'
+        working-directory: crates/cell/fuzz
         run: ../../../scripts/fuzz-targets.sh
 
   # The SDKs in other languages against real leader0-node processes on loopback, in two
@@ -253,36 +327,50 @@ jobs:
     env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node", LEADER0_BIN_DIR: "${{ github.workspace }}/target/release" }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { fetch-depth: 2 }
+      # (a pull request runs an SDK's job only if its diff reaches the SDK's directory, the corpus
+      # and fixtures, or what the node and gateway its tests start are built from)
+      - id: scope
+        env: { EVENT: "${{ github.event_name }}", SDKS: "${{ matrix.sdks }}" }
+        run: |
+          if [ "$EVENT" = pull_request ]; then scripts/ci-paths.py ci-scope 'HEAD^1...HEAD' > scope; else printf 'typescript=true\npygo=true\n' > scope; fi
+          if [ "$SDKS" = TypeScript ]; then k=typescript; else k=pygo; fi
+          echo "run=$(sed -n "s/^$k=//p" scope)" >> "$GITHUB_OUTPUT"
+          cat scope
+      - if: steps.scope.outputs.run != 'true'
+        run: echo "::notice::the change reaches no input of these SDKs, so there is nothing to run"
+      - if: steps.scope.outputs.run == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: node-release }
-      - if: matrix.sdks != 'Python, Go'
+      - if: ${{ steps.scope.outputs.run == 'true' && matrix.sdks != 'Python, Go' }}
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with: { node-version: "22", cache: npm, cache-dependency-path: clients/typescript/package-lock.json }
-      - if: matrix.sdks != 'Python, Go'
+      - if: ${{ steps.scope.outputs.run == 'true' && matrix.sdks != 'Python, Go' }}
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      - if: matrix.sdks == 'Python, Go'
+      - if: ${{ steps.scope.outputs.run == 'true' && matrix.sdks == 'Python, Go' }}
         run: pipx install uv==0.11.32
-      - if: matrix.sdks == 'Python, Go'
+      - if: ${{ steps.scope.outputs.run == 'true' && matrix.sdks == 'Python, Go' }}
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with: { go-version-file: clients/go/go.mod, cache-dependency-path: clients/go/go.sum }
-      - id: node
+      - if: steps.scope.outputs.run == 'true'
+        id: node
         run: |
           cargo build --release --locked -p leader0-cell --bin leader0-node \
             -p leader0-node-agents --bin leader0-node-single-agents -p leader0-gateway-community --bin leader0-gateway-community
       - name: TypeScript
-        if: ${{ !cancelled() && matrix.sdks != 'Python, Go' && steps.node.outcome == 'success' }}
+        if: ${{ steps.scope.outputs.run == 'true' && !cancelled() && matrix.sdks != 'Python, Go' && steps.node.outcome == 'success' }}
         env: { TS_FUZZ_ITERS: "200000" }
         run: clients/typescript/ci.sh
       - name: Python 3.10
-        if: ${{ !cancelled() && matrix.sdks == 'Python, Go' && steps.node.outcome == 'success' }}
+        if: ${{ steps.scope.outputs.run == 'true' && !cancelled() && matrix.sdks == 'Python, Go' && steps.node.outcome == 'success' }}
         env: { PYTHON: "3.10" }
         run: clients/python/ci.sh "$RUNNER_TEMP/py310"
       - name: Python 3.14
-        if: ${{ !cancelled() && matrix.sdks == 'Python, Go' && steps.node.outcome == 'success' }}
+        if: ${{ steps.scope.outputs.run == 'true' && !cancelled() && matrix.sdks == 'Python, Go' && steps.node.outcome == 'success' }}
         env: { PYTHON: "3.14" }
         run: clients/python/ci.sh "$RUNNER_TEMP/py314"
       - name: Go
-        if: ${{ !cancelled() && matrix.sdks == 'Python, Go' && steps.node.outcome == 'success' }}
+        if: ${{ steps.scope.outputs.run == 'true' && !cancelled() && matrix.sdks == 'Python, Go' && steps.node.outcome == 'success' }}
         working-directory: clients/go
         run: go test -race ./...
 

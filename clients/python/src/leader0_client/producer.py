@@ -187,7 +187,8 @@ class Producer:
         key = self.stream.encode() + b"\0" + self.writer.encode()
         self._home = its[0] if dedup or len(its) < 2 else its[codec.xxh3_64(key) % len(its)]
         if not self._moves.out and not self._moves.count:  # (else its appends have a home already)
-            self._moves.begin(self._home if first is None else first)
+            # (the first the node lists, unless the home stored one of its own: rules 1 and 6)
+            self._moves.begin(self._home if first is None else self._moves.listed(first))
         self._asked = True
 
     def _lost(self) -> None:

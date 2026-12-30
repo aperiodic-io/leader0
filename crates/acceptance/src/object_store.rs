@@ -2,7 +2,6 @@
 //! batches in packs as it takes them, as an operator configures it, and the steps read the
 //! store's files as a restore would (`chunks_in`).
 
-use crate::archive::{series, up};
 use crate::*;
 use leader0_node::archive::{Entry, decode_chunk, pack_index};
 use std::collections::BTreeMap;
@@ -182,51 +181,6 @@ pub async fn tiers(
     });
     w.start(i);
     w.wait_ready(i).await;
-}
-
-#[when(
-    regex = r#"^node (\d+)'s config (names the packs store of a release before, in place of its object store|names the archive of a release before, (in place of|beside) its object store|tiers stream "([\w/-]+)" with no object store)$"#
-)]
-pub async fn bad_config(w: &mut Mesh, i: usize, _what: String, archive: String, stream: String) {
-    // as a config written for the PCPK packs store was (`packs`, and a class that says `pack`),
-    // or for the archive the release before had, merged into object_store (U5): the same store,
-    // as it was written then (no compact_grace_ms, and the `pack` it took)
-    let packs =
-        serde_json::json!({ "url": format!("file://{}", w.root().join("packs").display()) });
-    edit_config(w, i, |v| {
-        let o = v.as_object_mut().unwrap();
-        o.remove("object_store");
-        o.remove("packs");
-        o.remove("archive");
-        v["streams"].as_object_mut().map(|c| c.remove("logs/*"));
-        if !archive.is_empty() {
-            let url = format!("file://{}", store(w).display());
-            v["archive"] = serde_json::json!({ "url": url, "interval_ms": 1000, "pack": true });
-            if archive == "beside" {
-                v["object_store"] = serde_json::json!({ "url": url });
-            }
-            return;
-        }
-        match stream.is_empty() {
-            true => {
-                v["packs"] = packs;
-                v["streams"]["logs/*"] = serde_json::json!({ "retention_ms": 2000, "pack": true });
-            }
-            false => {
-                v["streams"][&stream] = serde_json::json!({ "retention_ms": 2000, "tier": true });
-            }
-        }
-    });
-}
-
-#[when(
-    regex = r#"^node (\d+)'s config keeps stream "([\w/-]+)" in the object store for a time, and does not tier it$"#
-)]
-pub async fn kept_untiered(w: &mut Mesh, i: usize, stream: String) {
-    edit_config(w, i, |v| {
-        v["streams"][&stream] =
-            serde_json::json!({ "retention_ms": 2000, "remote_retention_ms": 6000 });
-    });
 }
 
 /// Where the store's directory is while it is unreachable.
@@ -508,25 +462,4 @@ pub async fn shared_kept(w: &mut Mesh) {
 pub async fn uploads_waited(w: &mut Mesh, i: usize) {
     let waited = crate::archive::gauge(w, i, "leader0_upload_waited_seconds_total").await;
     assert!(waited > 0.0, "{waited} s");
-}
-
-#[then(
-    regex = r"^within (\d+) seconds every node's metrics say no delete is left to follow in the archive$"
-)]
-pub async fn deletes_followed(w: &mut Mesh, secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let mut left = vec![];
-        for i in up(w) {
-            let late = series(w, i, "leader0_deleted_oldest_seconds").await;
-            if late.get("archive").is_none_or(|v| *v > 0.0) {
-                left.push((i, late));
-            }
-        }
-        if left.is_empty() {
-            return;
-        }
-        assert!(Instant::now() < deadline, "still: {left:?}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 }
