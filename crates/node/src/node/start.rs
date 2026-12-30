@@ -299,7 +299,7 @@ impl<A: Addon> LocalNode<A> {
             tracing::warn!("{w}");
         }
         #[cfg(feature = "export")]
-        if let Some(w) = crate::export::ids::short_logs(&cfg) {
+        if let Some(w) = crate::export_host::short_logs(&cfg) {
             tracing::warn!("{w}");
         }
         let _ = cfg.spare_fill_warning().inspect(|w| tracing::warn!("{w}"));

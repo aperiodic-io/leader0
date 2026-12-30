@@ -217,62 +217,7 @@ pub fn passed<T>(read: Result<T>, lossy: bool) -> Result<Option<T>> {
     }
 }
 
-/// The logs appended to since a pass put them (or the streams deleted since, `K`): since when
-/// (ms since the epoch), and how many times.
-pub struct Dirty<K = LogId>(parking_lot::Mutex<BTreeMap<K, (u64, u64)>>);
-
-impl<K> Default for Dirty<K> {
-    fn default() -> Self {
-        Dirty(Default::default())
-    }
-}
-
-impl<K: Ord + Clone> Dirty<K> {
-    /// A batch of `log` is durable here: the next pass looks at the log.
-    pub fn note(&self, log: &K) {
-        self.note_at(log, crate::store::now_ms());
-    }
-
-    /// `k` waits since `at` (ms), or since before if it waited already.
-    pub fn note_at(&self, k: &K, at: u64) {
-        let mut dirty = self.0.lock();
-        let w = dirty.entry(k.clone()).or_insert((at, 0));
-        (w.0, w.1) = (w.0.min(at), w.1 + 1);
-    }
-
-    /// What waits, as a pass begins.
-    pub fn noted(&self) -> (u64, BTreeMap<K, (u64, u64)>) {
-        (crate::store::now_ms(), self.0.lock().clone())
-    }
-
-    /// The logs a pass that began at `noted` is done with: they wait no more, unless
-    /// noted since.
-    pub fn settle<'a>(
-        &self,
-        done: impl IntoIterator<Item = &'a K>,
-        (began, noted): &(u64, BTreeMap<K, (u64, u64)>),
-    ) where
-        K: 'a,
-    {
-        let mut dirty = self.0.lock();
-        for log in done {
-            match (dirty.get_mut(log), noted.get(log)) {
-                (Some(now), Some(then)) if now.1 == then.1 => drop(dirty.remove(log)),
-                // (noted again since the pass began: what it read may end before it, and
-                // waits, as old as the pass at most)
-                (Some(now), _) => now.0 = now.0.max(*began),
-                (None, _) => {}
-            }
-        }
-    }
-
-    /// The logs waiting, each with since when.
-    pub fn all(&self) -> Vec<(K, u64)> {
-        (self.0.lock().iter())
-            .map(|(l, (at, _))| (l.clone(), *at))
-            .collect()
-    }
-}
+pub use leader0_export::pass::Dirty;
 
 /// Packs and what their indexes say, by an id each (leader0-models `archive_pack`).
 #[derive(Default)]
@@ -1015,7 +960,7 @@ impl Uploader {
         let mut unread = None;
         if sweep || p.unread.due() {
             let held;
-            (held, unread) = p.unread.look(&node.store);
+            (held, unread) = p.unread.look(|| node.store.frontiers_read(None));
             let held = held.into_iter().map(|f| f.log);
             logs.extend(held.filter(|l| !l.stream.starts_with("__")));
         }

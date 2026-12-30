@@ -1,4 +1,4 @@
-//! The table export of a cell: leader0-node's exporter (`leader0_node::export`), on a thread of its
+//! The table export of a cell: leader0-export's exporter (`leader0_export::export`), on a thread of its
 //! own, reading this node's copy of the log through `export::Host`. What the loop knows (the table,
 //! the floors) is asked of it between turns; the files are read off it, as any read's are.
 //!
@@ -13,10 +13,11 @@ use crate::node::{Node, say};
 use crate::read::{self, Place, View};
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use leader0_export::config::StreamConfig;
+use leader0_export::export::{Exporter, Host, Next};
+use leader0_export::pass::Unread;
 use leader0_export::summary::Db;
-use leader0_node::export::{Exporter, Host, Next};
-use leader0_node::node::{NodeConfig, StreamConfig};
-use leader0_node::store::Unread;
+use leader0_node::node::NodeConfig;
 use leader0_storage::Lsn;
 use leader0_wire::proto::{Batch, Frontier, LogId};
 use parking_lot::Mutex;
@@ -57,13 +58,24 @@ pub fn check(cfg: &NodeConfig) -> Result<()> {
     Ok(())
 }
 
+/// What an operator is told of the export's streams whose log is kept for less than the dedup
+/// window (`export::ids::short_logs`, of `cfg`'s parts).
+pub fn short_logs(cfg: &NodeConfig) -> Option<String> {
+    leader0_export::export::ids::short_logs(
+        cfg.export.as_ref(),
+        cfg.dedup_window_ms,
+        cfg.retention_ms,
+        &cfg.streams,
+    )
+}
+
 /// The exporter of `cfg`, not yet running; None: the config has none.
 pub fn open(cfg: &NodeConfig) -> Result<Option<(Arc<Exporter>, Db)>> {
     let Some(of) = &cfg.export else {
         return Ok(None);
     };
     let x = Exporter::open(of).context("export")?;
-    if let Some(w) = leader0_node::export::ids::short_logs(cfg) {
+    if let Some(w) = short_logs(cfg) {
         say(format_args!("{w}"));
     }
     let db = Db::open(&cfg.data_dir.join("export.redb"), CACHE).map_err(anyhow::Error::msg)?;
@@ -141,7 +153,7 @@ async fn step(x: &Exporter, cell: &Cell, led: &mut Option<u64>) {
     if cell.deleted(deletes) {
         x.deleted();
     }
-    if let Err(e) = x.pass(cell, leader0_node::store::now_ms()).await {
+    if let Err(e) = x.pass(cell, leader0_wire::cursor::now_ms()).await {
         say(format_args!(
             "export: {e:#}; the next pass reads from the table"
         ));

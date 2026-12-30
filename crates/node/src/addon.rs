@@ -116,8 +116,7 @@ impl Addon for NoAddon {
     }
 }
 
-/// The refusal of a flagged class or a request without an addon (the design notes §4.3).
-pub const NOT_IN_BUILD: &str = "not in this build";
+pub use leader0_export::config::NOT_IN_BUILD;
 
 #[cfg(test)]
 mod props {

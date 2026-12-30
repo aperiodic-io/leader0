@@ -14,7 +14,11 @@ pub use leader0_wire::chunks;
 pub use leader0_wire::client;
 pub mod dedup;
 #[cfg(feature = "export")]
-pub mod export;
+pub use leader0_export::export;
+#[cfg(feature = "export")]
+pub mod export_host;
+#[cfg(all(test, feature = "export"))]
+mod export_tests;
 pub mod gate;
 pub use leader0_export::metrics;
 pub mod node;

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The binaries a release ships, built as release.yml builds them (from the workspace's root, by
-# `--bin`), carry no test hook: no package of theirs is built with `test-util` or `sim`. A member
+# `--bin`), carry no test hook: no package of theirs is built with `test-util`, `test-sizes` or `sim`. A member
 # that takes leader0-node's `test-util` as a normal dependency (the acceptance suite's World)
 # would lend it to them by feature unification.
 #   scripts/shipped-features.sh
@@ -14,7 +14,7 @@ for line in sys.stdin:
     m = json.loads(line)
     if m.get("reason") != "compiler-artifact" or not m["package_id"].startswith("path+"):
         continue
-    hooks = {"test-util", "sim"} & set(m.get("features", []))
+    hooks = {"test-util", "test-sizes", "sim"} & set(m.get("features", []))
     if hooks:
         bad.add(m["target"]["name"] + ": " + ", ".join(sorted(hooks)))
 for b in sorted(bad):
