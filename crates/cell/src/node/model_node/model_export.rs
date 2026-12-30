@@ -2,8 +2,8 @@
 //! started again (as it was, or on an empty disk) and streams are deleted.
 
 use super::*;
-use leader0_node::export::{ExportConfig, Exporter};
-use leader0_node::node::StreamConfig;
+use leader0_export::config::StreamConfig;
+use leader0_export::export::{ExportConfig, Exporter};
 
 /// Each row of the table: stream, dedup key, payload.
 type Rows = Vec<(String, Vec<u8>, Vec<u8>)>;
@@ -218,7 +218,7 @@ fn an_export_that_retention_overtook_goes_on_from_what_is_left() {
 /// that a pass would take for the logs' end.
 #[test]
 fn a_cell_s_host_reads_one_log_at_a_time_and_nothing_of_a_node_that_stops() {
-    use leader0_node::export::Host;
+    use leader0_export::export::Host;
     let x = StreamConfig {
         export: true,
         ..Default::default()
@@ -270,7 +270,7 @@ fn a_cell_s_host_reads_one_log_at_a_time_and_nothing_of_a_node_that_stops() {
 /// would have the exporter take the log for one that holds nothing.
 #[test]
 fn a_cell_s_host_reads_a_log_whose_start_went_from_the_first_it_kept() {
-    use leader0_node::export::Host;
+    use leader0_export::export::Host;
     let x = StreamConfig {
         export: true,
         retention_bytes: Some(1000),
@@ -368,7 +368,7 @@ fn an_export_s_config_is_refused_or_said_before_it_starts() {
     c.export = Some(serde_json::from_value(export).unwrap());
     std::fs::create_dir_all(&c.data_dir).unwrap();
     crate::export::check(&c).unwrap();
-    assert!(leader0_node::export::ids::short_logs(&c).is_some());
+    assert!(crate::export::short_logs(&c).is_some());
     assert!(crate::export::open(&c).unwrap().is_some());
 }
 

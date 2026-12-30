@@ -693,12 +693,14 @@ impl Db {
     /// A database in RAM, kept as the one open at `path` (a node started there shares it,
     /// `Registry`), whose fsyncs fail while `fail` is set, as a disk's would (tests).
     #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
     pub fn open_failing(path: &std::path::Path, fail: Arc<std::sync::atomic::AtomicBool>) -> Db {
         Db::open_counting(path, fail, Default::default())
     }
 
     /// `open_failing`, counting in `syncs` the fsyncs the database asks for (tests).
     #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
     pub fn open_counting(
         path: &std::path::Path,
         fail: Arc<std::sync::atomic::AtomicBool>,
@@ -889,6 +891,7 @@ impl Db {
 
     /// Summaries read by every handle of this database so far (tests).
     #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
     pub fn reads(&self) -> u64 {
         self.s().reads.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1199,6 +1202,7 @@ impl Db {
 
     /// A row's bytes and a pack name's as they are (a test's: of another format).
     #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
     pub fn remote_put_raw(&self, log: &crate::proto::LogId, to: u64, b: &[u8]) {
         let tx = write(&self.s().db).unwrap();
         {
@@ -1212,6 +1216,7 @@ impl Db {
 
     /// A stream's summary as `b`, whatever it is: a row that never reads again.
     #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
     pub fn put_raw(&self, stream: &str, b: &[u8]) {
         let tx = write(&self.s().db).unwrap();
         tx.open_table(STREAMS).unwrap().insert(stream, b).unwrap();

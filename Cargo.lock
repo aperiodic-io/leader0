@@ -1879,6 +1879,7 @@ name = "leader0-export"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "apache-avro",
  "bytes",
  "crc32c",
  "futures",
@@ -1886,12 +1887,18 @@ dependencies = [
  "leader0-storage",
  "leader0-wire",
  "libc",
+ "miniz_oxide",
  "parking_lot",
+ "parquet",
  "proptest",
+ "rand 0.9.5",
  "redb",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "xxhash-rust",
 ]
 
 [[package]]

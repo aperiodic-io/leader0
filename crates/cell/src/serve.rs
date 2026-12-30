@@ -13,7 +13,7 @@ use crate::table::{Done, LOGS_MAX, Log, MOST_HELD, Rec, Refusal, Stream};
 use crate::wal::Store;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use leader0_node::addon::NOT_IN_BUILD;
+use leader0_export::config::NOT_IN_BUILD;
 use leader0_wire::control::{Command, Scope};
 use leader0_wire::cursor::{Cursor, cursor_from_wire, position};
 use leader0_wire::keys::Presented;

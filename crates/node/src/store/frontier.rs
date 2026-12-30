@@ -3,44 +3,6 @@
 use super::*;
 use leader0_storage::Error;
 
-/// A look at every stream the node holds that did not read whole: when it is taken again. A
-/// summary that does not decode never will, and the walk of them all holds the store's lock
-/// (~1.3 s at 1M streams): the next is once 50 times as long as the last took has passed.
-#[derive(Default)]
-pub struct Unread(Option<std::time::Instant>);
-
-impl Unread {
-    /// The last look did not read whole, and another is due.
-    pub fn due(&self) -> bool {
-        self.0.is_some_and(|at| crate::clock::now() >= at)
-    }
-
-    /// The last look did not read whole, and it is too soon for another.
-    pub fn waits(&self) -> bool {
-        self.0.is_some() && !self.due()
-    }
-
-    /// A look: `frontiers_read` of every stream.
-    pub fn look(&mut self, store: &Store) -> (Vec<Frontier>, Option<Error>) {
-        let from = crate::clock::now();
-        let (read, unread) = store.frontiers_read(None);
-        let to = crate::clock::now();
-        self.0 = (unread.is_some()).then(|| Self::next(from, to));
-        (read, unread)
-    }
-
-    /// When the look after one that took from `from` to `to` is due.
-    fn next(from: std::time::Instant, to: std::time::Instant) -> std::time::Instant {
-        to + to.duration_since(from) * 50
-    }
-
-    /// One whose next look is due at `at`.
-    #[cfg(test)]
-    pub fn until(at: std::time::Instant) -> Unread {
-        Unread(Some(at))
-    }
-}
-
 impl Store {
     /// The logs of every dormant stream (from their summaries): `stream` None. A stream whose
     /// summary predates segments retention dropped since is woken instead (`reconcile`): its
@@ -519,10 +481,10 @@ mod props_unread {
         let c = leader0_storage::Config::new(dir.path().join("log"));
         let log = leader0_storage::Log::open(c).unwrap();
         let s = Store::open(log.reader(), Db::memory()).unwrap();
-        assert!(u.look(&s).1.is_none());
+        assert!(u.look(|| s.frontiers_read(None)).1.is_none());
         assert_eq!(said(&u), (false, false));
         s.set_failpoint(Some("summary:read"));
-        assert!(u.look(&s).1.is_some());
+        assert!(u.look(|| s.frontiers_read(None)).1.is_some());
         assert!(u.due() || u.waits());
         // (one that took 2 s: 100 s after it, so that looks hold the lock a fiftieth of the time)
         let (from, s) = (crate::clock::now(), std::time::Duration::from_secs);

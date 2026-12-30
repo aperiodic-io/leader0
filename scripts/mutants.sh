@@ -349,7 +349,7 @@ for path, p in parts.items():
     open(path, "w").write("".join(p))' "$run/pr.diff" "$run/root.diff" "$run/apps.diff"
 mkdir -p "$run/tmp"
 # Two runs, each its result in $run/<name>: `node`, leader0-node's mutants with the
-# features nightly.yml's node shard builds (`export`: crates/node/src/export.rs compiles only
+# features nightly.yml's node shard builds (`export`: crates/export/src/export.rs compiles only
 # with it, so its mutants were never built and all went missed), and `rest`, every other one.
 # A feature named per package (`--features leader0-node/export`) is refused by the others.
 c=0

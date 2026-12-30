@@ -69,7 +69,7 @@ things. `decode` and `resume` rebuild the events of a chain for an export of any
 with extents. The rest is the kind `otel_traces`: a table of spans, and a second table that holds
 each distinct message once. The second is committed in an order with the first, and reads the
 node's delete floors and the class's retention (`:485`, `:486`, `:748`). It plugs into the exporter
-through a second hook, `export::Ext` (`crates/node/src/export.rs:196`), with 14 functions.
+through a second hook, `export::Ext` (`crates/export/src/export.rs`), with 14 functions.
 
 **The published crates.** `leader0-wire` and `leader0-client` are on crates.io. `leader0-codec`,
 which extents need, is not. It depends on `anyhow` and `zstd`, and `leader0-wire` has both already.
