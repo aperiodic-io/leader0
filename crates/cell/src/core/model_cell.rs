@@ -1762,6 +1762,147 @@ fn a_log_that_ends_before_what_the_leader_counts_on_is_said_to() {
     assert!(format!("{e:#}").starts_with("a message of a peer"), "{e:#}");
 }
 
+/// Why: a node whose disk lost what it told the leader it has says so where it starts, the next
+/// heartbeat it takes (`Short`). Raft's leader, when it had lost touch with the node (`Probe`),
+/// would take its answer that its log ends sooner and fill it again from there, and the node would
+/// run on as if its disk had kept what it synced (rule `keeps_match` of `CellRewind`, damage.feature).
+/// Only for a while: a log that is not shorter but other below the commit (a copy put back) no
+/// heartbeat ends, and it is filled as before (`ends_first`).
+#[test]
+fn a_leader_does_not_fill_again_from_below_what_a_node_told_it_it_had() {
+    let mut s = Sim::new(0);
+    while s.acked.len() < 20 {
+        s.step(false);
+    }
+    s.quiet = true;
+    while !(s.whole() && (0..N).any(|n| s.core(n).leads())) {
+        s.step(false);
+    }
+    let lead = (0..N).find(|&n| s.core(n).leads()).unwrap();
+    let f = (lead + 1) % N;
+    let id = s.core(f).me;
+    let Node { core, out, .. } = &mut s.nodes[lead as usize];
+    let c = core.as_mut().unwrap();
+    let (term, from) = (c.term(), id);
+    let r = &mut c.raft.as_mut().unwrap().raft;
+    let committed = r.raft_log.committed;
+    let pr = r.mut_prs().get_mut(id).unwrap();
+    let matched = pr.matched;
+    assert!(matched > 2 && committed >= matched, "{matched} {committed}");
+    pr.become_probe();
+    let hint = matched - 2;
+    let hint_term = r.raft_log.term(hint).unwrap();
+    let rejects = |c: &mut Core<_>, out: &mut _| {
+        let next = c
+            .raft
+            .as_ref()
+            .unwrap()
+            .raft
+            .prs()
+            .get(id)
+            .unwrap()
+            .next_idx;
+        let mut m = Message {
+            to: c.me,
+            from,
+            term,
+            index: next - 1,
+            reject: true,
+            reject_hint: hint,
+            log_term: hint_term,
+            ..Message::default()
+        };
+        m.set_msg_type(MessageType::MsgAppendResponse);
+        c.heard(f, Peer::Raft(Box::new(m), 0, 0), out).unwrap();
+        let pr = c.raft.as_ref().unwrap().raft.prs().get(id).unwrap();
+        (pr.matched, pr.next_idx)
+    };
+    let (m, next) = rejects(c, out);
+    assert_eq!(m, matched);
+    assert!(
+        next > matched,
+        "filled again from {next}, past {matched} it had"
+    );
+    // (the leader's heartbeat names its match, past the node's end: `Short` there)
+    let beat = c
+        .raft
+        .as_ref()
+        .unwrap()
+        .raft
+        .prs()
+        .get(id)
+        .unwrap()
+        .matched
+        .min(committed);
+    assert!(beat > hint);
+    // (and once its while is over, the node is filled as before)
+    for t in 0..crate::core::ELECTION_TICKS as u64 / 3 {
+        c.tick(t);
+    }
+    assert!(c.leads());
+    let (_, next) = rejects(c, out);
+    assert!(next <= hint + 1, "not filled again: {next}");
+}
+
+/// Why: what the leader leaves out is an answer to its appends, in its term, that a peer's log
+/// ends before its match and the commit, and only for its while: anything else is Raft's, and a
+/// peer that took an append again has its while begun afresh, another peer's going on.
+#[test]
+fn a_leader_leaves_out_only_a_peer_s_answer_that_it_lost_what_it_had() {
+    let mut s = Sim::new(0);
+    while s.acked.len() < 20 {
+        s.step(false);
+    }
+    s.quiet = true;
+    while !(s.whole() && (0..N).any(|n| s.core(n).leads())) {
+        s.step(false);
+    }
+    let lead = (0..N).find(|&n| s.core(n).leads()).unwrap();
+    let (f, g) = (s.core((lead + 1) % N).me, s.core((lead + 2) % N).me);
+    let c = s.core(lead);
+    let term = c.term();
+    let matched = |c: &Core<_>, id| c.raft.as_ref().unwrap().raft.prs().get(id).unwrap().matched;
+    let says = |from, kind, term, reject, hint| {
+        let mut m = Message {
+            from,
+            term,
+            reject,
+            reject_hint: hint,
+            ..Message::default()
+        };
+        m.set_msg_type(kind);
+        m
+    };
+    let lost = |c: &Core<_>, from| {
+        says(
+            from,
+            MessageType::MsgAppendResponse,
+            term,
+            true,
+            matched(c, from) - 2,
+        )
+    };
+    assert!(c.keeps_match(&lost(c, f)));
+    // (not an answer to its appends, nor of its term, nor one of a log that ends past the match)
+    let mut other = lost(c, g);
+    other.set_msg_type(MessageType::MsgHeartbeatResponse);
+    assert!(!c.keeps_match(&other));
+    let old = says(g, MessageType::MsgAppendResponse, term - 1, true, 0);
+    assert!(!c.keeps_match(&old));
+    let short = says(g, MessageType::MsgAppendResponse, term, true, matched(c, g));
+    assert!(!c.keeps_match(&short));
+    assert!(c.keeps_match(&lost(c, g)));
+    // (past the while, as Raft has it)
+    c.ticks += KEEPS_MATCH;
+    assert!(!c.keeps_match(&lost(c, f)));
+    assert!(!c.keeps_match(&lost(c, g)));
+    // (`f` took an append: its while begins again, `g`'s goes on)
+    let took = says(f, MessageType::MsgAppendResponse, term, false, 0);
+    assert!(!c.keeps_match(&took));
+    assert!(c.keeps_match(&lost(c, f)));
+    assert!(!c.keeps_match(&lost(c, g)));
+}
+
 /// Why: a node that was behind the log copies a peer's files, and the cell takes writes meanwhile. It
 /// then says where its log is, and is to be sent the rest at once: were it a second later, a cell
 /// that is written to fast would have dropped that by then, and the node would copy for ever.
@@ -7394,4 +7535,60 @@ fn an_edition_is_asked_for_the_cell_s_batch_with_the_leader_s_clock_and_the_cell
         !asked.is_empty() && clock.into_iter().all(|ms| ms > from && ms <= s.now),
         "{asked:?}"
     );
+}
+
+/// Why: an operator sees by a node's count of passes that retention runs on it. Only the leader
+/// says what goes, by its own log's bytes, and a follower's are not quite the same (its seals, its
+/// last segment): it may be a little past its cap when the leader is not, and no drop comes in a
+/// quiet cell. Were its pass to wait for its own log to be under the cap, its count would stop
+/// for good (storage.feature, the cluster whose logs fill).
+#[test]
+fn every_node_counts_a_pass_once_it_applied_the_cell_s_drop_by_cap() {
+    for seed in 0..4u64 {
+        let mut s = Sim::new(seed);
+        (0..N).for_each(|n| s.stop(n));
+        (s.segment, s.retains, s.bulk) = (32 << 10, Some(256 << 10), 1000);
+        s.in_order = true;
+        (0..N).for_each(|n| s.start(n));
+        // (no pass counts while a drop the node applied is not done, nor at the leader while its
+        // log is past its bounds; each of those is seen)
+        let mut seen = [false; 2];
+        let mut check = |s: &mut Sim| {
+            let now = s.now;
+            for n in 0..N {
+                let c = s.core(n);
+                let to = c.sealed_drop.0;
+                let undone = to < c.table.left.oldest || to > c.unlinked;
+                let over = c.leads() && c.over(now).is_some();
+                let retained = c.retained(now);
+                assert!(!(retained && (undone || over)), "seed {seed}, node {n}");
+                seen[0] |= undone;
+                seen[1] |= over && !undone;
+            }
+        };
+        for i in 0..6000 {
+            turn(&mut s);
+            s.append(i % N);
+            check(&mut s);
+        }
+        let mut passed = [false; N as usize];
+        for _ in 0..3000 {
+            turn(&mut s);
+            check(&mut s);
+            let now = s.now;
+            (0..N).for_each(|n| passed[n as usize] |= s.core(n).retained(now));
+        }
+        assert!(seen.iter().all(|&s| s), "seed {seed}: {seen:?}");
+        let leader = s.core(0).leader();
+        let oldest: Vec<u64> = (0..N).map(|n| s.core(n).table.left.oldest).collect();
+        assert!(oldest[0] > 1, "seed {seed}: nothing was dropped");
+        assert!(
+            oldest.iter().all(|&o| o == oldest[0]),
+            "seed {seed}: {oldest:?}"
+        );
+        assert!(
+            passed.iter().all(|&p| p),
+            "seed {seed}: {passed:?}, {leader:?} leads"
+        );
+    }
 }

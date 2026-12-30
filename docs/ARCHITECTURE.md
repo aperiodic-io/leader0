@@ -17,6 +17,13 @@ Raft. [proposals/cell.md](proposals/cell.md) says why, and what is not built.
 * One thread polls the sockets and orders; the log is written and reads are served beside it.
 * `retention_bytes` drops the oldest of the one log, whoever wrote it. `log_shares` in the node
   config, `{ "<prefix>": bytes }`, gives each tenant's prefix its share; see below.
+* The leader decides what retention drops, by its own log's bytes and its own `retention_bytes`
+  and `retention_ms`, and puts the drop in the log for every node to take the same
+  (`Core::retain`, rule `drop_by_log`). A follower's log is not quite the leader's in bytes (its
+  seals, its last segment), so a follower can hold up to about a segment past the cap until the
+  next drop, and more if its own cap is less than the leader's. A node's pass counts
+  (`leader0_retention_seconds_count`, once each `retention_interval_ms`) once it has applied the
+  cell's last drop and, on the leader, once its log is within its bounds (`Core::retained`).
 * A leader's death stops writes for an election. Clients send their batches again, and each is
   stored once.
 * **Known limit: a node that starts while another is down waits about 10 s.** With node B down,
@@ -25,6 +32,23 @@ Raft. [proposals/cell.md](proposals/cell.md) says why, and what is not built.
   `crates/cell/src/core.rs`). A alone is no majority, so writes stall up to about 10 s after C is
   back, or until B is. It guards against a disk put back from an older copy: what that disk lost is
   then still with the node that C waits to hear.
+* **Known limit: a disk that lost what it synced is refused while the leader that heard it leads.**
+  A node whose log ends before what it told its leader it has exits with status 70 ("its disk lost
+  what it had synced", `core::Short`) once that leader's heartbeat names an entry past the end
+  (rule `beats` of `CellRewind`, crates/models/src/cell_rewind.rs). A leader of a later term never
+  heard it, and the others' ends do not tell a lost tail from a node behind: that leader fills the
+  node from where its log ends, as it does any node behind, and the node runs on with every
+  acknowledged batch. Nothing acknowledged is lost either way (`CellRewind`'s invariants hold
+  without the exit); what is missing is the operator's word that the disk lost synced records.
+  Remembering the end a node acknowledged across a change of leader is deferred
+  (docs/SIMPLIFICATION.md, section 6). Scenarios: `features/damage.feature`, the lost records
+  refused, and a node met by a leader of a later term filled again.
+  That leader, out of touch with the node while it was down, is told where its log ends and would
+  take it back there; it leaves that answer out for 5 ticks (`Core::keeps_match`, rule
+  `keeps_match`), and its heartbeat ends the node first. Two cases are filled again, as before,
+  not refused: a node whose log differs from the leader's below the commit but is not shorter (a
+  copy of its disk put back, with an old term's entries there), which no heartbeat ends (rule
+  `ends_first`), and a node whose heartbeats are all lost in those 5 ticks.
 
 ### Shares of the log (`log_shares`)
 
@@ -170,7 +194,7 @@ batches that is ~170 MB, independent of retention.
 ## The write gate: refused before the disk is full
 
 A write or an fsync that fails is fatal ("ack means durable"): the log refuses every later
-write and the node exits for its supervisor to restart it (diskfull.feature). A disk that fills
+write and the node exits for its supervisor to restart it (single-node.feature). A disk that fills
 up must therefore not be how a node finds out it is full. The write gate (`leader0_node::gate`;
 the WriteGate model, `crates/models/src/gate.rs`) refuses new writes before then:
 
@@ -2333,8 +2357,9 @@ on (every address changes at once, "TLS" above), adopting `peer_token` (a node t
 refuses a peer that does not, "Tenants: scoped tokens"), a new CA (read once).
 
 Config defaults that changed (a config that names the field keeps what it says):
-- **`fallocate_spares`**: unset, a write-caching node (`flush_delay_ms` > 0) reserves its
-  spare segments by `fallocate`, a node that fsyncs every group zero-fills them. Configs
+- **`fallocate_spares`**: unset, a cell reserves its spare segments by `fallocate`
+  (`crates/cell/src/node.rs`: zeros are written ahead at 64 MiB/s at the most); the old
+  engine's write-caching node did too, and its node that fsyncs every group zero-filled them. Configs
   that `leader0-node init` wrote before carry `"fallocate_spares": false`: on a write-caching
   node that keeps the zeros between its deferred fsyncs (ack p99 up to 2x), the node warns of
   it at the start, and `leader0_spares_zeroed_total` keeps rising. Remove the line from each
@@ -2907,6 +2932,7 @@ saying it is not built yet or dropped (`crates/cell/src/config.rs`), and so is o
 releases before's mesh and one that is no setting at all; the two settings of the object store's
 packs alone are read and do nothing. A restore from the archive is built.
 
+- **A cell does not check its log's batch formats at its start.** A batch of another format is stored and served as it is, and every SDK's decoder refuses it, naming the format (`formats.feature`).
 - **Compacted streams (`compacted`, `compacted_stream_bytes_max`): dropped, not before 1.0.** A stream cannot keep the newest value of each key: it is kept by age and size alone. They come back, if ever, on the cell, with their model first. Scenarios removed: "A compacted stream at its cap refuses a new key and takes an overwrite of no more bytes"; "A stream past a cap lowered across a restart still serves its values, and only growth is refused"; "The newest values of a stream too large for one answer say to read it from a consumer"; "A consumer reads every put of a compacted stream's key, on a node with a dedup window"; "The archive holds every put of a compacted stream's key, and a restore gives back the newest"; "Dedup ids on many streams, a compacted stream of many keys, many reader groups"; "The newest values hold a put that node <node> missed"; "A value deleted while node <node> was down does not come back"; "A node that refuses a damaged compacted snapshot is recovered from its peers, as the runbook says".
 - **Write caching (`flush_delay_ms`).** Until it is back every append waits for a disk sync: no lower latency is to be had by giving that up. Scenarios removed: "With write caching, a subscriber that stops reading while 900 batches are written gets each of them once and in order when it reads again"; "With write caching, what a node acknowledged and lost in a power cut is still on its peers"; "With write caching, two nodes that lose power at the same moment lose nothing the third still holds"; "With write caching, a node back from a power cut tells no reader that it has all of a stream until it followed its peers"; "With write caching and one copy, a power cut loses batches the node acknowledged"; "A node that lost power under write caching starts though its operator has turned write caching off"; "Damage followed by later data stops the node, though its operator has turned write caching on"; "Appends are answered within seconds while a capped log rolls and retention copies forward"; "A write-caching node whose config does not name the spare fill writes no spare of zeros and keeps acknowledging across rolls"; "A node whose fsync fails while a client holds its drain exits 70 at the deadline". They come back with the feature.
 - **A cap on a stream's writer logs (`max_writer_logs_per_stream`).** Until it is back nothing stops one stream from gathering writer logs without end. Scenarios removed: "A stream at its cap refuses a new writer and takes its writers' retries, across a restart". They come back with the feature.
@@ -2918,9 +2944,9 @@ packs alone are read and do nothing. A restore from the archive is built.
 - **Tiered streams (`tier`, `remote_retention_ms`).** Until they are back no stream can keep history in the object store that has left the disk, and be read from there. Scenarios removed: "A tiered stream read from the start after its age limit on the node is served whole from the store, and listed"; "A tiered stream's writer goes on past the age limit while what is past it leaves the disk, through kills, and a cursor reads it all back"; "A tiered stream reads whole across a compaction of its pack, the node killed, and the node replaced empty"; "With the store unreachable a tiered stream stays on the node, and a mirrored one goes by its age limit"; "Restarted with the store unreachable, a node reads a tiered stream it holds from its disk"; "With the store unreachable a tiered stream's delete is refused, to be tried again, and a mirrored one's goes through"; "A tiered stream kept in the store for a time loses its oldest batches there, and a read says where it begins". They come back with the feature.
 - **A busy stream's own packs and a limit on uploads (`split_stream_bytes`, `upload_bytes_per_sec`).** Until they are back a busy stream shares its packs with the others, and uploads cannot be slowed to spare appends. Scenarios removed: "A busy stream's batches go to packs of its own, so its age limit leaves the other streams' packs as they were, and they read whole"; "With an upload limit, appends keep their latency while a backlog uploads, and the node says its uploads waited". They come back with the feature.
 - **Moving a tenant from one cell to another.** The mover is built (`crates/cell/src/mover.rs`, the model `CellMove`), and no command runs it. Until it is, a cell's tenants stay in it: more capacity is a new cell for new tenants. Nor does a cell take a node out for good or a fourth node: it is of the nodes its configs name, one or three (`leader0-node voters` and `place` are refused by name; docs/runbooks/replace-a-node.md).
-- **A panicking request failing alone.** Until it is back one bad request can take the node down. Scenarios removed: "A read that panics fails alone, and the node goes on serving"; "An append that panics leaves what is acknowledged after its frame readable"; "A node whose WAL thread panics aborts, and comes back whole on restart".
+- **A panicking append failing alone.** A panic in a read's job fails that read (`node::caught`) and the node goes on; a panic on the log's thread aborts the node (`panics`), which restarts whole. An append that panics in the node's loop ends the node (exit status 101) too: one bad append takes it down, and what it acknowledged is held when it comes back (`panic.feature`).
 - **Idle streams leaving memory (`dormant_after_ms`, `hot_streams_bytes`).** Until it is back the node's memory grows with every stream that was ever written, idle or not. Scenarios removed: "Streams that come faster than their segment fills leave RAM all the same".
-- **A bound on what retention copies forward (`copy_ratio`): dropped.** A cell copies nothing forward in its log: what streams keep past the cap is in a file of its own (`old-N`), at most half the cap. Scenarios removed: "A node says at its start that its streams retain most of its cap"; "A node told to bound its copies copies forward no more than it takes in"; "A node whose class of streams retains more than its copies allow says so when it first cuts one"; "A node whose streams retain more than its copies allow cuts them, with no copy_ratio set".
+- **A bound on what retention copies forward (`copy_ratio`): dropped.** A cell copies nothing forward in its log: what streams keep past the cap is in a file of its own (`old-N`), at most half the cap. Scenarios removed: "A node says at its start that its streams retain most of its cap"; "A node whose streams retain half of its cap says nothing of it"; "A node told to bound its copies copies forward no more than it takes in"; "A node whose class of streams retains more than its copies allow says so when it first cuts one"; "A node whose streams retain more than its copies allow cuts them, with no copy_ratio set".
 - **Some metrics (appends per token prefix, index entries in memory, what appends waited for, peer links).** Until they are back an operator cannot see which tenant sends the traffic, what the index takes, what held up an append, or whether a peer's link is up. Scenarios removed: "A tenant's traffic is counted under its prefix, and no token is in the metrics"; "A node counts what its index holds in RAM"; "A node says what its appends waited for and who held it up"; "A node closes its idle connections to its peers, says they are up, and opens them again for an append".
 
 ## Not implemented

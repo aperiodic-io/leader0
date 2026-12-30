@@ -4,7 +4,7 @@ Feature: A tenant lists its streams
   streams under its prefix and gets every one that holds something, in order, wherever in the
   cluster each is stored: not another tenant's, and not one it deleted.
 
-  @node
+  @core
   Scenario: A tenant lists its sessions through any node, with a node killed and restarted
     Given a 1-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
     When the tenant "acme" appends 3 batches of 500 bytes to stream "acme/session-1" with 1 copies

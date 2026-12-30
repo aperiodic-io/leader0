@@ -163,23 +163,106 @@ pub async fn not_leading(w: &mut Mesh, i: usize) {
     w.wait_ready(i).await;
 }
 
-#[then(
-    regex = r#"^a consumer that seeks to the first batch by time on node (\d+) is refused, saying "([^"]+)"$"#
-)]
-pub async fn seek_refused(w: &mut Mesh, i: usize, why: String) {
-    let e = seek_first(w, i)
-        .await
-        .expect_err("placed past what it was never given");
-    assert!(format!("{e:#}").contains(&why), "{e:#}");
+/// The node that leads, of those that run, and its term (`leader0_term`).
+async fn leads(w: &mut Mesh) -> (usize, u64) {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        for l in archive::up(w) {
+            if archive::gauge(w, l, "leader0_control_leader").await == 1.0 {
+                return (l, archive::gauge(w, l, "leader0_term").await as u64);
+            }
+        }
+        assert!(Instant::now() < until, "no node leads");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
+#[when(regex = r"^the node that leads and its term are noted$")]
+pub async fn leader_noted(w: &mut Mesh) {
+    w.led = Some(leads(w).await);
+}
+
+/// What a node does with a log that ends before what it said it had: the leader that heard it say
+/// so names an entry past the end in its heartbeats, and the node exits (`core::Short`). A leader
+/// of a later term has not heard it, and fills it from where it ends, as it does a node behind:
+/// it runs on (docs/ARCHITECTURE.md's known limit of a disk that lost what it synced). Which of
+/// the two is the leader's to say: on a busy runner a leader is elected while the node is down.
+/// Either way it is not silent: it exits, or it holds every acknowledged batch again, and is
+/// then stopped for the scenario to go on alike. The step prints which it saw.
 #[then(
-    regex = r"^a consumer that reads from the start on node (\d+) is given an error, not an end$"
+    regex = r#"^node (\d+) exits with status 70 within (\d+) seconds, saying "([^"]+)", while the noted node leads in its term; and otherwise holds every acknowledged batch again$"#
 )]
-pub async fn read_refused(w: &mut Mesh, i: usize) {
-    let f = read_start(w, i).await.map(|f| f.body.len());
-    assert!(
-        f.is_err(),
-        "an answer of {f:?} bytes: the consumer takes it for all there is"
-    );
+pub async fn exits_or_filled(w: &mut Mesh, i: usize, secs: u64, said: String) {
+    let led = w.led.expect("a leader noted");
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let exited = w.procs.lock().unwrap()[i]
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap();
+        if let Some(st) = exited {
+            assert_eq!(st.code(), Some(70), "{st:?}: {}", w.node_log(i));
+            assert!(w.node_log(i).contains(&said), "{}", w.node_log(i));
+            println!(
+                "      (exited 70: node {} leads in term {}, as noted)",
+                led.0, led.1
+            );
+            w.procs.lock().unwrap()[i] = None;
+            return;
+        }
+        let now = leads(w).await;
+        if now != led {
+            println!(
+                "      (term changed, filled again: node {} led in term {}; node {} leads in term {})",
+                led.0, led.1, now.0, now.1
+            );
+            let ws = w.writers.last().unwrap();
+            let seqs: Vec<u64> = (0..ws.acked).collect();
+            while (w.fetch(i, ws, &seqs).await.len() as u64) < ws.acked {
+                assert!(
+                    Instant::now() < deadline,
+                    "node {i} runs, and does not hold every acknowledged batch"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            w.kill(i);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node {i} still runs, and node {} leads in term {}",
+            led.0,
+            led.1
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Its process has not exited, a few heartbeats after it was found to hold all.
+#[then(regex = r"^node (\d+) runs$")]
+pub async fn runs(w: &mut Mesh, i: usize) {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let exited = w.procs.lock().unwrap()[i]
+        .as_mut()
+        .unwrap()
+        .try_wait()
+        .unwrap();
+    assert!(exited.is_none(), "node {i}: {exited:?}: {}", w.node_log(i));
+}
+
+#[when(regex = r"^the node that leads is killed and restarted, and a node leads again$")]
+pub async fn leader_restarted(w: &mut Mesh) {
+    let (l, term) = leads(w).await;
+    w.kill(l);
+    w.start(l);
+    w.wait_ready(l).await;
+    let until = Instant::now() + Duration::from_secs(30);
+    while leads(w).await.1 <= term {
+        assert!(
+            Instant::now() < until,
+            "no node leads in a term after {term}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

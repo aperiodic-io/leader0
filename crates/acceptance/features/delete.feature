@@ -35,7 +35,7 @@ Feature: A deleted stream is gone from every node, for good
     Then every node, read as the frozen nodes run again, holds no batch of stream "gone-behind"
     And stream "gone-behind" holds no batch on any node
 
-  @node
+  @core
   Scenario: A tenant deletes its own streams and no one else's
     Given a 1-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
     When the tenant "acme" appends 10 batches of 500 bytes to stream "acme/session-1" with 1 copies
