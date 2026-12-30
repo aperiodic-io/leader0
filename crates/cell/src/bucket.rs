@@ -15,9 +15,9 @@ use bytes::Bytes;
 use leader0_export::archive::{
     Entry, Item, decode_chunk, encode_chunk, encode_pack, pack_index, scope,
 };
+use leader0_export::config::ObjectStoreConfig;
 use leader0_export::obj::{self, Bucket};
-use leader0_node::proto::{Batch, LogId};
-use leader0_node::tier::ObjectStoreConfig;
+use leader0_export::proto::{Batch, LogId};
 use leader0_wire::control::{Command, Suspension};
 use object_store::path::Path;
 use object_store::{ObjectStore, PutMode};

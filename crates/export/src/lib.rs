@@ -31,11 +31,14 @@ macro_rules! test_pub {
 pub mod archive;
 pub use leader0_storage::clock;
 pub mod config;
+pub mod disk;
 #[cfg(feature = "export")]
 pub mod export;
 pub mod metrics;
 pub mod obj;
 pub mod pass;
+pub mod recovery;
+pub mod seed;
 use leader0_wire::cursor::now_ms;
 pub use leader0_wire::proto;
 pub mod sigterm;

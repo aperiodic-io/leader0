@@ -269,23 +269,6 @@ async fn as_many_series_at_ten_sessions_as_at_seventy_and_a_scrape_loads_no_idle
     );
 }
 
-#[test]
-fn a_path_gone_since_it_was_listed_holds_nothing_and_has_no_volume() {
-    let gone = std::path::Path::new("/nonexistent/leader0");
-    assert_eq!(du(gone), 0);
-    assert_eq!(volume(gone), None);
-}
-
-/// Why (found by the Jepsen suite, jepsen/README.md): a filesystem with no statfs (LazyFS
-/// 0.3.0, some FUSE ones) reports a volume of 0 blocks; taken as 0 bytes free it closed the
-/// write gate for good. A volume of no size is not known (the gate's disk half then open).
-#[test]
-fn a_volume_of_no_size_is_not_known() {
-    assert_eq!(volume_of(0, 0, 4096), None);
-    assert_eq!(volume_of(0, 10, 4096), Some((0, 40960)));
-    assert_eq!(volume_of(3, 10, 512), Some((1536, 5120)));
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retention_pass_is_timed() {
     // Why: the first time a node reaches its cap, copy-forward starts (about 4.5 h into a

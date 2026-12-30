@@ -60,7 +60,7 @@ impl Up {
         let (of, dir) = (disk.clone(), cfg.data_dir.clone());
         let room = move || {
             let of = Some(of.load(Relaxed)).filter(|&n| n > 0)?;
-            Some(of.saturating_sub(leader0_node::node::du(&dir)))
+            Some(of.saturating_sub(leader0_export::disk::du(&dir)))
         };
         let refused = refused(&cfg.data_dir);
         let at = std::thread::spawn(move || {
@@ -2865,7 +2865,7 @@ fn a_cell_whose_disks_fill_refuses_writes_and_goes_on_once_there_is_room() {
     let cell = Cell::new(3, |_| {});
     let l = leader(&cell, &[0, 1, 2]);
     let size = |n: usize, mb: u64| (cell.up[n].as_ref().unwrap().disk).store(mb << 20, Relaxed);
-    let used = |n: usize| leader0_node::node::du(&cell.cfgs[n].data_dir);
+    let used = |n: usize| leader0_export::disk::du(&cell.cfgs[n].data_dir);
     (0..3).for_each(|n| size(n, 24));
     let of = log("a", "w", 1);
     let (mut all, mut to) = (vec![], cell.to(l));
@@ -2939,7 +2939,7 @@ fn a_position_is_in_the_log_with_each_name_once() {
         to.store(1, &batch(&log("a", &w, 1), 0, 5, 0)),
         AckStatus::Ok
     );
-    let used = || leader0_node::node::du(&cell.cfgs[0].data_dir);
+    let used = || leader0_export::disk::du(&cell.cfgs[0].data_dir);
     let had = used();
     // (the first counts, as where positions are joined)
     let mut cursor = vec![(w.clone(), 1, 3)];

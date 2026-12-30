@@ -15,7 +15,7 @@
 use crate::op::{self, Kind};
 use crate::table::{Born, Rec, Table};
 use bytes::Bytes;
-use leader0_node::node::digests;
+use leader0_export::seed::digests;
 use leader0_wire::proto::{Batch, OWNER};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashSet, VecDeque};

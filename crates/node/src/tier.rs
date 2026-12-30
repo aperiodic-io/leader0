@@ -44,23 +44,15 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use object_store::path::Path;
 use object_store::{ObjectStore, PutMode};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// About what a chunk holds of batches.
-pub const CHUNK_BYTES: usize = 8 << 20;
+pub use leader0_export::config::{CHUNK_BYTES, Destination, ObjectStoreConfig, PACK_BYTES};
 /// No chunk is larger (a chunk ends within one batch past `CHUNK_BYTES`), and a restore
 /// reads nothing larger into memory.
 pub const MAX_OBJECT: u64 = (CHUNK_BYTES + 2 * crate::proto::MAX_FRAME_BYTES) as u64;
-/// About what a pack holds before it is put (a test's packs are small: a pass puts several).
-pub const PACK_BYTES: usize = if cfg!(any(test, feature = "test-util")) {
-    32 << 10
-} else {
-    CHUNK_BYTES
-};
 /// No pack is larger: `PACK_BYTES` of chunks and their entries, or one chunk and its entry.
 pub const MAX_PACK: u64 = MAX_OBJECT + (1 << 18);
 /// What a read of a pack's index asks for first: the whole index, but for a pack of thousands
@@ -76,87 +68,6 @@ pub const INDEX_READ: u64 = if cfg!(any(test, feature = "test-util")) {
 // Limitation: one listing and a read of every pack's index an hour; the packs' indexes in a
 // table of their own if a store holds more than that should read
 const SWEEP: Duration = Duration::from_secs(3600);
-
-/// The object store a node keeps its logs' chunks in (`NodeConfig::object_store`): the
-/// default destination, and (Enterprise) those a tenant can name.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ObjectStoreConfig {
-    /// `s3://bucket/prefix`, or `file:///dir` (a directory of one writer process: a cluster's
-    /// nodes share one in tests and development only): the default destination, the streams of no tenant and of a tenant that names none.
-    pub url: String,
-    /// The store's options by `object_store`'s names, over the `AWS_*` variables. A
-    /// credential belongs in the environment, or in a file the options name.
-    #[serde(default)]
-    pub options: BTreeMap<String, String>,
-    /// What one call to the store may take, its retries included.
-    #[serde(default = "timeout_ms")]
-    pub timeout_ms: u64,
-    /// How often a pass runs: with the time a pack takes to upload, the recovery point while
-    /// the store answers (`leader0_archive_lag_seconds`).
-    #[serde(default = "interval_ms")]
-    pub interval_ms: u64,
-    /// A pack whose live chunks are fewer bytes than this percent of it is put again with
-    /// them alone (one with a deleted log's chunk at once).
-    #[serde(default = "pack_live_percent")]
-    pub pack_live_percent: u8,
-    /// A pack compaction put again is removed this long after its rewrite read back: a read
-    /// of it under way meanwhile still finds it.
-    #[serde(default = "compact_grace_ms")]
-    pub compact_grace_ms: u64,
-    /// A stream that puts at least this many bytes in a pass's pack of its scope is put in a
-    /// pack of its own (audit §7.2): its retention then removes that pack whole, never puts
-    /// the quiet streams' again. 0: never.
-    #[serde(default = "split_stream_bytes")]
-    pub split_stream_bytes: u64,
-    /// The bytes a second the node's background PUTs (packs, compaction, the export) may
-    /// take, past a burst (`obj::Uploads`): ingest keeps the disk and the network while a
-    /// backlog uploads. None: no limit. Lifted while the disk write gate is closed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upload_bytes_per_sec: Option<u64>,
-    /// What the upload limit saves up while idle, and puts at once.
-    #[serde(default = "upload_burst_bytes")]
-    pub upload_burst_bytes: u64,
-    /// Enterprise: a node whose heartbeat in a destination is older than this is taken for
-    /// gone, and the next node of each of its streams' lists puts them. Longer than a pass
-    /// takes. None: 30 s.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub takeover_ms: Option<u64>,
-    /// Enterprise: the destinations a tenant's record can name (`leader0-node tenant
-    /// --archive`), by name: 1 to 32 of a-z, 0-9 and `-`, and not `default`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub destinations: BTreeMap<String, Destination>,
-}
-
-/// A store a tenant's streams go to (`ObjectStoreConfig::destinations`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Destination {
-    /// `s3://bucket/prefix`, or `file:///dir`, as `ObjectStoreConfig::url`.
-    pub url: String,
-    /// The store's options by `object_store`'s names, over the `AWS_*` variables.
-    #[serde(default)]
-    pub options: BTreeMap<String, String>,
-}
-
-fn timeout_ms() -> u64 {
-    10_000
-}
-fn interval_ms() -> u64 {
-    5_000
-}
-fn pack_live_percent() -> u8 {
-    50
-}
-fn compact_grace_ms() -> u64 {
-    60_000
-}
-fn split_stream_bytes() -> u64 {
-    PACK_BYTES as u64 / 4
-}
-fn upload_burst_bytes() -> u64 {
-    2 * CHUNK_BYTES as u64
-}
 
 /// Counted since the node started, for one store.
 #[derive(Default)]

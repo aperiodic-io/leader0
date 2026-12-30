@@ -74,7 +74,7 @@ jobs:
     env:
       RUN: "cargo llvm-cov nextest --workspace --exclude leader0-models --no-report --no-fail-fast --partition hash:${{ matrix.shard }}/3"
       FORMAL: "test(/(^|::)(props|model)(_[a-z_]+)?::/)"
-      DISK: "package(leader0-storage) | (package(leader0-export) & test(/^summary::/)) | (package(leader0-node) & test(/^(wal|owned::model_group|node::props_metrics|node::props_volume)::/))"
+      DISK: "package(leader0-storage) | (package(leader0-export) & test(/^(summary|disk)::/)) | (package(leader0-node) & test(/^(wal|owned::model_group|node::props_metrics|node::props_volume)::/))"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2

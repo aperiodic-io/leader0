@@ -1,7 +1,8 @@
 //! The nodes' dedup seed: a node drops an event whose dedup id's digest it saw within the
 //! window, and a digest seeded by something public (the stream's name) lets a producer craft two
 //! ids of one digest, the second dropped as a duplicate of the first. Each node seeds its digests
-//! by a secret of its own, drawn at its start and held in memory alone (`dedup::secret`).
+//! by a secret of its own, drawn at its start and held in memory alone
+//! (`leader0_export::seed::secret`).
 //!
 //! Actions: `Send` (a producer appends an event of id `K`, `X` or `Y` to a node: `LocalNode::
 //! begin_local` checks the window by `digests`, and the batch's other node records the ids it
@@ -17,8 +18,8 @@
 //!   (a new secret) and a failover to the other node (another secret).
 //!
 //! Its rules, a switch each:
-//! - `secret`: the seed is a secret (`dedup::secret`, drawn at random). Off: the stream's name,
-//!   as before an earlier change, and `X` drops `Y` (`NoWrongDrop`).
+//! - `secret`: the seed is a secret (`leader0_export::seed::secret`, drawn at random). Off: the
+//!   stream's name, as before an earlier change, and `X` drops `Y` (`NoWrongDrop`).
 //! - `local`: a replica records a batch's ids by its own digests of the batch's keys
 //!   (`digests` on the replica, `Node::replicate`; a repair's alike). Off: it records the
 //!   origin's digests, by the origin's secret, and a retry failed over to it is stored again
