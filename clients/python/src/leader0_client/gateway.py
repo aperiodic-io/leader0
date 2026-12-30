@@ -909,6 +909,11 @@ class Journal:
             return result
 
 
+# How often an idle wait (`Requester.reply`, `Mailbox.next`) looks again, in seconds; it starts no
+# look with less than this left before its deadline.
+POLL = 0.05
+
+
 class Requester:
     """A requester (`Leader0.requester`): sends a request at a time
     and takes its reply by correlation id from its reply stream, as the Rust SDK's
@@ -932,7 +937,7 @@ class Requester:
         self._leader0.send(stream, Message(id, self.reply_to, body))
         return id
 
-    # Limitation: polls every 50 ms, as the Rust SDK's `reply`; a tail if reply latency matters
+    # Limitation: polls every `POLL`, as the Rust SDK's `reply`; a tail if reply latency matters
     def reply(self, id: str, timeout: float = 30.0) -> Message | None:
         """The reply to request `id`, passing over every other (a late reply to a request
         given up, a duplicate), or None if none came in `timeout` seconds."""
@@ -957,7 +962,11 @@ class Requester:
                 return None
             wait = min(left, self._leader0._timeout)
             if not page.events:
-                time.sleep(min(0.05, left))
+                # (a look with less than a poll's interval left could only time out, and a try
+                # timed out closes the kept connection: the wait is over)
+                if left <= POLL:
+                    return None
+                time.sleep(min(POLL, left - POLL))
 
 
 class Mailbox:
@@ -982,11 +991,14 @@ class Mailbox:
                 page = self._leader0.read(self.stream, self._cursor, _deadline=deadline if wait > 0 else None)
             except _Expired:
                 return []
-            if page.events or time.monotonic() >= deadline:
+            # (no look with less than a poll's interval left: it could only time out, and a try
+            # timed out closes the kept connection)
+            left = deadline - time.monotonic()
+            if page.events or left <= POLL:
                 got = _messages(page, self.stream)
                 self._cursor = page.cursor
                 return got
-            time.sleep(0.05)
+            time.sleep(min(POLL, left - POLL))
 
     def commit(self) -> None:
         """Commits what it read as its group's position: a restart reads on from here."""
