@@ -1919,6 +1919,30 @@ mod model_follow {
         });
     }
 
+    /// Why (rule 6): an ack of an append that is gone already (a twin told it first) is the home's
+    /// only if it is of the home's own attempt. Another node's, taken for the home's, would keep a
+    /// home that stored none of its own when a node lists another first.
+    #[test]
+    fn a_late_ack_of_another_node_does_not_keep_the_home() {
+        paused().block_on(async {
+            let k = Cluster::start(2).await;
+            let c = k.client().await;
+            let (f, home) = (c.follower(), c.new_home(0));
+            let ack = Ack {
+                status: AckStatus::Ok,
+                copies: 1,
+                nodes: vec![],
+                crc: 0,
+            };
+            let was = home.0.lock().stored.home;
+            f.ended(&home, 7, None, &Ok(Ok(ack.clone())));
+            assert_eq!((home.listed(1), home.0.lock().stored.home), (1, was));
+            let count = home.0.lock().count;
+            f.ended(&home, 7, Some(count), &Ok(Ok(ack)));
+            assert_eq!(home.listed(1), 0, "the home's own late ack");
+        });
+    }
+
     /// Why: an append that is settled, refused or given up must not be sent again when its home
     /// moves, nor another's be let go in its place; and an attempt that its home began is told
     /// to it even as it ends, for that one may store what another refused.
