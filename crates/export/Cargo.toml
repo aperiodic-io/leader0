@@ -11,7 +11,7 @@ version.workspace = true
 # The derived Parquet + Delta Log export (`export`, leader0-node's `export`): the `parquet`
 # crate's writer, off by default (its build time and size); and the export's tables in the
 # node's database.
-export = ["dep:parquet", "dep:apache-avro", "dep:miniz_oxide", "dep:rand", "dep:serde_json"]
+export = ["dep:parquet", "dep:apache-avro", "dep:miniz_oxide", "dep:rand"]
 # (the decoders of the export's Iceberg files, to the fuzz targets: `export::fuzz`)
 fuzz = ["export"]
 # (the export's database calls on the calling thread: leader0-node's `sim`)
@@ -23,6 +23,9 @@ test-util = []
 # tests, by their dev-dependency, and the binaries a workspace test run builds with them (feature
 # unification); never a shipped or an acceptance build: scripts/shipped-features.sh)
 test-sizes = []
+# (the Enterprise edition's defaults, leader0-node's `enterprise`: three copies of a stream,
+# `config::copies`)
+enterprise = []
 
 [dependencies]
 leader0-storage = { path = "../storage" }
@@ -48,7 +51,7 @@ miniz_oxide = { version = "0.9.1", optional = true }
 rand = { version = "0.9", optional = true }
 # (a dedup id's digest, `seed`; the export's ids)
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-serde_json = { version = "1", optional = true }
+serde_json = "1"
 
 [dev-dependencies]
 proptest = "1"

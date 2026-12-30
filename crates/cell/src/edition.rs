@@ -9,7 +9,7 @@ use crate::op::Kind;
 use crate::suspensions::Suspensions;
 use anyhow::Result;
 use bytes::Bytes;
-use leader0_node::node::NodeConfig;
+use leader0_export::config::NodeConfig;
 use leader0_wire::control::{Command, Level, Scope, Suspension};
 use leader0_wire::keys::Presented;
 use leader0_wire::proto::{Control, ControlResp};

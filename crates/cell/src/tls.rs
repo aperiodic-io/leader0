@@ -2,7 +2,7 @@
 //! what it dials its peers with. A peer that is dialled is known by its certificate (of the cell's CA,
 //! for the host its address names), and one that dials by the peers' token, as every client is.
 use anyhow::{Context, Result, ensure};
-use leader0_node::node::NodeConfig;
+use leader0_export::config::NodeConfig;
 use leader0_wire::serve::TlsConfig;
 use leader0_wire::transport::{Addr, acceptor};
 use parking_lot::Mutex;
@@ -348,7 +348,7 @@ pub mod model {
     #[test]
     fn a_config_of_both_is_refused() {
         let d = tempfile::tempdir().unwrap();
-        let peer = |addr: &str| leader0_node::node::PeerConfig {
+        let peer = |addr: &str| leader0_export::config::PeerConfig {
             group: None,
             id: 1,
             domain: "b".into(),

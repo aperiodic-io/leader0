@@ -9,7 +9,7 @@ mod model_power;
 use super::*;
 use crate::serve::{FEED_OUT, FEED_READ, FEEDS_PER_CONN, INFLATE, JSON, LOOKS, NAMES_PER_CONN};
 use crate::table::{self, Done, Refusal};
-use leader0_node::node::PeerConfig;
+use leader0_export::config::PeerConfig;
 use leader0_wire::owned::ControlEvent;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -8600,7 +8600,7 @@ fn what_a_key_s_holder_sends_is_looked_at_once_it_is_let_in() {
 fn a_key_runs_out_by_the_cell_s_clock() {
     use crate::edition::{State as _, model::Names};
     let (_dir, mut n, _to, t) = lone(|_| {});
-    let peer = |id| leader0_node::node::PeerConfig {
+    let peer = |id| leader0_export::config::PeerConfig {
         group: None,
         id,
         domain: String::new(),

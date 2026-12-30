@@ -21,8 +21,8 @@ fuzz = ["export", "leader0-export/fuzz"]
 # Dev-only, for a deterministic simulation: turmoil's sockets (`transport`), a WAL answer waited for
 # in no virtual time (`Wal::durable`), and the log on the simulated host's disk (`leader0-storage`'s).
 sim = ["leader0-wire/sim", "leader0-storage/sim", "leader0-export/sim"]
-# The Enterprise edition's defaults (three copies of a stream: `node::copies`), on by default.
-enterprise = []
+# The Enterprise edition's defaults (three copies of a stream: leader0-export's `config::copies`), on by default.
+enterprise = ["leader0-export/enterprise"]
 
 # The export's compactor, a process of its own beside the nodes (leader0-export's `export::compactor`)
 [[bin]]

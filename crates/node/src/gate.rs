@@ -17,12 +17,7 @@ pub const MEMORY: usize = 1;
 pub const LOG: usize = 2;
 pub const RESOURCES: [&str; 3] = ["disk", "memory", "log"];
 
-/// The segments the log keeps room for (of 1,336: new writes are refused past 1,300), its
-/// `disk_reserve_bytes`: what the writes under way begin, and what retention writes before it
-/// drops any (its copies forward, a delete's seal). A log without room refuses the write itself
-/// (`leader0_storage::Error::Full`), and one that is on its way to a peer, or claimed its dedup
-/// ids, then fences the node.
-pub const LOG_RESERVE: u64 = 36;
+pub use leader0_export::config::LOG_RESERVE;
 
 /// Why a copy waits (`Gate::repair`).
 pub const UNDER_FLOOR: &str = "the disk or the log is under the write gate's floor";
@@ -222,48 +217,7 @@ impl Gate {
     }
 }
 
-/// The memory limit of this process's cgroup or of one above it, the lowest (v2's
-/// `memory.max`, v1's `memory.limit_in_bytes`), if one is set.
-pub fn cgroup_limit() -> Option<u64> {
-    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    limit_in(std::path::Path::new("/sys/fs/cgroup"), &own)
-}
-
-/// The lowest limit set on the cgroup `/proc/self/cgroup` names (`own`) and its ancestors,
-/// under the cgroup filesystem at `root`: v2's line `0::<path>`, v1's memory controller's.
-fn limit_in(root: &std::path::Path, own: &str) -> Option<u64> {
-    // (a hybrid host lists both: v2's line and v1's memory controller's, the limit in either)
-    let places = own.lines().filter_map(|l| {
-        let mut f = l.splitn(3, ':');
-        let (_, controllers, path) = (f.next()?, f.next()?, f.next()?);
-        match controllers {
-            "" => Some((root.to_path_buf(), "memory.max", path)),
-            c if c.split(',').any(|c| c == "memory") => {
-                Some((root.join("memory"), "memory.limit_in_bytes", path))
-            }
-            _ => None,
-        }
-    });
-    let mut lowest: Option<u64> = None;
-    for (dir, file, path) in places {
-        let mut at = std::path::PathBuf::from(path.trim_start_matches('/'));
-        loop {
-            let limit = std::fs::read_to_string(dir.join(&at).join(file)).ok();
-            if let Some(l) = limit.as_deref().and_then(limit_of) {
-                lowest = Some(lowest.map_or(l, |x| x.min(l)));
-            }
-            if !at.pop() {
-                break;
-            }
-        }
-    }
-    lowest
-}
-
-/// A cgroup's limit as its file says it: "max", or v1's page-rounded `i64::MAX`, is none.
-fn limit_of(s: &str) -> Option<u64> {
-    s.trim().parse().ok().filter(|&l: &u64| l < 1 << 60)
-}
+pub use leader0_export::config::cgroup_limit;
 
 /// The memory the node may still take: its cgroup's limit less what it holds resident, or with
 /// no limit the machine's `MemAvailable`.
@@ -289,6 +243,7 @@ fn mem_available(meminfo: &str) -> Option<u64> {
 #[cfg(test)]
 mod props {
     use super::*;
+    use leader0_export::config::limit_of;
     use proptest::prelude::*;
 
     #[derive(Clone, Debug)]
@@ -439,42 +394,6 @@ mod props {
         let log = WalStats::default();
         log.room.store(1_000, Ordering::Relaxed);
         Gate::new(disk, memory, 1 << 20, Arc::new(log))
-    }
-
-    /// Why: a node runs in a cgroup below the root (a pod's, a scenario's): its limit is the
-    /// lowest of its own and its ancestors', in v2 (`0::<path>`) and in v1 (the memory
-    /// controller's line, alone or with others); none set, or none found, is no limit.
-    #[test]
-    fn a_cgroup_s_limit_is_the_lowest_on_the_way_up_from_the_process_s_own() {
-        let root = tempfile::tempdir().unwrap();
-        let put = |dir: &str, file: &str, v: &str| {
-            let d = root.path().join(dir);
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join(file), v).unwrap();
-        };
-        put("", "memory.max", "max\n");
-        put("pod", "memory.max", "1073741824\n");
-        put("pod/node", "memory.max", "max\n");
-        assert_eq!(limit_in(root.path(), "0::/pod/node\n"), Some(1 << 30));
-        put("pod/node", "memory.max", "536870912\n");
-        assert_eq!(limit_in(root.path(), "0::/pod/node\n"), Some(512 << 20));
-        assert_eq!(
-            limit_in(root.path(), "0::/\n"),
-            None,
-            "the root's: none set"
-        );
-        put("memory/scenario", "memory.limit_in_bytes", "268435456\n");
-        put("memory", "memory.limit_in_bytes", "9223372036854771712\n");
-        // (a limit under another controller's path is not the process's)
-        put("memory/x", "memory.limit_in_bytes", "1048576\n");
-        let v1 = "12:pids:/x\n4:cpu,memory:/scenario\n";
-        assert_eq!(limit_in(root.path(), v1), Some(256 << 20));
-        assert_eq!(
-            limit_in(root.path(), "3:cpu:/x\n"),
-            None,
-            "no memory controller"
-        );
-        assert_eq!(limit_in(root.path(), "0::/gone\n"), None);
     }
 
     /// Why: a node under a cgroup limit must gate on it, and one with none on the machine's

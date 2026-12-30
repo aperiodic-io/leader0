@@ -408,7 +408,7 @@ in what it promises for good, so that becomes a flag:
 | | `serve --single` | `serve` |
 |---|---|---|
 | `NodeConfig::alone` | true: every batch is acknowledged at its one copy, so a rebuilt dedup window counts as acknowledged (`start.rs:349`) | false: this node may get peers later |
-| Peers, copies, the control plane, write caching, a cluster's data directory | refused by name (`edition`, `node/config.rs:1013`) | taken |
+| Peers, copies, the control plane, write caching, a cluster's data directory | refused by name (`edition`, `node/config.rs`) | taken |
 | Runtime | one thread unless `--threads` | the same already (`flavor`, `crates/cluster/src/cli.rs`) |
 | Allocator | mimalloc | mimalloc |
 

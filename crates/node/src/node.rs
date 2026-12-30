@@ -26,9 +26,11 @@ mod suspend;
 
 use crate::addon::{Addon, NoAddon};
 use leader0_wire::keys::constant_time_eq;
+#[cfg(test)]
+use leader0_wire::serve::TokenConfig;
 use leader0_wire::serve::{
-    CONN_OUT_BYTES, Feeds, MAX_FEEDS_PER_CONN, MAX_HELLO_BYTES, Need, TlsConfig, TokenConfig,
-    answer_bound, names_its_writers, need, rate_key, retried, warn_unbounded,
+    CONN_OUT_BYTES, Feeds, MAX_FEEDS_PER_CONN, MAX_HELLO_BYTES, Need, answer_bound,
+    names_its_writers, need, rate_key, retried,
 };
 
 use crate::dedup::Streams;
@@ -57,8 +59,6 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-
-use std::net::SocketAddr;
 
 use std::path::PathBuf;
 
@@ -190,45 +190,6 @@ pub fn control_edition(c: &Control) -> Edition {
         // (served by the build's addon, refused without one: `addon::Addon::read_event`)
         | Control::ReadEvent { .. } => Edition::Community,
     }
-}
-
-fn rpc_ms() -> u64 {
-    1000
-}
-
-/// `NodeConfig::control_heartbeat_ms` by default.
-pub fn control_heartbeat_ms() -> u64 {
-    250
-}
-
-/// `NodeConfig::control_election_ms` by default: a commit of a vote on a loaded disk took
-/// longer than the library's 250 to 500 ms, and no election ended (CI's audit test;
-/// `consensus::model::a_leader_is_elected_while_every_commit_is_slower_than_the_election_timeout`).
-pub fn control_election_ms() -> (u64, u64) {
-    (1000, 2000)
-}
-
-fn repair_ms() -> u64 {
-    1000
-}
-
-fn peer_idle_ms() -> u64 {
-    60_000
-}
-fn drain_ms() -> u64 {
-    10_000
-}
-
-/// Five minutes, ten times the gateway's HTTP door's: an SDK feed (`tail`, `subscribe_many`)
-/// stops reading while its app works on a batch, and one cut short can miss what comes
-/// meanwhile (`subscribe_many` has no position).
-fn write_timeout_ms() -> u64 {
-    300_000
-}
-
-/// As the gateway's frames door's (`leader0_gateway::frames::MAX_CONNS`).
-fn max_conns() -> usize {
-    16_384
 }
 
 /// What a stream (its config key: its name, or its class) ingested and served, for `/metrics`.
@@ -1236,15 +1197,9 @@ const METRICS_CONNS: usize = 64;
 /// Admin reads served at once (`LocalNode::admin`): a scrape and an operator's status.
 const ADMIN_READS: usize = 2;
 
-const UNAVAILABLE: &str = "503 Service Unavailable";
+use leader0_export::recovery::UNAVAILABLE;
 
-/// An answer of the metrics port: a status line, the headers, and a body of text.
-fn http_answer(code: &str, body: &str) -> String {
-    format!(
-        "HTTP/1.1 {code}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-}
+use leader0_export::recovery::http_answer;
 
 /// This process's CPU seconds, resident bytes and open descriptors, from /proc (Linux).
 pub fn process() -> Option<(f64, u64, u64)> {
@@ -1342,10 +1297,6 @@ mod model_followed;
 
 #[cfg(test)]
 mod model_live_feed;
-
-/// How a node reserves its spare segments, as an operator writes it and as the log gets it.
-#[cfg(test)]
-mod props_spare_fill;
 
 /// The commit delay as an operator writes it in the node's config, and as the WAL gets it.
 #[cfg(test)]

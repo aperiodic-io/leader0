@@ -22,9 +22,10 @@ use crate::tls::{self, Tls};
 use crate::wal::{Store, Writer};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
+use leader0_export::config::{NodeConfig, StreamConfig};
 use leader0_export::metrics::{Histogram, SECONDS};
+use leader0_export::recovery::Recovering;
 use leader0_export::recovery::Recovery;
-use leader0_node::node::{NodeConfig, Recovering, StreamConfig};
 use leader0_wire::keys::constant_time_eq;
 use leader0_wire::keys::{Presented, digest};
 use leader0_wire::proto::*;
@@ -2855,7 +2856,7 @@ impl Node {
     /// Whether it is cut off: it knows of no leader, nor hears any peer. The others have a leader soon, and
     /// who asked goes to them. (One that hears a peer may have a leader in a moment)
     fn alone(&self) -> bool {
-        let hears = |p: &leader0_node::node::PeerConfig| self.hears(p.id);
+        let hears = |p: &leader0_export::config::PeerConfig| self.hears(p.id);
         self.core.leader().is_none() && !self.cfg.peers.iter().any(hears)
     }
 

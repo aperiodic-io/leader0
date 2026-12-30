@@ -63,8 +63,14 @@ The cell links `leader0-node` for more than the export. Today it uses all of the
 | `summary::Db` (redb) | the export host's state, in the export's model tests | `summary.rs` 2,118 |
 
 E1 so far: the cell takes `proto`, `export::ExportConfig`, `config::ObjectStoreConfig`, `seed::digests`,
-`disk::{du, volume, encrypted_volume}` and `recovery::Recovery` from `leader0-export`; `leader0-node`
-re-exports each at its old path. The node's config (`NodeConfig`, `PeerConfig`, `node/config.rs`) is still `leader0-node`'s.
+`disk::{du, volume, encrypted_volume}`, `recovery::{Recovery, Recovering}` (`Recovering`: the
+metrics port while a node recovers) and its whole config (`config::{NodeConfig, PeerConfig,
+EntitlementConfig, StreamConfig, ...}`, with `cgroup_limit` and `LOG_RESERVE`) from
+`leader0-export`; `leader0-node` re-exports each at its old path, and keeps what is the node's alone
+(`CommitDelay`, the WAL's; the edition checks). The cell's code names nothing of `leader0-node`; its dependency on it is left for
+its tests (`LocalNode`), its fuzz targets, and the edition's defaults: `leader0-node`'s default
+`enterprise` feature turns on `leader0-export`'s, which `copies` reads. A cell without that
+dependency (E7) turns on `leader0-export/enterprise` itself, or its default `copies` becomes 1.
 
 ### Inside `crates/node`
 
