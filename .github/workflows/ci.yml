@@ -144,7 +144,7 @@ jobs:
   # The formal-coverage and line-coverage gates, over the `test` shards' reports (without one of
   # them it does not run, and the run is red). A dispatched run of a branch is gated as its pull
   # request is. A pull request's shards ran the packages it reaches (`scope`), none for a change
-  # that reaches none: the formal gate then has no line to judge.
+  # that reaches none: no gate then has a line to judge.
   gates:
     needs: test
     runs-on: ubuntu-latest
@@ -182,10 +182,16 @@ jobs:
         run: |
           cat lcov-{1,2,3}/formal > formal.lcov
           scripts/formal-gate.py formal.lcov "origin/${{ github.base_ref || 'main' }}"
-      # (a pull request's run is of the packages it reaches: the line coverage of the others would
-      # fall, so main's push and a dispatch, which run all, are what it gates)
-      - if: github.event_name != 'pull_request'
-        run: scripts/coverage-gate.sh lcov-{1,2,3}/all
+      # (a pull request's shards ran the packages it reaches, a changed crate and all that is built
+      # from it, so the gates of the paths it changes are whole, and the others would fall: it runs
+      # those alone. Main's push and a dispatch run every gate)
+      - if: steps.scope.outputs.mode != 'none'
+        env: { EVENT: "${{ github.event_name }}" }
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            git diff --name-only 'HEAD^1...HEAD' > changed
+            scripts/coverage-gate.sh --changed changed lcov-{1,2,3}/all
+          else scripts/coverage-gate.sh lcov-{1,2,3}/all; fi
 
   # The WAL's and the segment log's real threads under shuttle's scheduler
   shuttle:
