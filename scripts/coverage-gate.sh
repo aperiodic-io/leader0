@@ -58,8 +58,8 @@ esac
 [ "$#" -gt 0 ] || set -- lcov.info
 # measured at 96.5% when the gate was set; raise it as tests grow
 gate 'crates/storage/src/' leader0-storage 95 "$@"
-# the local node (crates/node)
-gate 'crates/node/src/' leader0-node 83 "$@"
+# the local node (crates/node), and what it shares with the cell (crates/export)
+gate 'crates/(node|export)/src/' leader0-node 83 "$@"
 gate 'crates/cell/src/' leader0-cell 83 "$@"
 # the trace codec (crates/wire/src/codec.rs) and the SDKs' C ABI over it (clients/codec)
 gate '(crates/wire/src/codec\.rs|clients/codec/src/)' leader0-codec 83 "$@"

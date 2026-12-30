@@ -22,7 +22,7 @@ use crate::tls::{self, Tls};
 use crate::wal::{Store, Writer};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use leader0_node::metrics::{Histogram, SECONDS};
+use leader0_export::metrics::{Histogram, SECONDS};
 use leader0_node::node::{NodeConfig, Recovering, StreamConfig};
 use leader0_node::store::Recovery;
 use leader0_wire::keys::constant_time_eq;
@@ -38,7 +38,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::ops::Bound::{Excluded, Unbounded};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::RecvTimeoutError;
@@ -763,90 +763,6 @@ fn keeps(cfg: &NodeConfig) -> BTreeMap<String, Option<(u64, Option<u64>)>> {
     }
 }
 
-/// The settings of `cfg` that ask for what this build has not, each by its name. Every field is
-/// here, so one that Core adds does not build till it is served or refused; `_` is one that is
-/// served, or tunes what a cell has none of.
-fn unserved(cfg: &NodeConfig) -> Vec<String> {
-    let or = NodeConfig::single(0, "", PathBuf::new(), String::new());
-    #[rustfmt::skip]
-    let NodeConfig {
-        id: _, data_dir: _, token: _, tokens: _, peer_token: _, listen_tcp: _, listen_metrics: _, peers: _,
-        target_copies: _, rpc_timeout_ms: _, max_conns: _, segment_size: _, retention_bytes: _, tls: _,
-        retention_ms: _, retention_interval_ms: _, gap_held_ms: _, tail_cache_bytes: _, max_held_batches_per_feed: _,
-        fallocate_spares: _, require_encrypted_volume: _, storage_failpoints: _,
-        // the mesh's own: its repair, copies, summaries, group commit, and its control plane's timing
-        repair_interval_ms: _, peer_idle_ms: _, copy_ratio: _, dormant_after_ms: _, hot_streams_bytes: _,
-        summary_cache_bytes: _, commit_delay_us: _, commit_siblings: _, replicate_frames_in_flight: _,
-        control_heartbeat_ms: _, control_election_ms: _, control_voters, hold_checkpoint: _,
-        hold_control_commit: _, alone: _,
-        // how soon or how much, which this build does its own way
-        drain_timeout_ms: _, write_timeout_ms: _, flush_bytes: _, feed_wake_batch_ms: _,
-        recovery_progress_ms: _, inflight_bytes: _, dedup_window_ms: _, dedup_max_entries: _, dedup_max_total_entries: _,
-        compacted_stream_bytes_max: _,
-        domain, streams, flush_delay_ms, delete_within_ms, control: _, audit,
-        replace_after_ms, replace_voters_after_ms, disk_reserve_bytes: _, memory_reserve_bytes,
-        node_key, require_node_keys, place_through_log,
-        max_writer_logs_per_stream, object_store, entitlement, export: _,
-    } = cfg;
-    let mut domains: Vec<&String> = cfg
-        .peers
-        .iter()
-        .map(|p| &p.domain)
-        .chain([domain])
-        .collect();
-    domains.sort_unstable();
-    let shared = domains.windows(2).any(|w| w[0] == w[1]);
-    let asked = [
-        ("domain (two nodes share one)", shared),
-        ("flush_delay_ms", *flush_delay_ms > 0),
-        ("delete_within_ms", *delete_within_ms != or.delete_within_ms),
-        ("node_key", node_key.is_some()),
-        ("require_node_keys", *require_node_keys),
-        ("place_through_log", *place_through_log),
-        ("control_voters", control_voters.is_some()),
-        ("audit", *audit && !crate::edition::is_set()),
-        ("replace_after_ms", replace_after_ms.is_some()),
-        ("replace_voters_after_ms", replace_voters_after_ms.is_some()),
-        (
-            "memory_reserve_bytes",
-            memory_reserve_bytes.is_some_and(|b| b > 0),
-        ),
-        (
-            "max_writer_logs_per_stream",
-            *max_writer_logs_per_stream != or.max_writer_logs_per_stream,
-        ),
-        ("object_store", object_store.is_some()),
-        (
-            "entitlement",
-            entitlement.is_some() && !crate::edition::is_set(),
-        ),
-    ];
-    let mut all: Vec<String> = (asked.iter().filter(|a| a.1)).map(|a| a.0.into()).collect();
-    for (k, s) in streams {
-        let StreamConfig {
-            retention_bytes: _,
-            retention_ms: _,
-            compacted,
-            copies,
-            extents,
-            tier,
-            remote_retention_ms,
-            export: _,
-            owned: _,
-        } = s;
-        let asked = [
-            ("compacted", *compacted),
-            ("copies", copies.is_some()),
-            ("extents", *extents),
-            ("tier", *tier),
-            ("remote_retention_ms", remote_retention_ms.is_some()),
-        ];
-        let asked = asked.iter().filter(|a| a.1);
-        all.extend(asked.map(|a| format!("streams.{k}.{}", a.0)));
-    }
-    all
-}
-
 /// What this build has none of, refused before anything is written.
 fn check(cfg: &NodeConfig) -> Result<()> {
     tls::check(cfg)?;
@@ -857,11 +773,28 @@ fn check(cfg: &NodeConfig) -> Result<()> {
         cfg.segment_size >= least || !crate::edition::is_set(),
         "segment_size is under {least} bytes"
     );
-    let none = unserved(cfg);
+    // (what is refused by name is the config file's, `config::CellConfig`: here, what it cannot say)
+    let mut domains: Vec<&String> = (cfg.peers.iter().map(|p| &p.domain))
+        .chain([&cfg.domain])
+        .collect();
+    domains.sort_unstable();
     ensure!(
-        none.is_empty(),
-        "this build does not have what the config asks for: {}",
-        none.join(", ")
+        domains.windows(2).all(|w| w[0] != w[1]),
+        "two nodes of the cell share a failure domain (domain)"
+    );
+    let edition = crate::edition::is_set();
+    ensure!(
+        !cfg.audit || edition,
+        "audit: an edition's, and this build has none"
+    );
+    ensure!(
+        cfg.entitlement.is_none() || edition,
+        "entitlement: an edition's, and this build has none"
+    );
+    // (`run`'s caller takes the archive's settings apart: `bucket::archive`)
+    ensure!(
+        cfg.object_store.is_none(),
+        "object_store: the archive is the caller's"
     );
     // (a class's own age is a shorter one: `keeps`)
     ensure!(

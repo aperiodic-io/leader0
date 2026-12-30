@@ -5,7 +5,9 @@ use leader0_client_agents::agent::{Mailboxes as _, Messages as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-pub(crate) use crate::testkit::{ask_with, one_node, relay, revoked, tenant_of};
+pub(crate) use crate::testkit::{
+    ask_with, frame_held, one_node, paused, relay, revoked, tenant_of,
+};
 
 /// A door to a cluster of one node, serving this crate's products (`testkit::door`).
 pub(crate) async fn door(change: impl FnOnce(&mut Http)) -> (SocketAddr, Node) {
@@ -2098,12 +2100,24 @@ async fn an_event_the_door_cannot_decode_is_refused_not_passed_over() {
 async fn an_append_cancelled_mid_flight_leaves_the_owner_to_take_over_again() {
     let node = one_node().start().await;
     let node_at = node.addr();
-    let client = Client::connect(&[format!("tcp://{node_at}")], "tok").unwrap();
+    // (a link paused before the node: the append is dropped while its frame is held
+    // there, sent and not answered, whatever the node would have done with it)
+    let (via, pause, mut held) = paused(node_at).await;
+    let client = Client::connect(&[format!("tcp://{via}")], "tok").unwrap();
     let mut owner = client.own("acme/c").await.unwrap();
-    // (polled once and dropped: whether the node got it is not known to the owner)
+    let before = *held.borrow();
+    pause.send_replace(true);
     use futures::FutureExt;
-    let cancelled = owner.append(&[(1, b"x")]).now_or_never();
-    assert!(cancelled.is_none(), "the append did not wait on the node");
+    let mut append = Box::pin(owner.append(&[(1, b"x")]));
+    // (polled once: its frame is on the connection's way out, and no answer can come)
+    assert!(
+        append.as_mut().now_or_never().is_none(),
+        "the append did not wait on the node"
+    );
+    // (the link holds the whole frame: it left the client, and the node has not seen it)
+    frame_held(&mut held, before).await;
+    drop(append);
+    pause.send_replace(false);
     let after = owner.append(&[(2, b"other bytes")]).await;
     assert!(
         after.is_err(),
@@ -2120,17 +2134,28 @@ async fn a_request_behind_an_unknown_outcome_is_told_to_reclaim() {
     use futures::FutureExt;
     let node = one_node().start().await;
     let node_at = node.addr();
-    let (door, at) = door_to(node_at, |_| {}).await;
+    let (via, pause, mut held) = paused(node_at).await;
+    let (door, at) = door_to(via, |_| {}).await;
     let (status, c) = ask(at, "POST", "/v1/streams/acme/q/claim", "acme", b"").await;
     assert_eq!(status, 200, "{c}");
     let epoch = c["epoch"].as_u64().unwrap();
-    // the append of a request whose client went away: polled once, and dropped
-    let Found::Held(held) = door.owners.lock().get("acme/q", epoch) else {
+    let before = *held.borrow();
+    pause.send_replace(true);
+    // the append of a request whose client went away: polled once, its frame held on the
+    // paused link, and dropped
+    let Found::Held(pen) = door.owners.lock().get("acme/q", epoch) else {
         panic!("held")
     };
-    let mut h = held.try_lock().unwrap();
-    assert!(h.owner.append(&[(1, b"x")]).now_or_never().is_none());
+    let mut h = pen.try_lock().unwrap();
+    let mut append = Box::pin(h.owner.append(&[(1, b"x")]));
+    assert!(
+        append.as_mut().now_or_never().is_none(),
+        "the append did not wait on the node"
+    );
+    frame_held(&mut held, before).await;
+    drop(append);
     drop(h);
+    pause.send_replace(false);
     let more = format!("leader0-owner-epoch: {epoch}\r\n");
     for _ in 0..2 {
         let (status, a) =
