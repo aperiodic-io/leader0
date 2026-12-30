@@ -214,7 +214,8 @@ export class Producer {
     key.set(s);
     key.set(w, s.length + 1);
     this.#home = r.dedup || r.its.length < 2 ? r.its[0] : r.its[Number(xxh3_64(key) % BigInt(r.its.length))];
-    if (!this.home.count) this.home.begin(first ?? this.#home); // (else its appends had one already)
+    // (else its appends had one already; the first the node lists, unless the home stored one of its own: rules 1 and 6)
+    if (!this.home.count) this.home.begin(first === undefined ? this.#home : this.home.listed(first));
     this.#asked = true;
   }
 

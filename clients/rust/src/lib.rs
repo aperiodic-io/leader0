@@ -2026,14 +2026,20 @@ impl<T: Transform> Producer<T> {
                 let to = match (mc.leads(), self.home) {
                     // (a home that a node's answer gave is the appends' to move: R21, rule 6)
                     (true, Some(known)) if known.1 != u32::MAX => known,
-                    // (the first the node lists: rule 1)
-                    (true, _) if !its_nodes.is_empty() => its_nodes[0],
+                    // (the first the node lists, unless the home stored one of its own: rules 1
+                    // and 6, `Home::listed`)
+                    (true, _) if !its_nodes.is_empty() => {
+                        let at = self.route.listed(its_nodes[0].0);
+                        let named = its_nodes.iter().find(|m| m.0 == at);
+                        named.copied().unwrap_or((at, u32::MAX))
+                    }
                     _ => home(its, hashed, spread.then_some((&log.stream, &log.writer))),
                 };
                 // (the first attempt is the home: `append_to` tries in this order)
                 self.tries = tries(&its_nodes, to.0, mc.node_count());
                 // (or the nodes name no leader any more, and its appends had moved)
-                if self.home != Some(to) || (!mc.leads() && self.route.node() != to.0) {
+                let moves = self.home.map(|h| h.0) != Some(to.0);
+                if moves || (!mc.leads() && self.route.node() != to.0) {
                     self.route = mc.new_home(to.0);
                 }
                 to
@@ -7209,9 +7215,10 @@ mod model_send_order {
     }
 
     /// Why (R21): a producer opened while no node can say where its stream is begins at a node all
-    /// the same, and at the one listed first once they can. Its appends may have moved since:
-    /// asked again, it leaves them there while the nodes name a leader, and once they name none
-    /// goes back to its own node, which nothing else would then.
+    /// the same, and stays there once they can, if that node stored one of its own appends: it
+    /// works (rule 6). Its appends may have moved since: asked again, it leaves them there while
+    /// the nodes name a leader, and once they name none goes back to its own node, which nothing
+    /// else would then.
     #[tokio::test]
     async fn a_producer_asks_again_and_keeps_its_appends_where_they_moved() {
         let got = Arc::new(parking_lot::Mutex::new(vec![]));
@@ -7243,12 +7250,14 @@ mod model_send_order {
             let mut p = client.producer_at(&format!("s{s}"), "w", 1, 0);
             send(&mut p).await;
             assert_eq!(p.home.unwrap().1, u32::MAX);
+            let guess = p.home.unwrap().0;
             lists(named);
             send(&mut p).await;
-            assert_eq!((p.home, p.route.node()), (Some((1, 2)), 1));
-            p.route = mc.new_home(0); // (its appends moved)
+            let id = [1, 2][guess];
+            assert_eq!((p.home, p.route.node()), (Some((guess, id)), guess));
+            p.route = mc.new_home(1 - guess); // (its appends moved)
             send(&mut p).await;
-            assert_eq!((p.home, p.route.node()), (Some((1, 2)), 0));
+            assert_eq!((p.home, p.route.node()), (Some((guess, id)), 1 - guess));
             all.push(p);
         }
         lists(None);

@@ -82,6 +82,25 @@ test("model: stores count the home's own as every SDK does", () => {
   }
 });
 
+// Why (R21, rule 6): a home that stored one of its own appends since it became the home stays when an answer that names a leader lists another first; any other gives way. A home that fails is left all the same, and the next starts with none of its own stored. The runs every SDK takes (`first`).
+on(3, "model: a listed node takes a home that stored none of its own, as every SDK does", async (k) => {
+  interface Step { stored?: "home" | "other"; fails?: boolean; listed?: number; to?: number }
+  const { first } = JSON.parse(readFileSync(new URL("conformance/follow.json", clientsDir), "utf8")) as { first: { name: string; nodes: number; home: number; steps: Step[] }[] };
+  assert.ok(first.length > 0);
+  const c = await k.client();
+  for (const [i, r] of first.entries()) {
+    const h = (await started(k, c, "s0", `w${i}`)).home;
+    h.begin(r.home);
+    for (const s of r.steps) {
+      const now = performance.now();
+      if (s.stored) h.took(s.stored === "home", now, now);
+      if (s.fails) h.next();
+      const at = s.listed === undefined ? h.at : h.listed(s.listed);
+      if (s.to !== undefined) assert.equal(at, s.to, r.name);
+    }
+  }
+});
+
 // Why: for any answers in any order, it goes where the rules say, over all that was said.
 test("props: asking decides as the rules read", () => {
   const r = rng(21);
@@ -765,6 +784,18 @@ on(3, "model: a move or a pause forgets what another node took", async (k, ns) =
   st.stored(false, performance.now(), performance.now());
   p.home.go(1);
   assert.equal(st.elsewhere, Infinity, JSON.stringify(st));
+});
+
+// Why: a producer whose appends begin at another home (`#toHome`) starts it as `go` starts one: what
+// another node took is forgotten, and the home is counted anew, so a late ack of the home left is
+// not the new one's own (Rust's `a_late_ack_of_the_home_left_is_not_the_new_home_s_own`).
+on(3, "model: a first home begun again is a home of its own", async (k) => {
+  const p = await started(k, await k.client());
+  const st = p.home.stores;
+  const was = p.home.count;
+  st.stored(false, performance.now(), performance.now());
+  p.home.begin(1);
+  assert.deepEqual([st.elsewhere, st.took, p.home.count], [Infinity, Infinity, was + 1], JSON.stringify(st));
 });
 
 // Why: what a home answers without an outcome is that batch's to take elsewhere, and the node that

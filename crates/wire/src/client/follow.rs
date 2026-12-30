@@ -183,6 +183,9 @@ struct Now {
     due: u64,
     /// When it last stored one of its appends, and since when those another node took waited.
     stored: Stores<Instant>,
+    /// It stored one of its own appends since it became the home: an answer that lists another
+    /// node first does not move it (R21, rule 6; `Home::listed`).
+    own: bool,
     watched: bool,
 }
 
@@ -196,6 +199,13 @@ impl Now {
         self.out.values_mut().for_each(|o| o.due = true);
         self.due = 0;
         self.stored.moved();
+        self.own = false;
+    }
+
+    /// An append that waited since `since` was stored at `now`, by the home or by another node.
+    fn took(&mut self, by_home: bool, since: Instant, now: Instant) {
+        self.stored.stored(by_home, since, now);
+        self.own |= by_home;
     }
 
     /// When its appends have waited `LATE`, none stored by it in that time, and it may be asked for.
@@ -225,6 +235,7 @@ impl Home {
             out: BTreeMap::new(),
             due: 0,
             stored: Stores::new(Some(now)),
+            own: false,
             watched: false,
         })))
     }
@@ -232,6 +243,17 @@ impl Home {
     /// The node its appends go to now.
     pub fn node(&self) -> usize {
         self.0.lock().at
+    }
+
+    /// The node its appends are to go to, now that an answer that names a leader lists `first`
+    /// first: it stays if it stored one of its own appends since it became the home, else it is
+    /// `first` (R21, rule 6). A home that fails is left by the rules of failure all the same.
+    pub fn listed(&self, first: usize) -> usize {
+        let g = self.0.lock();
+        match g.own {
+            true => g.at,
+            false => first,
+        }
     }
 
     pub(super) fn link(&self) -> (usize, Arc<Link>) {
@@ -497,8 +519,8 @@ impl Follower {
                     let home = count.is_some_and(|c| c == g.count);
                     let now = crate::clock::tokio_now();
                     match g.out.remove(&id) {
-                        Some(o) => g.stored.stored(home, o.since, now),
-                        None if home => g.stored.stored(true, now, now),
+                        Some(o) => g.took(home, o.since, now),
+                        None if home => g.took(true, now, now),
                         None => {}
                     }
                 }
@@ -805,6 +827,41 @@ mod model_follow {
                 }
             }
         }
+    }
+
+    /// Why (R21, rule 6): a home that stored one of its own appends since it became the home stays
+    /// when an answer that names a leader lists another first; any other gives way. A home that
+    /// fails is left all the same, and the next one starts with none of its own stored. The runs
+    /// every SDK takes (`first` of conformance/follow.json).
+    #[test]
+    fn a_listed_node_takes_a_home_that_stored_none_of_its_own_as_every_sdk_does() {
+        let runs = include_str!("../../../../clients/conformance/follow.json");
+        let runs: serde_json::Value = serde_json::from_str(runs).unwrap();
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            let f = c.follower();
+            for run in runs["first"].as_array().unwrap() {
+                let name = &run["name"];
+                let home = c.new_home(run["home"].as_u64().unwrap() as usize);
+                for s in run["steps"].as_array().unwrap() {
+                    let now = crate::clock::tokio_now();
+                    if let Some(by) = s.get("stored") {
+                        home.0.lock().took(by == "home", now, now);
+                    }
+                    if s.get("fails").is_some() {
+                        f.next(&mut home.0.lock());
+                    }
+                    let mut at = home.node();
+                    if let Some(first) = s.get("listed") {
+                        at = home.listed(first.as_u64().unwrap() as usize);
+                    }
+                    if let Some(to) = s["to"].as_u64() {
+                        assert_eq!(at, to as usize, "{name}");
+                    }
+                }
+            }
+        });
     }
 
     proptest! {
@@ -1859,6 +1916,30 @@ mod model_follow {
                 (k.sent(0), k.sent(1), k.sent(2)),
                 (vec![(0, 0)], vec![], vec![])
             );
+        });
+    }
+
+    /// Why (rule 6): an ack of an append that is gone already (a twin told it first) is the home's
+    /// only if it is of the home's own attempt. Another node's, taken for the home's, would keep a
+    /// home that stored none of its own when a node lists another first.
+    #[test]
+    fn a_late_ack_of_another_node_does_not_keep_the_home() {
+        paused().block_on(async {
+            let k = Cluster::start(2).await;
+            let c = k.client().await;
+            let (f, home) = (c.follower(), c.new_home(0));
+            let ack = Ack {
+                status: AckStatus::Ok,
+                copies: 1,
+                nodes: vec![],
+                crc: 0,
+            };
+            let was = home.0.lock().stored.home;
+            f.ended(&home, 7, None, &Ok(Ok(ack.clone())));
+            assert_eq!((home.listed(1), home.0.lock().stored.home), (1, was));
+            let count = home.0.lock().count;
+            f.ended(&home, 7, Some(count), &Ok(Ok(ack)));
+            assert_eq!(home.listed(1), 0, "the home's own late ack");
         });
     }
 
