@@ -83,7 +83,7 @@ gates() {
 }
 
 shuttle() {
-  touches crates/storage crates/node crates/object crates/wire Cargo.lock || { echo "nothing of the node changed" > "$out/skip"; return 0; }
+  touches crates/storage crates/node crates/export crates/object crates/wire Cargo.lock || { echo "nothing of the node changed" > "$out/skip"; return 0; }
   RUSTFLAGS="-D warnings --cfg shuttle" SHUTTLE_ITERATIONS=1000 CARGO_TARGET_DIR=target/shuttle \
     cargo test --locked -p leader0-storage -p leader0-node --lib model_shuttle
 }
