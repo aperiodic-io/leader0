@@ -1,8 +1,11 @@
 //! Where a start's recovery is, for the node's log and its health endpoints.
 
+use anyhow::{Context, Result};
 use parking_lot::Mutex;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 
 /// Where a start's recovery is: its phase and how far that is, for the node's log and its
 /// health endpoints (docs/ARCHITECTURE.md, "Recovery").
@@ -85,3 +88,81 @@ impl Recovery {
 
 #[cfg(test)]
 mod props_progress;
+
+/// What the metrics port answers while it cannot serve (the node's).
+pub const UNAVAILABLE: &str = "503 Service Unavailable";
+
+/// An answer of the metrics port: a status line, the headers, and a body of text.
+pub fn http_answer(code: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {code}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// The metrics port while the node recovers (`Node::start`): a thread of its own, as the
+/// recovery keeps the node's.
+pub struct Recovering {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<std::net::TcpListener>,
+}
+
+impl Recovering {
+    pub fn listen(addr: SocketAddr, rec: Arc<Recovery>) -> Result<Recovering> {
+        let l =
+            std::net::TcpListener::bind(addr).with_context(|| format!("bind metrics {addr}"))?;
+        l.set_nonblocking(true)?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Acquire) {
+                match l.accept() {
+                    Ok((s, _)) => {
+                        if let Err(e) = Recovering::answer(s, &rec) {
+                            tracing::debug!(target: "leader0_node::node::start", "metrics request: {e}");
+                        }
+                    }
+                    // (nobody asks: look again shortly, and whether the node is open)
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+            l
+        });
+        Ok(Recovering { stop, thread })
+    }
+
+    /// `/live`: alive. Anything else (`/health`, `/metrics`): not serving yet. Both say how
+    /// far the recovery is.
+    fn answer(mut s: std::net::TcpStream, rec: &Recovery) -> Result<()> {
+        use std::io::{Read, Write};
+        s.set_nonblocking(false)?;
+        // (a client that sends nothing, or a byte at a time, does not keep the port from the
+        // others: the probes are answered one at a time)
+        let end = crate::clock::now() + Duration::from_millis(500);
+        let mut buf = [0u8; 2048];
+        let mut n = 0;
+        while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+            anyhow::ensure!(n < buf.len(), "request too large");
+            let left = end.saturating_duration_since(crate::clock::now());
+            anyhow::ensure!(!left.is_zero(), "request too slow");
+            s.set_read_timeout(Some(left))?;
+            let k = s.read(&mut buf[n..])?;
+            anyhow::ensure!(k > 0, "closed");
+            n += k;
+        }
+        let path = std::str::from_utf8(&buf[..n])?.split(' ').nth(1);
+        let code = match path {
+            Some("/live") => "200 OK",
+            _ => UNAVAILABLE,
+        };
+        let at = rec.status().unwrap_or_else(|| "starting".into());
+        s.write_all(http_answer(code, &format!("recovering: {at}\n")).as_bytes())?;
+        Ok(())
+    }
+
+    /// Ends the thread: the listener, for the node to answer on.
+    pub fn stop(self) -> std::net::TcpListener {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.thread.join().expect("the recovering thread")
+    }
+}

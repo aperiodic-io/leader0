@@ -7,7 +7,7 @@
 use crate::op::{self, Head, Kind, Op};
 use crate::seg;
 use anyhow::{Context, Result, ensure};
-use leader0_node::node::NodeConfig;
+use leader0_export::config::NodeConfig;
 use leader0_wire::proto::MAX_BATCH_BYTES;
 use leader0_wire::serve::reaches;
 use serde::de::IgnoredAny;

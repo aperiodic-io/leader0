@@ -112,7 +112,7 @@ How to read the last column:
 ## The memory plan
 
 A node under a cgroup memory limit (a pod's, `systemd`'s) reads it at its start (its own
-cgroup's or the lowest above it: v2 `memory.max`, v1 `memory.limit_in_bytes`; `gate::cgroup_limit`)
+cgroup's or the lowest above it: v2 `memory.max`, v1 `memory.limit_in_bytes`; leader0-export's `config::cgroup_limit`)
 and takes each budget the config leaves unset as a part of it, never more than its fixed
 default (the plan shrinks budgets to fit a small limit; it does not grow them past what is
 measured under a large one):

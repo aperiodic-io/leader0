@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_util::{Buf, field, logged};
 use std::io::{Read, Write};
+use std::net::SocketAddr;
 
 fn config(dir: &std::path::Path) -> NodeConfig {
     let mut c = NodeConfig::single(0, "a", dir.into(), "tok".into());

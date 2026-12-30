@@ -55,16 +55,22 @@ The cell links `leader0-node` for more than the export. Today it uses all of the
 
 | From `leader0-node` | Used by the cell for | Size there |
 |---|---|---:|
-| `node::{NodeConfig, StreamConfig, PeerConfig}` | its whole config. `node.rs::unserved` lists ~30 mesh fields it ignores and ~15 it refuses | `node/config.rs` 1,035 |
+| `node::{NodeConfig, StreamConfig, PeerConfig}` | its whole config. `node.rs::unserved` lists ~30 mesh fields it ignores and ~15 it refuses | `node/config.rs` 1,035 (now `leader0-export`'s `config.rs`, E1) |
 | `export::{Exporter, Host, ExportConfig, ids}` | the Parquet + Delta export | `export*` 17,569 (Iceberg 4,686 of it) |
 | `archive`, `obj::Bucket`, `tier::ObjectStoreConfig` | the off-site archive and `restore` | 1,026 + 672 + a struct of `tier.rs` (4,838) |
 | `node::digests` | dedup's digest | small |
 | `metrics::Histogram`, `sigterm`, `node::{du, volume, encrypted_volume}`, `store::{Recovery, Unread, now_ms}`, `addon::NOT_IN_BUILD`, `proto` | utilities | ~600 |
 | `summary::Db` (redb) | the export host's state, in the export's model tests | `summary.rs` 2,118 |
 
-E1 so far: the cell takes `proto`, `export::ExportConfig`, `config::ObjectStoreConfig`, `seed::digests`,
-`disk::{du, volume, encrypted_volume}` and `recovery::Recovery` from `leader0-export`; `leader0-node`
-re-exports each at its old path. The node's config (`NodeConfig`, `PeerConfig`, `node/config.rs`) is still `leader0-node`'s.
+E1, done: the cell takes `proto`, `export::ExportConfig`, `config::ObjectStoreConfig`, `seed::digests`,
+`disk::{du, volume, encrypted_volume}`, `recovery::{Recovery, Recovering}` (`Recovering`: the
+metrics port while a node recovers) and its whole config (`config::{NodeConfig, PeerConfig,
+EntitlementConfig, StreamConfig, ...}`, with `cgroup_limit` and `LOG_RESERVE`) from
+`leader0-export`; `leader0-node` re-exports each at its old path, and keeps what is the node's alone
+(`CommitDelay`, the WAL's; the edition checks). The cell's code names nothing of `leader0-node`; its dependency on it is left for
+its tests (`LocalNode`), its fuzz targets, and the edition's defaults: `leader0-node`'s default
+`enterprise` feature turns on `leader0-export`'s, which `copies` reads. A cell without that
+dependency (E7) turns on `leader0-export/enterprise` itself, or its default `copies` becomes 1.
 
 ### Inside `crates/node`
 
@@ -232,7 +238,7 @@ is deleted. Here is what blocks it, item by item, in order:
 
 | Step | What | Blocks | PRs |
 |---|---|---|---:|
-| **E1** | Move what the cell uses from `leader0-node` (the table in section 1) into `leader0-export` or the cell. Cut the export's `LocalNode` dependency down to its `Host` trait, which the cell implements. The export's tests that drive a `LocalNode` cannot follow it (a dev-dependency on `leader0-node` would be a cycle): they move to `crates/node/src/export_tests/`, and reach the export's internals through its `test-util` feature. | everything below | 2–3 |
+| **E1** (done) | Move what the cell uses from `leader0-node` (the table in section 1) into `leader0-export` or the cell. Cut the export's `LocalNode` dependency down to its `Host` trait, which the cell implements. The export's tests that drive a `LocalNode` cannot follow it (a dev-dependency on `leader0-node` would be a cycle): they move to `crates/node/src/export_tests/`, and reach the export's internals through its `test-util` feature. | everything below | 5: done, #334, #339, #350, #352, #355 |
 | **E2** | The cell's own config (item 7). It refuses `compacted`, `compacted_stream_bytes_max` and `copy_ratio` by name, where today it reads and ignores the last two. | E5, T | 1 |
 | **E3** | The agents' features on the cell: context extents (a class's rules applied at the leader, as an op), forks of owned streams (an op of the log), the extents event read, and the traces export (an `Exporter` type, which the export already takes). The cell's edition hook (`edition.rs`) has the shape for this. The `NOT_IN_BUILD` refusals in `serve.rs` go. Each step gets a model first (`cell_fork`, `cell_extents`), as AGENTS.md asks. | E4, and every scenario of `acceptance-agents` | 3–4 |
 | **E4** | `testkit`, `dev` (`gateway-community/src/dev.rs`) and the tests of the gateway's crates start `leader0-node` as a one-node cell, not `leader0-node-single-agents`. `testkit`'s config gains `retention_ms`, because the cell refuses a stream with no age limit. | E6, K | 1–2 |
@@ -409,7 +415,7 @@ separate type (at wire v2), and the reader's record of what it missed. Every rem
 
 1. **Now:** item 8 (dead deps), one PR. Item 4 (dead models) is done.
 2. **One engine** (every owner decision is in):
-   E1 → E2 → E3, and T (after E1 and E2) → E4 with K, and E5, in parallel → E6 → E7, with items
+   E1 (done) → E2 → E3, and T (after E1 and E2) → E4 with K, and E5, in parallel → E6 → E7, with items
    2, 3 and 6 in E7.
 3. **The SDKs:** item 5, one PR per SDK, once E4 has every SDK's integration tests on a cell.
 4. **Wire v2** (section 5), then the owner-layer cut in every SDK.

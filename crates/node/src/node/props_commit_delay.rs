@@ -4,7 +4,7 @@ use super::*;
 /// with a 4 ms commit delay, and no lower at 4 writers or on tmpfs, where the wait is
 /// capped by the fsync before (`wal::model::the_wait_is_the_delay_capped_by_the_fsync_before_once_a_
 /// group_held_commit_siblings`): a config that does not name it gets it. One that does gets what it names, in
-/// the WAL's commit delay (`NodeConfig::commit_delay`).
+/// the WAL's commit delay (`CommitDelay::commit_delay`).
 #[test]
 fn a_config_that_does_not_name_the_commit_delay_waits_up_to_4_ms_after_groups_of_4() {
     let json = r#"{"id":0,"domain":"a","data_dir":"/x","token":"t","listen_tcp":null,"peers":[]}"#;
