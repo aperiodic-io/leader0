@@ -289,7 +289,13 @@ impl CellConfig {
                 .context("log_shares are bytes, by the prefix of a tenant's streams")?;
         }
         let least = json!({ "id": 0, "domain": "", "data_dir": "", "token": "", "peers": [] });
-        CellConfig::deserialize(&v).map_err(|e| unknown(e, "", which::<CellConfig>(&v, least)))
+        let c = CellConfig::deserialize(&v)
+            .map_err(|e| unknown(e, "", which::<CellConfig>(&v, least)))?;
+        if c.rpc_timeout_ms == Some(0) {
+            // (an append goes by its client's wait: none, and the cell takes no append)
+            bail!("rpc_timeout_ms: 0 is no wait at all, and the cell would take no append");
+        }
+        Ok(c)
     }
 
     /// The engine's config of the same settings, and the defaults of those left out.
@@ -352,6 +358,19 @@ mod props {
                 "{name}: {said:?}"
             );
         }
+    }
+
+    /// Why: a cell's node gives an append its client's wait, `rpc_timeout_ms`, and takes none past
+    /// it (`Core::round`): with 0 it would take no append at all. It is refused by its name, as
+    /// the operator wrote it.
+    #[test]
+    fn a_wait_of_nothing_for_a_client_is_refused_by_name() {
+        let said = refused(json!({ "rpc_timeout_ms": 0 }));
+        assert!(
+            said.contains("rpc_timeout_ms") && said.contains("no append"),
+            "{said:?}"
+        );
+        assert_eq!(refused(json!({ "rpc_timeout_ms": 1 })), "");
     }
 
     /// Why: a setting a cell has not built yet asks for what the node would not do; it is

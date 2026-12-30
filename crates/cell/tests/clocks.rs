@@ -46,7 +46,9 @@ impl Leader<'_> {
         };
         for _ in 0..10 {
             let b = Batch::encode(&log, self.2, &[(1, &[7u8; 60_000][..])]).unwrap();
-            self.0.submit(Kind::Append, vec![], b, self.2, 0);
+            // (by the clock that `expire` goes by, as `Node` asks: a round leaves out what is late by it)
+            let mono = self.0.mono;
+            self.0.submit(Kind::Append, vec![], b, self.2, mono);
             self.2 += 1;
             for _ in 0..60 {
                 self.0.tick(low);

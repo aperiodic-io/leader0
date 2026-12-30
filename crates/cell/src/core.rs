@@ -306,6 +306,14 @@ fn once(k: Kind) -> bool {
     matches!(k, Kind::Delete | Kind::Command | Kind::Recorded)
 }
 
+/// Whether an op of kind `k` goes by its group's time (`by`): a delete's and a command's, and an
+/// append's, whose client is told at its time that nobody knows what became of it, and sends it again
+/// (rule `late_appends` of `CellLate`, crates/models/src/cell_late.rs). A commit of a group's position
+/// is answered so too (`expire`) and goes by none here: it is a few bytes, and fills no log.
+fn timed(k: Kind) -> bool {
+    once(k) || k == Kind::Append
+}
+
 /// When the first of the deletes and commands in a queued group is given up, by this node's clock, or sooner:
 /// none is sent or put in the log from then on (`CellYoung` in crates/models/src/cell_cut.rs).
 fn by(g: &[u8]) -> u64 {
@@ -317,12 +325,13 @@ fn sooner(g: &mut [u8], than: u64) {
     g[..op::GROUP_HEAD].copy_from_slice(&by.to_le_bytes());
 }
 
-/// Group `g` without its deletes and commands, but for the leader's own (tag 0), which nobody waits for.
+/// Group `g` without its deletes, commands and appends, but for the leader's own (tag 0), which nobody
+/// waits for.
 // ponytail: all of them go by the earliest, a newer one too; a time for each if cells are held up often
-fn without(g: &[u8]) -> Vec<u8> {
+fn without(g: &[u8], late: fn(Kind) -> bool) -> Vec<u8> {
     let mut left = u64::MAX.to_le_bytes().to_vec();
     let ops = op::ops(g, op::GROUP_HEAD).unwrap_or_default();
-    for o in ops.iter().filter(|o| !once(o.kind) || o.tag == 0) {
+    for o in ops.iter().filter(|o| !late(o.kind) || o.tag == 0) {
         left.extend_from_slice(&g[o.at - op::OP_HEAD..o.at + o.len]);
     }
     left
@@ -1139,8 +1148,9 @@ impl<R> Core<R> {
             self.sent = self.sent.max(tag + 1);
             let g = self.group(len);
             op::put(g, kind, node, tag, &[&head, &body]);
-            if once(kind) {
-                // (an eighth of the time is for clocks that do not run alike)
+            if timed(kind) {
+                // (an eighth of the time is for clocks that do not run alike, rule `margin` of
+                // `CellLate`: the leader reads a follower's time by its own clock)
                 sooner(g, at.saturating_add(waits - waits / 8));
             }
         }
@@ -2100,11 +2110,13 @@ impl<R> Core<R> {
                 let late = self.mono >= by;
                 let ops = op::ops(&b, 0).context("a peer's ops cut short")?;
                 if self.leads() && term == self.term() {
-                    for o in ops.iter().filter(|o| !(late && once(o.kind))) {
+                    // (an append too goes by the time it came with: rule `late_appends` of `CellLate`,
+                    // its `Forward`)
+                    for o in ops.iter().filter(|o| !(late && timed(o.kind))) {
                         let end = o.at + o.len;
                         let g = self.group(end - o.at + op::OP_HEAD);
                         g.extend_from_slice(&b[o.at - op::OP_HEAD..end]);
-                        if once(o.kind) {
+                        if timed(o.kind) {
                             sooner(g, by);
                         }
                     }
@@ -2453,14 +2465,28 @@ impl<R> Core<R> {
         // (by its clock; one that it has not heard takes none)
         let ahead = self.ahead.get(&node_of(leader)).copied();
         while let Some(mut g) = queue.next() {
+            // (the round decides what is late, by this node's clock, before it proposes: nothing else
+            // takes from the queue, and what it proposed stays. Rules `at_leader`, `KeptOnceProposed`
+            // of `CellLate`)
             if self.mono >= by(&g) {
-                g = without(&g);
+                g = without(&g, timed);
                 if g.len() == op::GROUP_HEAD {
                     continue;
                 }
             }
             if leader != self.me {
-                let by = ahead.map_or(0, |a| by(&g).saturating_add_signed(a));
+                // (one that does not know the leader's clock sends it no delete or command, and its
+                // appends with no time, as it sent them before they had one)
+                let by = match ahead {
+                    Some(a) => by(&g).saturating_add_signed(a),
+                    None => {
+                        g = without(&g, once);
+                        u64::MAX
+                    }
+                };
+                if g.len() == op::GROUP_HEAD {
+                    continue;
+                }
                 let ops = Bytes::from(g).slice(op::GROUP_HEAD..);
                 out.send.push((node_of(leader), Peer::Ops(by, term, ops)));
                 continue;

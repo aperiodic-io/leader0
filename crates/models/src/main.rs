@@ -22,6 +22,7 @@ mod cell_gap;
 mod cell_give;
 mod cell_groups;
 mod cell_held;
+mod cell_late;
 mod cell_lease;
 mod cell_leave;
 mod cell_log;
@@ -139,6 +140,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(cell_dedup::cases());
     out.extend(cell_disk::cases());
     out.extend(cell_gap::cases());
+    out.extend(cell_late::cases());
     out.extend(cell_give::cases());
     out.extend(cell_groups::cases());
     out.extend(cell_held::cases());
@@ -241,6 +243,7 @@ mod tests {
                 ("cell_dedup", cell_dedup::cases().len(), 7),
                 ("cell_disk", cell_disk::cases().len(), 11),
                 ("cell_gap", cell_gap::cases().len(), 7),
+                ("cell_late", cell_late::cases().len(), 6),
                 ("cell_give", cell_give::cases().len(), 8),
                 ("cell_groups", cell_groups::cases().len(), 15),
                 ("cell_held", cell_held::cases().len(), 8),

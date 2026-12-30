@@ -51,13 +51,17 @@ fn append(c: &mut Core<()>, first: u64, at: u64) {
         epoch: 1,
     };
     let b = Batch::encode(&log, first, &[(first, b"x")]).unwrap();
-    c.submit(Kind::Append, vec![], b, (), at);
+    // (`at` is the entry's time, by the clock it is stamped with; it waits by the core's own)
+    let mono = c.mono;
+    c.submit(Kind::Append, vec![], b, (), mono);
     rounds(c, at);
 }
 
 /// Why: a delete or a command that a leader takes after who asked was told that nobody knows would
 /// happen behind their back. So it says how long it may be taken: seven eighths of the wait, the
-/// rest for clocks that do not run alike.
+/// rest for clocks that do not run alike. So does an append: one taken after its client was told
+/// so is logged beside the copy the client sends again (CellLate, `NotAfterUnknown`). What the leader
+/// does by itself has no time.
 #[test]
 fn an_op_that_happens_once_may_be_taken_for_seven_eighths_of_its_wait() {
     let dir = tempfile::tempdir().unwrap();
@@ -65,9 +69,12 @@ fn an_op_that_happens_once_may_be_taken_for_seven_eighths_of_its_wait() {
     c.submit(Kind::Delete, vec![], Bytes::new(), (), 10_000);
     c.enqueue();
     assert_eq!(by(c.queue.last().unwrap()), 10_700);
-    // an append may be taken whenever: it is stored once
     c.queue.clear();
     c.submit(Kind::Append, vec![], Bytes::new(), (), 10_000);
+    c.enqueue();
+    assert_eq!(by(c.queue.last().unwrap()), 10_700);
+    c.queue.clear();
+    c.submit(Kind::Claim, vec![], Bytes::new(), (), 10_000);
     c.enqueue();
     assert_eq!(by(c.queue.last().unwrap()), u64::MAX);
 }
@@ -251,7 +258,8 @@ fn the_entries_a_node_lacks_are_counted_till_it_has_them() {
         epoch: 1,
     };
     let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
-    let now = s.now;
+    // (by the clock that `expire` goes by, and a round too: the core's own)
+    let now = s.nodes[l].mono;
     s.nodes[l].submit(Kind::Append, vec![], b, (), now);
     (0..3).for_each(|_| s.step());
     assert!(s.nodes[l].behind() > 0);
