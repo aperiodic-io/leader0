@@ -43,6 +43,7 @@ EXEMPT = {
     "crates/node/src/bin/": "the leader0-node-single CLI: argument parsing and process setup",
     "crates/node/src/community.rs": "the leader0-node-single CLI's body, which a build with an addon's binary runs too",
     "crates/export/src/sigterm.rs": "process setup: SIGTERM's thread (the drain it starts is gated)",
+    "crates/cell/src/panics.rs": "process setup: the panic hook, which aborts (an abort writes no coverage; its rule and its abort are tested, spec/README.md)",
     "crates/node/src/panics.rs": "process setup: the panic hook, which aborts (an abort writes no coverage; its rule and its abort are tested, spec/README.md)",
     "crates/wire/src/transport.rs": "TCP dialing and DNS resolution",
     "clients/rust/src/testkit.rs": "Docker testkit harness for standalone Rust SDK tests",
