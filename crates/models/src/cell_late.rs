@@ -311,3 +311,52 @@ pub fn cases() -> Vec<Case> {
         "MC_late_answer_takes_back", Some("KeptOnceProposed"), false, Late { round_decides: false, ..LATE };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each config's verdict, and the states it went through to it: a step or an invariant
+    /// changed changes one of them (a config with a rule off takes steps the others do not).
+    #[test]
+    fn each_config_finds_what_it_found() {
+        let got: Vec<_> = cases()
+            .iter()
+            .map(|c| {
+                let r = (c.run)();
+                (c.name, r.violated, r.distinct)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("cell_late/MC_late", None, 7_245_552),
+                (
+                    "cell_late/MC_late_appends_wait",
+                    Some("NotAfterUnknown"),
+                    3_442
+                ),
+                (
+                    "cell_late/MC_late_no_margin",
+                    Some("NotAfterUnknown"),
+                    14_856
+                ),
+                (
+                    "cell_late/MC_late_forgets_time",
+                    Some("NotAfterUnknown"),
+                    9_295
+                ),
+                (
+                    "cell_late/MC_late_asked_node",
+                    Some("NotAfterUnknown"),
+                    7_269
+                ),
+                (
+                    "cell_late/MC_late_answer_takes_back",
+                    Some("KeptOnceProposed"),
+                    1_955
+                ),
+            ]
+        );
+    }
+}
