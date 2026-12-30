@@ -25,6 +25,9 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+mod fork;
+pub use fork::Forks;
+
 /// Queued to a client's socket: past it its feeds read from the log what they have not sent.
 pub(crate) const FEED_OUT: usize = 8 << 20;
 /// Read for a feed at once.
@@ -79,6 +82,8 @@ pub enum Req {
     Command(To),
     /// As `Command`, one that suspends: answered as that is asked.
     Suspend(To),
+    /// An op of fork `.0`'s (`fork::Fork`), of so many bytes.
+    Fork(u64, usize),
 }
 
 impl Req {
@@ -90,7 +95,8 @@ impl Req {
             | Req::Commit(_, n)
             | Req::Claim(_, _, n)
             | Req::Own(_, n, _)
-            | Req::Move(_, n) => *n,
+            | Req::Move(_, n)
+            | Req::Fork(_, n) => *n,
             Req::Command(_) | Req::Suspend(_) => 0,
         }
     }
@@ -243,6 +249,8 @@ pub enum Who {
         idx: u64,
         crc: u32,
     },
+    /// A fork's (`fork::Fork`), for the request on its connection.
+    Fork(u64, usize),
 }
 
 pub enum Got {
@@ -252,6 +260,7 @@ pub enum Got {
     Again(Control),
     /// Batches, and whether they are all that was wanted.
     Feed(Vec<Bytes>, bool, Vec<(String, u64, u64)>),
+    Fork(fork::Seen),
 }
 
 /// Each log's next number, and whether a thread reads from there.
@@ -1146,6 +1155,7 @@ impl Node {
                 }
                 _ => self.error(to, unknown),
             },
+            Req::Fork(id, _) => self.fork_done(id, a.done, unknown),
         }
     }
 
@@ -1288,6 +1298,7 @@ impl Node {
                 self.ack(frame, at, ack);
             }
             (Who::Feed(f), got) => self.fed(f, got),
+            (Who::Fork(id, _), got) => self.fork_read(id, late, got),
         }
     }
 
@@ -1386,6 +1397,7 @@ impl Node {
                         self.error(p.to, format!("{e:#}"));
                     }
                 }
+                Ask::Owner(r @ OwnerReq::Fork { .. }) if ok => self.fork(p.to, r),
                 Ask::Owner(r) if ok => self.owner_read(p.to, r),
                 Ask::Mover(r) if ok => self.mover_read(p.to, r),
                 Ask::Key(k) => self.keyed(p.to, k, ok),
@@ -2169,8 +2181,17 @@ impl Node {
                 let req = Req::Own(to, logged(&head, &tail), tail.clone());
                 self.put(to.0, Op::Own, head, tail, req);
             }
-            // (refused by name, as the one-node build without the agents' addon does)
-            OwnerReq::Fork { .. } => anyhow::bail!("a fork is {NOT_IN_BUILD}"),
+            // (crates/node/src/node/rpc.rs: read on the stream forked from, as write on the one
+            // forked to above; then the write gate, before anything is read: `serve::fork`)
+            OwnerReq::Fork { ref from, .. } => {
+                ensure!(self.may(to.0, Need::Read(from)), "forbidden");
+                names("stream", from)?;
+                if let Err(e) = self.room_for() {
+                    self.told(to, refused(OwnerCode::Unknown, 0, e.to_string()));
+                    return Ok(());
+                }
+                self.park(None, Ask::Owner(r), to);
+            }
             r => self.park(None, Ask::Owner(r), to),
         }
         Ok(())

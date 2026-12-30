@@ -9041,38 +9041,6 @@ pub async fn waits_for_none(w: &mut Mesh, node: usize, secs: u64) {
     }
 }
 
-#[then(
-    regex = r#"^a client asking node (\d+) to fork stream "([\w/-]+)" is told a fork is not in this build$"#
-)]
-pub async fn fork_not_in_build(w: &mut Mesh, i: usize, stream: String) {
-    let cf: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(w.root().join("cluster.json")).unwrap()).unwrap();
-    let addr: Addr = cf["nodes"][i].as_str().unwrap().parse().unwrap();
-    let t = Duration::from_secs(5);
-    let conn = leader0_wire::transport::connect(&addr, t).await.unwrap();
-    let hello = Hello {
-        token: cf["token"].as_str().unwrap().into(),
-        node_id: None,
-        incarnation: None,
-        protocol: None,
-    };
-    let hello = serde_json::to_vec(&hello).unwrap().into();
-    conn.call(Kind::Hello, hello, t).await.unwrap();
-    let fork = leader0_wire::proto::OwnerReq::Fork {
-        from: stream,
-        at: 0,
-        to: "acme/b".into(),
-        epoch: 1,
-    };
-    let body = leader0_wire::proto::encode_owner(&fork, &[]);
-    let said = conn.call(Kind::Owner, body, t).await;
-    let e = match said {
-        Ok(f) => String::from_utf8_lossy(&f.body).into_owned(),
-        Err(e) => e.to_string(),
-    };
-    assert!(e.contains("a fork is not in this build"), "{e}");
-}
-
 /// The first batch in node `i`'s log rewritten to say format `format` (its uncompressed magic,
 /// `PCB<format>`), its checksum and its record's made good again: a log whose oldest batch
 /// another release wrote (crates/storage/src/record.rs: magic, len, CRC-32C of

@@ -693,3 +693,117 @@ pub async fn killed_mid_claims(
         "{owner}: {kept} of {times} promises outlived their answer, {answered} claims answered"
     );
 }
+
+/// `OwnerReq::Fork` of `from` at `at` to `to` at `epoch`, run by node `node`: its answer.
+async fn fork_on(
+    w: &Mesh,
+    node: usize,
+    (from, at, to): (&str, u64, &str),
+    epoch: u64,
+) -> anyhow::Result<OwnerResp> {
+    use leader0_wire::proto::{OwnerReq, decode_owner, encode_owner};
+    let req = OwnerReq::Fork {
+        from: from.into(),
+        at,
+        to: to.into(),
+        epoch,
+    };
+    let mc = sdk(w).mesh().clone();
+    let (_, f) = mc.once(node, Kind::Owner, encode_owner(&req, &[])).await?;
+    let f = leader0_wire::rpc::RpcClient::answer(f)?;
+    anyhow::ensure!(f.kind == Kind::Owner, "unexpected {:?}", f.kind);
+    Ok(decode_owner::<OwnerResp>(&f.body)?.0)
+}
+
+/// The node that leads the cell (its metrics say so).
+async fn leads(w: &Mesh) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        for i in (0..w.n).filter(|&i| w.is_up(i)) {
+            if metric(w, i, "leader0_leads").await == 1 {
+                return i;
+            }
+        }
+        assert!(Instant::now() < deadline, "no node leads");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Killed once the copy has begun: once a reader reads the fork's first event.
+#[when(
+    regex = r#"^the node that leads is killed while a client forks stream "([\w/-]+)" at (\d+) to stream "([\w/-]+)" through it$"#
+)]
+pub async fn leader_killed_mid_fork(w: &mut Mesh, from: String, at: u64, to: String) {
+    let l = leads(w).await;
+    let fork = fork_on(w, l, (&from, at, &to), leader0_client::epoch_nanos());
+    let watch = async {
+        let (c, deadline) = (sdk(w), Instant::now() + Duration::from_secs(20));
+        while Instant::now() < deadline {
+            let mut r = c.consumer_at(&to, leader0_client::Cursor::new());
+            if r.poll(1 << 20).await.is_ok_and(|e| !e.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        w.kill(l);
+    };
+    let (r, _) = tokio::join!(fork, watch);
+    w.killed = Some(l);
+    let done = matches!(r, Ok(OwnerResp::Forked { .. }));
+    assert!(!done, "the fork finished before node {l} was killed: {r:?}");
+}
+
+/// Asked again of node 0 until it is known (an ask its leader died in is told it is not), each
+/// time at a new epoch; the fork's owner is `owner`'s, which a whole fork's claim gives.
+#[when(
+    regex = r#"^client "(\w+)" forks stream "([\w/-]+)" at (\d+) to stream "([\w/-]+)", owning it$"#
+)]
+pub async fn forks_owning(w: &mut Mesh, owner: String, from: String, at: u64, to: String) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let o = loop {
+        let epoch = leader0_client::epoch_nanos();
+        match fork_on(w, 0, (&from, at, &to), epoch).await {
+            Ok(OwnerResp::Forked {
+                whole: false,
+                epoch,
+                len,
+                ..
+            }) => {
+                assert_eq!(len, at + 1, "the fork's next number");
+                break Owner::held(sdk(w).mesh().clone(), 0, &to, epoch, len, None);
+            }
+            // (the attempt that died finished it)
+            Ok(OwnerResp::Forked { whole: true, .. }) => break sdk(w).own(&to).await.unwrap(),
+            r => assert!(Instant::now() < deadline, "the fork asked again: {r:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    w.owned.owners.insert(owner, o);
+    let mut acked: BTreeMap<u64, Vec<u8>> = (w.owned.acked[&from].range(..at))
+        .map(|(k, p)| (*k, p.clone()))
+        .collect();
+    let fork = leader0_client::owned::ControlEvent::Fork { from, at };
+    acked.insert(at, fork.encode());
+    w.owned.acked.insert(to, acked);
+}
+
+#[then(
+    regex = r#"^forking stream "([\w/-]+)" at (\d+) to stream "([\w/-]+)" (finds it whole|is refused as a conflict)$"#
+)]
+pub async fn forking_is(w: &mut Mesh, from: String, at: u64, to: String, is: String) {
+    let r = fork_on(w, 0, (&from, at, &to), leader0_client::epoch_nanos()).await;
+    let r = r.unwrap_or_else(|e| panic!("{e:#}"));
+    match is.as_str() {
+        "finds it whole" => assert!(matches!(r, OwnerResp::Forked { whole: true, .. }), "{r:?}"),
+        _ => assert!(
+            matches!(
+                r,
+                OwnerResp::Refused {
+                    code: OwnerCode::Conflict,
+                    ..
+                }
+            ),
+            "{r:?}"
+        ),
+    }
+}

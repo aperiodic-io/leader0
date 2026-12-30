@@ -1713,6 +1713,7 @@ dependencies = [
  "leader0-object",
  "leader0-storage",
  "leader0-wire",
+ "leader0-wire-agents",
  "libc",
  "mimalloc",
  "mio",

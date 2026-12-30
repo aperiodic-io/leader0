@@ -1,0 +1,1002 @@
+//! Forks of owned streams on a cell (`serve::fork`; the model is crates/models/src/cell_fork.rs,
+//! `CellFork`), over TCP: A's owner appends, forks of A to B are asked through any node, asked
+//! again while one copies, and given up as the leader is killed mid-copy; another client claims B
+//! and writes, and a fork's caller writes B's own events. After every step a reader reads B, and
+//! it is what the model's invariants say of the reference's steps; the old engine's fork tests
+//! (crates/node-agents/src/fork.rs, tests/agents/fork.rs) follow, as a cell's.
+use super::*;
+use leader0_wire_agents::fork::{ForkRefused, fork_event};
+
+const A: &str = "fork/a";
+
+fn fork(from: &str, at: u64, to: &str, epoch: u64) -> OwnerReq {
+    OwnerReq::Fork {
+        from: from.into(),
+        at,
+        to: to.into(),
+        epoch,
+    }
+}
+
+/// What a node said to an owner's request: its answer, its error, or nothing (it went).
+#[derive(Debug)]
+enum Said {
+    Owner(OwnerResp),
+    Error(String),
+    Gone,
+}
+
+fn said(f: Result<Frame>) -> Said {
+    match f {
+        Ok(f) if f.kind == Kind::Owner => Said::Owner(decode_owner(&f.body).unwrap().0),
+        Ok(f) => Said::Error(String::from_utf8_lossy(&f.body).into()),
+        Err(_) => Said::Gone,
+    }
+}
+
+fn ask(to: &mut To, r: &OwnerReq, tail: &[u8]) -> Said {
+    said(to.ask(Kind::Owner, &encode_owner(r, tail)))
+}
+
+/// A fork's answer, of a cell where nothing goes wrong.
+fn forked(to: &mut To, r: &OwnerReq) -> OwnerResp {
+    match ask(to, r, &[]) {
+        Said::Owner(r) => r,
+        s => panic!("{s:?}"),
+    }
+}
+
+fn code(r: &OwnerResp) -> Option<OwnerCode> {
+    match r {
+        OwnerResp::Refused { code, .. } => Some(*code),
+        _ => None,
+    }
+}
+
+/// `stream` claimed at `epoch`, asked until it is known: its length (None: an earlier try took it),
+/// or the refusal.
+fn claim(to: &mut To, stream: &str, epoch: u64) -> std::result::Result<Option<u64>, OwnerCode> {
+    let r = OwnerReq::Claim {
+        stream: stream.into(),
+        epoch,
+    };
+    let (mut got, mut tries) = (Err(OwnerCode::Unknown), 0);
+    until("a claim is answered", || {
+        tries += 1;
+        got = match ask(to, &r, &[]) {
+            Said::Owner(OwnerResp::Claimed { len, .. }) => Ok(Some(len)),
+            Said::Owner(OwnerResp::Refused {
+                code: OwnerCode::Fenced,
+                at,
+                ..
+            }) if tries > 1 && at == epoch => Ok(None),
+            Said::Owner(OwnerResp::Refused { code, .. }) => Err(code),
+            _ => Err(OwnerCode::Unknown),
+        };
+        got != Err(OwnerCode::Unknown)
+    });
+    got
+}
+
+/// `events` as one batch of the owner of `epoch` at `first`, sent until it is known: where it
+/// is stored, or the refusal.
+fn append(
+    to: &mut To,
+    stream: &str,
+    epoch: u64,
+    first: u64,
+    events: &[(u64, &[u8])],
+) -> std::result::Result<u64, OwnerCode> {
+    let r = OwnerReq::Append {
+        stream: stream.into(),
+        epoch,
+        expect: Some(first),
+        ckpt: false,
+        told: false,
+    };
+    let b = Batch::encode(&log(stream, OWNER, epoch), first, events).unwrap();
+    let mut got = Err(OwnerCode::Unknown);
+    until("an append is answered", || {
+        got = match ask(to, &r, &b) {
+            Said::Owner(OwnerResp::Stored { seq }) => Ok(seq),
+            Said::Owner(OwnerResp::Refused { code, .. }) => Err(code),
+            _ => Err(OwnerCode::Unknown),
+        };
+        got != Err(OwnerCode::Unknown)
+    });
+    got
+}
+
+/// An event of B as a reader reads it: its owner's epoch, its time, its payload.
+type Ev = (u64, u64, Bytes);
+
+/// Every event of `stream`, by number from 0, as a reader of `to`'s node reads them.
+fn read_all(to: &mut To, stream: &str) -> Vec<Ev> {
+    let (mut cursor, mut got) = (BTreeMap::<(String, u64), u64>::new(), BTreeMap::new());
+    loop {
+        let c = Control::ReadCursor {
+            stream: stream.into(),
+            cursor: (cursor.iter())
+                .map(|((w, e), s)| (w.clone(), *e, *s))
+                .collect(),
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        let mut batches = None;
+        until("a read is answered", || {
+            batches = match to.control(&c) {
+                Ok(f) if f.kind == Kind::Batches => Some(unframed(f.body)),
+                _ => None,
+            };
+            batches.is_some()
+        });
+        let batches = batches.unwrap();
+        if batches.is_empty() {
+            break;
+        }
+        for b in batches {
+            let b = Batch::parse(b).unwrap();
+            assert_eq!(&*b.id.log.writer, OWNER, "a writer's batch in {stream}");
+            for e in b.try_events().unwrap() {
+                let ev = (b.id.log.epoch, e.event_time_us, e.payload);
+                assert!(
+                    got.insert(e.seq, ev).is_none(),
+                    "{stream}'s {} twice",
+                    e.seq
+                );
+            }
+            let end = cursor.entry((b.id.log.writer.to_string(), b.id.log.epoch));
+            *end.or_default() = b.end_seq();
+        }
+    }
+    let all: Vec<u64> = got.keys().copied().collect();
+    assert!(
+        all.iter().copied().eq(0..all.len() as u64),
+        "{stream}: {all:?}"
+    );
+    got.into_values().collect()
+}
+
+/// The first of `b`'s events that is not of the fork of `a` at `at`: B is no fork of it there.
+fn unlike(a: &[(u64, Bytes)], b: &[Ev], at: u64) -> Option<usize> {
+    let fe = fork_event(A, at);
+    (0..b.len().min(at as usize + 1)).find(|&k| match k < at as usize {
+        true => a.get(k).is_none_or(|x| (x.0, &x.1) != (b[k].1, &b[k].2)),
+        false => b[k].2 != fe[..],
+    })
+}
+
+/// The model's invariants of B, as a reader reads it (`b`), of A's events acknowledged (`a`),
+/// the forks answered done (`done`), B's appends acknowledged (`acked`) and its claims known
+/// applied at their lengths (`claims`).
+fn holds(
+    a: &[(u64, Bytes)],
+    b: &[Ev],
+    done: &[u64],
+    acked: &BTreeMap<u64, Bytes>,
+    claims: &[(u64, u64)],
+) {
+    let is_a = |k: usize| a.get(k).is_some_and(|x| (x.0, &x.1) == (b[k].1, &b[k].2));
+    let fork_at = |p: &Bytes| match ControlEvent::parse(p) {
+        Some(ControlEvent::Fork { from, at }) => {
+            assert_eq!(from, A);
+            Some(at)
+        }
+        _ => None,
+    };
+    for (k, (_, _, p)) in b.iter().enumerate() {
+        // CommittedOnly, PrefixIntact: A's event is copied only at its own number, as acknowledged
+        if p.starts_with(b"a") {
+            assert!(
+                is_a(k),
+                "B's {k} is no acknowledged event of A's there: {p:?}"
+            );
+        }
+        // Provenance: a fork event at its `at`, after A's first `at`
+        if let Some(at) = fork_at(p) {
+            assert_eq!(at, k as u64, "a fork event out of place");
+            assert!((0..k).all(is_a), "a fork event at {k} after other events");
+        }
+    }
+    // ForkExact: a fork answered done is there whole, and nothing is copied past it
+    for &at in done {
+        let at = at as usize;
+        assert!(
+            b.len() > at && b[at].2 == fork_event(A, at as u64)[..],
+            "fork at {at}"
+        );
+        assert!((0..at).all(is_a), "fork at {at}");
+        let past = |e: &Ev| e.2.starts_with(b"a") || fork_at(&e.2).is_some();
+        assert!(
+            !b[at + 1..].iter().any(past),
+            "copied past the fork at {at}"
+        );
+    }
+    // AckKept
+    for (&seq, p) in acked {
+        assert_eq!(
+            b.get(seq as usize).map(|e| &e.2),
+            Some(p),
+            "B's acknowledged {seq}"
+        );
+    }
+    // Fenced: no op of an epoch below a claim applied after it
+    for &(epoch, len) in claims {
+        for (k, e) in b.iter().enumerate() {
+            assert!(
+                e.0 >= epoch || (k as u64) < len,
+                "B's {k} of epoch {} past claim {epoch} at {len}",
+                e.0
+            );
+        }
+    }
+}
+
+/// A's event `k`: big ones make a copy of several batches.
+fn a_event(rng: &mut StdRng, k: usize) -> (u64, Bytes) {
+    let mut p = format!("a{k}|").into_bytes();
+    if rng.random_bool(0.3) {
+        p.resize(150 << 10, b'.');
+    }
+    (rng.random_range(1..1 << 40), p.into())
+}
+
+struct Walk {
+    cell: Cell,
+    rng: StdRng,
+    down: Option<usize>,
+    a: Vec<(u64, Bytes)>,
+    b: String,
+    /// The walk's `at`, which most asks fork at.
+    at: u64,
+    epochs: u64,
+    /// Asks not answered yet: through which connection, its request, `at`, its epoch.
+    asks: Vec<(To, u64, u64, u64)>,
+    done: Vec<u64>,
+    acked: BTreeMap<u64, Bytes>,
+    claims: Vec<(u64, u64)>,
+    /// Who may write B: a fork's caller or the other client, at its epoch and next number.
+    owners: Vec<(u64, u64)>,
+    n: u64,
+}
+
+impl Walk {
+    fn up(&mut self) -> usize {
+        loop {
+            let n = self.rng.random_range(0..3);
+            if self.down != Some(n) {
+                return n;
+            }
+        }
+    }
+
+    fn to(&mut self) -> To {
+        let n = self.up();
+        self.cell.to(n)
+    }
+
+    /// A fork's answer, as the model has it.
+    fn answered(&mut self, at: u64, epoch: u64, s: Said) {
+        let r = match s {
+            Said::Owner(r) => r,
+            // (its node went: it died with its leader)
+            Said::Gone => return,
+            Said::Error(e) => panic!("{e}"),
+        };
+        match r {
+            OwnerResp::Forked {
+                whole,
+                epoch: e,
+                len,
+                bytes,
+            } => {
+                assert_eq!(len, at + 1, "{r:?}");
+                match whole {
+                    true => assert_eq!((e, bytes), (0, 0)),
+                    false => {
+                        assert_eq!(e, epoch);
+                        self.owners.push((e, at + 1));
+                    }
+                }
+                self.done.push(at);
+            }
+            OwnerResp::Refused { code, .. } => match code {
+                OwnerCode::Exists | OwnerCode::Conflict => {
+                    let mut to = self.to();
+                    let b = read_all(&mut to, &self.b);
+                    let k = unlike(&self.a, &b, at);
+                    assert!(
+                        k.is_some(),
+                        "{code:?}, and B is a prefix of the fork at {at}"
+                    );
+                    assert_eq!(code == OwnerCode::Exists, k == Some(0), "{code:?} at {k:?}");
+                }
+                // (a newer claim, or its leader went)
+                OwnerCode::Fenced | OwnerCode::Unknown => {}
+                c => panic!("{c:?}: {r:?}"),
+            },
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// A fork asked through node `n`, its answer not waited for: mostly at the walk's `at`.
+    fn ask(&mut self, n: usize) {
+        let len = self.a.len() as u64;
+        let at = match self.rng.random_range(0..8) {
+            0 => self.rng.random_range(0..=len),
+            1 => (self.at + 1).min(len),
+            _ => self.at.min(len),
+        };
+        self.epochs += 1;
+        let mut to = self.cell.to(n);
+        let r = fork(A, at, &self.b, self.epochs);
+        let id = to.put(Kind::Owner, &encode_owner(&r, &[])).unwrap();
+        self.asks.push((to, id, at, self.epochs));
+    }
+
+    fn step(&mut self) {
+        self.n += 1;
+        let n = self.n;
+        match self.rng.random_range(0..12) {
+            0..2 => {
+                let k = self.a.len();
+                let e = a_event(&mut self.rng, k);
+                let mut to = self.to();
+                assert_eq!(
+                    append(&mut to, A, 1, k as u64, &[(e.0, &e.1)]),
+                    Ok(k as u64)
+                );
+                self.a.push(e);
+            }
+            2..5 if self.asks.len() < 3 => {
+                let n = self.up();
+                self.ask(n);
+            }
+            5..7 if !self.asks.is_empty() => {
+                let i = self.rng.random_range(0..self.asks.len());
+                let (mut to, id, at, epoch) = self.asks.remove(i);
+                let s = said(to.answer(id));
+                self.answered(at, epoch, s);
+            }
+            7 => {
+                self.epochs += 1;
+                let (mut to, epoch) = (self.to(), self.epochs);
+                let Ok(Some(len)) = claim(&mut to, &self.b.clone(), epoch) else {
+                    return;
+                };
+                self.claims.push((epoch, len));
+                self.owners.push((epoch, len));
+            }
+            8..10 if !self.owners.is_empty() => {
+                let (epoch, next) = *self.owners.last().unwrap();
+                let p = format!("o{n}").into_bytes();
+                let mut to = self.to();
+                match append(&mut to, &self.b.clone(), epoch, next, &[(n, &p)]) {
+                    Ok(seq) => {
+                        assert_eq!(seq, next);
+                        self.acked.insert(seq, p.into());
+                        self.owners.last_mut().unwrap().1 += 1;
+                    }
+                    Err(OwnerCode::Fenced | OwnerCode::SeqMismatch) => {
+                        self.owners.pop();
+                    }
+                    Err(c) => panic!("{c:?}"),
+                }
+            }
+            10 if self.down.is_some() => {
+                let d = self.down.take().unwrap();
+                self.cell.start(d);
+            }
+            // the leader killed, mostly as a fork asked through it copies
+            10 | 11 if self.down.is_none() => {
+                let l = leader(&self.cell, &[0, 1, 2]);
+                if self.rng.random_bool(0.8) {
+                    self.ask(l);
+                    std::thread::sleep(Duration::from_millis(self.rng.random_range(0..30)));
+                }
+                self.cell.stop(l);
+                self.down = Some(l);
+            }
+            _ => {}
+        }
+        self.check();
+    }
+
+    fn check(&mut self) {
+        let mut to = self.to();
+        let a = read_all(&mut to, A);
+        let a: Vec<(u64, Bytes)> = a.into_iter().map(|e| (e.1, e.2)).collect();
+        assert_eq!(a, self.a, "A as a reader reads it");
+        let b = read_all(&mut to, &self.b);
+        holds(&self.a, &b, &self.done, &self.acked, &self.claims);
+    }
+
+    /// Once nothing goes wrong: every ask answered, and a fork asked again finishes, unless B is no
+    /// fork of A there.
+    fn end(&mut self) {
+        if let Some(d) = self.down.take() {
+            self.cell.start(d);
+        }
+        while let Some((mut to, id, at, epoch)) = self.asks.pop() {
+            let s = said(to.answer(id));
+            self.answered(at, epoch, s);
+        }
+        let at = self.a.len() as u64;
+        let mut to = self.to();
+        let b = read_all(&mut to, &self.b);
+        let other = unlike(&self.a, &b, at);
+        let r = loop {
+            self.epochs += 1;
+            let r = forked(&mut to, &fork(A, at, &self.b.clone(), self.epochs));
+            if code(&r) != Some(OwnerCode::Unknown) {
+                break r;
+            }
+        };
+        match other {
+            Some(_) => assert!(
+                matches!(code(&r), Some(OwnerCode::Exists | OwnerCode::Conflict)),
+                "{r:?}"
+            ),
+            None => assert!(matches!(r, OwnerResp::Forked { .. }), "{r:?}"),
+        }
+        self.answered(at, self.epochs, Said::Owner(r));
+        self.check();
+    }
+}
+
+/// Why: what a fork on a cell promises (the model's invariants), whatever A's owner and
+/// another client of B do meanwhile, wherever the leader dies, and however often it is asked.
+#[test]
+fn forks_on_a_cell_keep_the_models_invariants() {
+    let steps = std::env::var("NODE_STEPS").map_or(40, |v| v.parse().unwrap());
+    let cell = Cell::new(3, |_| {});
+    let mut to = cell.to(0);
+    assert_eq!(claim(&mut to, A, 1), Ok(Some(0)));
+    let mut w = Walk {
+        cell,
+        rng: StdRng::seed_from_u64(0),
+        down: None,
+        a: vec![],
+        b: String::new(),
+        at: 0,
+        epochs: 0,
+        asks: vec![],
+        done: vec![],
+        acked: BTreeMap::new(),
+        claims: vec![],
+        owners: vec![],
+        n: 0,
+    };
+    for seed in 1..=5 {
+        w.rng = StdRng::seed_from_u64(seed);
+        (w.b, w.epochs) = (format!("fork/b{seed}"), 0);
+        for _ in 0..4 {
+            let k = w.a.len();
+            let e = a_event(&mut w.rng, k);
+            assert_eq!(
+                append(&mut w.cell.to(0), A, 1, k as u64, &[(e.0, &e.1)]),
+                Ok(k as u64)
+            );
+            w.a.push(e);
+        }
+        w.at = w.rng.random_range(0..=w.a.len() as u64);
+        (w.done, w.acked, w.claims, w.owners) = Default::default();
+        for _ in 0..steps {
+            w.step();
+        }
+        w.end();
+    }
+}
+
+// ---- the old engine's, on a cell ----
+
+fn owned(to: &mut To, stream: &str, events: &[(u64, Bytes)]) {
+    assert_eq!(claim(to, stream, 1), Ok(Some(0)));
+    for (k, e) in events.iter().enumerate() {
+        assert_eq!(
+            append(to, stream, 1, k as u64, &[(e.0, &e.1)]),
+            Ok(k as u64)
+        );
+    }
+}
+
+fn small(n: usize) -> Vec<(u64, Bytes)> {
+    (0..n)
+        .map(|i| (i as u64 + 1, format!("a{i}").into()))
+        .collect()
+}
+
+fn refused(r: &OwnerResp, want: ForkRefused) {
+    let (c, at) = match want {
+        ForkRefused::NotOwned => (OwnerCode::NotOwned, 0),
+        ForkRefused::BeyondEnd(n) => (OwnerCode::BeyondEnd, n),
+        ForkRefused::Conflict => (OwnerCode::Conflict, 0),
+        ForkRefused::Exists => (OwnerCode::Exists, 0),
+    };
+    let why = want.to_string();
+    assert!(
+        matches!(r, OwnerResp::Refused { code, at: a, why: w } if (*code, *a, w) == (c, at, &why)),
+        "{r:?}, not {want:?}"
+    );
+}
+
+fn payloads(b: &[Ev]) -> Vec<Bytes> {
+    b.iter().map(|e| e.2.clone()).collect()
+}
+
+/// Why: a fork's owner holds the events copied, each at its number and time, a batch of at most
+/// 256 KiB an append (an event larger than that alone), then the fork event, stamped now, at `at`;
+/// the fork is charged the bytes it copied and its event's; and asked again, it is whole, nothing
+/// taken over or charged.
+#[test]
+fn a_large_fork_is_copied_in_batches_and_charges_its_bytes() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    let a: Vec<(u64, Bytes)> = std::iter::once(300 << 10)
+        .chain((0..24).map(|i| (200 << 10) + i * 1024))
+        .enumerate()
+        .map(|(i, n)| (i as u64 + 1, vec![i as u8; n].into()))
+        .collect();
+    owned(&mut to, A, &a);
+    let before = leader0_wire::cursor::now_ms() * 1000;
+    let r = forked(&mut to, &fork(A, 25, "fork/big", 1));
+    let after = leader0_wire::cursor::now_ms() * 1000 + 999;
+    let fe = fork_event(A, 25);
+    let bytes = a.iter().map(|e| e.1.len() as u64).sum::<u64>() + fe.len() as u64;
+    let want = OwnerResp::Forked {
+        whole: false,
+        epoch: 1,
+        len: 26,
+        bytes,
+    };
+    assert_eq!(r, want);
+    let b = read_all(&mut to, "fork/big");
+    assert_eq!(b.len(), 26);
+    for (k, e) in a.iter().enumerate() {
+        assert!((b[k].1, &b[k].2) == (e.0, &e.1), "B's {k}");
+    }
+    assert_eq!(b[25].2, fe[..]);
+    assert!(
+        (before..=after).contains(&b[25].1),
+        "{before} <= {} <= {after}",
+        b[25].1
+    );
+    // (each batch as it was appended)
+    let c = Control::ReadCursor {
+        stream: "fork/big".into(),
+        cursor: vec![],
+        max_bytes: 64 << 20,
+        times: false,
+    };
+    let mut batches = 0;
+    for x in to.read(&c) {
+        let e = Batch::parse(x).unwrap().try_events().unwrap();
+        let n: usize = e.iter().map(|e| e.payload.len()).sum();
+        assert!(e.len() == 1 || n <= 256 << 10, "a batch of {n} bytes");
+        batches += 1;
+    }
+    assert!(batches > 10, "{batches} batches");
+    let whole = OwnerResp::Forked {
+        whole: true,
+        epoch: 0,
+        len: 26,
+        bytes: 0,
+    };
+    assert_eq!(forked(&mut to, &fork(A, 25, "fork/big", 2)), whole);
+}
+
+/// Why: a fork copies A's events at their numbers, then its event; a retry after a crash goes on
+/// from where it got to and gives the same B, fencing the crashed one; one after the fork finished
+/// is whole; a fork at another point, of a plain stream, or past A's end is refused.
+#[test]
+fn a_fork_resumes_returns_and_refuses() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    let a = small(5);
+    owned(&mut to, A, &a);
+    // a crashed fork's B: A's first two copied, no fork event
+    owned(&mut to, "fork/b", &a[..2]);
+    let r = forked(&mut to, &fork(A, 3, "fork/b", 2));
+    assert!(
+        matches!(
+            r,
+            OwnerResp::Forked {
+                whole: false,
+                epoch: 2,
+                len: 4,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
+    let mut want: Vec<Bytes> = a[..3].iter().map(|e| e.1.clone()).collect();
+    want.push(fork_event(A, 3).into());
+    assert_eq!(payloads(&read_all(&mut to, "fork/b")), want);
+    // the superseded crashed fork is fenced; the fork's owner writes on
+    assert_eq!(
+        append(&mut to, "fork/b", 1, 4, &[(9, b"late")]),
+        Err(OwnerCode::Fenced)
+    );
+    assert_eq!(append(&mut to, "fork/b", 2, 4, &[(9, b"own")]), Ok(4));
+    // a retry finds it whole, and leaves its owner be
+    let r = forked(&mut to, &fork(A, 3, "fork/b", 3));
+    assert!(
+        matches!(
+            r,
+            OwnerResp::Forked {
+                whole: true,
+                len: 4,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
+    assert_eq!(append(&mut to, "fork/b", 2, 5, &[(10, b"own")]), Ok(5));
+    refused(
+        &forked(&mut to, &fork(A, 2, "fork/b", 4)),
+        ForkRefused::Conflict,
+    );
+    refused(
+        &forked(&mut to, &fork(A, 6, "fork/c", 1)),
+        ForkRefused::BeyondEnd(5),
+    );
+    // a plain stream
+    let plain = batch(&log("fork/plain", "w", 1), 0, 1, 0);
+    assert_eq!(to.store(1, &plain), AckStatus::Ok);
+    refused(
+        &forked(&mut to, &fork("fork/plain", 1, "fork/d", 1)),
+        ForkRefused::NotOwned,
+    );
+    // a fork at 0: its event alone
+    let r = forked(&mut to, &fork(A, 0, "fork/e", 1));
+    assert!(
+        matches!(
+            r,
+            OwnerResp::Forked {
+                whole: false,
+                len: 1,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
+    assert_eq!(
+        payloads(&read_all(&mut to, "fork/e")),
+        [Bytes::from(fork_event(A, 0))]
+    );
+}
+
+/// Why: a fork that is refused, or that finds its B whole, takes nothing over: B's owner writes
+/// on. B that exists and is no fork of A, a writer's stream or another owner's, is refused, and
+/// keeps its own; so is a prefix that matches A's bytes but not their times. A fork far past A's
+/// end is refused before anything is read or claimed, and two forks of one B at once leave it
+/// this fork.
+#[test]
+fn a_fork_fences_no_owner_it_does_not_write_for() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    let a = small(3);
+    owned(&mut to, A, &a);
+    assert!(matches!(
+        forked(&mut to, &fork(A, 2, "fork/b", 1)),
+        OwnerResp::Forked { .. }
+    ));
+    assert_eq!(append(&mut to, "fork/b", 1, 3, &[(9, b"own")]), Ok(3));
+    refused(
+        &forked(&mut to, &fork(A, 1, "fork/b", 2)),
+        ForkRefused::Conflict,
+    );
+    let r = forked(&mut to, &fork(A, 2, "fork/b", 3));
+    assert!(matches!(r, OwnerResp::Forked { whole: true, .. }), "{r:?}");
+    assert_eq!(
+        append(&mut to, "fork/b", 1, 4, &[(9, b"own")]),
+        Ok(4),
+        "B's owner was fenced"
+    );
+    // a writer's stream
+    let plain = batch(&log("fork/plain", "w", 1), 0, 1, 0);
+    assert_eq!(to.store(1, &plain), AckStatus::Ok);
+    refused(
+        &forked(&mut to, &fork(A, 2, "fork/plain", 1)),
+        ForkRefused::Exists,
+    );
+    let next = batch(&log("fork/plain", "w", 1), 1, 1, 0);
+    assert_eq!(
+        to.store(1, &next),
+        AckStatus::Ok,
+        "the writer's stream was taken over"
+    );
+    // another owner's stream, and one with A's bytes at other times
+    for (name, ev) in [
+        ("fork/other", (0, &b"x"[..])),
+        ("fork/times", (99, &a[0].1[..])),
+    ] {
+        assert_eq!(claim(&mut to, name, 1), Ok(Some(0)));
+        assert_eq!(append(&mut to, name, 1, 0, &[ev]), Ok(0));
+        refused(&forked(&mut to, &fork(A, 2, name, 2)), ForkRefused::Exists);
+        assert_eq!(
+            append(&mut to, name, 1, 1, &[(1, b"y")]),
+            Ok(1),
+            "its owner was fenced"
+        );
+    }
+    // far past A's end: refused, nothing claimed
+    refused(
+        &forked(&mut to, &fork(A, u64::MAX, "fork/far", 1)),
+        ForkRefused::BeyondEnd(3),
+    );
+    assert_eq!(claim(&mut to, "fork/far", 1), Ok(Some(0)));
+    // two forks of one B at once
+    let mut other = cell.to(0);
+    let id = other
+        .put(Kind::Owner, &encode_owner(&fork(A, 3, "fork/two", 1), &[]))
+        .unwrap();
+    let y = forked(&mut to, &fork(A, 3, "fork/two", 2));
+    let x = said(other.answer(id));
+    let ok = |s: &Said| matches!(s, Said::Owner(OwnerResp::Forked { len: 4, .. }));
+    assert!(ok(&x) || ok(&Said::Owner(y.clone())), "{x:?} {y:?}");
+    let mut want: Vec<Bytes> = a.iter().map(|e| e.1.clone()).collect();
+    want.push(fork_event(A, 3).into());
+    assert_eq!(payloads(&read_all(&mut to, "fork/two")), want);
+}
+
+/// Why: a fork that died leaves B as far as it got, which is compared before B is claimed: a
+/// prefix of A's goes on from where it got to, one with the fork event is whole and its owner left
+/// be. (The old engine's events a node holds and no reader was told of are none on a cell: what
+/// its table holds is what readers read.)
+#[test]
+fn a_fork_resumes_over_the_events_of_one_that_died() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    let a = small(3);
+    owned(&mut to, A, &a);
+    owned(&mut to, "fork/half", &a[..2]);
+    let r = forked(&mut to, &fork(A, 3, "fork/half", 2));
+    assert!(
+        matches!(
+            r,
+            OwnerResp::Forked {
+                whole: false,
+                len: 4,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
+    let mut want: Vec<Bytes> = a.iter().map(|e| e.1.clone()).collect();
+    want.push(fork_event(A, 3).into());
+    assert_eq!(payloads(&read_all(&mut to, "fork/half")), want);
+    let mut whole = a[..2].to_vec();
+    whole.push((7, fork_event(A, 2).into()));
+    owned(&mut to, "fork/whole", &whole);
+    let r = forked(&mut to, &fork(A, 2, "fork/whole", 2));
+    assert!(matches!(r, OwnerResp::Forked { whole: true, .. }), "{r:?}");
+    assert_eq!(
+        append(&mut to, "fork/whole", 1, 3, &[(8, b"own")]),
+        Ok(3),
+        "the fork's owner was fenced"
+    );
+}
+
+/// Why: a stream forked to itself would read as its own copied prefix: the fork would fence the
+/// stream's live owner and write a fork event into it. It is refused, at any `at`, and the owner
+/// goes on.
+#[test]
+fn a_stream_is_not_forked_to_itself() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    owned(&mut to, A, &small(2));
+    for at in (0..=2).rev() {
+        refused(&forked(&mut to, &fork(A, at, A, 2)), ForkRefused::Exists);
+    }
+    assert_eq!(
+        append(&mut to, A, 1, 2, &[(3, b"a2")]),
+        Ok(2),
+        "its owner goes on"
+    );
+}
+
+/// Why: a fork a client gave up on goes on at its node (a request is served whole), and a fork
+/// asked again meanwhile waits for it: it finds the fork copied, or copies what is left, and is
+/// never told the stream changed under it.
+#[test]
+fn a_fork_asked_while_the_node_still_copies_it_waits_for_it() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    let big: Bytes = vec![7u8; (128 << 10) + 1].into();
+    let a: Vec<(u64, Bytes)> = (0..12).map(|k| (k + 1, big.clone())).collect();
+    owned(&mut to, A, &a);
+    for (k, wait) in [0u64, 1, 3, 10, 30].into_iter().enumerate() {
+        let b = format!("fork/b{k}");
+        let mut first = cell.to(0);
+        let id = first
+            .put(Kind::Owner, &encode_owner(&fork(A, 12, &b, 1), &[]))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(wait));
+        let r = forked(&mut to, &fork(A, 12, &b, 2));
+        assert!(
+            matches!(r, OwnerResp::Forked { len: 13, .. }),
+            "{wait} ms: {r:?}"
+        );
+        let r = said(first.answer(id));
+        assert!(
+            matches!(
+                r,
+                Said::Owner(OwnerResp::Forked { len: 13, .. })
+                    | Said::Owner(OwnerResp::Refused {
+                        code: OwnerCode::Fenced,
+                        ..
+                    })
+            ),
+            "{wait} ms, the first: {r:?}"
+        );
+    }
+    // (and one whose client went is copied whole)
+    let mut gone = cell.to(0);
+    gone.put(
+        Kind::Owner,
+        &encode_owner(&fork(A, 12, "fork/gone", 1), &[]),
+    )
+    .unwrap();
+    until("the copy has begun", || {
+        !read_all(&mut to, "fork/gone").is_empty()
+    });
+    drop(gone);
+    until("the fork is copied", || {
+        read_all(&mut to, "fork/gone").len() == 13
+    });
+    let r = forked(&mut to, &fork(A, 12, "fork/gone", 2));
+    assert!(matches!(r, OwnerResp::Forked { whole: true, .. }), "{r:?}");
+}
+
+/// Why: the old engine's walk found it: a fork cut short (its client gone), A's append, a claim
+/// of B, A's append again: a reader reads A's acknowledged events, and B as the model says.
+#[test]
+fn a_fork_cut_short_then_a_claim_leaves_a_read_whole() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    let mut a = small(3);
+    owned(&mut to, A, &a);
+    let mut gone = cell.to(0);
+    gone.put(Kind::Owner, &encode_owner(&fork(A, 3, "fork/b", 1), &[]))
+        .unwrap();
+    drop(gone);
+    let e = (4, Bytes::from("a3"));
+    assert_eq!(append(&mut to, A, 1, 3, &[(e.0, &e.1)]), Ok(3));
+    a.push(e);
+    let len = claim(&mut to, "fork/b", 2).unwrap().unwrap();
+    assert_eq!(append(&mut to, "fork/b", 2, len, &[(5, b"x")]), Ok(len));
+    let e = (6, Bytes::from("a4"));
+    assert_eq!(append(&mut to, A, 1, 4, &[(e.0, &e.1)]), Ok(4));
+    a.push(e);
+    let read: Vec<(u64, Bytes)> = read_all(&mut to, A)
+        .into_iter()
+        .map(|e| (e.1, e.2))
+        .collect();
+    assert_eq!(read, a);
+    let acked = [(len, Bytes::from("x"))].into();
+    holds(&a, &read_all(&mut to, "fork/b"), &[], &acked, &[(2, len)]);
+}
+
+/// Why: the leader of B killed mid-copy ends that fork, its client not told it is done; asked
+/// again of the cell, it goes on from where the copy got to and gives the same B.
+#[test]
+fn a_fork_whose_leader_dies_mid_copy_goes_on_when_asked_again() {
+    let mut cell = Cell::new(3, |_| {});
+    let l = leader(&cell, &[0, 1, 2]);
+    let other = (l + 1) % 3;
+    let mut to = cell.to(other);
+    let a: Vec<(u64, Bytes)> = (0..40)
+        .map(|k| (k + 1, format!("a{k}|").repeat(40_000).into_bytes().into()))
+        .collect();
+    owned(&mut to, A, &a);
+    let mut asks = cell.to(l);
+    let id = asks
+        .put(Kind::Owner, &encode_owner(&fork(A, 40, "fork/b", 1), &[]))
+        .unwrap();
+    until("the copy has begun", || {
+        !read_all(&mut to, "fork/b").is_empty()
+    });
+    cell.stop(l);
+    let r = said(asks.answer(id));
+    let b = read_all(&mut to, "fork/b");
+    holds(&a, &b, &[], &BTreeMap::new(), &[]);
+    assert!(
+        b.len() < 41 || matches!(r, Said::Owner(OwnerResp::Forked { .. })),
+        "{r:?}"
+    );
+    cell.start(l);
+    let mut epoch = 1;
+    let r = loop {
+        epoch += 1;
+        let r = forked(&mut to, &fork(A, 40, "fork/b", epoch));
+        if code(&r) != Some(OwnerCode::Unknown) {
+            break r;
+        }
+    };
+    assert!(matches!(r, OwnerResp::Forked { len: 41, .. }), "{r:?}");
+    holds(
+        &a,
+        &read_all(&mut to, "fork/b"),
+        &[40],
+        &BTreeMap::new(),
+        &[],
+    );
+}
+
+/// Why: a stream deleted and written again to the length a fork compared, between its read and its
+/// claim, holds another's events where the fork read A's: its claim is answered at that length, and
+/// a copy then would go on over them (the model's rule `unchanged`). It is told to ask again.
+#[test]
+fn a_fork_whose_stream_is_written_again_as_it_claims_is_told_to_ask_again() {
+    let (_dir, mut n, mut to, t) = lone(|_| {});
+    let mut id = 0;
+    let mut ask = |n: &mut Node, kind: Kind, body: Bytes| {
+        id += 1;
+        n.frame(t, Frame::new(kind, id, body));
+        until("it is answered", || {
+            n.turn().unwrap();
+            n.inflight == 0 && n.parked.is_empty() && n.conns[&t].wire.queued == 0
+        });
+        let f = to.frame().unwrap();
+        assert_eq!(f.kind, Kind::Owner, "{f:?}");
+    };
+    let claim = |stream: &str, epoch| {
+        encode_owner(
+            &OwnerReq::Claim {
+                stream: stream.into(),
+                epoch,
+            },
+            &[],
+        )
+    };
+    let put = |stream: &str, epoch, first, p: &[u8]| {
+        let r = OwnerReq::Append {
+            stream: stream.into(),
+            epoch,
+            expect: Some(first),
+            ckpt: false,
+            told: false,
+        };
+        let b = Batch::encode(&log(stream, OWNER, epoch), first, &[(first + 1, p)]).unwrap();
+        encode_owner(&r, &b)
+    };
+    ask(&mut n, Kind::Owner, claim(A, 1));
+    ask(&mut n, Kind::Owner, put(A, 1, 0, b"a0"));
+    ask(&mut n, Kind::Owner, put(A, 1, 1, b"a1"));
+    ask(&mut n, Kind::Owner, claim("fork/b", 1));
+    ask(&mut n, Kind::Owner, put("fork/b", 1, 0, b"a0"));
+    // the fork reads B (A's first event), and before its claim B is deleted and written again
+    n.fork((t, 50), fork(A, 2, "fork/b", 9));
+    let delete = Control::DeleteOwned {
+        stream: "fork/b".into(),
+        epoch: 2,
+    };
+    let again = [
+        (
+            Kind::Control,
+            Bytes::from(serde_json::to_vec(&delete).unwrap()),
+        ),
+        (Kind::Owner, claim("fork/b", 3)),
+        (Kind::Owner, put("fork/b", 3, 0, b"x")),
+    ];
+    for (i, (kind, body)) in again.into_iter().enumerate() {
+        n.frame(t, Frame::new(kind, 60 + i as u64, body));
+    }
+    until("the fork is answered", || {
+        n.turn().unwrap();
+        n.forks.running() == 0 && n.inflight == 0 && n.conns[&t].wire.queued == 0
+    });
+    let f = loop {
+        let f = to.frame().unwrap();
+        if f.req_id == 50 {
+            break f;
+        }
+    };
+    let r = said(Ok(f));
+    let why = "fork/b changed as it was compared: ask again";
+    assert!(
+        matches!(&r, Said::Owner(OwnerResp::Refused { code: OwnerCode::Unknown, why: w, .. }) if w == why),
+        "{r:?}"
+    );
+}
