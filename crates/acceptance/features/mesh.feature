@@ -123,7 +123,10 @@ Feature: A cell acknowledges what a majority has, and keeps serving through node
 
   # The appends in flight to a node when it freezes (and to one cut off) are sent to the next
   # node once the client's hedge delay passes (MeshClient::hedge_after: 25 ms, or four of the
-  # node's round trips), not after its 1.5 s timeout each.
+  # node's round trips), not after its 1.5 s timeout each; and once they have waited 50 ms with
+  # none stored by that node (one another node took was not), the nodes are asked whom they follow
+  # and the appends move to the leader. Counted as stored by the frozen node, those other nodes took
+  # kept it from being left, and each append waited a hedge (262 ms on a loaded runner).
   @cluster
   Scenario: Appends in flight to the node they tried first are acknowledged by another within a hedge delay when it freezes
     Given a 3-node cluster with 4 MiB segments

@@ -22,7 +22,7 @@ use crate::tls::{self, Tls};
 use crate::wal::{Store, Writer};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use leader0_node::metrics::{Histogram, SECONDS};
+use leader0_export::metrics::{Histogram, SECONDS};
 use leader0_node::node::{NodeConfig, Recovering, StreamConfig};
 use leader0_node::store::Recovery;
 use leader0_wire::keys::constant_time_eq;
@@ -1283,7 +1283,7 @@ impl Node {
             .map(|x| {
                 let (tx, waker) = (back.0.clone(), waker.clone());
                 let post = move |a| tx.send(Back::Ask(a)).is_ok() && waker.wake().is_ok();
-                crate::export::Export::start(x, cfg.clone(), Box::new(post))
+                crate::export::Export::start(x, cfg.clone(), Box::new(post), local.tables())
             })
             .transpose()?;
         Ok(Node {

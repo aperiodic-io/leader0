@@ -4118,6 +4118,39 @@ fn a_node_that_takes_a_copy_writes_nothing_till_it_has_it_or_not() {
     to.answer(id).unwrap();
 }
 
+/// Why: while its files are replaced a node is no member. An op that it took from a peer then would
+/// go with the log that it had, and who sent it would wait for nothing.
+#[test]
+fn a_node_that_takes_a_copy_takes_no_op_of_a_peer() {
+    let (_dir, mut n, ..) = lone(|_| {});
+    until("it leads", || {
+        n.turn().unwrap();
+        n.core.leads() && !n.core.due()
+    });
+    let mut op = vec![];
+    crate::op::put(&mut op, crate::op::Kind::Append, 1, 1, &[b"x"]);
+    let body = Peer::Ops(u64::MAX, n.core.term(), op.into())
+        .encode()
+        .concat();
+    let mut b = (body.len() as u32 + 9).to_le_bytes().to_vec();
+    b.push(Kind::Raft as u8);
+    b.extend([0; 8]);
+    b.extend(body);
+    let (t, mut far) = with_end(&mut n, End::Peer(1));
+    for copying in [true, false] {
+        n.copying = copying;
+        far.write_all(&b).unwrap();
+        until("the frame came", || {
+            let w = &mut n.conns.get_mut(&t).unwrap().wire;
+            w.came(false);
+            assert!(w.fill(&mut [0; 4096], 1).unwrap());
+            w.text().len() == b.len()
+        });
+        n.take(t).unwrap();
+        assert_eq!(n.core.due(), !copying);
+    }
+}
+
 /// Why: a node that takes a peer's log for its own keeps its vote (rule `keep_vote`; `copy_own_vote`
 /// of `CellOrder`): without it, it would vote again in a term that it voted in, for another.
 #[test]

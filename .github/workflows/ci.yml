@@ -162,7 +162,7 @@ jobs:
       matrix:
         include:
           - { name: kafka, crates: "leader0-kafka -Z stubbing" }
-          - { name: "storage, node", crates: "leader0-storage -Z stubbing;leader0-node --lib --features export" }
+          - { name: "storage, node", crates: "leader0-storage -Z stubbing;leader0-node --lib --features export;leader0-export --lib" }
           - { name: "otlp, wire", crates: "leader0-otlp --lib;leader0-wire;leader0-object --lib" }
           - { name: cell, crates: "leader0-cell --lib -Z stubbing" }
     name: kani (${{ matrix.name }})
@@ -226,25 +226,10 @@ jobs:
       # Every target built once, then two at a time (a runner's 4 CPUs are 2 cores), each for its
       # whole FUZZ_SECONDS
       - working-directory: fuzz
-        run: |
-          fuzz() { env -u RUSTFLAGS cargo +nightly fuzz "$1" --codegen-units 16 --target x86_64-unknown-linux-gnu "${@:2}"; }
-          one() {
-            mkdir -p "corpus/$1"
-            max_len=4096
-            case "$1" in delta_log|iceberg_manifest|iceberg_metadata) max_len=16384 ;; esac
-            ok=0
-            fuzz run "$1" "corpus/$1" $(ls -d "seeds/$1" 2>/dev/null) -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -max_len="$max_len" > "$RUNNER_TEMP/fuzz-$1.log" 2>&1 || ok=$?
-            { echo "::group::$1: exit $ok"; cat "$RUNNER_TEMP/fuzz-$1.log"; echo "::endgroup::"; } | flock "$RUNNER_TEMP/fuzz.lock" cat
-            return "$ok"
-          }
-          export -f fuzz one
-          fuzz build
-          targets=$(cargo fuzz list)
-          [ -n "$targets" ]
-          xargs -P 2 -I{} bash -c 'one {}' <<< "$targets"
-      # The cell engine's targets, a workspace of their own: built, so that they keep building
+        run: ../scripts/fuzz-targets.sh
+      # The cell engine's targets, a workspace of their own, run the same way
       - working-directory: crates/cell/fuzz
-        run: env -u RUSTFLAGS cargo +nightly fuzz build --codegen-units 16 --target x86_64-unknown-linux-gnu
+        run: ../../../scripts/fuzz-targets.sh
 
   # The SDKs in other languages against real leader0-node processes on loopback, in two
   # jobs of about the same length, each SDK's gate run whatever the others say:

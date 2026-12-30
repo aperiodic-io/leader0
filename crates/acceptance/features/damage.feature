@@ -87,9 +87,11 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     Then every acknowledged batch is readable from node 1
     And node 1 holds exactly the writer's 600 batches
 
-  # (the start reads a sealed segment's index, not the segment: a sealed segment cut short is
-  # found by the reads of it, which take each batch from a peer, and by a scrub, as for a record
-  # damaged in it: features/scrub.feature)
+  # (the start reads a sealed segment's index, not the segment, a vote's record too: a sealed
+  # segment cut short is found by the reads of it, which take each batch from a peer, and by a
+  # scrub, as for a record damaged in it: features/scrub.feature. What no read comes upon, an
+  # entry of no batch that an election or a change of members wrote past the cut, the first
+  # scrub restores; a second finds nothing)
   @cluster
   Scenario: A node whose oldest sealed segment is cut short serves what it lost from its peers, and a scrub restores it
     Given a 3-node cluster with 1 MiB segments
@@ -99,6 +101,7 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     And node 1 is started
     Then every acknowledged batch is readable from node 1
     And node 1's log says "a peer is asked for it"
+    And a scrub of node 1 restores every damaged entry it finds
     And a scrub of node 1 finds no damaged batch
 
   @node

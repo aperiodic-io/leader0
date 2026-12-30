@@ -522,9 +522,9 @@ fn log_seqs(s: &Store, from: u64) -> Result<Vec<u64>, String> {
 #[test]
 fn a_cursor_read_across_a_batch_s_move_reads_it_at_its_new_place() {
     // Why: a cursor read walks the index, then reads the batches. A cleaner pass between may
-    // copy one forward and drop its old segment (the cap's emptiest drop, from the middle of
-    // the log): its old LSN then reads as nothing. The cursor must not step past the batch,
-    // which lives on at its new place (the acceptance scenario's gap at an acked batch).
+    // copy one forward and drop its old segment: its old LSN then reads as nothing. The cursor
+    // must not step past the batch, which lives on at its new place (the acceptance
+    // scenario's gap at an acked batch).
     // Moved past the read's first batch, and as its first (read again).
     for (seq, from) in [(4, 0), (4, 4)] {
         let dir = tempfile::tempdir().unwrap();

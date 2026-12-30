@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 
 import { appendBody, newTries } from "../src/client.ts";
-import { ANSWERS, Asking, Following, LATE, LEADERLESS, type Said } from "../src/follow.ts";
+import { ANSWERS, Asking, Following, LATE, LEADERLESS, type Said, Stores } from "../src/follow.ts";
 import { Client, ClosedError, Codec, OutcomeUnknownError, type Producer, RefusedError, RemoteError, StillInFlightError, TimeoutError, encodeBatch } from "../src/index.ts";
 import { parseJson } from "../src/json.ts";
 import { Owner } from "../src/owner.ts";
@@ -61,6 +61,23 @@ test("model: asking takes the steps every SDK takes", () => {
       if (s.ask !== undefined) assert.equal(a.ask(s.at, r.nodes), s.ask, name);
       if (s.said) a.said(s.said[0], s.said[1], s.at, s.said.length > 2 ? said(s.said[2]!, s.said[3]!) : undefined);
       if (s.to !== undefined) assert.equal(a.to(s.at, r.since) ?? null, s.to, name);
+    }
+  }
+});
+
+// Why: an append another node took was not stored by the home: counted so, appends that other nodes took never waited LATE, and a frozen home was never left. Every SDK takes these runs.
+test("model: stores count the home's own as every SDK does", () => {
+  interface Step { at: number; stored?: [number, "home" | "other"]; does?: "begins" | "moves"; waits?: number | null; from?: number | null }
+  const { late } = JSON.parse(readFileSync(new URL("conformance/follow.json", clientsDir), "utf8")) as { late: { name: string; steps: Step[] }[] };
+  assert.ok(late.length > 0);
+  for (const r of late) {
+    const st = new Stores();
+    for (const s of r.steps) {
+      if (s.stored) st.stored(s.stored[1] === "home", s.stored[0], s.at);
+      if (s.does === "begins") st.begins(s.at);
+      else if (s.does === "moves") st.moved();
+      else assert.equal(s.does, undefined);
+      if (s.waits !== undefined) assert.equal(st.since(s.waits ?? undefined) ?? null, s.from, `${r.name}: ${JSON.stringify(s)}`);
     }
   }
 });
@@ -671,6 +688,83 @@ on(3, "model: an answer that comes late from the home left counts", async (k, ns
   ns[0].frozen = false;
   await p.sync();
   within(performance.now() - began, 0, 1);
+});
+
+// Why: an append the home answered without an outcome, and that went on alone to another node, is
+// not the home's, and one the home stores is, also one that went on alone round the nodes and back
+// to it: counted the other way round, appends at a home whose every append went elsewhere were never
+// late, and it was never left.
+on(3, "model: only the home's own attempt is its store", async (k, ns) => {
+  ns[0].says = 3;
+  const p = await started(k, await k.client());
+  assert.deepEqual(ns.map((x) => x.sent.length), [1, 1, 0]);
+  const st = p.home.stores;
+  assert.ok(st.home === -Infinity && st.elsewhere < Infinity, JSON.stringify(st));
+  ns[0].says = 0;
+  await k.put(p);
+  await p.sync();
+  assert.ok(st.home > -Infinity && st.elsewhere === Infinity, JSON.stringify(st));
+  [ns[0].says, ns[0].saysOnce] = [3, true];
+  await ns[1].kill();
+  await ns[2].kill();
+  const before = st.home;
+  await k.put(p);
+  await p.sync();
+  assert.ok(ns[0].sent.length === 4 && st.home > before, `${ns[0].sent}: ${JSON.stringify(st)}`);
+});
+
+// Why: an ack of the home left, after the move, is not the new home's, and the new home's own ack
+// of the same append, after it, is: counted the other way round, a new home that works would be
+// late, and one that does not would not.
+on(3, "model: the home left acks for another node, and the new home after it for itself", async (k, ns) => {
+  const p = await started(k, await k.client());
+  const st = p.home.stores;
+  const before = st.home;
+  ns[0].frozen = true;
+  ns[1].slow = 300;
+  k.elect(1, 2, 1, 2);
+  await k.put(p);
+  await sleep(200);
+  assert.deepEqual(ns[1].sent, seqs("w0", 1));
+  ns[0].frozen = false;
+  await p.sync();
+  assert.equal(st.home, before);
+  await sleep(200);
+  assert.ok(st.home > before, JSON.stringify(st));
+});
+
+// Why: an ack that the home left sends late, of an append the new home stored already, is not the
+// new home's: counted as its own, a new home whose appends go elsewhere would never be late.
+on(3, "model: a late ack of the home left is not the new home's own", async (k, ns) => {
+  const p = await started(k, await k.client());
+  const st = p.home.stores;
+  ns[0].frozen = true;
+  k.elect(1, 2, 1, 2);
+  await k.put(p);
+  await p.sync();
+  const was = st.home;
+  assert.deepEqual(ns[1].sent, seqs("w0", 1));
+  await sleep(10);
+  ns[0].frozen = false;
+  await sleep(200);
+  assert.deepEqual(ns[0].sent, seqs("w0", 0, 1));
+  assert.equal(st.home, was, JSON.stringify(st));
+});
+
+// Why: what another node took before the home moved says nothing of the new home, nor one long
+// before an append that begins with none waiting: kept, those appends were late at once.
+on(3, "model: a move or a pause forgets what another node took", async (k, ns) => {
+  ns[0].says = 3;
+  const p = await started(k, await k.client());
+  const st = p.home.stores;
+  assert.ok(st.elsewhere < Infinity);
+  [ns[0].says, ns[0].slow] = [0, 60_000];
+  await sleep(LATE);
+  await k.put(p);
+  assert.equal(st.elsewhere, Infinity, JSON.stringify(st));
+  st.stored(false, performance.now(), performance.now());
+  p.home.go(1);
+  assert.equal(st.elsewhere, Infinity, JSON.stringify(st));
 });
 
 // Why: what a home answers without an outcome is that batch's to take elsewhere, and the node that

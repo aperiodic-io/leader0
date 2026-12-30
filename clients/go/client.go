@@ -1075,6 +1075,8 @@ func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copie
 // settle it. Once `unknown` it stays so, and what is told of the append goes by it (told).
 type tries struct {
 	attempt int
+	// the node of the last attempt
+	node    int
 	unknown bool
 	last    error
 }
@@ -1155,7 +1157,7 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 	for t.attempt = 1; ; t.attempt++ {
 		var f frame
 		var err error
-		if t.attempt == 1 && first != nil {
+		if t.node = node; t.attempt == 1 && first != nil {
 			f, err = first.f, first.err
 		} else {
 			f, err = cl.appendOnce(ctx, node, body)

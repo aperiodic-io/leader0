@@ -104,7 +104,7 @@ All in `crates/cell/src`; `lib.rs` lists every module.
 | `node.rs` | The node: one thread reads the sockets, runs the cell's log and answers. What came in while the last group was written is the next group: one frame a peer, one `fdatasync`. Other threads only read, write indexes and carry copies. |
 | `core.rs` | A node without its sockets, clock and threads: Raft, the log, the table and the requests that wait. The node and the simulator (`model_cell`) run this same code. |
 | `op.rs`, `peer.rs` | What an entry holds (a group of ops, its bytes made once: the log's record, the peers' frame and the segment being filled), and what nodes say to each other. |
-| `wal.rs` | Raft's log and vote on leader0's segment log (`leader0_storage::Log`): an entry is a record, and the node's only copy of the batches. |
+| `wal.rs` | Raft's log and vote on leader0's segment log (`leader0_storage::Log`): an entry is a record, and the node's only copy of the batches; a vote is a record whose `Meta` holds it all, so a start reads it from a segment's index. |
 | `table.rs` | The table of streams the log comes to, decided as each entry is applied. |
 | `seg.rs`, `old.rs` | The indexes (`idx-N`) and snapshots (`snap-N`) a node derives from its log, off the loop; and what streams keep past the log's cap, copied to a file of the node's own before the log lets it go. |
 | `read.rs`, `reads.rs`, `serve.rs` | Reads of applied entries alone, from files that do not change; reader groups' positions, each commit an op of the log; what clients ask, in the wire protocol of `crates/wire`. |
@@ -553,12 +553,9 @@ form of the rule, with the credit counted since the node's start and no cap on i
   already. A cut raises the log's floor, so repair does not bring the batches back.
 
 Not built: copies in segments of their own and a drop of the emptiest segment, which would
-remove the rewriting and so the trade (an earlier change). Modelled first (`CopyBound` (`crates/models/src/store.rs`),
-`MC_copybound_emptiest`): at a stream retaining 7 of a cap of 8 it copies no more than the
-node takes in and cuts nothing, where the oldest-first drop copies more. It drops segments
-from the middle of the log, which the storage log allows (`Log::begin_drop_segments`) and the
-store and the node do not use yet; `Emptiest` (`crates/models/src/emptiest.rs`) models that, and
-says what each needs (spec/README.md).
+remove the rewriting and so the trade. A capped log drops only its oldest segments: the storage
+log's drop from the middle, which nothing used, was deleted (leader0#311).
+[proposals/node-scale-up.md](proposals/node-scale-up.md) proposes it.
 
 1. Each stream's own retention runs first: it forgets the stream's oldest batches, oldest first
    by (append time, sequence, LSN), logically (`Store::trim_stream`).
