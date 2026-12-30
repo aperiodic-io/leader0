@@ -392,6 +392,7 @@ fn no_huge_pages() {
 fn main() -> ExitCode {
     // (first: a page that the allocator touched before it is huge for good)
     no_huge_pages();
+    leader0_cell::panics::abort_on_core_panic();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

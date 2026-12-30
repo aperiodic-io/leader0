@@ -1268,7 +1268,10 @@ impl Node {
         let (tx, wakes) = (back.0.clone(), waker.clone());
         spawn_named("log", move || {
             for w in take {
-                while w.write() {
+                while {
+                    crate::panics::fault(|| "wal".into());
+                    w.write()
+                } {
                     let _ = tx.send(Back::Wrote);
                     let _ = wakes.wake();
                 }
@@ -1618,7 +1621,12 @@ impl Node {
                 false => self.core.hand(&mut out)?,
             }
             if self.core.syncing() {
-                let _ = self.writer.send(self.core.wal.writer.clone());
+                // (no thread to take it: nothing is synced from here on, and none is told so)
+                if self.writer.send(self.core.wal.writer.clone()).is_err() {
+                    return Err(
+                        leader0_storage::Error::Fatal("the log's thread is gone".into()).into(),
+                    );
+                }
             }
             self.lap(3);
             self.deliver(&mut out)?;
@@ -1895,7 +1903,7 @@ impl Node {
                 let _ = tx.send(b);
                 let _ = waker.wake();
             };
-            let got = s.run(&|d| say(Back::Rotten(run, d)));
+            let got = caught(|| s.run(&|d| say(Back::Rotten(run, d))));
             say(Back::Scrubbed(run, to, got));
         })?;
         self.scrubs = Some(Scrubs(stop, Some(t)));

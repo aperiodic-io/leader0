@@ -35,6 +35,7 @@ pub mod net;
 pub mod node;
 pub mod old;
 pub mod op;
+pub mod panics;
 pub mod peer;
 pub mod read;
 pub mod reads;
