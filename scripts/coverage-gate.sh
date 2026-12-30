@@ -3,14 +3,21 @@
 # (the acceptance scenarios run separately and are not counted).
 #   scripts/coverage-gate.sh <lcov>...   # several: the test job's shards, read as one run
 #   scripts/coverage-gate.sh --workspace apps <lcov>...   # the adapters' workspace's gates
+#   scripts/coverage-gate.sh --changed <list> <lcov>...   # only the gates of a path that the files in <list> are in
 #   scripts/coverage-gate.sh test        # its own check (the coverage job runs it first)
 # A line is counted once, covered if any report ran it (its `DA:` records, as `lcov -a` merges):
 # the shards each report every file, so their LF/LH summaries do not add up.
 # A gate that finds no instrumented lines fails: a moved path must not silently disable it.
+# A pull request's run is of the packages its diff reaches (ci.yml's `test`), so `--changed` runs
+# the gates of the crates it changes alone: a changed crate and all that is built from it were
+# tested, which is every line of those gates. The other gates have no lines in the report.
 set -euo pipefail
+changed= ran=
 gate() { # <path regex> <name> <minimum %> <lcov>...
   local re=$1 name=$2 min=$3
   shift 3
+  if [ -n "$changed" ] && ! grep -qE "^($re)" "$changed"; then return 0; fi
+  ran=1
   awk -F'[:,]' -v re="$re" -v name="$name" -v min="$min" '
     /^SF:/ { mine = ($2 ~ re); file = $2 }
     mine && /^DA:/ { k = file ":" $2; seen[k] = 1; if ($3 > 0) hit[k] = 1 }
@@ -39,6 +46,16 @@ if [ "${1:-}" = test ]; then
   if "$0" --workspace apps "$d/1" > "$d/out" 2>&1; then echo "FAIL apps passed with no gates"; exit 1; fi
   grep -q "no gates for the apps workspace" "$d/out" || { echo "FAIL $(cat "$d/out")"; exit 1; }
   if "$0" --workspace nowhere "$d/1" > /dev/null 2>&1; then echo "FAIL unknown workspace passed"; exit 1; fi
+  # a change selects the gates of its paths: one of the storage crate's sources runs that gate
+  # alone (the others have no lines in this report, and would fail), documentation runs none
+  echo crates/storage/src/a.rs > "$d/c1"; echo docs/a.md > "$d/c2"; : > "$d/c3"
+  "$0" --changed "$d/c1" "$d/1" "$d/2" > "$d/out" 2>&1 || { echo "FAIL $(cat "$d/out")"; exit 1; }
+  [ "$(grep -c 'line coverage' "$d/out")" = 1 ] && grep -q 'leader0-storage' "$d/out" || { echo "FAIL more than the storage gate ran: $(cat "$d/out")"; exit 1; }
+  if "$0" --changed "$d/c1" "$d/1" > /dev/null 2>&1; then echo "FAIL a selected gate under its minimum passed"; exit 1; fi
+  for c in c2 c3; do
+    "$0" --changed "$d/$c" "$d/1" > "$d/out" 2>&1 || { echo "FAIL a change of no gated path failed: $(cat "$d/out")"; exit 1; }
+    grep -q "of no gated path" "$d/out" || { echo "FAIL no notice: $(cat "$d/out")"; exit 1; }
+  done
   echo "coverage-gate: ok"
   exit 0
 fi
@@ -46,6 +63,10 @@ fi
 workspace=
 if [ "${1:-}" = --workspace ]; then
   workspace=${2:?--workspace apps}
+  shift 2
+fi
+if [ "${1:-}" = --changed ]; then
+  changed=${2:?--changed <list of files>}
   shift 2
 fi
 case $workspace in
@@ -75,3 +96,4 @@ gate 'clients/rust/src/' leader0-client 85 "$@"
 # the experimental Kafka listener (crates/kafka): its props and model tests, against a node,
 # reached 99.2% when the gate was set (its main, the binary's, is the rest)
 gate 'crates/kafka/src/' leader0-kafka 97 "$@"
+[ -z "$changed" ] || [ "$ran" = 1 ] || echo "coverage-gate: the change is of no gated path, so no gate ran"

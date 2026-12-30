@@ -18,6 +18,7 @@ Feature: A node's config holds what the cell serves, and a setting it does not i
       | compacted_stream_bytes_max | 4096  | dropped       |
       | flush_delay_ms             | 5     | not built yet |
       | node_key                   | "k"   | not built yet |
+      | require_node_keys          | true  | not built yet |
       | repair_interval_ms         | 60000 | the mesh's    |
       | retention_hourz            | 1     | not a setting |
       | archive                    | {"url": "file:///nowhere"} | dropped: object_store took its place |
