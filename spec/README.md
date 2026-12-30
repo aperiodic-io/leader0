@@ -520,20 +520,27 @@ it, and then has it, is `who_makes_room_in_a_full_share_has_it_in_a_quiet_cell`,
 A leader does not fill again a node whose log lacks what that leader counted as its and committed:
 its next heartbeat names it, past the node's end, and the node ends (`Short`).
 
-| Model | Invariant | Rules (each off fails it) | Bound |
-|---|---|---|---|
-| `CellRewind` | `Loud` (no leader fills such a node), `Stalls` (no leader holds back a node, ready to follow it, that its heartbeat does not end), with `NoLostAck`, `OneOrder` and the rest kept | `keeps_match` (`MC_rewind_fills_lost`: `Loud`), `ends_first` (`MC_rewind_holds_back_all`: `Stalls`) | every `CellRewind` config with both on: three nodes, two entries, two terms, node 2's disk put back to a copy taken at any time (so with lost entries below the commit and past it), restarts and stops as each config has them |
+What the model checks: with the leader's fills skipped by the rule, `NoLostAck`, `OneOrder` and
+`CellRewind`'s other safety invariants hold in every config (three nodes, two entries, two terms,
+node 2's disk put back to a copy taken at any time, so with entries lost below the commit and past
+it, restarts and stops as each config has them). `Loud` (no leader fills a node that its heartbeat
+ends) and `Stalls` (no leader holds back a node, ready to follow it, that its heartbeat does not
+end) only restate the switches: with both on, the model holds back exactly where the heartbeat
+ends the node, so neither can fail, and their configs with a switch off
+(`MC_rewind_fills_lost`, `MC_rewind_holds_back_all`) fail by definition. What they do show is the
+stall a rule that held back every such node would have: a copy put back that differs below the
+commit but is not shorter.
 
-The code is `Core::keeps_match`: the leader leaves out a peer's append rejection whose hint is
-below the peer's match and the commit, so Raft does not take its next index back.
-`a_leader_does_not_fill_again_from_below_what_a_node_told_it_it_had` (`core::model_cell`, failed
-first) holds it, and `damage.feature`'s lost tail holds the exit on real nodes. Not verified: the
-model's rule is `ends_first`, holding back only where the heartbeat ends the node, which the
-leader cannot see (it is told where the peer's log differs, not where it ends). The code holds back
-for `KEEPS_MATCH` ticks (5, a heartbeat at each) from the first such answer and then lets Raft fill
-the node as before, and that bound is not in the model: a node whose log differs below the commit
-but is not shorter, and one whose heartbeats are all lost for the while, are filled again, not
-refused (docs/ARCHITECTURE.md, known limit).
+The model decides by the follower's real end (`to.disk.len`), which the leader cannot know. The
+code is `Core::keeps_match`: the leader leaves out a peer's append rejection whose hint is below
+the peer's match and the commit, for `KEEPS_MATCH` ticks (5, a heartbeat at each) from the first,
+and then lets Raft fill the node as before. Not verified: that hint test and the 5-tick window are
+not modelled; a node whose log differs below the commit but is not shorter, and one whose
+heartbeats are all lost for the while, are filled again, not refused (docs/ARCHITECTURE.md, known
+limit). At the code: `a_leader_does_not_fill_again_from_below_what_a_node_told_it_it_had` (failed
+first) and `a_leader_leaves_out_only_a_peer_s_answer_that_it_lost_what_it_had` (`core::model_cell`);
+`damage.feature`'s lost tail holds the exit on real nodes while the leader that heard the node
+leads, and accepts a refill once another leads, which leaves the rule unchecked on that run.
 
 ## An append that waits past its client's time: `CellLate` (`crates/models/src/cell_late.rs`)
 

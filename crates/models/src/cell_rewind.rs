@@ -37,6 +37,10 @@
 //!   - `ends_first`: only where that heartbeat ends it, its log shorter than that. One whose log is
 //!     other there instead (a copy put back, with an old term's entries) is filled as before.
 //!     `Stalls`: a node that a leader neither fills nor ends (off: it waits for another leader).
+//!     With both on, the model holds back exactly where the heartbeat ends the node, so `Loud`
+//!     and `Stalls` restate the switches; what is checked is that the other invariants hold
+//!     with the fills it skips. The model goes by the follower's real end, which the leader does
+//!     not know: the code's test of the answer's hint, and its 5 ticks, are not modelled.
 //!
 //! What this costs: with one node gone, another that starts waits for it (`MC_rewind_one_down`). With
 //! `goes_on`, it waits for a while alone, and then goes by those it hears. That is safe while the copy
