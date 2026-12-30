@@ -1,6 +1,4 @@
-# Run against a node built without the `enterprise` feature (ci.yml, acceptance-community):
-# `@community_build` keeps them out of the shards, whose node is the Enterprise one.
-@community @community_build
+@core
 Feature: The Community edition is one node that keeps one copy
   A node of a cell of one runs alone: a config that asks for what a cell has not (more copies
   than it has nodes, a tenant's own object store, a takeover bound) is refused when the node
