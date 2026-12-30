@@ -256,7 +256,7 @@ mod tests {
                 ("cell_owed", cell_owed::cases().len(), 7),
                 ("cell_restore", cell_restore::cases().len(), 11),
                 ("cell_retire", cell_retire::cases().len(), 7),
-                ("cell_rewind", cell_rewind::cases().len(), 25),
+                ("cell_rewind", cell_rewind::cases().len(), 27),
                 ("cell_room", cell_room::cases().len(), 14),
                 ("cell_share", cell_share::cases().len(), 12),
                 ("cell_sync", cell_sync::cases().len(), 19),

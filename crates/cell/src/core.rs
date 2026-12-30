@@ -65,6 +65,9 @@ const FREED_BYTES: u64 = 16 << 20;
 pub const PATIENCE: usize = 4;
 /// And at most: more than Raft's timer waits at first (rule `cap`).
 const MOST_PATIENCE: usize = 2 * ELECTION_TICKS;
+/// How long a leader leaves out a peer's answer that its log lost what it had said it has
+/// (`Core::keeps_match`): a heartbeat goes at each tick, and ends it (`Short`) by then.
+const KEEPS_MATCH: usize = ELECTION_TICKS / 3;
 /// And this many ticks after such a mistake, it waits one tick less again, and so on (rule `forgets`:
 /// sooner, and a leader that is slow at intervals is replaced each time).
 const CALM: usize = 1000;
@@ -539,6 +542,9 @@ pub struct Core<R> {
     /// The leader's term and this node's commit when it last answered an offer of a copy with
     /// where its log is.
     offered: (u64, u64),
+    /// The leader's: a peer that answered that its log ends before what it had said it has, in
+    /// which term and since which tick (rule `keeps_match`).
+    lost: BTreeMap<u64, (u64, usize)>,
     ticks: usize,
     /// The leader this node took for dead, till another leads, and at which tick.
     dead: Option<(u64, usize)>,
@@ -780,6 +786,7 @@ impl<R> Core<R> {
             keys,
             snapshots: vec![],
             offered: (0, 0),
+            lost: BTreeMap::new(),
             ticks: 0,
             dead: None,
             doubted: None,
@@ -950,6 +957,35 @@ impl<R> Core<R> {
         }
         self.told_why.clone_from(&why);
         why
+    }
+
+    /// Whether the leader leaves out an answer that a peer's log ends before what it said it has,
+    /// and what was committed: its disk lost it, and Raft, out of touch with it (`Probe`), would
+    /// fill it again from there. Left out, the leader's next heartbeat names its match, past that
+    /// end, and the peer ends (`Short`; rule `keeps_match` of `CellRewind`). Only for a while: a
+    /// log that is other there rather than shorter no heartbeat ends, and is filled (`ends_first`).
+    fn keeps_match(&mut self, m: &Message) -> bool {
+        let Some(r) = self.raft.as_ref().map(|r| &r.raft) else {
+            return false;
+        };
+        let answers = m.get_msg_type() == MessageType::MsgAppendResponse;
+        if !answers || r.state != StateRole::Leader || m.term != r.term {
+            return false;
+        }
+        let Some(p) = r.prs().get(m.from) else {
+            return false;
+        };
+        if !m.reject || m.reject_hint >= p.matched.min(r.raft_log.committed) {
+            self.lost.remove(&m.from);
+            return false;
+        }
+        // (from its first such answer in this term)
+        let first = (r.term, self.ticks);
+        let at = self.lost.entry(m.from).or_insert(first);
+        if at.0 != r.term {
+            *at = first;
+        }
+        self.ticks - at.1 < KEEPS_MATCH
     }
 
     /// Whether a log that ends there may lack what this node once said it has (rule `takes_end`).
@@ -2059,6 +2095,9 @@ impl<R> Core<R> {
                 }
                 if beats && lacking {
                     m.commit = 0;
+                }
+                if self.keeps_match(&m) {
+                    return Ok(());
                 }
                 let bytes = m.entries.iter().map(|e| e.data.len()).sum();
                 if !m.entries.is_empty()

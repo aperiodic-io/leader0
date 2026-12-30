@@ -515,6 +515,26 @@ it, and then has it, is `who_makes_room_in_a_full_share_has_it_in_a_quiet_cell`,
 `who_is_full_may_write_what_makes_room` and
 `what_is_kept_counts_for_no_more_than_it_did_in_the_log`.
 
+## A node whose disk lost what it synced: `CellRewind`'s `keeps_match` (`crates/models/src/cell_rewind.rs`)
+
+A leader does not fill again a node whose log lacks what that leader counted as its and committed:
+its next heartbeat names it, past the node's end, and the node ends (`Short`).
+
+| Model | Invariant | Rules (each off fails it) | Bound |
+|---|---|---|---|
+| `CellRewind` | `Loud` (no leader fills such a node), `Stalls` (no leader holds back a node, ready to follow it, that its heartbeat does not end), with `NoLostAck`, `OneOrder` and the rest kept | `keeps_match` (`MC_rewind_fills_lost`: `Loud`), `ends_first` (`MC_rewind_holds_back_all`: `Stalls`) | every `CellRewind` config with both on: three nodes, two entries, two terms, node 2's disk put back to a copy taken at any time (so with lost entries below the commit and past it), restarts and stops as each config has them |
+
+The code is `Core::keeps_match`: the leader leaves out a peer's append rejection whose hint is
+below the peer's match and the commit, so Raft does not take its next index back.
+`a_leader_does_not_fill_again_from_below_what_a_node_told_it_it_had` (`core::model_cell`, failed
+first) holds it, and `damage.feature`'s lost tail holds the exit on real nodes. Not verified: the
+model's rule is `ends_first`, holding back only where the heartbeat ends the node, which the
+leader cannot see (it is told where the peer's log differs, not where it ends). The code holds back
+for `KEEPS_MATCH` ticks (5, a heartbeat at each) from the first such answer and then lets Raft fill
+the node as before, and that bound is not in the model: a node whose log differs below the commit
+but is not shorter, and one whose heartbeats are all lost for the while, are filled again, not
+refused (docs/ARCHITECTURE.md, known limit).
+
 ## An append that waits past its client's time: `CellLate` (`crates/models/src/cell_late.rs`)
 
 A client that waited `rpc_timeout_ms` is told that nobody knows what became of its append
