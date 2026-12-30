@@ -4,7 +4,7 @@ Feature: Events larger than a batch
   stream, and a chunked reader puts it back together. The broker stores the chunks as any
   events: they replicate, repair and survive a restart as such.
 
-  @node
+  @core
   Scenario: An event of 64 MiB round-trips, through a node's restart, and a reader resumes inside the next
     Given a 1-node cluster with 8 MiB segments
     When the SDK sends events of 65000, 3000, 1 KiB to stream "session-1" as a chunked producer
@@ -14,7 +14,7 @@ Feature: Events larger than a batch
     Then a chunked SDK reader reads those events from stream "session-1", byte for byte
     And a chunked SDK reader that stops after its first poll and resumes from its position reads every event of stream "session-1" once
 
-  @node
+  @core
   Scenario: A large event sent again under its dedup id is read whole, once
     Given a 1-node cluster with 8 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
