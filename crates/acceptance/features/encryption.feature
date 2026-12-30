@@ -1,4 +1,4 @@
-@encryption @community
+@encryption @core
 Feature: A node that must keep its data on an encrypted volume refuses any other
   Encryption at rest is the volume's: LUKS (dm-crypt) on bare metal, an encrypted
   StorageClass on Kubernetes (deploy/). An operator who sets `require_encrypted_volume` in a
