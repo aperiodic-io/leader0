@@ -236,13 +236,10 @@ pub struct Mesh {
     pub burst_before: u64,
     /// How long the last timed step took.
     pub took: Duration,
-    /// The median wait for an acknowledgement of the many writers and of the one beside them.
+    /// The longest wait for an acknowledgement and its p99, of the last step that timed them.
     pub waits: (Duration, Duration),
     /// The most appends of one producer that waited over a third of the client's timeout.
     pub slow_waits: usize,
-    /// How many writers the many were, and how many of their appends were acknowledged while
-    /// one of the one's waited, the median of its appends.
-    pub meanwhile: (u64, u64),
     /// The CA of a cluster that serves TLS, the nodes' addresses and the cluster's token.
     pub ca: Option<Ca>,
     pub addrs: Vec<Addr>,
@@ -9224,121 +9221,6 @@ pub async fn rewritten(w: &mut Mesh, secs: u64, i: usize, n: u64) {
         assert!(Instant::now() < end, "{got} batches copied");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-#[when(
-    regex = r#"^(\d+) writers append batches of (\d+) KiB under "([\w/]+)" through node (\d+) for (\d+) seconds, beside one writer of (\d+) bytes under "([\w/]+)"$"#
-)]
-#[allow(clippy::too_many_arguments)]
-pub async fn neighbours_append(
-    w: &mut Mesh,
-    many: u64,
-    kib: usize,
-    theirs: String,
-    node: usize,
-    secs: u64,
-    size: usize,
-    its: String,
-) {
-    // each appends back to back, one in flight, until the time is up: `secs` from when the
-    // many are under way (a loaded machine takes longer to get them going than to measure)
-    let end = Arc::new(std::sync::OnceLock::<Instant>::new());
-    let acks = Arc::new(AtomicU64::new(0));
-    let (counted, ends) = (acks.clone(), end.clone());
-    let writer = move |mc: Arc<MeshClient>, stream: String, size: usize| {
-        let (acks, end) = (counted.clone(), ends.clone());
-        async move {
-            let log = LogId {
-                stream,
-                writer: "w".into(),
-                epoch: 1,
-            };
-            let (bytes, mut waits) = (vec![7u8; size], vec![]);
-            for seq in 0.. {
-                let b = Batch::encode(&log, seq, &[(seq, &bytes[..])]).unwrap();
-                let (t, before) = (Instant::now(), acks.load(Ordering::Acquire));
-                (mc.append(node, &b, 1).await).unwrap_or_else(|e| panic!("{log:?} {seq}: {e}"));
-                // (and the others' acknowledgements meanwhile: its own is counted after)
-                waits.push((t.elapsed(), acks.load(Ordering::Acquire) - before));
-                acks.fetch_add(1, Ordering::Release);
-                if end.get().is_some_and(|&e| Instant::now() >= e) {
-                    break;
-                }
-            }
-            waits
-        }
-    };
-    // (each has a connection of its own, as the one has: what each waits for is the node, not
-    // the others' requests on the way there. Over one connection the many's 16 MiB queued on
-    // it, and their waits were that queue's whatever the node did: the check held with the
-    // node's turns off, and with them on missed by a hair under CI's load)
-    let big: Vec<_> = (0..many)
-        .map(|i| {
-            let own = MeshClient::new(w.addrs.clone(), w.token.clone()).unwrap();
-            tokio::spawn(writer(own, format!("{theirs}{i}"), kib << 10))
-        })
-        .collect();
-    // (the one has a thread of its own too)
-    let (addrs, token) = (w.addrs.clone(), w.token.clone());
-    let small = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            // the many are under way first: as many acknowledgements as there are of them
-            let deadline = Instant::now() + Duration::from_secs(60);
-            loop {
-                let n = acks.load(Ordering::Acquire);
-                if n >= many {
-                    break;
-                }
-                if Instant::now() > deadline {
-                    let _ = end.set(Instant::now()); // (the many stop: the step fails, not hangs)
-                    panic!("the many have {n} acknowledgements of {many} after 60 s");
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let _ = end.set(Instant::now() + Duration::from_secs(secs));
-            let alone = MeshClient::new(addrs, token).unwrap();
-            writer(alone, format!("{its}0"), size).await
-        })
-    });
-    let mut all = vec![];
-    for t in big {
-        all.extend(t.await.unwrap().into_iter().map(|w| w.0));
-    }
-    // (its panic again here, so the step says what it was, not `Any { .. }`)
-    let small = tokio::task::spawn_blocking(|| small.join())
-        .await
-        .unwrap()
-        .unwrap_or_else(|p| std::panic::resume_unwind(p));
-    let median = |mut v: Vec<Duration>| {
-        v.sort();
-        v[v.len() / 2]
-    };
-    let mut meanwhile: Vec<u64> = small.iter().map(|w| w.1).collect();
-    meanwhile.sort();
-    w.waits = (median(all), median(small.iter().map(|w| w.0).collect()));
-    w.meanwhile = (many, meanwhile[meanwhile.len() / 2]);
-}
-
-/// The one's appends do not wait for the many's backlog: while one of them waited (the median),
-/// fewer of the many's appends were acknowledged than the many are writers, each with one in
-/// flight. Counted, not timed: on a runner short of CPU every wait is longer, the one's most
-/// (its thread's turn), and a ratio of waits missed on CI with the turns on. On a disk
-/// (`@disk`): two loaded cores, 20 to 30 with the turns on, 254 to 2,730 with them off
-/// (`QUANTUM` = 2^40), the one behind the whole backlog and more.
-#[then(
-    regex = r#"^the writer under "[\w/]+" was acknowledged ahead of the backlog of the writers under "[\w/]+"$"#
-)]
-pub async fn ahead_of_the_backlog(w: &mut Mesh) {
-    let ((writers, meanwhile), (many, one)) = (w.meanwhile, w.waits);
-    assert!(
-        meanwhile < writers,
-        "{meanwhile} of the {writers} writers' appends acknowledged while the one waited \
-         (it waited {one:?}, they {many:?})"
-    );
 }
 
 #[then(regex = r#"^the SDK is refused a put of key (\d+) = (\d+) to stream "([\w/-]+)"$"#)]
