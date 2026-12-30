@@ -1834,6 +1834,65 @@ fn a_leader_does_not_fill_again_from_below_what_a_node_told_it_it_had() {
     assert!(next <= hint + 1, "not filled again: {next}");
 }
 
+/// Why: what the leader leaves out is an answer to its appends, in its term, that a peer's log
+/// ends before its match and the commit, and only for its while: anything else is Raft's, and a
+/// peer that took an append again has its while begun afresh, another peer's going on.
+#[test]
+fn a_leader_leaves_out_only_a_peer_s_answer_that_it_lost_what_it_had() {
+    let mut s = Sim::new(0);
+    while s.acked.len() < 20 {
+        s.step(false);
+    }
+    s.quiet = true;
+    while !(s.whole() && (0..N).any(|n| s.core(n).leads())) {
+        s.step(false);
+    }
+    let lead = (0..N).find(|&n| s.core(n).leads()).unwrap();
+    let (f, g) = (s.core((lead + 1) % N).me, s.core((lead + 2) % N).me);
+    let c = s.core(lead);
+    let term = c.term();
+    let matched = |c: &Core<_>, id| c.raft.as_ref().unwrap().raft.prs().get(id).unwrap().matched;
+    let says = |from, kind, term, reject, hint| {
+        let mut m = Message {
+            from,
+            term,
+            reject,
+            reject_hint: hint,
+            ..Message::default()
+        };
+        m.set_msg_type(kind);
+        m
+    };
+    let lost = |c: &Core<_>, from| {
+        says(
+            from,
+            MessageType::MsgAppendResponse,
+            term,
+            true,
+            matched(c, from) - 2,
+        )
+    };
+    assert!(c.keeps_match(&lost(c, f)));
+    // (not an answer to its appends, nor of its term, nor one of a log that ends past the match)
+    let mut other = lost(c, g);
+    other.set_msg_type(MessageType::MsgHeartbeatResponse);
+    assert!(!c.keeps_match(&other));
+    let old = says(g, MessageType::MsgAppendResponse, term - 1, true, 0);
+    assert!(!c.keeps_match(&old));
+    let short = says(g, MessageType::MsgAppendResponse, term, true, matched(c, g));
+    assert!(!c.keeps_match(&short));
+    assert!(c.keeps_match(&lost(c, g)));
+    // (past the while, as Raft has it)
+    c.ticks += KEEPS_MATCH;
+    assert!(!c.keeps_match(&lost(c, f)));
+    assert!(!c.keeps_match(&lost(c, g)));
+    // (`f` took an append: its while begins again, `g`'s goes on)
+    let took = says(f, MessageType::MsgAppendResponse, term, false, 0);
+    assert!(!c.keeps_match(&took));
+    assert!(c.keeps_match(&lost(c, f)));
+    assert!(!c.keeps_match(&lost(c, g)));
+}
+
 /// Why: a node that was behind the log copies a peer's files, and the cell takes writes meanwhile. It
 /// then says where its log is, and is to be sent the rest at once: were it a second later, a cell
 /// that is written to fast would have dropped that by then, and the node would copy for ever.

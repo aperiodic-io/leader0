@@ -652,3 +652,42 @@ pub fn cases() -> Vec<Case> {
         "MC_rewind_holds_back_all", Some("Stalls"), false, Rewind { ends_first: false, of: Some("Stalls"), ..REWIND };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The verdicts of the configs of `keeps_match` and `ends_first`, and the states each went
+    /// through to it: a step or an invariant changed changes one of them (cargo-mutants runs
+    /// tests, not `pr`).
+    #[test]
+    fn a_lost_tail_is_held_back_only_where_a_heartbeat_ends_it() {
+        let names = [
+            "cell_rewind/MC_rewind",
+            "cell_rewind/MC_rewind_lazy",
+            "cell_rewind/MC_rewind_fills_lost",
+            "cell_rewind/MC_rewind_holds_back_all",
+        ];
+        let got: Vec<_> = cases()
+            .iter()
+            .filter(|c| names.contains(&c.name))
+            .map(|c| {
+                let r = (c.run)();
+                (c.name, r.violated, r.distinct)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("cell_rewind/MC_rewind", None, 151_047),
+                ("cell_rewind/MC_rewind_lazy", None, 276_024),
+                ("cell_rewind/MC_rewind_fills_lost", Some("Loud"), 36_518),
+                (
+                    "cell_rewind/MC_rewind_holds_back_all",
+                    Some("Stalls"),
+                    114_545
+                ),
+            ]
+        );
+    }
+}
