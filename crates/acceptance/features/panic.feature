@@ -1,13 +1,13 @@
 @panic
-Feature: A node whose core thread panics stops and comes back whole; a request that panics fails alone
-  A panic on the WAL's thread, which commits the log, would leave a node that answers reads and
-  refuses every write. The node aborts instead, its supervisor restarts it, and its start
-  recovers the log. A panic in a request's task fails that
-  request, and the node goes on serving. (The panics are the node's test faults, set in its
-  environment: `LEADER0_PANIC_AT`.)
+Feature: A node whose core thread panics stops and comes back whole; a read that panics fails alone
+  A panic on the log's thread, which commits the log, would leave a node that answers reads and
+  takes writes it never syncs. The node aborts instead, its supervisor restarts it, and its start
+  recovers the log. A panic in a read's job fails that read, and the node goes on serving. A
+  panic in the node's own loop ends the node, which restarts whole. (The panics are the node's
+  `test-util` faults, set in its environment: `LEADER0_PANIC_AT`.)
 
-  @node
-  Scenario: A node whose WAL thread panics aborts, and comes back whole on restart
+  @core
+  Scenario: A node whose log thread panics aborts, and comes back whole on restart
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 20 batches of 4000 bytes with 1 copy
     And node 0 is restarted to panic on its WAL thread at its next write
@@ -16,7 +16,20 @@ Feature: A node whose core thread panics stops and comes back whole; a request t
     When node 0 is started
     Then every acknowledged batch is held by all 1 nodes
 
-  @node
+  # The cell's other nodes go on, and the one that aborted is filled again from them.
+  @cluster
+  Scenario: A node of three whose log thread panics aborts, the others go on, and it comes back whole
+    Given a 3-node cluster with 1 MiB segments
+    When a writer appends 20 batches of 4000 bytes with 2 copies
+    And node 2 is restarted to panic on its WAL thread at its next write
+    And the writer appends up to 20 more batches, while they are acknowledged
+    Then node 2 aborts within 30 seconds
+    When a writer appends 20 batches of 4000 bytes to stream "after" with 2 copies
+    And node 2 is started
+    And repair has run on every node
+    Then every acknowledged batch is held by all 3 nodes
+
+  @core
   Scenario: A read that panics fails alone, and the node goes on serving
     Given a 1-node cluster with 1 MiB segments
     When node 0 is restarted to panic in a read of stream "boom"
@@ -24,13 +37,15 @@ Feature: A node whose core thread panics stops and comes back whole; a request t
     Then a read of stream "boom" from node 0 fails, and node 0 still runs
     And node 0 holds exactly the writer's 20 batches
 
-  # A client sends the appends it has waiting in one frame, and the node runs them side by side.
-  # The one that panicked took the others with it, half done: queued to the log, and never
-  # counted as written, so readers waited there for good, short of all acknowledged after.
-  @node
-  Scenario: An append that panics leaves what is acknowledged after its frame readable
+  # A cell's loop is one thread: an append that panics there ends the node, and nothing is
+  # acknowledged after it.
+  @core
+  Scenario: An append that panics ends the node, and what it acknowledged is held when it comes back
     Given a 1-node cluster with 1 MiB segments
-    When node 0 is restarted to panic in an append to stream "boom"
+    When a writer appends 20 batches of 4000 bytes to stream "session-1" with 1 copy
+    And node 0 is restarted to panic in an append to stream "boom"
     And a client sends node 0 one frame of an append to stream "session-0" and one to stream "boom", and gets no answer
-    And a writer appends 20 batches of 4000 bytes to stream "session-1" with 1 copy
-    Then every writer's acknowledged batches are read once each from every node
+    Then node 0 exits with status 101 within 30 seconds
+    When node 0 is started
+    Then every acknowledged batch is held by all 1 nodes
+    When a writer appends 5 batches of 100 bytes to stream "session-2" with 1 copy
