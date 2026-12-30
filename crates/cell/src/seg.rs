@@ -224,6 +224,8 @@ pub fn get_rec(g: &mut Get) -> Result<Rec, Unread> {
 }
 
 /// A row: first whether a log of it holds a batch past a gap, and whether some went (`Stream::forgot`).
+/// (Public for the instruction gate's `snapshot_row` alone.)
+#[doc(hidden)]
 pub fn put_row(o: &mut Vec<u8>, s: &Stream) {
     o.push(s.logs.iter().any(|l| !l.held.is_empty()) as u8 | (s.forgot as u8) << 1);
     put_bytes(o, s.name.as_bytes());

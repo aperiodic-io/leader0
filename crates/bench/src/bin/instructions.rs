@@ -1,13 +1,15 @@
 //! The instruction-count gate's benches (bench/perf-gate/instructions.py): small CPU paths of one
 //! process, each a fixed operation done n times, to be counted under valgrind's cachegrind.
 //!
-//!   instructions               # the benches, a `<name> <n>` line each
+//!   instructions               # the benches, a `<name> <n> <generation>` line each
 //!   instructions <name> <n>    # n operations of that bench
 //!
 //! The gate runs each at n and at 2n and takes the difference over n, so that what a run does
 //! besides its operations (the process's start, the bench's setup, which takes no n) cancels.
-//! Every operation does the same work whatever n is: the inputs are made in the setup, a fixed
-//! set the operations go round (n a multiple of its size).
+//! The inputs are made in the setup, a fixed set the operations go round (n a multiple of its
+//! size), so that the second n operations repeat the first; but for `table_insert` and
+//! `log_append`, whose operations add to what they work on: theirs is what an operation costs
+//! between n and 2n rows or groups.
 #![forbid(unsafe_code)]
 
 use leader0_cell::table::Table;
@@ -21,18 +23,20 @@ use std::hint::black_box;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// The benches, with the n the gate runs each at.
-const BENCHES: &[(&str, usize)] = &[
-    ("batch_encode", 200),
-    ("batch_parse", 200),
-    ("trace_encode", 256),
-    ("trace_decode", 256),
-    ("record_encode", 100),
-    ("record_decode", 100),
-    ("log_append", 200),
-    ("table_insert", 2_000),
-    ("table_find", 2_000),
-    ("snapshot_row", 2_000),
+/// The benches, with the n the gate runs each at, and their generation: a bench whose work is
+/// meant to change much (an optimisation, a smaller workload) takes the next one, and the gate
+/// compares that run with nothing (bench/perf-gate/README.md).
+const BENCHES: &[(&str, usize, u32)] = &[
+    ("batch_encode", 200, 1),
+    ("batch_parse", 200, 1),
+    ("trace_encode", 256, 1),
+    ("trace_decode", 256, 1),
+    ("record_encode", 100, 1),
+    ("record_decode", 100, 1),
+    ("log_append", 200, 1),
+    ("table_insert", 2_000, 1),
+    ("table_find", 2_000, 1),
+    ("snapshot_row", 2_000, 1),
 ];
 
 /// A batch's events: 100 of 256 bytes, the wall-clock gate's batches.
@@ -194,8 +198,9 @@ fn table_find(n: usize) {
     let names = names();
     let mut t = Table::new(1);
     names.iter().for_each(|name| _ = t.row(name));
+    // (1,000 lookups of names spread over the table, in turn: 7 and 4,000 share no factor)
     for i in 0..n {
-        black_box(t.find(&names[i * 7 % names.len()]));
+        black_box(t.find(&names[i % 1_000 * 7 % names.len()]));
     }
 }
 
@@ -219,7 +224,9 @@ fn snapshot_row(n: usize) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [name, n] = &args[..] else {
-        BENCHES.iter().for_each(|(name, n)| println!("{name} {n}"));
+        BENCHES
+            .iter()
+            .for_each(|(name, n, generation)| println!("{name} {n} {generation}"));
         return;
     };
     let n: usize = n.parse().expect("n: a number of operations");

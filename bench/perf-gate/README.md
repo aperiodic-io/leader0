@@ -8,7 +8,7 @@ Two gates compare a pull request with its merge base, both in `.github/workflows
   only below 15% (the docstring of `gate.py` says how it is judged).
 - **Instructions** (`instructions.py`, job `instructions`): small CPU paths of one process,
   counted in instructions per operation by valgrind's cachegrind. Identical code counts the same
-  on any runner (to the instruction, run after run), so a bench fails over 2%.
+  on any runner (to the instruction, run after run), so a bench fails over 2% (below).
 
 ## The instruction-count gate
 
@@ -34,8 +34,25 @@ python3 bench/perf-gate/test_instructions.py
 python3 bench/perf-gate/instructions.py --base <dir> --head <dir> [--threshold 0.02]
 ```
 
-A merge base from before the gate has no benches: the head's are reported as new, and nothing is
-judged.
+A bench fails when:
+
+- its count is over 2% above the base's (`regressed`);
+- it is under half the base's (`dropped`): an operation the compiler optimised away, or a bench
+  emptied of its work. If the drop is meant, an optimisation or a smaller workload, bump the
+  bench's generation in `BENCHES`: a bench whose generation differs from the base's is reported
+  as `re-baselined` and compared with nothing, once;
+- it counts no instructions at all (`no work`), whatever its generation;
+- the base has it and the head does not (`gone`): a rename, a removal, a listing that prints
+  nothing, or a head with no binary. Keep a bench's name; a removal fails the gate, and its
+  reviewer accepts that knowingly.
+
+A bench the head adds is `new`, and passes. A merge base from before the gate has no benches: the
+head's are all new, and nothing is judged.
+
+Each side runs its own `instructions.rs`: the base's benches as the base wrote them. A pull request
+that changes what a bench does (a smaller input, fewer records) compares different work, and the
+gate cannot tell that from a change of the code under it. Review a change of `instructions.rs` as
+a change of the measure: one that changes a bench's work much bumps its generation.
 
 ### What it cannot see
 
