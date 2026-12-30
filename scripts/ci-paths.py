@@ -9,6 +9,7 @@ usage: scripts/ci-paths.py                 # checks every tracked file
        scripts/ci-paths.py test            # and its own check: a pattern that leaves a file out is caught
        scripts/ci-paths.py needs <range>   # the workflows that a change (a...b) must run
        scripts/ci-paths.py packages <range>  # the packages whose build holds a change
+       scripts/ci-paths.py ci-scope <range>  # ci.yml's `test` and `fuzz` jobs: what a pull request reaches
        scripts/ci-paths.py starts-a-node <package>...  # those whose tests start a node process
        scripts/ci-paths.py inputs <package>  # a hash of what decides its proofs' result
        scripts/ci-paths.py released <range>  # true if a change (a...b) can change a release's artifacts
@@ -189,6 +190,47 @@ def packages(files):
     return sorted(n for n in names if any(f.startswith(d) for d in built[n] for f in files))
 
 
+# What no crate's unit tests run, and no change to it can break one: the other jobs' and
+# workflows' (fuzz, the SDKs, the adapters, benches, jepsen, the specs). Any other file that is
+# neither documentation nor in a crate's directory is one the reach does not know.
+APART = ("fuzz/", "jepsen/", "bench/", "integrations/", "changelog.d/", "spec/", "apps/", "docs/", "clients/go/", "clients/python/",
+         "clients/typescript/", "clients/conformance/", "clients/fixtures/")
+FUZZ = ("fuzz/Cargo.toml", "crates/cell/fuzz/Cargo.toml")
+
+
+def crate_dirs():
+    files = subprocess.run(["git", "ls-files", "crates/*/Cargo.toml", "clients/*/Cargo.toml"], check=True, capture_output=True, text=True).stdout.split()
+    return [f.removesuffix("Cargo.toml") for f in files]
+
+
+def reach(files):
+    """What a change reaches in `test`: None for everything (a file that is no crate's, no
+    documentation and none of APART's: Cargo.lock, the workspace's Cargo.toml, .github/, scripts/),
+    else the packages whose build holds it, which may be none."""
+    dirs = crate_dirs()
+    if not all(is_docs(f) or f.startswith(APART) or any(f.startswith(d) for d in dirs) for f in files):
+        return None
+    return packages(files)
+
+
+def fuzzed(files):
+    """Whether a change reaches a fuzz target: fuzz/, a crate that one is built from (any feature),
+    what decides every build. (The fuzz workspaces lock for themselves: not the root's Cargo.lock.)"""
+    deps = closure(named([tomllib.load(open(m, "rb")) for m in FUZZ]), optional=True)
+    top = ("fuzz/", "crates/cell/fuzz/", ".github/", ".config/", "Cargo.toml", "rust-toolchain.toml", "scripts/fuzz-targets.sh")
+    return any(f.startswith((*top, *deps)) for f in files)
+
+
+def ci_scope(files):
+    """The lines for ci.yml's $GITHUB_OUTPUT: `mode` (all, some or none), the `cargo` arguments
+    that select the packages, `packages`, whether `node` (the one without `enterprise`) is among
+    them, and whether `fuzz` runs."""
+    names = reach(files)
+    mode = "all" if names is None else "some" if names else "none"
+    cargo = "--workspace --exclude leader0-models" if names is None else " ".join(f"-p {n}" for n in names)
+    return [f"mode={mode}", f"cargo={cargo}", f"packages={' '.join(names or [])}", f"node={str(names is None or 'leader0-node' in names).lower()}", f"fuzz={str(fuzzed(files)).lower()}"]
+
+
 def undrafted(text, light=()):
     """What a workflow runs for a draft that it should not: its jobs that neither ask whether the
     pull request is one nor need a job that does (but the `light` ones); and what it lacks to run
@@ -248,6 +290,9 @@ def main():
     if sys.argv[1:2] == ["packages"]:
         print(*packages(changed(sys.argv[2])), sep="\n")
         return
+    if sys.argv[1:2] == ["ci-scope"]:
+        print(*ci_scope(changed(sys.argv[2])), sep="\n")
+        return
     if sys.argv[1:2] == ["starts-a-node"]:
         print(*starts_a_node(sys.argv[2:]), sep="\n")
         return
@@ -296,6 +341,17 @@ def main():
         # (a file another crate includes is that crate's too)
         assert {"leader0-codec", "leader0-wire"} <= set(packages(["crates/wire/src/codec.rs"]))
         assert "leader0-storage" in packages(["Cargo.lock"]) and "packs-s3-server" not in packages(["Cargo.lock"]) and packages(["docs/x.md", "crates/models/src/wal.rs"]) == []
+        # what a pull request reaches in ci.yml's `test`: no package for documentation, a crate and
+        # its dependents for its source, all for what decides them all or what is not known
+        assert reach(["docs/x.md", "README.md", "changelog.d/a.md"]) == [] and ci_scope(["docs/x.md"])[0] == "mode=none"
+        assert {"leader0-storage", "leader0-node", "leader0-cell"} <= set(reach(["crates/storage/src/log.rs"])) and "leader0-client" not in reach(["crates/otlp/src/lib.rs"]) and "leader0-storage" not in reach(["crates/otlp/src/lib.rs"])
+        assert reach(["Cargo.lock"]) is None and reach(["Cargo.toml"]) is None and reach([".github/workflows/ci.yml"]) is None and reach(["scripts/x.sh"]) is None
+        assert ci_scope(["Cargo.lock"])[:2] == ["mode=all", "cargo=--workspace --exclude leader0-models"]
+        assert reach(["crates/models/src/wal.rs", "fuzz/Cargo.lock"]) == []
+        assert "mode=some" in ci_scope(["crates/otlp/src/lib.rs"]) and "node=false" in ci_scope(["crates/otlp/src/lib.rs"])
+        # fuzz: its own sources and what its targets are built from, not documentation or the SDKs
+        assert fuzzed(["fuzz/fuzz_targets/frame.rs"]) and fuzzed(["crates/storage/src/log.rs"]) and fuzzed([".github/workflows/ci.yml"])
+        assert not fuzzed(["docs/x.md", "clients/go/a.go", "crates/otlp/src/lib.rs", "Cargo.lock"])
         assert runs(ci, "Cargo.toml") and not runs(ci, "README.md") and not runs(ci, "docs/x/y.png")
         assert unmeasured(perf + ["!crates/wire/**"]) == ["crates/wire/"]
         # the adapters' workspace (apps/): its workflows run for the Core crates its manifests
