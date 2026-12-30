@@ -65,7 +65,6 @@ mod kafka;
 mod latest;
 mod livefeed;
 mod mailbox;
-mod manifest_chain;
 mod multifeed;
 mod otlp;
 mod owned_group;
@@ -85,7 +84,6 @@ mod suspend;
 mod sync;
 mod tasks;
 mod tiered;
-mod traces_reader;
 mod wal;
 
 // The agents' (crates/wire-agents, crates/node-agents, clients/codec, clients/rust-agents), and the
@@ -129,7 +127,6 @@ fn all_cases() -> Vec<Case> {
     out.extend(livefeed::news_cases());
     out.extend(livefeed::push_cases());
     out.extend(multifeed::cases());
-    out.extend(manifest_chain::cases());
     out.extend(owned_group::cases());
     out.extend(owned_local::cases());
     out.extend(owned_replica::cases());
@@ -183,7 +180,6 @@ fn all_cases() -> Vec<Case> {
     out.extend(checkpoint_saver::cases());
     out.extend(stream_state::cases());
     out.extend(tasks::cases());
-    out.extend(traces_reader::cases());
     out
 }
 
@@ -222,7 +218,6 @@ mod tests {
                 ("export compact", export::compact_cases().len(), 13),
                 ("export compactor", export_compactor::cases().len(), 15),
                 ("export iceberg", export_iceberg::cases().len(), 8),
-                ("traces_reader", traces_reader::cases().len(), 7),
                 ("gate", gate::cases().len(), 9),
                 ("identity", identity::cases().len(), 4),
                 ("kafka", kafka::cases().len(), 9),
@@ -231,7 +226,6 @@ mod tests {
                 ("livefeed push", livefeed::push_cases().len(), 9),
                 ("multifeed", multifeed::cases().len(), 9),
                 ("latest", latest::cases().len(), 4),
-                ("manifest_chain", manifest_chain::cases().len(), 8),
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),
                 ("owned_replica", owned_replica::cases().len(), 10),

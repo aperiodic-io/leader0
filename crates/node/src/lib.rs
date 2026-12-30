@@ -16,7 +16,6 @@ pub mod dedup;
 #[cfg(feature = "export")]
 pub mod export;
 pub mod gate;
-pub mod manifest;
 pub use leader0_export::metrics;
 pub mod node;
 pub use leader0_export::obj;

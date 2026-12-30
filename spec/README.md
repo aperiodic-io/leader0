@@ -3015,30 +3015,6 @@ A node makes a log durable out of order whenever a producer has several batches 
 gap is pushed in sequence. Test: `a_live_feed_that_joins_behind_a_gap_delivers_everything_after_it`
 (failed first: the feed stalled after batch 2).
 
-## The traces table's writer as a client: `TracesReader` (`crates/models/src/traces_reader.rs`)
-
-Modelled before `apps/traces` is built (docs/proposals/one-node-binary.md, "The traces table"):
-the node's exporter becomes a process that reads the node as any client does, and the model holds
-what changes then. Two writers (two crashes in all), one log of 2 spans with a message each, a
-messages and a spans table, a delete of every span appended, and a node that may not have applied
-it when asked for its floor. `Once`, `NoLoss`, `Referenced`, `NoResurrect` and
-`DeletesPropagate` hold over 1,298,542 states, and the design reaches a table whose watermark
-covers every span. Each rule has a config without it that fails:
-
-| Rule off | Fails |
-|---|---|
-| a commit is the exclusive create of the next version | `Referenced` |
-| a refused writer reads the table again and, if the watermark moved, drops its batch | `Once` |
-| a batch's messages are committed before its spans | `Referenced` |
-| `Floor` is asked before a batch's files are written | `NoResurrect` |
-| `Floor` is asked in turn for the streams with live files | `DeletesPropagate` |
-
-Not covered: a writer's memory of the messages it has written (each span names a message of its
-own here, so neither a shared message nor one another writer removed since), that a later round
-comes at all (no liveness), more than one stream (so not the bound on streams a round asks for), a read of the
-log in parts, Parquet and compaction, and retention by age, which `Export` holds for the node's
-exporter. The code (`apps/traces`) comes with its model test against this.
-
 ## The gateway: `frames::props`, `props_gateway`
 
 | Property | Check | Bound |
@@ -5832,53 +5808,6 @@ in flight are answered as any other's. The control plane's hand-off is not model
 `crates/models`: it is the library's own leader transfer (openraft's `transfer_leader`), with
 the election timer as the fallback, as `clear_local`'s hand-off; the signal thread's exit
 status at the deadline (70 on a storage fault) is checked by the acceptance scenario alone.
-
-## Tamper-evident archive manifests: `ManifestChain` (`crates/models/src/manifest_chain.rs`)
-
-`ManifestChain` (the design notes §6) models per-node `PCAM` v1 manifest chains,
-cross-node compaction retirement (`Dest::compacts` where a fresh node retires an unfresh node's
-pack on its own chain), and periodic `PCAK` v1 scope checkpoints over the packed object-store
-archive (composing with `ArchivePack`'s pack-level `Entry::Floor`/`Entry::Tomb` conservation).
-Bound: 2 nodes, 3 packs, 2 manifest/checkpoint slots per chain, 1 tear, 1 crash, 1 takeover/zombie
-race, and 1 stale checkpoint listing in `pr` (`MC_manifest_chain`: 8,219 distinct states, 0.01 s).
-In `nightly`, `Nightly_manifest_chain` raises the bound to 3 nodes, 4 packs, 3 manifest/checkpoint
-slots per chain, and 2 of each fault (tears, crashes, races, stale checkpoints): **5,143,579
-distinct states in 16.65 s**, finding no new violations (raising further to 5 packs exceeded 4.4 GiB
-RSS past 4 minutes on 3 nodes, above the nightly runner's safe per-case memory ceiling).
-
-Each of the six design rules has a switch and a failing off-config in `leader0-models -- pr`:
-
-- `manifest_create` (`MC_manifest_no_create` → `NoFork`): `PCAM` and `PCAK` are written with
-  `PutMode::Create`, never overwrite.
-- `prev_hash` (`MC_manifest_no_prev_hash` → `LinearChain`): every `seq > 0` links `SHA-256(seq - 1)`
-  without gaps.
-- `pack_before_manifest` (`MC_manifest_before_pack` → `PackExists`): `put_pack` + read-back
-  confirm completes before emitting the `PCAM` that adds it.
-- `manifest_before_delete` (`MC_manifest_delete_before_manifest` → `ConserveLive`): compaction
-  (same-node or cross-node) deletes `P_old` only after the retiring `PCAM` is durable.
-- `checkpoint_monotonic` (`MC_manifest_checkpoint_rollback` → `NoRollback`): `PCAK` merges
-  `max(prev.heads[n], observed[n])` per node chain across takeovers.
-- `checkpoint_durable_heads` (`MC_manifest_checkpoint_inflight` → `ChainComplete`): `PCAK` commits
-  only to durable manifests, never in-flight ones.
-
-Codec verification (`crates/node/src/manifest.rs`):
-- `manifest::props_manifest::pcam_round_trips_and_refuses_damage` and
-  `manifest::props_manifest::pcak_round_trips_and_refuses_damage` (proptest; failed first on the
-  stubbed encoders/decoders): every canonical `PCAM` v1 / `PCAK` v1 value round-trips with
-  identical domain-separated SHA-256, and truncation, trailing bytes, or single-bit flips in the
-  envelope or digest are refused.
-- `manifest::props_manifest::canonical_and_malformed_inputs_are_refused`: exercises every
-  canonical and defensive rejection branch (`MAX_MANIFEST`, genesis `prev_hash`, magic/version,
-  count overflow, empty/non-UTF-8 strings, unknown `sig` tag/alg, empty `sig`/`tsa`, unsorted or
-  duplicate `heads`, CRC-valid / SHA-256-mismatched payloads).
-- Kani proofs (`crates/node/src/manifest.rs` `mod proofs`):
-  `any_pcam_bytes_are_refused_or_well_formed` and `any_pcak_bytes_are_refused_or_well_formed`
-  (arbitrary slices up to 176 bytes, `unwind(4)`, `check_utf8` non-deterministic under Kani):
-  `walk_pcam` and `walk_pcak` never panic, enforce `sealed_len < n <= MAX_MANIFEST`,
-  magic/version, `seq == 0 => prev_hash == [0; 32]`, and reject truncated or trailing bytes.
-
-Not verified by this model: cryptographic collision resistance of SHA-256 / Ed25519 / RFC 3161
-(assumed); S3 Object Lock and lifecycle expiry (checked operationally, `private:results/archive-integrity.md`).
 
 ## The Kafka listener (experimental): `KafkaProducer`, `KafkaGroup` (`crates/models/src/kafka.rs`), leader0-kafka's props and model tests
 
