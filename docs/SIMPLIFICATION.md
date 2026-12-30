@@ -64,7 +64,7 @@ The cell links `leader0-node` for more than the export. Today it uses all of the
 
 E1 so far: the cell takes `proto`, `export::ExportConfig`, `config::ObjectStoreConfig`, `seed::digests`,
 `disk::{du, volume, encrypted_volume}` and `recovery::Recovery` from `leader0-export`; `leader0-node`
-re-exports each at its old path. The config types are still `leader0-node`'s.
+re-exports each at its old path. The node's config (`NodeConfig`, `PeerConfig`, `node/config.rs`) is still `leader0-node`'s.
 
 ### Inside `crates/node`
 
