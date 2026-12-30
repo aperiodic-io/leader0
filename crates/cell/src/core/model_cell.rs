@@ -6628,6 +6628,35 @@ fn a_group_goes_by_the_first_of_its_deletes_and_commands() {
     }
 }
 
+/// Why: a follower that does not know the leader's clock cannot give a time the leader reads: it sends
+/// no delete or command, which who asked for may be told is not known while the leader still takes it,
+/// and its appends with no time, as before they had one (CellLate covers clocks known to a tick).
+#[test]
+fn a_follower_that_does_not_know_the_leader_s_clock_sends_its_appends_with_no_time() {
+    let (mut s, l, rest) = Sim::led(3);
+    let (n, now) = (rest[0], s.clock(rest[0]));
+    s.core(n).queue.clear();
+    let c = s.core(n);
+    c.ahead.remove(&l);
+    let mut gives = |kinds: &[Kind]| {
+        for &kind in kinds {
+            c.submit(kind, vec![], "s".into(), Req::Delete, now);
+        }
+        let mut out = Out::default();
+        c.give(now, &mut out);
+        let given = out.send.into_iter().map(|(_, p)| match p {
+            Peer::Ops(by, _, b) => (by, op::ops(&b, 0).unwrap().iter().map(|o| o.kind).collect()),
+            p => panic!("{p:?}"),
+        });
+        given.collect::<Vec<(u64, Vec<Kind>)>>()
+    };
+    assert_eq!(
+        gives(&[Kind::Delete, Kind::Append]),
+        [(u64::MAX, vec![Kind::Append])]
+    );
+    assert_eq!(gives(&[Kind::Delete]), []);
+}
+
 /// Why: what a node was asked for before it started over may be on its way to a leader still, whatever its
 /// tag, so it goes to none again. The first that no leader had yet does, or it would wait in vain.
 #[test]
