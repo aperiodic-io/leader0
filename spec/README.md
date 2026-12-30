@@ -420,6 +420,7 @@ the one read, and saying to start on an empty data directory:
 | A Community restore's `restoring` marker | 2 (`leader0-restore 2 blake3 <hex>`: the backup file's whole digest) | 1 (its size and its index's CRC-32C, which cannot tell two files of one length apart) and any other: refused, saying to empty the directory and restore again | `backup::props::a_restore_into_a_node_marked_by_the_older_marker_is_refused_saying_what_to_do` |
 | Storage manifest (`MANIFEST`) | 3 (how a write-caching log's active segment is written, `Manifest::caching`; written only with write caching) and 2 (written without it, and read as a log written without caching). Both list contiguous segments: a gap between two is refused as damage (`Corrupt`), not as an older format | 1, by name ("MANIFEST is format 1: this release reads only formats 2 and 3 ...: start on an empty data directory"), and a newer one ("MANIFEST is format N: this node reads format 3"), writing nothing | `log::props_manifest::a_manifest_says_how_its_active_segment_is_written_and_version_2_says_without_caching`, `log::props_manifest::a_lost_tail_under_a_manifest_of_version_2_is_refused`, `log::props_manifest::a_manifest_of_version_1_is_refused_by_name_and_left_as_it_was`, `log::props_manifest::a_manifest_that_lists_a_gap_is_refused_on_open`, `log::props_newer_format`, `features/formats.feature` |
 | Storage segment (its records) and its index | segment 3 (`PCR3`, its tag, the batch's identity, 64 bits, and its checksum over its magic too); index 4 | a newer segment or manifest, by name, writing nothing (`features/formats.feature`); a segment of format 1 or 2 (`PCR1`, `PCR2`, of the releases before), listed or a roll's successor, by name ("segment N is format 2: this release reads only format 3 ...: start on an empty data directory"), writing nothing (`features/formats.feature`); an index of another version is rebuilt from its segment, which is refused first | `log::props_older_format::a_log_of_a_format_before_this_one_is_refused_by_name_and_left_as_it_was`, `record::tests::a_record_carries_its_accept_time_and_one_of_format_1_is_none`, `record::tests::a_record_carries_a_64_bit_tag_and_one_of_format_2_is_none`, Kani `record::proofs::padded_record_roundtrips`, `log::props_newer_format` |
+| A cell's disk (`cell.json`'s `format`, `core::DISK`) | 2 (a vote's record holds its term, vote and commit in its `Meta`, which the segment's index holds too: `wal::hard_record`, `count` 2) | 0 (no format) and 1 (a vote in its record's payload alone) by name ("format 1: this one reads only format 2"), the disk left as it is; a vote's record of `count` 1 in a log, by name ("a vote's record of another format (1)") | `core::model_cell::a_disk_of_an_earlier_build_is_refused_by_name`, `core::model_cell::a_disk_of_format_1_is_refused_by_name`, `wal::model::a_log_that_is_not_one_is_refused` |
 | Batch (`proto::BATCH_MAGIC`) | `PCB4`, `PCZ6`, `PCZ7` (format 4: a 64-bit identity in the header, a batch's own `xxh3_64` of its body; a dropped event keeps its dedup key). A dedup rewrite keeps the batch's identity and each dropped event's key (`proto::props::a_rewrite_keeps_the_batch_s_identity_and_every_dropped_event_s_key`) | Formats 1 to 3 (`PCB1`; `PCB2`, `PCZ2`, `PCZ3`; `PCB3`, `PCZ4`, `PCZ5`) by name (`proto::props::a_batch_of_an_earlier_format_is_refused_by_name`, and each SDK's), `PCB5` and any other magic as a bad batch; a node whose log's oldest batch is of one refuses to start (`node::props_damage::the_oldest_batch_that_reads_says_whether_the_log_is_this_release_s`; `features/formats.feature`, failed first: it started), and a look at an object store that holds its chunks fails, never passed over as damage is (`archive::props::a_store_that_does_not_answer_is_never_passed_over`) | `proto::props::two_batches_of_one_crc_are_two_identities`, `proto::props::a_batch_s_own_identity_is_read_from_any_bytes_and_shorter_bytes_give_0` |
 
 The golden corpus (`clients/fixtures/`, its README; audit §7.2) pins these formats' bytes
@@ -3014,30 +3015,6 @@ A node makes a log durable out of order whenever a producer has several batches 
 gap is pushed in sequence. Test: `a_live_feed_that_joins_behind_a_gap_delivers_everything_after_it`
 (failed first: the feed stalled after batch 2).
 
-## The traces table's writer as a client: `TracesReader` (`crates/models/src/traces_reader.rs`)
-
-Modelled before `apps/traces` is built (docs/proposals/one-node-binary.md, "The traces table"):
-the node's exporter becomes a process that reads the node as any client does, and the model holds
-what changes then. Two writers (two crashes in all), one log of 2 spans with a message each, a
-messages and a spans table, a delete of every span appended, and a node that may not have applied
-it when asked for its floor. `Once`, `NoLoss`, `Referenced`, `NoResurrect` and
-`DeletesPropagate` hold over 1,298,542 states, and the design reaches a table whose watermark
-covers every span. Each rule has a config without it that fails:
-
-| Rule off | Fails |
-|---|---|
-| a commit is the exclusive create of the next version | `Referenced` |
-| a refused writer reads the table again and, if the watermark moved, drops its batch | `Once` |
-| a batch's messages are committed before its spans | `Referenced` |
-| `Floor` is asked before a batch's files are written | `NoResurrect` |
-| `Floor` is asked in turn for the streams with live files | `DeletesPropagate` |
-
-Not covered: a writer's memory of the messages it has written (each span names a message of its
-own here, so neither a shared message nor one another writer removed since), that a later round
-comes at all (no liveness), more than one stream (so not the bound on streams a round asks for), a read of the
-log in parts, Parquet and compaction, and retention by age, which `Export` holds for the node's
-exporter. The code (`apps/traces`) comes with its model test against this.
-
 ## The gateway: `frames::props`, `props_gateway`
 
 | Property | Check | Bound |
@@ -3788,6 +3765,16 @@ with its leader killed (its disk kept or lost) and streams deleted (6 random run
 fails if a new leader takes no id from its log, and one where retention overtakes the export). Not verified: a kill in the middle of a commit
 there (the scenarios of `features/export*.feature` do that), and Iceberg (the same reading side).
 
+**A cell's config (`crates/cell/src/config.rs`).** What an operator writes is read into `CellConfig`, which
+holds only what a cell serves (`deny_unknown_fields`, of its classes too). `config::props`: each setting that was
+dropped, each not built yet, and each of the mesh is refused by its name, saying which, whatever its value;
+an unknown field is refused by its name, at the top or in a class (256 random names each), and one that a
+section does not know (`tls`, a token, `object_store`) with the section's; and a config of
+what a cell serves becomes the engine's `NodeConfig` as the releases before's parse made it (256 random
+configs of the served fields, a class among them), so the change refuses settings and changes no served
+one. Not verified: that `CellConfig` names every `NodeConfig` field the engine reads (read, at the code: each
+field it reads is one of `CellConfig`'s, `node::check` the rest).
+
 **A stream's writer logs in a cell (`crates/cell/src/logs.rs`).** A writer's log is found at once, as by looking through
 them all (`logs::props`); a stream has 10,000 at most, a writer past that is refused, and those let go of to stay under it
 are the same on a node that starts from a snapshot (`seg::model`: `a_stream_has_so_many_logs_and_the_same_after_a_restart`).
@@ -4334,7 +4321,7 @@ alone).
 | The active segment's last record cut at byte 24, 37, 2000 or 4067 (zeros past the cut) | Starts; recovery cuts the torn group, logs "recovery truncated the end of the log" and counts the bytes, and no record that still read | Repair fills the batch from the peers: 600 of 600 |
 | The active segment's last 20 records lost (acknowledged ones), after a start's checkpoint | Refuses to start: "the streams database covers the log up to lsn ..." | Replaced empty, filled by repair |
 | An early record of the active segment damaged, later records after it | Refuses to start: "corrupt" (damage followed by a later group) | Replaced empty, filled by repair |
-| The oldest sealed segment cut short in a record's middle | Starts (the open reads the segment's index, not the segment); a read of each batch it lost fails, every other is served whole | A scrub restores each from a peer; a second finds nothing |
+| The oldest sealed segment cut short in a record's middle | Starts (the open reads the segment's index, not the segment, a vote's record too); a read of each batch it lost fails, every other is served whole | A scrub restores each from a peer; a second finds nothing |
 | The oldest sealed segment's index damaged | Starts: the index is rebuilt from its segment | A scrub finds nothing damaged |
 | One MANIFEST slot damaged; then both | Starts on the other slot; with both, refuses: "both manifest slots are invalid" | Replaced empty, filled by repair |
 | Nodes 1 and 2: an early record of each active segment damaged | Both refuse to start; node 0 serves every batch; a 3-copy append is not acknowledged | Both replaced, filled by repair |
@@ -4356,6 +4343,26 @@ the operator replaces the node empty or restores it. Test:
 `owned::props_owned::a_damaged_record_fails_the_start_s_reads` (any copy, any bit flipped,
 beside 0 to 2 good records; failed first: the damaged record read). No protocol changed: a node
 that refuses to start is a node down, which the `OwnedStreams` model has.
+
+**Found.** A cell's start read each vote's record (`wal::Wal::open`) from its segment, not its
+index: a sealed segment cut past one failed the start ("io: failed to fill whole buffer", the
+cut scenario above, now and then: only when an election or a change of members wrote a vote
+past the cut). A vote is now all in its record's `Meta` (term, vote, commit), which the index
+holds as well as the record's header, and the start takes the newest by its place in the log
+from the index alone (cell disk format 2). It is as durable as before: the record and its header
+are in the group the vote's answer waits on (`Wal::write`, rule `told`); an index not yet
+written or that does not read is made again from the headers, and a sealed segment that is cut
+and has no index that reads fails the start ("disagrees with MANIFEST"), never an older vote.
+Tests: `wal::props_vote::a_start_keeps_the_newest_vote_wherever_its_oldest_sealed_segment_is_cut`
+(every record's start and end, and inside its header and body; failed first: "failed to fill
+whole buffer"), `wal::props_vote::the_newest_vote_is_found_in_the_segment_when_its_index_is_gone_or_damaged`,
+`wal::props_vote::a_start_says_the_newest_vote_or_fails` (any votes, entries and seals, any
+sealed segment cut anywhere, its index removed or not: the newest vote and every entry, or a
+failed start; 64 cases), `wal::props_vote::a_torn_last_group_s_vote_was_never_answered_and_the_one_before_it_is_kept`
+(the newest vote's group torn at the active segment's end: the vote before it; with a later
+group after it: "corrupt"). Kani: `wal::proofs::a_vote_is_read_of_its_format_alone_and_never_panics`
+(`vote_of`, the turn of any `Meta` into a vote: only `count` 2, as `hard_record` wrote it); the
+index's own decoder is the storage proofs' (above).
 
 Not checked here: damage while a node runs (the scrub scenarios, `features/scrub.feature`, and
 the storage tests); redb's own pages damaged (redb's checksums); every node of three damaged on the same batch (`features/scrub.feature`'s
@@ -5803,53 +5810,6 @@ in flight are answered as any other's. The control plane's hand-off is not model
 the election timer as the fallback, as `clear_local`'s hand-off; the signal thread's exit
 status at the deadline (70 on a storage fault) is checked by the acceptance scenario alone.
 
-## Tamper-evident archive manifests: `ManifestChain` (`crates/models/src/manifest_chain.rs`)
-
-`ManifestChain` (the design notes §6) models per-node `PCAM` v1 manifest chains,
-cross-node compaction retirement (`Dest::compacts` where a fresh node retires an unfresh node's
-pack on its own chain), and periodic `PCAK` v1 scope checkpoints over the packed object-store
-archive (composing with `ArchivePack`'s pack-level `Entry::Floor`/`Entry::Tomb` conservation).
-Bound: 2 nodes, 3 packs, 2 manifest/checkpoint slots per chain, 1 tear, 1 crash, 1 takeover/zombie
-race, and 1 stale checkpoint listing in `pr` (`MC_manifest_chain`: 8,219 distinct states, 0.01 s).
-In `nightly`, `Nightly_manifest_chain` raises the bound to 3 nodes, 4 packs, 3 manifest/checkpoint
-slots per chain, and 2 of each fault (tears, crashes, races, stale checkpoints): **5,143,579
-distinct states in 16.65 s**, finding no new violations (raising further to 5 packs exceeded 4.4 GiB
-RSS past 4 minutes on 3 nodes, above the nightly runner's safe per-case memory ceiling).
-
-Each of the six design rules has a switch and a failing off-config in `leader0-models -- pr`:
-
-- `manifest_create` (`MC_manifest_no_create` → `NoFork`): `PCAM` and `PCAK` are written with
-  `PutMode::Create`, never overwrite.
-- `prev_hash` (`MC_manifest_no_prev_hash` → `LinearChain`): every `seq > 0` links `SHA-256(seq - 1)`
-  without gaps.
-- `pack_before_manifest` (`MC_manifest_before_pack` → `PackExists`): `put_pack` + read-back
-  confirm completes before emitting the `PCAM` that adds it.
-- `manifest_before_delete` (`MC_manifest_delete_before_manifest` → `ConserveLive`): compaction
-  (same-node or cross-node) deletes `P_old` only after the retiring `PCAM` is durable.
-- `checkpoint_monotonic` (`MC_manifest_checkpoint_rollback` → `NoRollback`): `PCAK` merges
-  `max(prev.heads[n], observed[n])` per node chain across takeovers.
-- `checkpoint_durable_heads` (`MC_manifest_checkpoint_inflight` → `ChainComplete`): `PCAK` commits
-  only to durable manifests, never in-flight ones.
-
-Codec verification (`crates/node/src/manifest.rs`):
-- `manifest::props_manifest::pcam_round_trips_and_refuses_damage` and
-  `manifest::props_manifest::pcak_round_trips_and_refuses_damage` (proptest; failed first on the
-  stubbed encoders/decoders): every canonical `PCAM` v1 / `PCAK` v1 value round-trips with
-  identical domain-separated SHA-256, and truncation, trailing bytes, or single-bit flips in the
-  envelope or digest are refused.
-- `manifest::props_manifest::canonical_and_malformed_inputs_are_refused`: exercises every
-  canonical and defensive rejection branch (`MAX_MANIFEST`, genesis `prev_hash`, magic/version,
-  count overflow, empty/non-UTF-8 strings, unknown `sig` tag/alg, empty `sig`/`tsa`, unsorted or
-  duplicate `heads`, CRC-valid / SHA-256-mismatched payloads).
-- Kani proofs (`crates/node/src/manifest.rs` `mod proofs`):
-  `any_pcam_bytes_are_refused_or_well_formed` and `any_pcak_bytes_are_refused_or_well_formed`
-  (arbitrary slices up to 176 bytes, `unwind(4)`, `check_utf8` non-deterministic under Kani):
-  `walk_pcam` and `walk_pcak` never panic, enforce `sealed_len < n <= MAX_MANIFEST`,
-  magic/version, `seq == 0 => prev_hash == [0; 32]`, and reject truncated or trailing bytes.
-
-Not verified by this model: cryptographic collision resistance of SHA-256 / Ed25519 / RFC 3161
-(assumed); S3 Object Lock and lifecycle expiry (checked operationally, `private:results/archive-integrity.md`).
-
 ## The Kafka listener (experimental): `KafkaProducer`, `KafkaGroup` (`crates/models/src/kafka.rs`), leader0-kafka's props and model tests
 
 What the listener is and is not: docs/KAFKA-COMPATIBILITY.md.
@@ -6375,7 +6335,7 @@ owned streams. Their protocols are modelled, and each model names the function i
 | `Journal` | a journal of tool calls over an owned stream | `crates/models/src/journal.rs` | the SDKs' |
 | `session` | an agent framework's session over an owned stream | `crates/models/src/session.rs` | the SDKs' |
 | `SessionStore` | a Claude Agent SDK session store over a transcript's stream and its project's index: batches given again, dropped after their tries, a process killed anywhere, a batch refused for good, a delete cut and asked again, or come between a batch's tries, the session then written by another process. `StoredOnce`, `InOrder`, `Listed`, `AckedStored`, `NoConflict`, `Deleted`; each of its nine rules off fails | `crates/models/src/session_store.rs` | `clients/python/src/leader0_client/claude_agent_sdk.py`, `clients/typescript/gateway/claude-agent-sdk.js` (its `model:` and `props:` tests, `clients/typescript/tests/gateway/claude-agent-sdk.test.js`, are these too); `test_model_a_store_agrees_with_what_the_sdk_was_told`, `test_props_the_last_record_is_the_latest_session_whatever_the_clocks_said` in `clients/python/tests/gateway/test_claude_agent_sdk.py`, and the SDK's own conformance suite and a node and a machine killed (`features/clients.feature`, `features/cluster/claude-agent-sdk.feature`) |
-| `CheckpointSaver` | a LangGraph checkpointer over a thread's stream: two processes, checkpoints whole and in parts, writes stored before their checkpoint, state records, answers lost, crashes. `OneChild` (an exclusive saver's checkpoint has one child), `StoredNotRefused`, `StoredOnce`, `SameAnswer` (a process that opens the thread at a state record answers as the whole log does, or knows that it cannot); each of its eight rules off fails. Bound: three appends, one answer lost | `crates/models/src/checkpoint_saver.rs` | `clients/python/src/leader0_client/langgraph.py`, `clients/typescript/gateway/langgraph.js`; `clients/python/tests/gateway/test_langgraph.py`, `clients/typescript/tests/gateway/langgraph.test.js`: the same answers as LangGraph's in-memory saver after any steps of two processes, and a test for each rule; LangGraph's conformance suites, two runners of a thread, and a process and a node lost (`features/clients.feature`, `features/cluster/langgraph.feature`). Not in the model: `drop` records, a thread deleted while it is written, several namespaces, and with them when a replay's subgraph may begin again (the tests have them), and the versions of a channel's values, which two branches give apart (`test_two_branches_of_a_thread_keep_their_own_values`) |
+| `CheckpointSaver` | a LangGraph checkpointer over a thread's stream: two processes, checkpoints whole and in parts, writes stored before their checkpoint, state records, answers lost, crashes, and the thread deleted and begun again while the other process holds it (a new stream, whose offsets start again). `OneChild` (an exclusive saver's checkpoint has one child), `StoredNotRefused`, `StoredOnce`, `SameAnswer` (a process that opens the thread at a state record answers as the whole log does, or knows that it cannot); each of its nine rules off fails; with a delete, the offset alone fails `SameAnswer` (`MC_saver_deleted_offset_alone`: the CI counterexample, a process that held the deleted stream storing its state record on the new one), and so does reading the thread before each put (`MC_saver_deleted_read_first`: deleted and written again between that read and the append), and the producer rule holds (`MC_saver_deleted`, `MC_saver_deleted_shared`). Bound: three appends, one answer lost, one delete | `crates/models/src/checkpoint_saver.rs` | `clients/python/src/leader0_client/langgraph.py`, `clients/typescript/gateway/langgraph.js`; `clients/python/tests/gateway/test_langgraph.py`, `clients/typescript/tests/gateway/langgraph.test.js`: the same answers as LangGraph's in-memory saver after any steps of two processes, and a test for each rule; LangGraph's conformance suites, two runners of a thread, and a process and a node lost (`features/clients.feature`, `features/cluster/langgraph.feature`). Not in the model: `drop` records, a thread whose records are of a release without producers (its offset alone stands for it, as before), more than one delete, a thread copied (`copy_thread`: the model holds one thread, and a copy is two. The copy is a fork, which holds its source's records, the thread's own before a delete among them when it is copied back to its id, and knows none of their producers: a record of another thread resets the producer read, and only the thread's own since give it; `test_a_thread_copied_back_to_its_id_after_a_delete_is_written_again`, `a thread copied back to its id after a delete is written again`), several namespaces, and with them when a replay's subgraph may begin again (the tests have them), and the versions of a channel's values, which two branches give apart (`test_two_branches_of_a_thread_keep_their_own_values`) |
 | `durable` | Durable Streams' idempotent producers and expiry, and what a read marks up to date (`FreshTail`: 2 gateways, any steps of the other between a read's beginning and its answer; `prove_tail` or `look_after` off fails it; not modelled: one look for several reads, nodes that do not answer, how often a stream is taken over again, and the waking of live reads, which `durable::model` has by example) | `crates/models/src/durable.rs` | `crates/durable`: `props`, `model` (`a_read_that_says_up_to_date_is`: appends, deletes and reads through two gateways on one node; forks, by example: `a_source_written_through_another_gateway_is_forked_whole`, `a_stream_is_forked_as_soon_as_its_append_is_answered`, `a_fork_no_node_can_take_yet_is_asked_again`), and "A stream written through a second gateway is not read stale through the first" in both `durable-streams.feature`s |
 | `StreamState` | an append that says where the stream ends, a read that says it is up to date, and a takeover from a checkpoint in the log: two writers, two gateways, answers lost, requests that arrive again, crashes (`ExpectedEnd`, `OneWinner`, `NoDuplicate`, `StoredNotRefused`, `RefusedAtEnd`, `FreshRead`; eight rules, each off in a config that must fail). Not in the model: retention, which takes the log's start (`a_stream_that_retention_trimmed_is_served_from_what_is_kept`, and a scenario) | `crates/models/src/stream_state.rs` | `crates/durable`: `props` (`a_checkpoint_s_state_says_what_the_whole_log_says_or_that_it_does_not_know`), `model` (`a_stream_s_state_is_the_reference_s_whatever_was_checkpointed`, `a_read_of_the_whole_log_cut_short_leaves_no_half_of_the_state`: cut at each step) |
 | `A2aTasks` | A2A tasks over streams | `crates/models/src/a2a.rs` | `a2a` in `crates/agents`: `a2a::props`, `a2a::model` |

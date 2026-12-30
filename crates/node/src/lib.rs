@@ -20,7 +20,6 @@ pub mod export_host;
 #[cfg(all(test, feature = "export"))]
 mod export_tests;
 pub mod gate;
-pub mod manifest;
 pub use leader0_export::metrics;
 pub mod node;
 pub use leader0_export::obj;
