@@ -185,10 +185,10 @@ pub async fn leader_noted(w: &mut Mesh) {
 /// What a node does with a log that ends before what it said it had: the leader that heard it say
 /// so names an entry past the end in its heartbeats, and the node exits (`core::Short`). A leader
 /// of a later term has not heard it, and fills it from where it ends, as it does a node behind:
-/// it runs on (docs/ARCHITECTURE.md's known limit of a disk that lost what it synced). Which of the two is the
-/// leader's to say: on a busy runner a leader is elected while the node is down. Either way it
-/// is not silent: it exits, or it holds every acknowledged batch again, and is then stopped for
-/// the scenario to go on alike.
+/// it runs on (docs/ARCHITECTURE.md's known limit of a disk that lost what it synced). Which of
+/// the two is the leader's to say: on a busy runner a leader is elected while the node is down.
+/// Either way it is not silent: it exits, or it holds every acknowledged batch again, and is
+/// then stopped for the scenario to go on alike. The step prints which it saw.
 #[then(
     regex = r#"^node (\d+) exits with status 70 within (\d+) seconds, saying "([^"]+)", while the noted node leads in its term; and otherwise holds every acknowledged batch again$"#
 )]
@@ -204,13 +204,17 @@ pub async fn exits_or_filled(w: &mut Mesh, i: usize, secs: u64, said: String) {
         if let Some(st) = exited {
             assert_eq!(st.code(), Some(70), "{st:?}: {}", w.node_log(i));
             assert!(w.node_log(i).contains(&said), "{}", w.node_log(i));
+            println!(
+                "      (exited 70: node {} leads in term {}, as noted)",
+                led.0, led.1
+            );
             w.procs.lock().unwrap()[i] = None;
             return;
         }
         let now = leads(w).await;
         if now != led {
             println!(
-                "      (node {} led in term {}; node {} leads in term {})",
+                "      (term changed, filled again: node {} led in term {}; node {} leads in term {})",
                 led.0, led.1, now.0, now.1
             );
             let ws = w.writers.last().unwrap();
