@@ -494,7 +494,8 @@ room for fewer than 36 more (past 1,300 segments):
 
 To recover, let retention drop the oldest segments: set `retention_bytes` (or `retention_ms`)
 below what the log holds, and restart the node; it drops them at its first pass
-(`retention_interval_ms`, 10 s, after the start). To keep the batches as well, put them in the
+(`retention_interval_ms`, 10 s, after the start). In a cluster the node that leads decides the
+drops, by its own log and its own settings: set them on every node. To keep the batches as well, put them in the
 object store first (`tier: true` on their streams, docs/ARCHITECTURE.md, "Tiered streams"), then
 set the node's `retention_bytes`: tiering by itself drops no segment.
 

@@ -1753,10 +1753,14 @@ impl<R> Core<R> {
         Some(to.min(most)).filter(|&to| to > self.table.left.oldest)
     }
 
-    /// Whether retention has done here all it is due to.
+    /// Whether retention has done here all it is due to: what the cell's last drop took is gone,
+    /// and, at the node that says what goes (rule `drop_by_log`), its log is in its bounds. A
+    /// follower's log is not quite the leader's in bytes (its seals, its last segment): it may be
+    /// a little past its cap when the leader's is not, and waits for the next drop.
     pub fn retained(&self, now_ms: u64) -> bool {
         let to = self.sealed_drop.0;
-        to >= self.table.left.oldest && to <= self.unlinked && self.over(now_ms).is_none()
+        let done = to >= self.table.left.oldest && to <= self.unlinked;
+        done && (!self.leads() || self.over(now_ms).is_none())
     }
 
     /// The leader puts in the log what retention takes, for every node to take the same (rule

@@ -30,7 +30,7 @@ SUITES = {
 }
 BUILDS = {
     "node": ["-p", "leader0-node", "--features", "enterprise,export,test-util", "--bin", "leader0-node-single", "--bin", "leader0-export-compactor"],
-    "cluster": ["-p", "leader0-cell", "--bin", "leader0-node"],
+    "cluster": ["-p", "leader0-cell", "--bin", "leader0-node", "-p", "leader0-node", "--features", "leader0-node/export", "--bin", "leader0-export-compactor"],
     "agents": ["-p", "leader0-node-agents", "--bin", "leader0-node-single-agents", "-p", "leader0-node", "--features", "leader0-node/enterprise,leader0-node/export,leader0-node/test-util", "--bin", "leader0-node-single"],
 }
 SMOKE = [CORE + "single-node.feature", CORE + "core-cluster.feature"]
