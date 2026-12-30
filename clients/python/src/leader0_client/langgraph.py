@@ -6,8 +6,10 @@
 A thread is a JSON stream of the gateway's Durable Streams door, `<prefix>/<thread>` under the
 key's first prefix, which holds the checkpoints of all its namespaces, the values of their
 channels and the writes of their tasks. Every append says where the thread ended when this
-process read it, so the state held here is always the stream's: another process's records are
-read before this one's go after them. Model: crates/models/src/checkpoint_saver.rs. Tested with
+process read it, as the next batch of the producer whose batch it read last, so the state held
+here is always the stream's: another process's records are read before this one's go after them,
+and a stream deleted and created again, whose offsets start again, refuses the records of a
+process that held the one deleted. Model: crates/models/src/checkpoint_saver.rs. Tested with
 langgraph-checkpoint 4.4.2."""
 
 from __future__ import annotations
@@ -284,6 +286,9 @@ class _Thread:
         # the stream's own id, in each of its messages, and its last message's
         self._birth: str | None = None
         self._last: str | None = None
+        # the producer of the last batch of this thread's read that had one, and the seq of its
+        # next (model rule `producer`)
+        self._producer: tuple[str, int] | None = None
         # the number of the latest state record's first message, the bytes since, and when the next is due
         self._from: int | None = None
         self._grown, self._due = 0, _STATE_EVERY
@@ -293,6 +298,13 @@ class _Thread:
             self._starts = self._count
         self.state.apply(m)
         self._birth, self._last = m["b"], m["i"]
+        # (of this thread's own, since another's last: a copy is a fork, which holds its source's
+        # records but knows none of its producers, the thread's before a delete among them; a
+        # record that does not say its thread is an older release's, which had none)
+        if m.get("t", self._id) != self._id:
+            self._producer = None
+        elif m.get("p"):
+            self._producer = (m["p"][0], m["p"][1] + 1)
         self._count, self._grown = self._count + 1, self._grown + size
         if m["k"] == "state" or (m["k"] == "state part" and m["n"] == m["of"] - 1 and "state" not in self.state.parts):
             self._from, self._grown, self._due = self._starts, 0, _STATE_EVERY
@@ -380,11 +392,15 @@ class _Thread:
         return bodies
 
     def _post(self, messages: list[_Message]) -> None:
-        """Stores `messages` where the state held ends, or `Moved`."""
+        """Stores `messages` where the state held ends, or `Moved`. As the batch of the producer
+        of the last one read (`p`), or of a new one: a stream deleted and created again since does
+        not know it, and refuses it though it ends where the state held does, as its offsets start
+        again (model rule `producer`)."""
         birth = self._birth or uuid.uuid4().hex
-        sent = [{**m, "t": self._id, "b": birth, "s": self._from} for m in messages]
+        producer = self._producer or (uuid.uuid4().hex, 0)
+        sent = [{**m, "t": self._id, "b": birth, "s": self._from, "p": list(producer)} for m in messages]
         assert self._end is not None
-        self._end = self._stream.append(_json(sent).encode(), expected=self._end)
+        self._end = self._stream.append(_json(sent).encode(), expected=self._end, producer=producer)
         for m in sent:
             self._apply(m, len(_json(m)))
 
@@ -424,13 +440,15 @@ class _Thread:
                 self._post(bodies[at])
                 at += 1
             except Moved:
-                birth = self._birth
+                end, birth = self._end, self._birth
                 # (model rule `by_id`: moved by this append itself, whose answer was lost)
                 if bodies[at][0]["i"] in self.sync():
                     at += 1
                 elif self._birth != birth:
-                    # (deleted since, and written again: what of the record was in it is gone)
+                    # (deleted since, and created again: what of the record was in it is gone)
                     at = 0
+                elif self._end == end:
+                    raise
             except Leader0Error as e:
                 if e.status != 404:
                     raise
