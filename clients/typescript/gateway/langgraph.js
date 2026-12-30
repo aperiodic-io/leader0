@@ -257,8 +257,11 @@ class Thread {
     if (m.k === 'state' || (m.k === 'state part' && m.n === 0)) this.#starts = this.#count;
     this.#state.apply(m);
     [this.#birth, this.#last] = [m.b, m.i];
-    // (of this thread's own: a copy of another's holds its producers, which the copy does not know)
-    if (m.p && m.t === this.#id) this.#producer = [m.p[0], m.p[1] + 1];
+    // (of this thread's own, since another's last: a copy is a fork, which holds its source's
+    // records but knows none of its producers, the thread's before a delete among them; a
+    // record that does not say its thread is an older release's, which had none)
+    if (m.t !== undefined && m.t !== this.#id) this.#producer = undefined;
+    else if (m.p) this.#producer = [m.p[0], m.p[1] + 1];
     this.#count++;
     this.#grown += bytes;
     if (m.k === 'state' || (m.k === 'state part' && m.n === m.of - 1 && !this.#state.parts.has('state'))) {

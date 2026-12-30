@@ -315,6 +315,22 @@ class Saver(unittest.TestCase):
         for each in (a, b, self.saver()):
             self.assertEqual(each.get_tuple(config("t", id=number(5))).pending_writes, [("t1", "x", 0)])
 
+    def test_a_thread_copied_back_to_its_id_after_a_delete_is_written_again(self):
+        # Why: a copy is a fork, whose stream knows none of its source's producers, though it
+        # holds the source's records, and those of the thread before the delete under its own id.
+        # Its next record must not go on as their producer: refused for ever, nothing more would
+        # be stored on it (model rule `producer`).
+        a = self.saver()
+        put(a, "t", number(1))
+        a.copy_thread("t", "u")
+        a.delete_thread("t")
+        a.copy_thread("u", "t")
+        put(a, "t", number(2), number(1))
+        put(self.saver(), "t", number(3), number(2))
+        self.assertEqual(
+            [c.checkpoint["id"] for c in self.saver().list(config("t"))], [number(3), number(2), number(1)]
+        )
+
     def test_a_checkpoint_of_a_clock_that_is_behind_is_refused(self):
         # Why (model rule `newer`): the latest is the one with the greatest id, a time. An older
         # one stored on the latest would leave it the latest, and another run would go on from it too.

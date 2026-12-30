@@ -298,8 +298,12 @@ class _Thread:
             self._starts = self._count
         self.state.apply(m)
         self._birth, self._last = m["b"], m["i"]
-        # (of this thread's own: a copy of another's holds its producers, which the copy does not know)
-        if m.get("p") and m.get("t") == self._id:
+        # (of this thread's own, since another's last: a copy is a fork, which holds its source's
+        # records but knows none of its producers, the thread's before a delete among them; a
+        # record that does not say its thread is an older release's, which had none)
+        if m.get("t", self._id) != self._id:
+            self._producer = None
+        elif m.get("p"):
             self._producer = (m["p"][0], m["p"][1] + 1)
         self._count, self._grown = self._count + 1, self._grown + size
         if m["k"] == "state" or (m["k"] == "state part" and m["n"] == m["of"] - 1 and "state" not in self.state.parts):

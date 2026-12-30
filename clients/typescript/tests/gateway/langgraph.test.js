@@ -314,6 +314,21 @@ test('a thread deleted and written again after a process read it, before it appe
   for (const each of [a, b, saver()]) assert.deepEqual((await each.getTuple(config('t', '', number(5)))).pendingWrites, [['t1', 'x', 0]]);
 });
 
+test('a thread copied back to its id after a delete is written again', async (t) => {
+  // Why: Python's copy_thread is a fork, whose stream knows none of its source's producers,
+  // though it holds the source's records, and those of the thread before the delete under its own
+  // id. The next record must not go on as their producer: refused for ever, nothing more would be
+  // stored on it (model rule `producer`). As Python leaves one copied back: t's records, then u's.
+  const [s, saver] = await door(t);
+  await put(saver(), 't', number(1));
+  const [name] = [...s.durable.keys()];
+  const held = s.durable.get(name).messages.map((m) => JSON.parse(m));
+  const copy = { k: 'copy', i: 'c', t: 'u', b: held[0].b, p: ['u-producer', 0] };
+  s.durable.set(name, { messages: [...held, copy].map((m) => JSON.stringify(m)), producers: new Map() });
+  for (const [each, id] of [[saver(), 2], [saver(), 3]]) await put(each, 't', number(id), number(id - 1));
+  assert.deepEqual(await idsOf(saver().list(config('t'))), [number(3), number(2), number(1)]);
+});
+
 test('a checkpoint of a clock that is behind is refused', async (t) => {
   // Why (model rule `newer`): the latest is the one with the greatest id, a time. An older one
   // stored on the latest would leave it the latest, and another run would go on from it too.
