@@ -4,7 +4,7 @@ Feature: What a tenant stores is read from every node
   hold on it, counted from the streams themselves: the same on every node that stores them,
   across a restart, and without a deleted stream.
 
-  @node
+  @core
   Scenario: Every node says what a tenant's streams hold, through a restart and a delete
     Given a 1-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
     When the tenant "acme" appends 4 batches of 1000 bytes to stream "acme/session-1" with 1 copies
