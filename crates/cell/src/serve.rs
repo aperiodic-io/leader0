@@ -1144,15 +1144,10 @@ impl Node {
                     }
                 }
             }
-            // (rule `every` of `CellDeleteAck`: a reader takes what any node it asks has. One that deleted
-            // nothing waits too: it may be sent again, of a delete that some node does not show yet)
-            Req::Delete(to, _) if matches!(a.done, Some(Done::Deleted(_))) => {
-                let Ok(r) = committed(&a.done) else {
-                    unreachable!("a delete that was done")
-                };
-                self.wait_unseen(to, a.idx, json(&r));
-            }
             Req::Delete(to, _) | Req::Commit(to, _) => match committed(&a.done) {
+                // (rule `every` of `CellDeleteAck`: a reader takes what any node it asks has. One that
+                // deleted nothing waits too: it may be sent again, of a delete some node does not show yet)
+                Ok(r @ ControlResp::Deleted { .. }) => self.wait_unseen(to, a.idx, json(&r)),
                 Ok(r) => self.told(to, json(&r)),
                 Err(e) => self.error(to, e),
             },

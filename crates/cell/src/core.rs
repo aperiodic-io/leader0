@@ -1099,10 +1099,8 @@ impl<R> Core<R> {
             return self.said_done.min(self.applied);
         }
         // (what one said in an earlier term it still applied; but it was not heard in this one)
-        let since = match self.leads_since.0 == r.raft.term {
-            true => self.leads_since.1,
-            false => self.mono,
-        };
+        let now = Some(self.leads_since).filter(|l| l.0 == r.raft.term);
+        let since = now.map_or(self.mono, |l| l.1);
         let ids = r.raft.prs().iter().map(|(&id, _)| id);
         let mut all = self.applied;
         for id in ids.filter(|&id| id != self.me) {
