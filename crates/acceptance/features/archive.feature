@@ -27,6 +27,42 @@ Feature: A cell's log is archived off-site, and an empty cell is restored from t
     And every acknowledged batch is held by all 3 nodes
     And an empty cell restored from the archive holds every acknowledged batch once
 
+  # A cell of one node: what its leader acknowledges reaches the store as it does on three, across
+  # a kill as it puts and a PUT the store tears or whose answer it loses, each batch once.
+  @core
+  Scenario: On one node, every acknowledged batch reaches the archive once, byte for byte
+    Given a 1-node cluster with 1 MiB segments, archived every second to a directory
+    When a writer appends 200 batches of 1000 bytes to stream "other" with 1 copy
+    And a writer appends 300 batches of 4000 bytes with 1 copy
+    Then within 30 seconds every node's metrics say the archive holds all it is to archive
+    And within 30 seconds the archive holds every acknowledged batch
+    And the archive holds every acknowledged batch once: its bytes are the batches', not one copy a node
+    And an empty cell restored from the archive holds every acknowledged batch once
+
+  @core
+  Scenario: On one node, a node killed while it archives goes on when it restarts, with no batch missing or put twice
+    Given a 1-node cluster with 1 MiB segments, archived every second to a directory
+    When a writer appends 600 batches of 4000 bytes with 1 copy while node 0 is killed 3 times
+    Then within 30 seconds every node's metrics say the archive holds all it is to archive
+    And within 30 seconds the archive holds every acknowledged batch
+    And the archive holds every acknowledged batch once: its bytes are the batches', not one copy a node
+    And an empty cell restored from the archive holds every acknowledged batch once
+
+  @core
+  Scenario: A PUT the store tears, and one whose answer it loses, are put again, and the archive holds every batch once
+    Given a 1-node cluster with 1 MiB segments, archived every second to the S3 stand-in
+    When a writer appends 100 batches of 4000 bytes with 1 copy
+    Then within 30 seconds every node's metrics say the archive holds all it is to archive
+    When the writer appends 100 more batches
+    And the S3 stand-in tears the next PUT of a pack
+    And the writer appends 100 more batches
+    And the S3 stand-in loses the answer to the next PUT of a pack
+    And the writer appends 100 more batches
+    Then within 30 seconds every node's metrics say the archive holds all it is to archive
+    And within 30 seconds the archive holds every acknowledged batch
+    And the archive holds every acknowledged batch once: its bytes are the batches', not one copy a node
+    And an empty cell restored from the archive holds every acknowledged batch once
+
   @core
   @cluster
   Scenario: The node that archives is killed, and the next leader goes on

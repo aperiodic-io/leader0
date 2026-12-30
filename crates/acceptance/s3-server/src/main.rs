@@ -2,8 +2,9 @@
 //! the root. Lab code (see Cargo.toml).
 //!
 //! A scenario's faults, each once, by a file in the root: `tear-next-pack-put`, the next PUT
-//! of a pack is stored cut to half its bytes and answered as written (a torn PUT);
-//! `lose-next-pack-put`, it is stored whole and answered 500 (its answer lost).
+//! of a pack (the old engine's, or a cell's run's object but its state) is stored cut to half
+//! its bytes and answered as written (a torn PUT); `lose-next-pack-put`, it is stored whole and
+//! answered 500 (its answer lost).
 use hyper::service::Service;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
@@ -46,8 +47,13 @@ async fn main() -> anyhow::Result<()> {
                         true => Some(one.lock().await),
                         false => None,
                     };
+                    // (the old engine's packs are under `pack/`; a cell's are its runs' objects,
+                    // `run.../<first>-<last>-<node>-<run>.<scope>.<n>`, all but its `.state`)
+                    let path = req.uri().path();
+                    let run = |p: &str| p == "run" || p.starts_with("run_");
+                    let cell = path.split('/').any(run) && !path.ends_with(".state");
                     let pack =
-                        req.method() == hyper::Method::PUT && req.uri().path().contains("/pack/");
+                        req.method() == hyper::Method::PUT && (path.contains("/pack/") || cell);
                     let fault = ["tear-next-pack-put", "lose-next-pack-put"]
                         .into_iter()
                         .find(|f| pack && std::fs::remove_file(root.join(f)).is_ok());

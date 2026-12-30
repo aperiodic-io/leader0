@@ -271,7 +271,14 @@ pub async fn restored_cell(w: &mut Mesh) {
     for i in 0..w.n {
         for ws in &w.writers {
             let seqs: Vec<u64> = (0..ws.acked).collect();
-            assert_eq!(w.fetch(i, ws, &seqs).await.len() as u64, ws.acked);
+            let got = w.fetch(i, ws, &seqs).await;
+            assert_eq!(got.len() as u64, ws.acked, "node {i}: {:?}", ws.name);
+            // (byte for byte: each batch's event is what its writer sent)
+            for b in got {
+                let e = b.events().next().unwrap();
+                let want = crate::payload(&ws.name, b.id.first_seq, ws.size);
+                assert_eq!(&e.payload[..], &want[..], "{} {}", ws.name, b.id.first_seq);
+            }
             let s = w.status(i).await.unwrap();
             let log = s
                 .logs
