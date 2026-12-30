@@ -95,6 +95,18 @@ long, or has other characters than letters, digits, `.`, `_` and `-`, is there a
   there, not from its start.
 - Every append names the end this process read, so what it holds of a thread is what the stream
   says. An append whose answer was lost is looked for before it is sent again.
+- Every append is also the next batch of the producer whose batch this process read last
+  (`Producer-Id`, `Producer-Seq`; its id and seq are in each message). A thread deleted and begun
+  again is a new stream, whose offsets start again and which knows none of the old one's
+  producers: a process that still holds the old one is refused, though the new one ends where it
+  read the old one to end, and reads the thread again. Where a process has no producer of
+  the thread's to go on from, it begins a new one, and until a process of this release has written
+  to the thread its offset alone stands for it, as before:
+  - a thread whose records were all written by an older release of the saver;
+  - a thread whose latest state record, and every record after it, were written by an older
+    release (a process opens the thread there, and reads no producer);
+  - a copied thread (`copy_thread`, Python's) until its own `copy` record is stored: a copy holds
+    its source's records, whose producers it does not know.
 
 ## What it does not
 
@@ -115,5 +127,10 @@ long, or has other characters than letters, digits, `.`, `_` and `-`, is there a
 - LangGraph's beta `TranscriptChannel` is not supported.
 - A process that dies between the parts of a record over 1 MiB leaves them in the thread. They are
   never answered, and each later state record carries them.
+- A process that held a thread while more than 1,024 batches were written to it, and appends
+  once a gateway has taken the thread over since, has the gateway read the thread's whole log
+  to judge its producer's batch (it is older than the door keeps of it), and the thread's other
+  requests wait: about half a second for a thread of 64 MiB, on a debug build. It is refused
+  after, as before, and reads the thread again.
 - One gateway serves a thread at a time. Two take it over from each other at every append: right,
   but slower.

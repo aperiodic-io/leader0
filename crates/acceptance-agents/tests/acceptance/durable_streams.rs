@@ -455,6 +455,27 @@ async fn appends_at_end(
     }
 }
 
+#[then(
+    regex = r#"^client "(\w+)" appending "([^"]*)" to durable stream "([\w-]+)" at the end it read, as batch (\d+) of producer "(\w+)", is answered (\d+)$"#
+)]
+async fn appends_at_end_as(
+    w: &mut Mesh,
+    client: String,
+    body: String,
+    stream: String,
+    seq: u64,
+    producer: String,
+    want: u16,
+) {
+    let (tenant, mut head) = at_its_end(w, &client);
+    head.truncate(2);
+    head.push(format!("Producer-Id: {producer}"));
+    head.push("Producer-Epoch: 0".into());
+    head.push(format!("Producer-Seq: {seq}"));
+    let (status, head, said) = asked(w, &tenant, &posting(&head, &body), &path(&stream));
+    assert_eq!(status, want, "{head} {said}");
+}
+
 #[when(
     regex = r#"^client "(\w+)" sends "([^"]*)" to durable stream "([\w-]+)" at the end it read, and the gateway is killed before it hears$"#
 )]

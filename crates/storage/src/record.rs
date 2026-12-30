@@ -109,7 +109,7 @@ pub fn encode(
 /// A record's checksum, seeded by its magic (xored in): a record whose magic is one bit from
 /// this format's ("PCR3", "PCR2" of the release before) is damage, not another format's.
 /// (One CRC pass: a second over the 4 bytes of the magic cost 150 instructions a record, the
-/// bench gate's `decode_group`.)
+/// instruction gate's `record_decode`.)
 fn sum(b: &[u8]) -> u32 {
     crc32c::crc32c(&b[12..]) ^ MAGIC
 }

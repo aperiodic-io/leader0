@@ -6,16 +6,21 @@
 //!
 //! Two processes run one thread. Each reads the thread, then puts checkpoints on the one it read
 //! or put last; a big one goes in two parts. The writes of a checkpoint may come before it. An
-//! answer may be lost, stored or not, and a process may be killed anywhere and open again.
+//! answer may be lost, stored or not, and a process may be killed anywhere and open again. A
+//! process may delete the thread, whose stream another then creates again: its log, and its
+//! offsets, start again, while the other process still holds the one deleted.
 //!
 //! Actions:
 //! - `Open` (`_Thread.sync` of a thread not held): the state from the latest state record and
 //!   what follows it.
 //! - `Put`, `Writes` (`Leader0Saver.put`, `put_writes`): judged against the state held.
 //! - `Send` (`_Thread.commit`): stored only if the log ends where the state held does, with a
-//!   state record in front if one is due; else the process reads on and judges again.
+//!   state record in front if one is due; else the process reads on and judges again, or, the
+//!   stream there another, opens it and sends the whole record again (`commit`'s `n = 0`).
 //! - `Lose`: the answer does not come, and the append is sent again.
 //! - `Crash`.
+//! - `Delete` (`Thread.delete`, of a process sending nothing): the log goes; the next append
+//!   creates the stream again.
 //!
 //! Invariants: `OneChild` (an exclusive saver stores one checkpoint on each: of two runners one
 //! is refused), `StoredNotRefused` (a put that is stored is not told a conflict), `StoredOnce`,
@@ -36,6 +41,15 @@
 //! - `keep_parts`: it holds the parts of a record not whole yet. Off: the record is lost to it.
 //! - `floor`: a checkpoint no newer than those a state record left out is not answered from it.
 //!   Off: it reads without the writes that came before.
+//! - `producer` (`_Thread._post`, `Thread.#post`): an append carries the producer of the last
+//!   batch of the thread's read (`Producer-Id`, `-Seq` one past its), or a new one at seq 0 if
+//!   none was read; a stream created again knows none of the deleted one's, and refuses one past
+//!   seq 0. Off (the offset alone, as before the rule): a
+//!   process that held the deleted stream appends on the new one where it happens to end, its
+//!   records judged against the old, and its state record hides what the new one holds
+//!   (`MC_saver_deleted_offset_alone`). Reading the thread first when a put begins
+//!   (`sync_first`) does not close it: the stream may be deleted and written again after that
+//!   read, or between a record's parts (`MC_saver_deleted_read_first`).
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -107,7 +121,8 @@ struct Sending {
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 struct Proc {
-    held: Option<(Fold, u8)>,
+    /// What it read, where the log ended then, and which of the thread's streams it was.
+    held: Option<(Fold, u8, u8)>,
     /// The checkpoint it goes on from.
     at: u8,
     sending: Option<Sending>,
@@ -120,6 +135,9 @@ struct State {
     tags: u8,
     faults: u8,
     refused_stored: bool,
+    /// The thread's stream: deleted and created again, another, whose log starts again.
+    births: u8,
+    deletes: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -134,7 +152,13 @@ struct Saver {
     keep_early: bool,
     keep_parts: bool,
     floor: bool,
+    /// A process reads the thread before it judges a put (`Thread.commit`'s first `#sync`).
+    sync_first: bool,
+    /// An append carries its producer: the one of the last batch read, at the next seq. A stream
+    /// created again does not know it, and refuses one past seq 0 (`Thread.#post`).
+    producer: bool,
     max_faults: u8,
+    max_deletes: u8,
 }
 
 impl Saver {
@@ -194,16 +218,32 @@ impl Saver {
     fn send(&self, s: &State, i: usize, state_first: bool) -> Option<State> {
         let mut ns = s.clone();
         let p = &mut ns.procs[i];
-        let (fold, end) = p.held.clone()?;
+        let (fold, end, birth) = p.held.clone()?;
         let sending = p.sending.as_mut()?;
-        if self.expect && (end as usize) < s.log.len() {
-            // (409: the log goes on; what it holds past the state held is read)
-            let mine = self.by_id && s.log[end as usize..].contains(&sending.recs[0]);
-            let read = self.read(&s.log, end as usize, fold);
+        if !self.accepted(s, end, birth) {
+            // (409: the log goes on; what it holds past the state held is read. Or another
+            // stream is there now: it is read from its latest state record, `#sync`'s `#open`)
+            let again = birth != s.births;
+            let from = if again { 0 } else { end as usize };
+            let mine = self.by_id && s.log[from..].contains(&sending.recs[0]);
+            let read = match again {
+                true => self.open(&s.log),
+                false => self.read(&s.log, from, fold),
+            };
             let last = sending.recs.last().expect("a record").clone();
             if mine {
                 let rec = sending.recs[0].clone();
                 self.done(p, &rec);
+            } else if again
+                && let [
+                    Rec::Put {
+                        tag, parts: true, ..
+                    },
+                ] = sending.recs[..]
+            {
+                // (what of the put was in the stream deleted is gone: it is sent from its first
+                // part again, `commit`'s `n = 0`)
+                sending.recs.insert(0, Rec::Part(tag));
             }
             // (what is left of it, once a part of it was found, too)
             let judged = p.sending.is_some() && (self.judge_rest || !mine);
@@ -218,7 +258,7 @@ impl Saver {
                 *p = Proc::default();
                 return Some(ns);
             }
-            p.held = Some((read, s.log.len() as u8));
+            p.held = Some((read, s.log.len() as u8, s.births));
             return Some(ns);
         }
         let mut f = fold;
@@ -229,9 +269,38 @@ impl Saver {
         let rec = sending.recs[0].clone();
         self.apply(&mut f, &rec);
         ns.log.push(rec.clone());
-        p.held = Some((f, end + 1 + u8::from(state_first)));
+        // (a stream it read empty may be another, created since: its batch is that one's now)
+        p.held = Some((f, end + 1 + u8::from(state_first), s.births));
         self.done(p, &rec);
         Some(ns)
+    }
+
+    /// Whether the door stores an append of a process that read the log to `end` of the stream
+    /// `birth`: where the log ends (rule `expect`), and of a producer the stream knows, if it is
+    /// past its first (rule `producer`: every record read is of one).
+    fn accepted(&self, s: &State, end: u8, birth: u8) -> bool {
+        let known = !self.producer || end == 0 || birth == s.births;
+        !self.expect || (end as usize == s.log.len() && known)
+    }
+
+    /// What process `p` holds once it read the thread again: on from its end, or from the latest
+    /// state record of another stream there now (`Thread.#sync`).
+    fn synced(&self, s: &State, p: &Proc) -> Proc {
+        let mut p = p.clone();
+        let (fold, end, birth) = p.held.clone().expect("held");
+        p.held = Some(match birth == s.births && (end as usize) <= s.log.len() {
+            true => (
+                self.read(&s.log, end as usize, fold),
+                s.log.len() as u8,
+                birth,
+            ),
+            false => {
+                let f = self.open(&s.log);
+                p.at = f.latest();
+                (f, s.log.len() as u8, s.births)
+            }
+        });
+        p
     }
 
     /// The append of `rec` is known to be stored.
@@ -258,6 +327,8 @@ impl Model for Saver {
             tags: 0,
             faults: 0,
             refused_stored: false,
+            births: 0,
+            deletes: 0,
         }]
     }
 
@@ -265,38 +336,52 @@ impl Model for Saver {
         let room = s.log.len() < LOG;
         for i in 0..2 {
             let p = &s.procs[i];
-            let Some((fold, _)) = &p.held else {
+            let Some(_) = &p.held else {
                 // Open
                 let mut ns = s.clone();
                 let f = self.open(&s.log);
                 ns.procs[i].at = f.latest();
-                ns.procs[i].held = Some((f, s.log.len() as u8));
+                ns.procs[i].held = Some((f, s.log.len() as u8, s.births));
                 out.push(ns);
                 continue;
             };
+            // Delete (`Thread.delete`): the stream goes, and one created after starts again
+            if p.sending.is_none() && s.deletes < self.max_deletes {
+                let mut ns = s.clone();
+                (ns.log, ns.births, ns.deletes) = (vec![], s.births + 1, s.deletes + 1);
+                ns.procs[i] = Proc::default();
+                out.push(ns);
+            }
+            // (what a put begun is judged against: read again first, by rule `sync_first`)
+            let judged = &match self.sync_first {
+                true => self.synced(s, p),
+                false => p.clone(),
+            };
+            let fold = &judged.held.as_ref().expect("held").0;
             if p.sending.is_none() && room && s.tags < APPENDS {
                 let tag = s.tags;
                 let mut begin = |recs: Vec<Rec>| {
                     let mut ns = s.clone();
                     ns.tags += 1;
+                    ns.procs[i] = judged.clone();
                     ns.procs[i].sending = Some(Sending { recs, lost: false });
                     out.push(ns);
                 };
                 for id in 1..=IDS {
                     // Writes: of the checkpoint it is at, or of one that has not come
-                    if id == p.at || !fold.holds(id) {
+                    if id == judged.at || !fold.holds(id) {
                         begin(vec![Rec::Writes { tag, id }]);
                     }
                     // Put: an exclusive saver's on the latest it knows of, with a newer id
-                    let judged = (id > p.at || !self.newer) && fold.latest() == p.at;
-                    if fold.holds(id) || (self.exclusive && !judged) {
+                    let fits = (id > judged.at || !self.newer) && fold.latest() == judged.at;
+                    if fold.holds(id) || (self.exclusive && !fits) {
                         continue;
                     }
                     for parts in [false, true] {
                         let put = Rec::Put {
                             tag,
                             id,
-                            parent: p.at,
+                            parent: judged.at,
                             parts,
                         };
                         let part = parts.then_some(Rec::Part(tag));
@@ -305,7 +390,10 @@ impl Model for Saver {
                 }
             }
             if let Some(sending) = &p.sending
-                && (room || (p.held.as_ref().expect("held").1 as usize) < s.log.len())
+                && (room || {
+                    let (_, end, birth) = p.held.as_ref().expect("held");
+                    !self.accepted(s, *end, *birth)
+                })
             {
                 for state_first in [false, true] {
                     if !state_first || s.log.len() + 1 < LOG {
@@ -314,10 +402,10 @@ impl Model for Saver {
                 }
                 // Lose: stored or not, the process does not hear, and holds what it held
                 if s.faults < self.max_faults && !sending.lost {
-                    let at_end = p.held.as_ref().expect("held").1 as usize == s.log.len();
+                    let (_, end, birth) = p.held.as_ref().expect("held");
                     let mut ns = s.clone();
                     ns.faults += 1;
-                    if at_end || !self.expect {
+                    if self.accepted(s, *end, *birth) {
                         ns.log.push(sending.recs[0].clone());
                     }
                     ns.procs[i].sending.as_mut().expect("sending").lost = true;
@@ -377,7 +465,10 @@ fn run(off: fn(&mut Saver)) -> CheckResult {
         keep_early: true,
         keep_parts: true,
         floor: true,
+        sync_first: false,
+        producer: true,
         max_faults: 1,
+        max_deletes: 0,
     };
     off(&mut m);
     check_safety(&m)
@@ -430,6 +521,22 @@ pub fn cases() -> Vec<Case> {
             Some("SameAnswer"),
             || run(|m| m.keep_parts = false),
         ),
+        case("checkpoint_saver/MC_saver_deleted", None, || {
+            run(|m| m.max_deletes = 1)
+        }),
+        case("checkpoint_saver/MC_saver_deleted_shared", None, || {
+            run(|m| (m.max_deletes, m.exclusive) = (1, false))
+        }),
+        case(
+            "checkpoint_saver/MC_saver_deleted_offset_alone",
+            Some("SameAnswer"),
+            || run(|m| (m.max_deletes, m.producer) = (1, false)),
+        ),
+        case(
+            "checkpoint_saver/MC_saver_deleted_read_first",
+            Some("SameAnswer"),
+            || run(|m| (m.max_deletes, m.producer, m.sync_first) = (1, false, true)),
+        ),
         case(
             "checkpoint_saver/MC_saver_no_floor",
             Some("SameAnswer"),
@@ -456,6 +563,10 @@ mod tests {
             ("checkpoint_saver/MC_saver_no_id", 845),
             ("checkpoint_saver/MC_saver_early_writes_lost", 3086),
             ("checkpoint_saver/MC_saver_parts_lost", 948),
+            ("checkpoint_saver/MC_saver_deleted", 2174919),
+            ("checkpoint_saver/MC_saver_deleted_shared", 4379063),
+            ("checkpoint_saver/MC_saver_deleted_offset_alone", 871234),
+            ("checkpoint_saver/MC_saver_deleted_read_first", 791159),
             ("checkpoint_saver/MC_saver_no_floor", 98066),
         ];
         for (c, (name, distinct)) in cases().iter().zip(want) {

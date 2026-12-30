@@ -75,7 +75,7 @@ The cell links `leader0-node` for more than the export. Today it uses all of the
 | `dedup` | 2,132 | 634 | 872 | `digests` only: the cell's is `cell/src/dedup.rs` |
 | `summary` (redb) | 2,119 | 1,140 | 861 | export host |
 | `archive`, `obj` | 1,700 | 880 | 724 | yes |
-| `manifest` (dead, in flight), `backup`, `gate`, `community`, `smallmap`, `timed`, `to_end`, … | 3,100 | 1,600 | 1,200 | no |
+| `backup`, `gate`, `community`, `smallmap`, `timed`, `to_end`, … | 3,100 | 1,600 | 1,200 | no |
 
 **Duplicated between `crates/node` and `crates/cell`:** the WAL (2.8k / 1.7k), dedup (2.1k / 1.2k),
 the stream store against the cell's table (16.5k / 3.0k), owned streams (9.1k / part of `serve` and
@@ -91,8 +91,7 @@ Of `crates/models`' 50.6k lines:
 | The old engine (`store`, `deletes`, `owned_replica`, `owned_group`, `owned_local`, `sync`, `wal`, `dedup_gap`, `gate`, `import`, `restore`) | 8,368 | 11 |
 | The old engine's tiering (`tiered`), the reference for its port to the cell (section 4, T) | 543 | 1 |
 | Kept for the code they check, whichever engine (`storage`, `identity`, `seed`, `suspend`, `archive`, `export`, `export_compactor`, `livefeed`, `append_many`, `start_time`, `latest`, `dedup_read`) | ~12,000 | 12 |
-| Protocols modelled and never built (`db_log`, `archive_pack`, `traces_reader`) | 2,344 | 3 |
-| A protocol whose code is dead (`manifest_chain`: `manifest.rs`, in flight) or being deleted (`emptiest`: #311) | 1,271 | 2 |
+| Kept for code built or in flight (`archive_pack`: the archive's packs and their compaction, `tier.rs` and `archive.rs`; `db_log`: #216's store) | 1,873 | 2 |
 | Gateway products, clients, checker | ~15,000 | 28 |
 
 ### Acceptance
@@ -126,7 +125,6 @@ which is the old engine too.
   what that work has to move.
 - `testkit` and `dev` running on the old engine.
 - The dead `Kind` / `Control` / `ControlResp` variants (`HashOnly`, `ReplicateMany`, …).
-- `manifest.rs` and its `ring`.
 - The unwired `object/http.rs`.
 
 ## 3. Ranked deletions
@@ -139,7 +137,7 @@ AGENTS.md. The last column of the summary says what holds them once the code is 
 | 1 | **The old engine, `crates/node`, less what the cell keeps** (section 4) | ~65,000 | high, staged | 12–15 | section 4's steps |
 | 2 | **Old-engine models** | 8,368 | low, once #1 lands | 1 | 1 |
 | 3 | **`crates/node-agents`**, ported to the cell (section 4, E3) | ~4,000 net | medium | (in 1) | E1 |
-| 4 | **Models of things never built or already dead** (`db_log`, `archive_pack`, `traces_reader`, `manifest_chain`, `emptiest`) | 3,615 | none | 1 | #311 for `emptiest`; #216 for `db_log` |
+| 4 | **Models of things never built or already dead** (`traces_reader`, `manifest_chain` and its dead codec `manifest.rs`, `emptiest`) | 1,742 | none | done | #311 for `emptiest` |
 | 5 | **The SDKs' mesh layer** (quorum reads, hash routing, hedging, `missed`) in all four SDKs | ~4,000 (estimate) | medium | 5 (one a SDK) | wire v2's `NotLeader` (section 5), or the cell's forwarding as it is |
 | 6 | **Mesh-era docs**: `docs/ARCHITECTURE.md` rewritten for the cell alone; `spec/OWNED.md` and `OWNED-CONFIG.md` shrunk to the cell's owned streams; finished proposals (`cell.md`, `one-node-binary.md`, `scale-out.md`, `dependency-rewrites.md`) moved to `docs/proposals/done/` or deleted | ~3,000 (estimate) | none | 2 | 1 |
 | 7 | **The cell's own config**: a `CellConfig` with only what the cell serves, `deny_unknown_fields`, and no `unserved()` list | ~700 | low | 1 | E1 |
@@ -185,10 +183,12 @@ name, or unknown once item 7 lands.
 
 ### 4. Models of nothing
 
-**What goes:** `db_log`, `archive_pack` and `traces_reader` are modelled before being built, and
-nothing builds them. `db_log` is the model of #216's store: it goes only if #216 does not land. `manifest_chain`
-models the dead `manifest.rs`. `emptiest` models the holes that #311 deletes. Delete these files,
-their configs in `pr` and `nightly`, and their rows in `spec/README.md`.
+**What went:** `traces_reader` (modelled before it was built; nothing built it), `manifest_chain`
+and the dead codec it modelled (`manifest.rs`, its tests and `scripts/verify-archive.py`), and
+`emptiest`, with the holes #311 deleted: their files, configs in `pr` and `nightly`, and rows in
+`spec/README.md`. **Kept:** `archive_pack`, which the archive's code is checked against (`tier.rs`'s
+`Packs::kept` and `compacts`, `archive.rs`'s `Stored`), and `db_log`, the model of #216's store,
+which goes only if #216 does not land.
 
 **What stays:** a proposal that is built later brings its model back with its first PR, as AGENTS.md asks.
 
@@ -401,7 +401,7 @@ separate type (at wire v2), and the reader's record of what it missed. Every rem
 
 ## 7. Order
 
-1. **Now, in parallel, each 1 PR:** items 8 (dead deps) and 4 (dead models).
+1. **Now:** item 8 (dead deps), one PR. Item 4 (dead models) is done.
 2. **One engine** (every owner decision is in):
    E1 → E2 → E3, and T (after E1 and E2) → E4 with K, and E5, in parallel → E6 → E7, with items
    2, 3 and 6 in E7.

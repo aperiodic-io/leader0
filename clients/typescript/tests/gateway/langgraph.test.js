@@ -281,6 +281,67 @@ test('a thread deleted and written again as a long checkpoint goes in has all of
   assert.deepEqual((await saver().getTuple(config('t'))).checkpoint.channel_values, { x: 'x'.repeat(2000) });
 });
 
+test('a process that held a thread deleted and written again does not store on what it held', async (t) => {
+  // Why: a stream created again starts its offsets again, so the end this process read of the one
+  // deleted may be where the new one ends. Its records, judged against what it held, and its state
+  // record would go on the new one, and every reader would open the thread without what was
+  // written to it (model rule `producer`, checkpoint_saver/MC_saver_deleted_offset_alone).
+  const [, saver] = await door(t);
+  tiny();
+  const [a, b] = [saver(), saver()];
+  await a.putWrites(config('t', '', number(1)), [['x', 0]], 't1');
+  await b.deleteThread('t');
+  await b.putWrites(config('t', '', number(5)), [['x', 0]], 't1');
+  await a.putWrites(config('t', '', number(1)), [['x', 0]], 't1');
+  await put(b, 't', number(5));
+  for (const each of [a, b, saver()]) assert.deepEqual((await each.getTuple(config('t', '', number(5)))).pendingWrites, [['t1', 'x', 0]]);
+});
+
+test('a thread deleted and written again after a process read it, before it appends, keeps what was written', async (t) => {
+  // Why: reading the thread before each append does not close it: the stream may be deleted and
+  // written again between that read and the append (checkpoint_saver/MC_saver_deleted_read_first).
+  const [, saver] = await door(t);
+  tiny();
+  const [a, b] = [saver(), saver()];
+  await a.putWrites(config('t', '', number(1)), [['x', 0]], 't1');
+  await a.getTuple(config('t'));
+  between(a, async () => {
+    await b.deleteThread('t');
+    await b.putWrites(config('t', '', number(5)), [['x', 0]], 't1');
+  });
+  await a.putWrites(config('t', '', number(1)), [['x', 0]], 't1');
+  await put(b, 't', number(5));
+  for (const each of [a, b, saver()]) assert.deepEqual((await each.getTuple(config('t', '', number(5)))).pendingWrites, [['t1', 'x', 0]]);
+});
+
+test('a thread copied back to its id after a delete is written again', async (t) => {
+  // Why: Python's copy_thread is a fork, whose stream knows none of its source's producers,
+  // though it holds the source's records, and those of the thread before the delete under its own
+  // id. The next record must not go on as their producer: refused for ever, nothing more would be
+  // stored on it (model rule `producer`). As Python leaves one copied back: t's records, then u's.
+  const [s, saver] = await door(t);
+  await put(saver(), 't', number(1));
+  const [name] = [...s.durable.keys()];
+  const held = s.durable.get(name).messages.map((m) => JSON.parse(m));
+  const copy = { k: 'copy', i: 'c', t: 'u', b: held[0].b, p: ['u-producer', 0] };
+  s.durable.set(name, { messages: [...held, copy].map((m) => JSON.stringify(m)), producers: new Map() });
+  for (const [each, id] of [[saver(), 2], [saver(), 3]]) await put(each, 't', number(id), number(id - 1));
+  assert.deepEqual(await idsOf(saver().list(config('t'))), [number(3), number(2), number(1)]);
+});
+
+test("a bad request of a state record fails the put, and is not taken for another stream's", async (t) => {
+  // Why: a 400 is the stream's having moved only when it is the door's answer to a producer it
+  // does not know. Any other, read as moved, would be dropped with the state record, a put told
+  // stored though every state record after it is refused the same way.
+  const [s, saver] = await door(t);
+  tiny();
+  const a = saver();
+  await put(a, 't', number(1));
+  s.faults = ['400'];
+  await assert.rejects(put(a, 't', number(2), number(1)), (e) => e.status === 400 && e.message === 'refused: 400');
+  await put(a, 't', number(2), number(1));
+});
+
 test('a checkpoint of a clock that is behind is refused', async (t) => {
   // Why (model rule `newer`): the latest is the one with the greatest id, a time. An older one
   // stored on the latest would leave it the latest, and another run would go on from it too.
