@@ -2351,7 +2351,24 @@ pub async fn retention_ran(w: &mut Mesh, node: String) {
         loop {
             let mut now = scrape(w, i).await;
             while passes(&now) < passes(&before) + 2.0 {
-                assert!(Instant::now() < deadline, "node {i}: no retention pass");
+                // (what the node says of its retention and its log, for whoever reads the failure)
+                if Instant::now() >= deadline {
+                    let log = w.node_log(i);
+                    let lines: Vec<_> = log.lines().collect();
+                    let tail = &lines[lines.len().saturating_sub(30)..];
+                    let said = |l: &&str| {
+                        [
+                            "leader0_retention",
+                            "leader0_segments",
+                            "leader0_control_leader",
+                            "leader0_log_",
+                        ]
+                        .iter()
+                        .any(|p| l.starts_with(p))
+                    };
+                    let series: Vec<_> = series_of(&now).into_iter().filter(said).collect();
+                    panic!("node {i}: no retention pass: {series:#?}\n{tail:#?}");
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 now = scrape(w, i).await;
             }
