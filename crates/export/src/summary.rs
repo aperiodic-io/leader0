@@ -43,7 +43,7 @@ pub type Age = (u64, u64, Lsn);
 
 /// The node's copies of its owned streams (leader0-node's `owned`).
 pub const OWNED: TableDefinition<&str, &[u8]> = TableDefinition::new("owned");
-/// The export's ids (leader0-node's `export::ids`): by the table's scope, the first sequence of its batch,
+/// The export's ids (leader0-node's `export::ids`): by the table's scope, when its event was accepted (ms),
 /// its log's key and its sequence; the dedup key itself (`proto::id_digest`'s seed is a
 /// process's own).
 pub const IDS: TableDefinition<(&str, u64, &[u8], u64), &[u8]> = TableDefinition::new("export_ids");
