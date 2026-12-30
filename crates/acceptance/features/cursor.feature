@@ -36,7 +36,7 @@ Feature: A reader's cursor across writer starts
     And the killed node is started
     Then a reader of reader group "g" whose client asks node 2 first resumes at batch 9 of the writer's stream
 
-  @node
+  @core
   Scenario: A late commit does not move a group back, across a node killed and restarted
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 10 batches of 100 bytes with 1 copy
@@ -45,7 +45,7 @@ Feature: A reader's cursor across writer starts
     And node 0 is killed and restarted
     Then a reader of reader group "g" whose client asks node 0 first resumes at batch 9 of the writer's stream
 
-  @node
+  @core
   Scenario: A rewound group resumes where it was taken back, though a reader from before the rewind commits after it
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 10 batches of 100 bytes with 1 copy
