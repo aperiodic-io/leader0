@@ -113,7 +113,7 @@ impl DeleteAck {
         };
         let lapsed = self.falls_back && lapsed;
         match s.by_follower {
-            true => s.told || !self.every || lapsed,
+            true => s.f[0].applied && (s.told || !self.every || lapsed),
             false => self.all(s) || lapsed,
         }
     }

@@ -1771,6 +1771,33 @@ fn deleted_everywhere(cell: &mut Cells) {
             to.is_some_and(|mut to| to.append(1, &big(&l, 0, 100)).status == AckStatus::Ok)
         });
         let c = Control::Delete { stream: s.clone() };
+        if k % 3 == 2 {
+            // (its answer not read: a floor of another node says that it took effect)
+            let Some(mut to) = reach_at(k % NODES, 10_000) else {
+                continue;
+            };
+            to.put(Kind::Control, &serde_json::to_vec(&c).unwrap())
+                .unwrap();
+            let floor = Control::Floor { stream: s.clone() };
+            let n = (k + 1) % NODES;
+            let risen = (0..200).any(|_| {
+                let f = reach_at(n, 10_000).and_then(|mut to| to.control(&floor).ok());
+                let r = f.and_then(|f| ControlResp::decode(&f.body).ok());
+                matches!(r, Some(ControlResp::Deleted { epoch: 1.. })) || {
+                    nap(10);
+                    false
+                }
+            });
+            assert!(risen, "the floor of {s} did not rise");
+            for n in 0..NODES {
+                let shown = read(n, &s);
+                assert!(
+                    shown.is_none_or(|b| b == 0),
+                    "Unseen: node {n} shows {s} after a floor above 0 was answered"
+                );
+            }
+            continue;
+        }
         let f = reach_at(k % NODES, 10_000).and_then(|mut to| to.control(&c).ok());
         let r = f.and_then(|f| ControlResp::decode(&f.body).ok());
         let Some(ControlResp::Deleted { epoch }) = r else {

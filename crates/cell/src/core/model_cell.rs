@@ -2207,6 +2207,88 @@ fn a_node_waits_a_while_for_one_that_is_gone() {
     }
 }
 
+/// Each node's clock, as the node's loop sets it before a turn (`Node::run`).
+fn clocks(s: &mut Sim) {
+    for n in 0..N {
+        let now = s.clock(n);
+        if let Some(c) = s.nodes[n as usize].core.as_mut() {
+            c.mono = now;
+        }
+    }
+}
+
+/// Why: a member that is gone holds a delete's answer up (`done_by_all`) for a lease and more, and no
+/// longer: by then it shows no reader anything (rule `skips` of `CellDeleteAck`). Without the rule
+/// every delete took `SILENT` while a node was down, and a client's own timeout is shorter.
+#[test]
+fn a_member_that_is_gone_holds_up_what_all_applied_for_a_lease_and_no_longer() {
+    // (a lease by a clock 1% slow, told by one 1% fast)
+    const { assert!(SILENT >= LEASE + LEASE / 50) };
+    let mut s = Sim::new(2);
+    let lead = s.settle();
+    s.stop((lead + 1) % N);
+    let since = s.now;
+    let mut held = false;
+    while s.now < since + SILENT - 100 {
+        s.append(lead);
+        s.turn(&[]);
+        clocks(&mut s);
+        let c = s.core(lead);
+        assert!(c.leads());
+        held |= c.done_by_all() < c.applied;
+    }
+    assert!(
+        held,
+        "what the one that is gone did not apply was said to be applied by all"
+    );
+    while s.now < since + SILENT + 500 {
+        s.turn(&[]);
+        clocks(&mut s);
+    }
+    let c = s.core(lead);
+    assert_eq!(
+        c.done_by_all(),
+        c.applied,
+        "the one that is gone holds it up still"
+    );
+}
+
+/// Why: a new leader counts each member as heard when it began to lead, and no sooner (`post`): it
+/// did not hear in its term what a member said before, and the member may hold a lease that an
+/// earlier leader gave it meanwhile. A node that only asked for votes leads nothing yet.
+#[test]
+fn a_leader_counts_its_members_as_heard_from_when_it_leads() {
+    let mut s = Sim::new(5);
+    let was = s.settle();
+    s.stop(was);
+    let mut before = s.now;
+    for _ in 0..2_000 {
+        s.turn(&[]);
+        clocks(&mut s);
+        let led = (0..N).filter(|&n| n != was).find(|&n| s.core(n).leads());
+        if let Some(l) = led {
+            let c = s.core(l);
+            assert_eq!(c.leads_since.0, c.term());
+            assert!(
+                c.leads_since.1 >= before,
+                "{:?} before {before}",
+                c.leads_since
+            );
+            for n in (0..N).filter(|&n| n != was && n != l) {
+                let f = s.core(n);
+                assert!(
+                    f.leads_since.0 < f.term(),
+                    "a follower: {:?}",
+                    f.leads_since
+                );
+            }
+            return;
+        }
+        before = s.now;
+    }
+    panic!("nobody leads");
+}
+
 /// Why: a node that voted for nobody in its term, as far as its disk says, may have done so and
 /// forgotten: another that is in that term spends its vote (`vote_spent`). One in an older term does not.
 #[test]
