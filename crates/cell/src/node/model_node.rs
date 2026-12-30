@@ -9200,6 +9200,7 @@ fn a_node_whose_log_thread_is_gone_stops_at_its_first_write() {
         ),
         "{e:#}"
     );
+}
 
 /// Why: a node in a 256 MiB cgroup that held what `ALL_OUT` allows, 1 GiB, was killed by the kernel
 /// under connections that each claimed a frame; what it holds for clients is an eighth of what it may use.
