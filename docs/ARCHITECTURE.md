@@ -25,6 +25,17 @@ Raft. [proposals/cell.md](proposals/cell.md) says why, and what is not built.
   `crates/cell/src/core.rs`). A alone is no majority, so writes stall up to about 10 s after C is
   back, or until B is. It guards against a disk put back from an older copy: what that disk lost is
   then still with the node that C waits to hear.
+* **Known limit: a disk that lost what it synced is refused while the leader that heard it leads.**
+  A node whose log ends before what it told its leader it has exits with status 70 ("its disk lost
+  what it had synced", `core::Short`) once that leader's heartbeat names an entry past the end
+  (rule `beats` of `CellRewind`, crates/models/src/cell_rewind.rs). A leader of a later term never
+  heard it, and the others' ends do not tell a lost tail from a node behind: that leader fills the
+  node from where its log ends, as it does any node behind, and the node runs on with every
+  acknowledged batch. Nothing acknowledged is lost either way (`CellRewind`'s invariants hold
+  without the exit); what is missing is the operator's word that the disk lost synced records.
+  Remembering the end a node acknowledged across a change of leader is deferred
+  (docs/SIMPLIFICATION.md, section 6). Scenarios: `features/damage.feature`, the lost records
+  refused, and a node met by a leader of a later term filled again.
 
 ### Shares of the log (`log_shares`)
 
@@ -2332,8 +2343,9 @@ on (every address changes at once, "TLS" above), adopting `peer_token` (a node t
 refuses a peer that does not, "Tenants: scoped tokens"), a new CA (read once).
 
 Config defaults that changed (a config that names the field keeps what it says):
-- **`fallocate_spares`**: unset, a write-caching node (`flush_delay_ms` > 0) reserves its
-  spare segments by `fallocate`, a node that fsyncs every group zero-fills them. Configs
+- **`fallocate_spares`**: unset, a cell reserves its spare segments by `fallocate`
+  (`crates/cell/src/node.rs`: zeros are written ahead at 64 MiB/s at the most); the old
+  engine's write-caching node did too, and its node that fsyncs every group zero-filled them. Configs
   that `leader0-node init` wrote before carry `"fallocate_spares": false`: on a write-caching
   node that keeps the zeros between its deferred fsyncs (ack p99 up to 2x), the node warns of
   it at the start, and `leader0_spares_zeroed_total` keeps rising. Remove the line from each
@@ -2919,7 +2931,7 @@ packs alone are read and do nothing. A restore from the archive is built.
 - **Moving a tenant from one cell to another.** The mover is built (`crates/cell/src/mover.rs`, the model `CellMove`), and no command runs it. Until it is, a cell's tenants stay in it: more capacity is a new cell for new tenants. Nor does a cell take a node out for good or a fourth node: it is of the nodes its configs name, one or three (`leader0-node voters` and `place` are refused by name; docs/runbooks/replace-a-node.md).
 - **A panicking request failing alone.** Until it is back one bad request can take the node down. Scenarios removed: "A read that panics fails alone, and the node goes on serving"; "An append that panics leaves what is acknowledged after its frame readable"; "A node whose WAL thread panics aborts, and comes back whole on restart".
 - **Idle streams leaving memory (`dormant_after_ms`, `hot_streams_bytes`).** Until it is back the node's memory grows with every stream that was ever written, idle or not. Scenarios removed: "Streams that come faster than their segment fills leave RAM all the same".
-- **A bound on what retention copies forward (`copy_ratio`): dropped.** A cell copies nothing forward in its log: what streams keep past the cap is in a file of its own (`old-N`), at most half the cap. Scenarios removed: "A node says at its start that its streams retain most of its cap"; "A node told to bound its copies copies forward no more than it takes in"; "A node whose class of streams retains more than its copies allow says so when it first cuts one"; "A node whose streams retain more than its copies allow cuts them, with no copy_ratio set".
+- **A bound on what retention copies forward (`copy_ratio`): dropped.** A cell copies nothing forward in its log: what streams keep past the cap is in a file of its own (`old-N`), at most half the cap. Scenarios removed: "A node says at its start that its streams retain most of its cap"; "A node whose streams retain half of its cap says nothing of it"; "A node told to bound its copies copies forward no more than it takes in"; "A node whose class of streams retains more than its copies allow says so when it first cuts one"; "A node whose streams retain more than its copies allow cuts them, with no copy_ratio set".
 - **Some metrics (appends per token prefix, index entries in memory, what appends waited for, peer links).** Until they are back an operator cannot see which tenant sends the traffic, what the index takes, what held up an append, or whether a peer's link is up. Scenarios removed: "A tenant's traffic is counted under its prefix, and no token is in the metrics"; "A node counts what its index holds in RAM"; "A node says what its appends waited for and who held it up"; "A node closes its idle connections to its peers, says they are up, and opens them again for an append".
 
 ## Not implemented

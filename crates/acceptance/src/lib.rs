@@ -217,6 +217,8 @@ pub struct Mesh {
     /// Where node 0's metrics listen, and a number of series a scenario noted.
     pub metrics_port: u16,
     pub noted: usize,
+    /// The node that led, and its term, when a scenario noted them (`damage::leader_noted`).
+    pub led: Option<(usize, u64)>,
     /// The keys the operator's command printed, by id.
     pub keys: std::collections::HashMap<String, String>,
     /// The tenants the operator's command said it created.
@@ -2982,31 +2984,6 @@ pub async fn refuses(w: &mut Mesh, i: usize, msg: String) {
         log.contains(&msg.to_lowercase()),
         "log does not mention {msg:?}: {log}"
     );
-}
-
-#[then(
-    regex = r"^the log of node (\d+) (?:warns that its streams may retain (\d+)% of its cap|has no warning of what its streams retain)$"
-)]
-pub async fn retain_share_warned(w: &mut Mesh, i: usize, share: String) {
-    let log = w.node_log(i);
-    let warned = log.lines().find(|l| l.contains("streams may retain"));
-    match share.parse::<u64>() {
-        Ok(pct) => assert!(
-            warned.is_some_and(|l| l.contains(&format!("{pct}% of the node's cap"))),
-            "{log}"
-        ),
-        Err(_) => assert_eq!(warned, None),
-    }
-}
-
-#[then(
-    regex = r#"^the log of node (\d+) says once that it cut stream "([\w/*-]+)" short of its retention$"#
-)]
-pub async fn forced_cut_said(w: &mut Mesh, i: usize, stream: String) {
-    let log = w.node_log(i);
-    let said = format!("cut stream {stream} short of its retention");
-    let n = log.lines().filter(|l| l.contains(&said)).count();
-    assert_eq!(n, 1, "{log}");
 }
 
 #[when(regex = r"^the subscribers that waited read$")]
@@ -7892,21 +7869,6 @@ pub async fn metric(w: &Mesh, node: usize, name: &str) -> u64 {
     let line = (series_of(&m).into_iter()).find(|l| l.split(' ').next() == Some(name));
     let line = line.unwrap_or_else(|| panic!("node {node} has no {name}:\n{m}"));
     line.rsplit(' ').next().unwrap().parse().unwrap()
-}
-
-#[then(
-    regex = r#"^node (\d+) has copied forward no more than it took in, and its cap cut stream "([\w/*-]+)"$"#
-)]
-pub async fn copies_bounded(w: &mut Mesh, node: usize, stream: String) {
-    let copied = metric(w, node, "leader0_retention_copied_bytes_total").await;
-    let taken = metric(w, node, "leader0_wal_bytes").await - copied;
-    // (and its credit at the start besides: a cap's worth, 8 MiB here)
-    assert!(
-        copied > 0 && copied <= taken + (8 << 20),
-        "copied {copied} bytes, took in {taken}"
-    );
-    let cut = format!("leader0_retention_forced_total{{stream=\"{stream}\"}}");
-    assert!(metric(w, node, &cut).await > 0);
 }
 
 #[when(regex = r"^the cluster has settled$")]

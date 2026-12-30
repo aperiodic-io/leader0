@@ -212,6 +212,11 @@ LEADER0_NODE=../../target/release/leader0-node pytest   # and the acceptance sce
 LEADER0_NODE=../../target/release/leader0-node ./ci.sh  # what CI runs: lint, mypy, tests, coverage floor, wheel
 ```
 
+CI installs the dev dependencies from `ci-requirements-<version>.txt`, pinned per Python version so
+a dependency release cannot break every PR. To bump one, run
+`./ci-requirements.sh --upgrade-package <name>` (or `--upgrade` for all of them) and commit the
+regenerated files.
+
 - `test_conformance.py`: [clients/conformance](../conformance): every entry of `damaged.json`
   refused with `ProtocolError` and nothing else (R14), and the acceptance suite naming every
   scenario of `scenarios.json` by id.
