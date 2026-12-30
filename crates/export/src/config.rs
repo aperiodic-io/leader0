@@ -903,7 +903,15 @@ fn flush_bytes() -> u64 {
 }
 
 fn segment_size() -> u64 {
-    1 << 30
+    // (test-sizes: a test shard's parallel tests must not fill the CI runner's tmpfs; a node's
+    // log preallocates a spare segment beside its active one, so 1 GiB segments under four
+    // tests at a time, some holding two nodes, filled an 11 GiB tmpfs: issue #341. A test that
+    // sizes its segments sets `segment_size` itself.)
+    if cfg!(any(test, feature = "test-sizes")) {
+        1 << 20
+    } else {
+        1 << 30
+    }
 }
 
 /// A StatefulSet pod's ordinal from its hostname (`leader0-2` -> 2).

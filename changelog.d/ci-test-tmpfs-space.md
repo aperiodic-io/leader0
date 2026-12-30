@@ -1,0 +1,1 @@
+- The CI test shards' formal tests no longer risk filling the runner's tmpfs: a test node's default segment is 1 MiB under `test-sizes` (was 1 GiB), so a shard's parallel tests stay well under the tmpfs. The shards print their tmpfs and disk headroom in the step summary, and `scripts/tmpdir.sh` has a self-test of its disk fallback.

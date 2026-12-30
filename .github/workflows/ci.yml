@@ -111,11 +111,23 @@ jobs:
       # (each run says what fails in it, whatever the one before said)
       - if: ${{ steps.scope.outputs.mode != 'none' }}
         run: $RUN ${{ steps.scope.outputs.cargo }} -E "($FORMAL) and ($DISK)"
-      # (four tests at a time, each with 1 to 4 GB of preallocated log at its most: 5 to 9 GB seen)
+      # (test-sizes gives a test node 1 MiB segments, so four at a time with a spare each stay
+      # well under this; the headroom the steps below print guards it: issue #341)
       - if: ${{ steps.scope.outputs.mode != 'none' && !cancelled() }}
         run: scripts/tmpdir.sh set formal 11264
       - if: ${{ steps.scope.outputs.mode != 'none' && !cancelled() }}
         run: $RUN ${{ steps.scope.outputs.cargo }} -E "($FORMAL) and not ($DISK)"
+      # (the tmpfs and disk headroom at the shard's peak, in the step summary: issue #341)
+      - if: ${{ steps.scope.outputs.mode != 'none' && always() }}
+        run: |
+          {
+            echo "### Space headroom after the formal tests (shard ${{ matrix.shard }})"
+            echo '```'
+            df -m "${RUNNER_TEMP:-/tmp}/leader0-formal" 2>/dev/null || echo "tmpfs not mounted (fell back to disk)"
+            df -m / "${RUNNER_TEMP:-/tmp}" 2>/dev/null
+            free -m
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - if: ${{ steps.scope.outputs.mode != 'none' && always() }}
         run: scripts/tmpdir.sh clean formal
       - if: ${{ steps.scope.outputs.mode != 'none' }}
@@ -140,6 +152,16 @@ jobs:
       - if: ${{ steps.scope.outputs.mode != 'none' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with: { path: "lcov-${{ matrix.shard }}", key: "lcov-${{ github.run_id }}-${{ matrix.shard }}-${{ github.run_attempt }}" }
+      # (the disk headroom at the end of the shard, next to the formal tests' above: issue #341)
+      - if: ${{ steps.scope.outputs.mode != 'none' && always() }}
+        run: |
+          {
+            echo "### Space headroom at the end of the shard (shard ${{ matrix.shard }})"
+            echo '```'
+            df -m / "${RUNNER_TEMP:-/tmp}" 2>/dev/null
+            free -m
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # The formal-coverage and line-coverage gates, over the `test` shards' reports (without one of
   # them it does not run, and the run is red). A dispatched run of a branch is gated as its pull
