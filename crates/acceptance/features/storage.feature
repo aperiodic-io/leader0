@@ -98,6 +98,18 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     And node 1 keeps at most 1000 segments
     And a cursor reads every batch of stream "after" from every node
 
+  # What a node keeps is the leader's to say, by its own log and its own cap: a follower's log is
+  # not quite the leader's in bytes (its seals, its last segment), so it may be past its cap, by
+  # as much as a segment, till the next drop. Its pass still counts once it took the cell's last
+  # drop, or an operator would read retention as stopped on it. Here the followers' caps are less
+  # than the leader's, for them to be past them every run.
+  @cluster
+  Scenario: A follower whose log is past its own cap counts its retention passes once it took the leader's drop
+    Given a 3-node cluster with 1 MiB segments and 4 MiB retention
+    When a writer appends 2000 batches of 4000 bytes with 3 copies
+    And the nodes that do not lead are restarted, one at a time, with "retention_bytes" at 2097152 in their configs
+    Then every node that does not lead counts passes of retention that leave nothing to do
+
   @core
   Scenario: A node whose oldest segment no longer reads refuses to start, and drops none of its log
     Given a 1-node cluster with 1 MiB segments

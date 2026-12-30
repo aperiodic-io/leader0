@@ -17,6 +17,13 @@ Raft. [proposals/cell.md](proposals/cell.md) says why, and what is not built.
 * One thread polls the sockets and orders; the log is written and reads are served beside it.
 * `retention_bytes` drops the oldest of the one log, whoever wrote it. `log_shares` in the node
   config, `{ "<prefix>": bytes }`, gives each tenant's prefix its share; see below.
+* The leader decides what retention drops, by its own log's bytes and its own `retention_bytes`
+  and `retention_ms`, and puts the drop in the log for every node to take the same
+  (`Core::retain`, rule `drop_by_log`). A follower's log is not quite the leader's in bytes (its
+  seals, its last segment), so a follower can hold up to about a segment past the cap until the
+  next drop, and more if its own cap is less than the leader's. A node's pass counts
+  (`leader0_retention_seconds_count`, once each `retention_interval_ms`) once it has applied the
+  cell's last drop and, on the leader, once its log is within its bounds (`Core::retained`).
 * A leader's death stops writes for an election. Clients send their batches again, and each is
   stored once.
 * **Known limit: a node that starts while another is down waits about 10 s.** With node B down,

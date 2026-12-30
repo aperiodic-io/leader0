@@ -2322,8 +2322,33 @@ pub async fn scrub_unasked(w: &mut Mesh, i: usize, a: usize, b: usize) {
     }
 }
 
-#[when(regex = r"^retention has run on (?:node (\d+)|every node)$")]
-pub async fn retention_ran(w: &mut Mesh, node: String) {
+/// The nodes that do not lead take a smaller cap than the leader's, and are restarted one at a
+/// time; the leader leads on. What they keep is the leader's to say, by its own cap (rule
+/// `drop_by_log`): their logs are past theirs, and stay so in a quiet cell.
+#[when(
+    regex = r#"^the nodes that do not lead are restarted, one at a time, with "retention_bytes" at (\d+) in their configs$"#
+)]
+pub async fn followers_capped(w: &mut Mesh, cap: u64) {
+    let l = drain::leader(w).await;
+    for i in (0..w.n).filter(|&i| i != l) {
+        let (p, mut v) = node_config(w, i);
+        v["retention_bytes"] = cap.into();
+        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        kill_restart(w, i).await;
+    }
+    assert_eq!(drain::leader(w).await, l, "the leader changed");
+}
+
+/// Each node that does not lead counts passes of retention that leave nothing to do.
+#[then(
+    regex = r"^every node that does not lead counts passes of retention that leave nothing to do$"
+)]
+pub async fn followers_retained(w: &mut Mesh) {
+    retention_ran(w, String::new(), "every node that does not lead".into()).await;
+}
+
+#[when(regex = r"^retention has run on (?:node (\d+)|every node|(every node that does not lead))$")]
+pub async fn retention_ran(w: &mut Mesh, node: String, follows: String) {
     // Retention has run when a whole pass, begun after this step was, cut and copied nothing
     // more: the node's `leader0_retention_*` counters held still while its pass count went up
     // by two. (A cap can take several passes to cut down to.)
@@ -2341,14 +2366,35 @@ pub async fn retention_ran(w: &mut Mesh, node: String) {
             .map(String::from)
             .collect()
     };
+    let led = match follows.is_empty() {
+        true => None,
+        false => Some(drain::leader(w).await),
+    };
     let nodes = node.parse().map_or(0..w.n, |i: usize| i..i + 1);
-    for i in nodes.filter(|&i| w.is_up(i)) {
+    for i in nodes.filter(|&i| w.is_up(i) && Some(i) != led) {
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut before = scrape(w, i).await;
         loop {
             let mut now = scrape(w, i).await;
             while passes(&now) < passes(&before) + 2.0 {
-                assert!(Instant::now() < deadline, "node {i}: no retention pass");
+                // (what the node says of its retention and its log, for whoever reads the failure)
+                if Instant::now() >= deadline {
+                    let log = w.node_log(i);
+                    let lines: Vec<_> = log.lines().collect();
+                    let tail = &lines[lines.len().saturating_sub(30)..];
+                    let said = |l: &&str| {
+                        [
+                            "leader0_retention",
+                            "leader0_segments",
+                            "leader0_control_leader",
+                            "leader0_log_",
+                        ]
+                        .iter()
+                        .any(|p| l.starts_with(p))
+                    };
+                    let series: Vec<_> = series_of(&now).into_iter().filter(said).collect();
+                    panic!("node {i}: no retention pass: {series:#?}\n{tail:#?}");
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 now = scrape(w, i).await;
             }
