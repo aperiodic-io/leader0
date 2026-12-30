@@ -62,6 +62,24 @@ const CONN_WAITS: usize = 1024;
 /// Held for all clients: past it, who has the most is closed, till it is less.
 // ponytail: the same on every machine; the memory's share once the node has a bound of its own
 const ALL_OUT: usize = if cfg!(test) { 128 << 20 } else { 1 << 30 };
+
+/// What the node holds for all clients at the most (`ALL_OUT`, or an eighth of the memory its cgroup
+/// allows when that is less): the frames that clients have begun and not finished are held too, and
+/// each of many connections may claim one the size of a frame.
+fn all_out() -> usize {
+    static OUT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *OUT.get_or_init(|| match cfg!(test) {
+        true => ALL_OUT,
+        false => budget(leader0_export::config::cgroup_limit()),
+    })
+}
+
+fn budget(limit: Option<u64>) -> usize {
+    match limit {
+        Some(l) => ALL_OUT.min((l / 8).try_into().unwrap_or(ALL_OUT)),
+        None => ALL_OUT,
+    }
+}
 const MAX_HELLO: usize = 64 << 10;
 /// Connections that have yet to say who they are, apart from the clients' `max_conns` and the peers': as many
 /// again, and no fewer than this.
@@ -2734,7 +2752,8 @@ impl Node {
     /// connections of one that read nothing would have another closed for one large answer.
     fn shed(&mut self) {
         let mut sum = self.unsent();
-        if sum <= ALL_OUT {
+        let most = all_out();
+        if sum <= most {
             return;
         }
         let mut of = FxHashMap::<Payer, usize>::default();
@@ -2746,7 +2765,7 @@ impl Node {
             .map(|(&t, c)| (of[&c.end.pays()], c.holds(), t))
             .collect();
         all.sort_unstable();
-        while let Some((_, n, t)) = all.pop().filter(|_| sum > ALL_OUT) {
+        while let Some((_, n, t)) = all.pop().filter(|_| sum > most) {
             say!(
                 "a client is closed: {n} bytes of answers it did not read, and requests that wait, are held for it, and {sum} for all"
             );

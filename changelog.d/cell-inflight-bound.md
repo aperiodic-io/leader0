@@ -1,0 +1,1 @@
+- A cell holds at most an eighth of its cgroup's memory limit (never more than 1 GiB) for clients' answers and half-read frames together, and closes the connections that hold the most past it. Before, the bound was 1 GiB whatever the limit, and a node of 256 MiB could be killed by the kernel under many connections that each began a large frame.

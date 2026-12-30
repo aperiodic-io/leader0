@@ -248,15 +248,14 @@ Feature: A node stays within its memory, whatever is asked of it
     And 2000 connections each claim a frame of 16 MiB, send 15000 KiB of it and stay open
     Then no node was killed or exited, every node answers, and no node's memory passed 128 MiB
 
-  # On a cell the connections of 200 clients that claim 16 MiB and send 15000 KiB of it are
-  # refused part way (connection refused): to find out why before this runs on it.
-  @stress @node
+  @stress @core
   Scenario: Frames that a client that said hello claims and does not finish, from many connections
-    Expected: a frame's bytes wait for room in the node's budget of requests held in memory
-    (`inflight_bytes`) before they are read, so 200 connections each 15 MiB into a 16 MiB frame
-    hold no more than that budget between them. (Before: each connection read its frame into
-    its buffer first, 3 GiB.)
+    Expected: what the node holds for clients, the frames they have begun included, is bounded by
+    an eighth of its memory limit: connections past it are closed, the largest holder first, so 200
+    connections each 15 MiB into a 16 MiB frame do not take the node's memory. (Before: the bound
+    was 1 GiB whatever the limit, and a node of 256 MiB was killed by the kernel. Closing is at the loop's turns, and each connection's buffer
+    may be twice its bytes, so the peak is well over the budget, under the limit.)
     Given a 1-node cluster of nodes limited to 256 MiB of memory each, with 8 MiB segments and:
-      | tail_cache_bytes | 4194304  |
+      | tail_cache_bytes | 4194304 |
     When 200 connections that said hello each claim a frame of 16 MiB, send 15000 KiB of it and stay open
-    Then no node was killed or exited, every node answers, and no node's memory passed 160 MiB
+    Then no node was killed or exited, every node answers, and no node's memory passed 200 MiB
