@@ -1766,6 +1766,7 @@ dependencies = [
  "crc32c",
  "hashbrown",
  "leader0-client",
+ "leader0-export",
  "leader0-node",
  "leader0-object",
  "leader0-storage",
@@ -1871,6 +1872,25 @@ dependencies = [
  "tempfile",
  "tokio",
  "xxhash-rust",
+]
+
+[[package]]
+name = "leader0-export"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "crc32c",
+ "futures",
+ "leader0-object",
+ "leader0-storage",
+ "leader0-wire",
+ "libc",
+ "parking_lot",
+ "proptest",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1989,6 +2009,7 @@ dependencies = [
  "clap",
  "crc32c",
  "futures",
+ "leader0-export",
  "leader0-object",
  "leader0-storage",
  "leader0-wire",

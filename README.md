@@ -38,12 +38,13 @@ more clusters: which streams go to which is your choice. See the [guarantee docu
 for the exact contract and its limits.
 
 **Not built yet** ([docs/proposals/cell.md](docs/proposals/cell.md#not-built-yet)):
-compacted streams (postponed), write caching, a cap on writer logs, `copy` into a cluster of this
-release, a one-node file backup, fair group filling between prefixes, `delete_within_ms`, a key for
-each node, tiered streams, an upload limit and separate packs for the object store, idle streams
-leaving memory, `copy_ratio`, and some metrics. A panicking request does not fail alone: one bad
-request can take the node down. Releases up to 0.10 had these; they refuse this release's data
-directory, and this release refuses theirs. Until `copy` is built, keep a 0.10 cluster for its streams.
+write caching, a cap on writer logs, fair group filling between prefixes, `delete_within_ms`, a key
+for each node, tiered streams, an upload limit and separate packs for the object store, idle streams
+leaving memory, and some metrics. A panicking request does not fail alone: one bad request can take
+the node down. **Dropped:** compacted streams (not before 1.0), `copy` into a cluster of this
+release, `copy_ratio`, and the one-node file backup (the archive to an object store or a
+`file:///dir` covers it). A config that sets one of these is refused by name. Releases up to 0.10
+had them; they refuse this release's data directory, and this release refuses theirs.
 The agents' features (context extents, forks, the traces export) run on one node alone, the
 `leader0-node-single-agents` build: on it writes and reads stop while the node is down.
 

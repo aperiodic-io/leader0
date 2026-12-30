@@ -270,7 +270,6 @@ class Leader0SessionStore(_SessionStore):
     async def append(self, key: Any, entries: list[Any]) -> None:
         if entries:
             sub = key.get("subpath") or None
-            # (bound first: mypy reads run_sync's *args of Any as one argument)
             await anyio.to_thread.run_sync(partial(self._append, key["project_key"], key["session_id"], sub, entries))
 
     async def load(self, key: Any) -> list[Any] | None:
