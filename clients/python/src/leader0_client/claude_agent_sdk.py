@@ -22,6 +22,7 @@ import time
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import anyio.to_thread
@@ -269,7 +270,8 @@ class Leader0SessionStore(_SessionStore):
     async def append(self, key: Any, entries: list[Any]) -> None:
         if entries:
             sub = key.get("subpath") or None
-            await anyio.to_thread.run_sync(self._append, key["project_key"], key["session_id"], sub, entries)
+            # (bound first: mypy reads run_sync's *args of Any as one argument)
+            await anyio.to_thread.run_sync(partial(self._append, key["project_key"], key["session_id"], sub, entries))
 
     async def load(self, key: Any) -> list[Any] | None:
         stream = self._stream(key["project_key"], key["session_id"], key.get("subpath") or None)
@@ -285,4 +287,4 @@ class Leader0SessionStore(_SessionStore):
 
     async def delete(self, key: Any) -> None:
         sub = key.get("subpath") or None
-        await anyio.to_thread.run_sync(self._delete, key["project_key"], key["session_id"], sub)
+        await anyio.to_thread.run_sync(partial(self._delete, key["project_key"], key["session_id"], sub))
