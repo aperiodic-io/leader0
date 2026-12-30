@@ -20,7 +20,7 @@ use crate::table::{Done, Keep, Limits, Rec, Table};
 use crate::wal::{READ, Store, Wal};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use leader0_node::store::Recovery;
+use leader0_export::recovery::Recovery;
 use protobuf::Message as _;
 use raft::eraftpb::{ConfChangeSingle, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType};
 use raft::eraftpb::{HardState, Message, MessageType};

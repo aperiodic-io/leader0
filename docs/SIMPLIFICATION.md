@@ -62,6 +62,10 @@ The cell links `leader0-node` for more than the export. Today it uses all of the
 | `metrics::Histogram`, `sigterm`, `node::{du, volume, encrypted_volume}`, `store::{Recovery, Unread, now_ms}`, `addon::NOT_IN_BUILD`, `proto` | utilities | ~600 |
 | `summary::Db` (redb) | the export host's state, in the export's model tests | `summary.rs` 2,118 |
 
+E1 so far: the cell takes `proto`, `export::ExportConfig`, `config::ObjectStoreConfig`, `seed::digests`,
+`disk::{du, volume, encrypted_volume}` and `recovery::Recovery` from `leader0-export`; `leader0-node`
+re-exports each at its old path. The node's config (`NodeConfig`, `PeerConfig`, `node/config.rs`) is still `leader0-node`'s.
+
 ### Inside `crates/node`
 
 | Module | All | Code | Formal | The cell's path reaches it |

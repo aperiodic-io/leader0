@@ -491,10 +491,10 @@ impl Sim {
             return;
         };
         let (size, beside) = (self.size[n as usize], c.beside());
-        let room = |n| leader0_node::node::du(&dir) + beside + n <= size;
+        let room = |n| leader0_export::disk::du(&dir) + beside + n <= size;
         let i = seg::seal(&dir, (&c.wal.store, &c.segs), &h, &room);
         // (the files made are beside those they take the place of)
-        let used = leader0_node::node::du(&dir);
+        let used = leader0_export::disk::du(&dir);
         assert!(used <= self.size[n as usize], "node {n}: {used}");
         c.sealed(h, i).unwrap();
         self.seals += 1;
@@ -662,7 +662,7 @@ impl Sim {
         let (hard, mine, disk) = (c.hard(), c.newest(), c.disk());
         let keep = c.a_step();
         let size = self.size[n as usize];
-        let room = |n| leader0_node::node::du(&cfg.dir) + keep + n <= size;
+        let room = |n| leader0_export::disk::du(&cfg.dir) + keep + n <= size;
         let got = crate::copy::receive(&mut &b[..], &cfg.dir, &cfg.log, &hard, mine, disk, &room);
         if got.is_ok() {
             self.copies += 1;
@@ -3460,7 +3460,7 @@ fn a_node_says_what_its_disk_takes_from_its_start_on() {
     let peer = (l + 1) % N;
     let said = s.core(peer).say();
     let dir = s.cfg(peer).dir;
-    let real = leader0_node::node::du(&dir);
+    let real = leader0_export::disk::du(&dir);
     assert!(said.whole > real && said.whole < real * 3 / 2);
     let c = s.core(l);
     c.heard(peer, Peer::Said(said.clone()), &mut Out::default())
@@ -3826,7 +3826,7 @@ fn a_short_disk_is_freed_when_streams_keep_little_of_a_drop() {
         c.retention_ms = Some(1);
     }
     let dir = s.cfg(small).dir;
-    let used = || leader0_node::node::du(&dir);
+    let used = || leader0_export::disk::du(&dir);
     let was = used();
     // (a step, and the segment and its index that the log may begin before the drop comes: when it
     // does goes by the log's own thread. With less it takes no entry, the drop either)
@@ -4199,12 +4199,12 @@ fn a_cell_never_fills_its_disks_and_takes_writes_again_after_a_drop() {
             let n = i % N;
             if s.rng.random_bool(0.002) {
                 // (they too find no room on a full disk)
-                let used = leader0_node::node::du(&s.cfg(n).dir);
+                let used = leader0_export::disk::du(&s.cfg(n).dir);
                 let more = s.rng.random_bool(0.5) && used + SEG <= size[n as usize];
                 others[n as usize] = more as u64 * SEG;
             }
             for n in 0..N {
-                let used = leader0_node::node::du(&s.cfg(n).dir);
+                let used = leader0_export::disk::du(&s.cfg(n).dir);
                 let size = size[n as usize] - others[n as usize];
                 s.size[n as usize] = size;
                 assert!(used <= size, "seed {seed}, turn {i}: {used} of {size}");

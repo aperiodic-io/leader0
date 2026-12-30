@@ -23,8 +23,8 @@ use crate::wal::{Store, Writer};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use leader0_export::metrics::{Histogram, SECONDS};
+use leader0_export::recovery::Recovery;
 use leader0_node::node::{NodeConfig, Recovering, StreamConfig};
-use leader0_node::store::Recovery;
 use leader0_wire::keys::constant_time_eq;
 use leader0_wire::keys::{Presented, digest};
 use leader0_wire::proto::*;
@@ -824,7 +824,7 @@ fn check(cfg: &NodeConfig) -> Result<()> {
         let at = cfg.data_dir.ancestors().find(|p| p.exists());
         let at = at.context("no data_dir")?;
         ensure!(
-            leader0_node::node::encrypted_volume(Path::new("/sys"), at)?,
+            leader0_export::disk::encrypted_volume(Path::new("/sys"), at)?,
             "data_dir {} is not on an encrypted volume (no dm-crypt device below it), and \
              require_encrypted_volume is set",
             cfg.data_dir.display()
@@ -2944,7 +2944,7 @@ impl Node {
             ),
             1,
         );
-        if let Some((free, capacity)) = leader0_node::node::volume(&self.cfg.data_dir) {
+        if let Some((free, capacity)) = leader0_export::disk::volume(&self.cfg.data_dir) {
             put("leader0_data_dir_free_bytes", free);
             put("leader0_data_dir_capacity_bytes", capacity);
         }

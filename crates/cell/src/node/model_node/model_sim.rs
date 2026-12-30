@@ -996,7 +996,7 @@ impl Machine {
         let archive = self.archive.clone();
         let room = move || {
             let of = Some(of.load(Relaxed)).filter(|&n| n > 0)?;
-            Some(of.saturating_sub(leader0_node::node::du(&dir)))
+            Some(of.saturating_sub(leader0_export::disk::du(&dir)))
         };
         let run = move || {
             let stop = || {
@@ -1321,7 +1321,7 @@ impl Cells {
             NoRoom if up => self.at[n].rec.full(),
             Full => {
                 let d = &self.at[n].disk;
-                let had = leader0_node::node::du(&self.at[n].cfg.data_dir);
+                let had = leader0_export::disk::du(&self.at[n].cfg.data_dir);
                 let full = d.load(Relaxed) == 0;
                 d.store(
                     if full {
@@ -1421,7 +1421,7 @@ impl Cells {
         }
         let known = self.rng.random_bool(0.5);
         self.links(|_, _| false);
-        let had = |m: &Machine| leader0_node::node::du(&m.cfg.data_dir);
+        let had = |m: &Machine| leader0_export::disk::du(&m.cfg.data_dir);
         let had = self.at.iter().map(had).max().unwrap();
         for n in 0..NODES {
             for m in 0..NODES + 1 {
