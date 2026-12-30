@@ -321,7 +321,8 @@ pub struct Packed {
 }
 
 /// The live chunks of each writer log under a destination's directory (or a scope of it), in
-/// order, by the packs' indexes and marks as a restore judges them (`Stored::dead`).
+/// order, by the packs' indexes and marks as a restore judges them (`Stored::dead`); of a cell's,
+/// only a stored run's.
 pub fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
     use leader0_node::archive::{Entry, Held, Stored, pack_index};
     let (mut packs, mut dirs) = (vec![], vec![dir.to_path_buf()]);
@@ -341,11 +342,21 @@ pub fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
         run.is_some_and(|n| n.to_string_lossy().starts_with("run"))
             && p.extension().is_none_or(|x| x != "state")
     };
+    // (`<first>-<last>-<node>-<run>.<scope>.<n>` is of the run whose state is `<...>.state`)
+    let stored = |p: &Path| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        let run = name.split('.').next().unwrap_or_default();
+        p.with_file_name(format!("{run}.state")).exists()
+    };
     packs.retain(|p| p.components().any(|c| c.as_os_str() == "pack") || cells(p));
     packs.retain(|p| {
         !p.file_name()
             .is_some_and(|n| n.to_string_lossy().contains('#'))
     });
+    // (a cell's run puts its packs, then its state, and is stored once that is there: a restore
+    // takes only the packs of a run whose state is (`bucket::Store::read`), and a run cut short
+    // before it is stored again by the next leader)
+    packs.retain(|p| !cells(p) || stored(p));
     packs.sort();
     let mut view: BTreeMap<LogId, (Stored, Vec<Packed>)> = BTreeMap::new();
     for (at, pack) in packs.iter().enumerate() {
