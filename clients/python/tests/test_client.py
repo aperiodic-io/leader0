@@ -171,7 +171,7 @@ def test_r2_silence_and_closes_then_the_deadline() -> None:
         async with client(ns, append_deadline=0.3) as c:
             with pytest.raises(errors.OutcomeUnknown):
                 await c.append("s", "w", 1, 0, EV)
-        # an error answer: the node may have taken it (as the C SDK: L0_REMOTE, sent)
+        # an error answer: the node may have taken it (sent, and answered with an error)
         ns = await nodes(1, lambda n, k, b: [(codec.K_ERROR, b"busy")])
         async with client(ns, append_deadline=0.3) as c:
             with pytest.raises(errors.OutcomeUnknown, match="busy"):
@@ -680,7 +680,7 @@ def test_r18_answers_to_ends_that_do_not_read_name_no_epoch() -> None:
 def test_r18_rejected_after_an_unknown_attempt_still_goes_past_the_newest() -> None:
     """A batch an attempt of unknown outcome went before, then refused Rejected, is
     OutcomeUnknown to the caller; the fence it met is still the writer's newest, and the producer
-    goes past it, as the Rust and C producers do (or every batch of its next epoch is refused)."""
+    goes past it, as the Rust producer does (or every batch of its next epoch is refused)."""
     ahead = codec.U64 // 2
 
     async def go() -> None:

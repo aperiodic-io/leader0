@@ -1,4 +1,4 @@
-"""The client, blocking: the C and Go SDKs' shape. Each sync :class:`Client` runs the asyncio
+"""The client, blocking: the Go SDK's shape. Each sync :class:`Client` runs the asyncio
 client on an event loop of its own, one call at a time; give each thread its own client (a node
 serves many connections). Every call, argument and error is the asyncio client's."""
 

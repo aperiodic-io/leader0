@@ -1,6 +1,6 @@
 // The client: a connection a node, opened on first use and dropped on any failure; each request
-// to its deadline. What each call does mirrors the Go SDK's (clients/go/client.go) and the C
-// client's (clients/c/src/client.c), which mirror the Rust SDK's: the comments name the function.
+// to its deadline. What each call does mirrors the Go SDK's (clients/go/client.go), which
+// mirrors the Rust SDK's: the comments name the function.
 
 import { u64 } from "./bytes.ts";
 import { Conn, parseAddr, type Addr, type DialOptions, type Frame } from "./conn.ts";

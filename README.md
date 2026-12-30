@@ -210,8 +210,8 @@ fn now_us() -> u64 {
 ```
 
 Prefer another language? The [Go](https://leader0.com/docs/guides/go),
-[Python](clients/python/README.md), [TypeScript](clients/typescript/README.md),
-[C](clients/c/README.md) and [C++](clients/cpp/README.md) clients are in this repository.
+[Python](clients/python/README.md) and [TypeScript](clients/typescript/README.md) clients are
+in this repository.
 
 ## Install
 
@@ -227,7 +227,6 @@ one version. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 | Go 1.25+ | `go get github.com/aperiodic-io/leader0/clients/go@v0.9.0` |
 | Python | `pip install leader0-client` |
 | TypeScript, Node.js and Bun | Build from [`clients/typescript`](clients/typescript/README.md); npm publication is planned for a later release |
-| C and C++ | `leader0-client-c-0.9.0.tar.gz` and `leader0-client-cpp-0.9.0.tar.gz` on the GitHub release; CMake and pkg-config supported |
 
 The container image supports `linux/amd64` and `linux/arm64`. From 0.10.0, nodes and
 clients work only with those of the same release line: move both together.
@@ -319,7 +318,7 @@ Start with the [documentation home](https://leader0.com/docs/), then choose a pa
 | `crates/router` | Agent trace router: spans delivered to OTLP/HTTP destinations |
 | `crates/cli` | `leader0`: the HTTP door from a shell |
 | `crates/models` | Protocol models and model checker ([how we check them](spec/MODELS.md)) |
-| `clients/` | Rust, Go, Python, TypeScript, C and C++ SDKs, the Rust SDK's agent features and the trace codec |
+| `clients/` | Rust, Go, Python and TypeScript SDKs, the Rust SDK's agent features and the trace codec |
 | `fuzz/`, `jepsen/` | Decoder fuzz targets and the Jepsen suite |
 
 Run the Rust test suite with:

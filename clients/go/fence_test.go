@@ -211,7 +211,7 @@ func TestASyncRefusedByAFenceReturnsByItsContext(t *testing.T) {
 // by the first attempt: its outcome is unknown to the caller (R3). The node fenced it all the
 // same: going on at the clock alone, the producer was refused again for as long as another
 // producer of the writer had a clock ahead (R18; CursorBound, NewestPlusOne). It goes on past
-// the writer's newest epoch, as the Rust and C SDKs do.
+// the writer's newest epoch, as the Rust SDK does.
 func TestAProducerRejectedAfterAnUnknownAttemptGoesPastTheNewestEpoch(t *testing.T) {
 	const ahead = math.MaxUint64 / 2
 	cl, err := Connect([]string{fenceNodeBy(t, []byte{3, 4}, 0, map[string]uint64{"w": ahead})}, "tok")

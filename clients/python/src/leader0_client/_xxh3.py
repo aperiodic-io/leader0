@@ -1,5 +1,5 @@
 """XXH3 64 and 128 (seed 0, the default secret): the scalar path of the reference implementation
-(xxhash 0.8, BSD-2-Clause, Yann Collet), as clients/c/src/xxh3.c has it. Every SDK picks a
+(xxhash 0.8, BSD-2-Clause, Yann Collet), ported line by line. Every SDK picks a
 stream's node by xxh3_64 of its name and keys a dedup id over 1024 bytes by its xxh3_128."""
 
 from __future__ import annotations

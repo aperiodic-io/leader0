@@ -40,10 +40,8 @@ modules, `tests/`, `benches/` and `examples/`. Where a figure is an estimate, th
 |---|---:|---:|
 | Python | 17,310 | 10,845 |
 | Go | 15,468 | 9,727 |
-| C | 11,587 | 5,526 |
 | Rust (`clients/rust`, plus `rust-agents`) | 12,417 | 1,166 |
 | TypeScript | 10,816 | 8,513 |
-| C++ | 942 | 276 |
 
 Every SDK still has the mesh's layer: it routes a stream to `xxh3_64(stream) % n`, hedges an
 append across a stream's nodes, and reads a quorum of nodes (`ask_quorum`, `quorum_read`,
@@ -140,14 +138,14 @@ AGENTS.md. The last column of the summary says what holds them once the code is 
 | 2 | **Old-engine models** | 8,368 | low, once #1 lands | 1 | 1 |
 | 3 | **`crates/node-agents`**, ported to the cell (section 4, E3) | ~4,000 net | medium | (in 1) | E1 |
 | 4 | **Models of things never built or already dead** (`traces_reader`, `manifest_chain` and its dead codec `manifest.rs`, `emptiest`) | 1,742 | none | done | #311 for `emptiest` |
-| 5 | **The SDKs' mesh layer** (quorum reads, hash routing, hedging, `missed`) in all five SDKs | ~4,000 (estimate) | medium | 5 (one a SDK) | wire v2's `NotLeader` (section 5), or the cell's forwarding as it is |
+| 5 | **The SDKs' mesh layer** (quorum reads, hash routing, hedging, `missed`) in all four SDKs | ~4,000 (estimate) | medium | 5 (one a SDK) | wire v2's `NotLeader` (section 5), or the cell's forwarding as it is |
 | 6 | **Mesh-era docs**: `docs/ARCHITECTURE.md` rewritten for the cell alone; `spec/OWNED.md` and `OWNED-CONFIG.md` shrunk to the cell's owned streams; finished proposals (`cell.md`, `one-node-binary.md`, `scale-out.md`, `dependency-rewrites.md`) moved to `docs/proposals/done/` or deleted | ~3,000 (estimate) | none | 2 | 1 |
 | 7 | **The cell's own config**: a `CellConfig` with only what the cell serves, `deny_unknown_fields`, and no `unserved()` list | ~700 | low | 1 | E1 |
 | 8 | Dead dependencies (above) | ~10 | none | 1 | none |
 
 **Kept by the owner's decision**, and so not in this list: the Kafka listener (adapted to the cell,
 step K), the Iceberg export (it moves with the export in E1), `crates/router` (no shipped binary
-links it today; revisit later), and the C and C++ SDKs.
+links it today; revisit later). The C and C++ SDKs, once kept too, are removed.
 
 ### 1–3. The old engine
 
@@ -398,8 +396,8 @@ because `restore` uses it, but wire nothing to it), cross-cell placement, archiv
 logs, the traces reader, a new SDK language, and new framework adapters in the SDKs.
 
 **SDK surface to drop before 1.0**, in every SDK: the mesh options (item 5), the owner as a
-separate type (at wire v2), and the reader's record of what it missed. Every SDK stays, C and
-C++ included, through wire v2.
+separate type (at wire v2), and the reader's record of what it missed. Every remaining SDK
+(Rust, Go, Python, TypeScript) stays through wire v2.
 
 ## 7. Order
 

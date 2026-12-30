@@ -453,7 +453,7 @@ test("props: a dedup id travels as itself up to 1024 bytes, a longer one as its 
   );
 });
 
-test("xxh3-64 and -128 at a length of each of their branches, as the C client's port of the reference", () => {
+test("xxh3-64 and -128 at a length of each of their branches, as the reference computes them", () => {
   const vs = JSON.parse(readFileSync(new URL("./xxh3_vectors.json", import.meta.url), "utf8")) as { len: number; h64: string; lo: string; hi: string }[];
   const buf = new Uint8Array(3000).map((_, i) => (i * 31 + Math.floor(i / 7)) & 0xff);
   for (const v of vs) {

@@ -158,7 +158,7 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | `bench/agentflow`, `bench/traces-export` | benches run by hand: an agent workflow platform on Leader0 and on PostgreSQL (a workspace of its own), and what the traces export stores of what it was sent |
 | `crates/models` | `leader0-models`: the protocol models and their checker |
 | `integrations/config-suite` | the tools that need configuration only, each run as `docs/integrations/` prints it and read back (its README) |
-| `clients/` | the SDKs (Rust, Go, C, C++, Python, TypeScript), the Rust SDK's agent features (`rust-agents`) and the trace codec behind its C ABI (`codec`; the codec itself is `leader0-wire`'s) |
+| `clients/` | the SDKs (Rust, Go, Python, TypeScript), the Rust SDK's agent features (`rust-agents`) and the trace codec behind its C ABI (`codec`; the codec itself is `leader0-wire`'s) |
 | `fuzz/`, `jepsen/` | fuzz targets; the Jepsen suite |
 | `spec/README.md` | what is verified, how, to what bound, and what is not |
 

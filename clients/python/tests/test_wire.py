@@ -1,7 +1,6 @@
-"""The codec against the shared golden corpus (clients/fixtures), as clients/c/tests/test_wire.c
-reads it: every batch format reads as its entry says, today's encoder writes the bytes Rust and
-Go write, frames and control requests are byte for byte Rust's, answers read, xxh3 routes as
-every SDK routes."""
+"""The codec against the shared golden corpus (clients/fixtures): every batch format reads as its
+entry says, today's encoder writes the bytes Rust and Go write, frames and control requests are
+byte for byte Rust's, answers read, xxh3 routes as every SDK routes."""
 
 from __future__ import annotations
 

@@ -1,15 +1,15 @@
-// The client's errors. Each has a `code` naming the C client's status for it (L0_REFUSED, ...),
+// The client's errors. Each has a `code`, a stable status name (L0_REFUSED, ...),
 // and its class is the taxonomy's (clients/ARCHITECTURE.md), named as the other clients name it:
 //
-//   RefusedError         Go ErrRefused and *Refused, Rust Error::append_refused() and refused(), C L0_REFUSED
+//   RefusedError         Go ErrRefused and *Refused, Rust Error::append_refused() and refused()
 //   ReclaimError         Go *OwnerAnswer{reclaim}, Rust Error::reclaim()
-//   OutcomeUnknownError  Go ErrOutcomeUnknown, Rust Error::outcome_unknown(), C L0_OUTCOME_UNKNOWN
+//   OutcomeUnknownError  Go ErrOutcomeUnknown, Rust Error::outcome_unknown()
 //   StillInFlightError   Go ErrStillInFlight (a producer's oldest batch, kept and sent again)
 //   NotSentError         Rust leader0_wire NotSent, Go's notSent: the request reached no node
-//   OldProtocolError     Go ErrOldProtocol, C L0_OLD_PROTOCOL
-//   ClosedError          Go ErrClosed, C L0_CLOSED
+//   OldProtocolError     Go ErrOldProtocol
+//   ClosedError          Go ErrClosed
 
-/** A status code as the C client names it. */
+/** A status code: what kind of failure an error is, as a stable name. */
 export type Code =
   | "L0_INVALID"
   | "L0_IO"

@@ -1,5 +1,5 @@
 // The TypeScript client against the shared golden corpus (clients/fixtures): every batch format
-// reads as the nodes read it, today's encoder writes the bytes Rust, Go and C write, frames and
+// reads as the nodes read it, today's encoder writes the bytes Rust and Go write, frames and
 // control requests are byte for byte Rust's, answers read, and xxh3 routes as every SDK routes.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
