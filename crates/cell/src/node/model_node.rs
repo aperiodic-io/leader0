@@ -9175,7 +9175,7 @@ fn a_start_waits_so_long_for_the_directory_that_its_run_before_holds() {
 /// Why: a node in a 256 MiB cgroup that held what `ALL_OUT` allows, 1 GiB, was killed by the kernel
 /// under connections that each claimed a frame; what it holds for clients is an eighth of what it may use.
 #[test]
-fn the_budget_for_clients_is_a_fourth_of_the_memory_the_node_may_use() {
+fn the_budget_for_clients_is_an_eighth_of_the_memory_the_node_may_use() {
     assert_eq!(budget(Some(256 << 20)), 32 << 20);
     assert_eq!(budget(Some(1 << 40)), ALL_OUT, "never more than ALL_OUT");
     assert_eq!(budget(None), ALL_OUT, "no limit: ALL_OUT");
