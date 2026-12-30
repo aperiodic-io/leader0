@@ -25,6 +25,17 @@ Raft. [proposals/cell.md](proposals/cell.md) says why, and what is not built.
   `crates/cell/src/core.rs`). A alone is no majority, so writes stall up to about 10 s after C is
   back, or until B is. It guards against a disk put back from an older copy: what that disk lost is
   then still with the node that C waits to hear.
+* **Known limit: a disk that lost what it synced is refused while the leader that heard it leads.**
+  A node whose log ends before what it told its leader it has exits with status 70 ("its disk lost
+  what it had synced", `core::Short`) once that leader's heartbeat names an entry past the end
+  (rule `beats` of `CellRewind`, crates/models/src/cell_rewind.rs). A leader of a later term never
+  heard it, and the others' ends do not tell a lost tail from a node behind: that leader fills the
+  node from where its log ends, as it does any node behind, and the node runs on with every
+  acknowledged batch. Nothing acknowledged is lost either way (`CellRewind`'s invariants hold
+  without the exit); what is missing is the operator's word that the disk lost synced records.
+  Remembering the end a node acknowledged across a change of leader is deferred
+  (docs/SIMPLIFICATION.md, section 6). Scenarios: `features/damage.feature`, the lost records
+  refused, and a node met by a leader of a later term filled again.
 
 ### Shares of the log (`log_shares`)
 

@@ -217,6 +217,8 @@ pub struct Mesh {
     /// Where node 0's metrics listen, and a number of series a scenario noted.
     pub metrics_port: u16,
     pub noted: usize,
+    /// The node that led, and its term, when a scenario noted them (`damage::leader_noted`).
+    pub led: Option<(usize, u64)>,
     /// The keys the operator's command printed, by id.
     pub keys: std::collections::HashMap<String, String>,
     /// The tenants the operator's command said it created.
