@@ -66,6 +66,47 @@ class Agents(unittest.TestCase):
         self.assertIsNone(c.requester("acme/agents/c1/replies", cursor="").reply("r-1", timeout=0.3))
         self.assertEqual(s.connections, 1)
 
+    def test_an_idle_wait_starts_no_look_it_has_no_time_for(self):
+        # Why: an idle wait slept up to its deadline and then looked once more, with a try's
+        # timeout of 1 ms: a door that took longer timed the try out, which closed the kept
+        # connection, and the next request opened another (issue 348). A look after the first
+        # starts only with a poll's interval left, by a clock the test holds (reads take no time).
+        s, c = self.door()
+        mailbox, asker = c.mailbox("acme", "a1"), c.requester("acme/agents/c1/replies", cursor="")
+        for wait in [0.3, 0.32, 0.37]:
+            for look in [lambda: mailbox.next(wait=wait), lambda: asker.reply("r-1", timeout=wait)]:
+                now, left, real = [0.0], [], c.read
+
+                def read(*a, **k):
+                    deadline = k.get("_deadline")
+                    left.append(None if deadline is None else deadline - now[0])
+                    return real(*a, **k)
+
+                clock = unittest.mock.Mock(monotonic=lambda: now[0], sleep=lambda d: now.__setitem__(0, now[0] + d))
+                with unittest.mock.patch.object(c, "read", read), unittest.mock.patch.object(gateway, "time", clock):
+                    self.assertIn(look(), ([], None))
+                self.assertGreater(len(left), 1, wait)
+                for got in left[1:]:
+                    self.assertGreaterEqual(got, gateway.POLL - 1e-9, (wait, left))
+
+    def test_messages_there_are_taken_at_the_first_look(self):
+        # Why: a wait is for a mailbox with nothing in it: one with messages is answered at once,
+        # by its first look, not when its wait runs out (a mutant of `Mailbox.next` held them
+        # back to its deadline, issue 348). By a clock the test holds.
+        s, c = self.door()
+        c.send(inbox("acme", "a1"), Message("r-1", "acme/r", b"q"))
+        mailbox = c.mailbox("acme", "a1")
+        now, looks, real = [0.0], [], c.read
+
+        def read(*a, **k):
+            looks.append(now[0])
+            return real(*a, **k)
+
+        clock = unittest.mock.Mock(monotonic=lambda: now[0], sleep=lambda d: now.__setitem__(0, now[0] + d))
+        with unittest.mock.patch.object(c, "read", read), unittest.mock.patch.object(gateway, "time", clock):
+            self.assertEqual([m.id for m in mailbox.next(wait=5)], ["r-1"])
+        self.assertEqual(looks, [0.0])
+
     def test_a_request_is_answered_and_its_reply_taken_by_its_id(self):
         # Why: a request reaches the agent's mailbox, sent raw under its id as its dedup id
         # (percent-encoded), and its reply comes back to the requester by its id.
