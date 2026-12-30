@@ -19,7 +19,7 @@ on:
     # (the last pattern that matches a file decides; no job here runs the four before the last, and
     # pr.yml, which every change runs, checks them; docs/integrations/ is run as printed by the
     # config suite. scripts/ci-paths.py holds these to docs-only.sh's answers)
-    paths: ["**", "!docs/**", "!**.md", "!LICENSE", "!NOTICE", "!crates/models/src/**", "!crates/models/tests/**", "!.github/workflows/pr.yml", "!scripts/train-check.sh", "!scripts/green-since.sh", "!scripts/ci-local.sh", "docs/integrations/**"]
+    paths: ["**", "!docs/**", "!**.md", "!LICENSE", "!NOTICE", "!crates/models/src/**", "!crates/models/tests/**", "!.github/workflows/pr.yml", "!scripts/train-check.sh", "!scripts/green-since.sh", "!scripts/ci-local.sh", "!scripts/tmpdir.sh", "docs/integrations/**"]
     types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
