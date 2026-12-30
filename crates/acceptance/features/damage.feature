@@ -51,9 +51,33 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
 
   # A disk that loses records it synced leaves a log that reads as one that ends early. The
   # node's snapshot, or what it told its leader it has, says how far the log reached: a log that
-  # ends before that is refused.
+  # ends before that is refused while the leader that heard it still leads. A leader of a later
+  # term has not heard it: it fills the node from where its log ends, as a node behind, and the
+  # node runs on with every acknowledged batch (docs/ARCHITECTURE.md's known
+  # limit of a disk that lost what it synced). On a busy runner a leader may be elected while node 1 is down: the step holds the
+  # node to the promise of the leader there is.
   @cluster
   Scenario: Acknowledged records the disk lost off the end of a node's log are refused, and a replaced copy is filled from its peers
+    Given a 3-node cluster with 1 MiB segments
+    When node 1 does not lead
+    And a writer appends 600 batches of 4000 bytes with 3 copies
+    And the node that leads and its term are noted
+    And node 1 is stopped
+    And node 1 is started
+    And node 1 is stopped
+    And node 1's active segment loses its last 20 records
+    And node 1 is started
+    Then node 1 exits with status 70 within 30 seconds, saying "its disk lost what it had synced", while the noted node leads in its term; and otherwise holds every acknowledged batch again
+    When node 1's data directory is wiped
+    And node 1 is started
+    And repair has run on every node
+    Then every acknowledged batch is readable from node 1
+    And node 1 holds exactly the writer's 600 batches
+    When the writer appends 50 more batches
+    Then every acknowledged batch is readable from node 1
+
+  @cluster
+  Scenario: A node whose disk lost what it synced, met by a leader of a later term, is filled again from where its log ends and runs on
     Given a 3-node cluster with 1 MiB segments
     When node 1 does not lead
     And a writer appends 600 batches of 4000 bytes with 3 copies
@@ -61,14 +85,10 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     And node 1 is started
     And node 1 is stopped
     And node 1's active segment loses its last 20 records
+    And the node that leads is killed and restarted, and a node leads again
     And node 1 is started
-    Then node 1 exits with status 70 within 30 seconds
-    And node 1's log says "its disk lost what it had synced"
-    When node 1's data directory is wiped
-    And node 1 is started
-    And repair has run on every node
-    Then every acknowledged batch is readable from node 1
-    And node 1 holds exactly the writer's 600 batches
+    Then within 30 seconds node 1 holds every acknowledged batch
+    And node 1 runs
     When the writer appends 50 more batches
     Then every acknowledged batch is readable from node 1
 

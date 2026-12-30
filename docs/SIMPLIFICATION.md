@@ -407,6 +407,18 @@ outside this plan. #320 is merging.
 because `restore` uses it, but wire nothing to it), cross-cell placement, archive packing across
 logs, the traces reader, a new SDK language, and new framework adapters in the SDKs.
 
+**Deferred: a lost tail found under any leader** (`remembers_acked`). A cell's node whose disk
+lost records it had synced exits only while the leader that heard it still leads
+(docs/ARCHITECTURE.md's known limit; a later term's leader fills it again, and nothing
+acknowledged is lost). Finding it under any leader needs the end a node acknowledged to outlive a
+change of leader: either each member's acknowledged end in the leader's replicated state, so a new
+leader's heartbeats name it, or the node's highest acknowledged index in a small file apart from
+its segments, synced before the node acknowledges past it and checked at open. That costs a sync
+of its own (batched with the group commit's, a second fsync per group): kept in the WAL's records,
+it would be lost with them. Either
+is a protocol change: a rule in `CellRewind` with a config that turns it off and fails, and the
+failing test first. Not before the engine work is done.
+
 **SDK surface to drop before 1.0**, in every SDK: the mesh options (item 5), the owner as a
 separate type (at wire v2), and the reader's record of what it missed. Every remaining SDK
 (Rust, Go, Python, TypeScript) stays through wire v2.
