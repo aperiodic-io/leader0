@@ -37,7 +37,6 @@ pub mod memory;
 pub mod mesh;
 pub mod object_store;
 pub mod owned;
-pub mod panics;
 #[cfg(feature = "export")]
 pub mod parquet;
 pub mod procs;
