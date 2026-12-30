@@ -2785,6 +2785,7 @@ pub async fn second_on_one_directory(w: &mut Mesh, i: usize, secs: u64, msg: Str
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
+            let _ = child.wait();
             panic!("the second node still runs after {secs} s");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
