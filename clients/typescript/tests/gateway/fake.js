@@ -63,16 +63,17 @@ export async function fake({ pageSize = 3 } = {}) {
     }
     if (req.method === 'DELETE') s.durable.delete(name);
     else {
+      // (one with no identity is stored each time it is sent; one with is judged by it first, as
+      // the door does)
+      const [id, seq] = [req.headers['producer-id'] ?? Symbol(), Number(req.headers['producer-seq'] ?? 0)];
+      if (seq && !d.producers.has(id)) return say(400, { code: 'bad_request', error: "a producer's new epoch starts at Producer-Seq 0" });
+      const had = d.producers.get(id) ?? [];
+      if (seq < had.length) return had[seq] === body ? answer(204, '', { 'stream-next-offset': offset(d.messages.length) }) : say(409, { code: 'conflict', error: 'stored with other bytes' });
+      if (seq > had.length) return say(409, { code: 'conflict', error: "a gap in the producer's batches" });
       if (![undefined, offset(d.messages.length)].includes(req.headers['stream-expected-offset'])) {
         return say(409, { code: 'conflict', error: 'the stream does not end there' });
       }
-      // (one with no identity is stored each time it is sent)
-      const [id, seq] = [req.headers['producer-id'] ?? Symbol(), Number(req.headers['producer-seq'] ?? 0)];
-      if (seq && !d.producers.has(id)) return say(400, { code: 'bad_request', error: "a producer's new epoch starts at Producer-Seq 0" });
-      if (!d.producers.has(id)) d.producers.set(id, []);
-      const had = d.producers.get(id);
-      if (seq < had.length) return had[seq] === body ? answer(204) : say(409, { code: 'conflict', error: 'stored with other bytes' });
-      if (seq > had.length) return say(409, { code: 'conflict', error: "a gap in the producer's batches" });
+      d.producers.set(id, had);
       had.push(body);
       d.messages.push(...JSON.parse(body).map((m) => JSON.stringify(m)));
     }

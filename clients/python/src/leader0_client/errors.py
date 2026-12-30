@@ -1,17 +1,17 @@
-"""The client's errors: the same classification as the Go, C and Rust SDKs.
+"""The client's errors: the same classification as the Go and Rust SDKs.
 
-==========================  ==========================  ======================  ========================
-Python                      Go                          C                       Rust
-==========================  ==========================  ======================  ========================
-:class:`Refused`            ``ErrRefused``              ``L0_REFUSED``          ``append_refused()``
-:class:`OwnerRefused`       ``*Refused``                ``L0_REFUSED`` + code   ``refused()``
-:class:`Reclaim`            ``*OwnerAnswer`` reclaim    ``L0_REMOTE`` + code    ``reclaim()``
-:class:`OutcomeUnknown`     ``ErrOutcomeUnknown``       ``L0_OUTCOME_UNKNOWN``  ``outcome_unknown()``
-:class:`StillInFlight`      ``ErrStillInFlight``        ``L0_OUTCOME_UNKNOWN``  (the batch kept)
-:class:`NotSent`            ``notSent``                 ``L0_IO``, not sent     ``NotSent``
-:class:`OldProtocol`        ``ErrOldProtocol``          ``L0_OLD_PROTOCOL``     the hello's error
-:class:`Closed`             ``ErrClosed``               ``L0_CLOSED``
-==========================  ==========================  ======================  ========================
+==========================  ==========================  ========================
+Python                      Go                          Rust
+==========================  ==========================  ========================
+:class:`Refused`            ``ErrRefused``              ``append_refused()``
+:class:`OwnerRefused`       ``*Refused``                ``refused()``
+:class:`Reclaim`            ``*OwnerAnswer`` reclaim    ``reclaim()``
+:class:`OutcomeUnknown`     ``ErrOutcomeUnknown``       ``outcome_unknown()``
+:class:`StillInFlight`      ``ErrStillInFlight``        (the batch kept)
+:class:`NotSent`            ``notSent``                 ``NotSent``
+:class:`OldProtocol`        ``ErrOldProtocol``          the hello's error
+:class:`Closed`             ``ErrClosed``
+==========================  ==========================  ========================
 
 The classes, their names and what a caller does next are clients/ARCHITECTURE.md's, the same
 in every client. The difference that matters most is between :class:`NotSent` and :class:`OutcomeUnknown`: a
@@ -31,7 +31,7 @@ class InvalidArgument(Leader0Error, ValueError):
 
 
 class TransportError(Leader0Error, ConnectionError):
-    """A connection failed or closed before an answer (``L0_IO``)."""
+    """A connection failed or closed before an answer."""
 
     #: whether the request may have reached the node
     sent: bool = True

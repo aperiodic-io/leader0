@@ -1142,6 +1142,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "leader0-export"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "crc32c",
+ "futures",
+ "leader0-object",
+ "leader0-storage",
+ "leader0-wire",
+ "libc",
+ "parking_lot",
+ "redb",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "leader0-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -1196,6 +1214,7 @@ dependencies = [
  "clap",
  "crc32c",
  "futures",
+ "leader0-export",
  "leader0-object",
  "leader0-storage",
  "leader0-wire",
@@ -1206,7 +1225,6 @@ dependencies = [
  "parquet",
  "rand 0.9.5",
  "redb",
- "ring",
  "serde",
  "serde_json",
  "tokio",

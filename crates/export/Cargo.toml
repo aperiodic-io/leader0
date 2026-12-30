@@ -1,0 +1,36 @@
+[package]
+name = "leader0-export"
+description = "What a node keeps off its disks, and what it measures: the object store's client, the archive's chunks, the metrics' histogram, the stop on SIGTERM (Linux only)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[features]
+# (the export's tables in the node's database: leader0-node's `export`)
+export = []
+# (summary's hooks for leader0-node's tests: a database that fails or counts its writes)
+test-util = []
+
+[dependencies]
+leader0-storage = { path = "../storage" }
+leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
+anyhow = "1"
+bytes = "1"
+crc32c = "0.6"
+futures = "0.3"
+libc = "0.2"
+parking_lot = "0.12"
+redb = "4.6.0"
+object_store = { package = "leader0-object", path = "../object" }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+
+[lints]
+workspace = true

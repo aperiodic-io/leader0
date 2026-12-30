@@ -1,4 +1,4 @@
-"""The client end to end against real leader0-node processes on loopback, as the C, Go and Rust
+"""The client end to end against real leader0-node processes on loopback, as the Go and Rust
 SDKs' acceptance tests run them: what an application sees across a node killed mid-append, a
 node that took a request and died before answering, a tail's node restarted, a token refused,
 replicas' duplicates, large events, an owned stream taken over, and TLS.
@@ -45,7 +45,7 @@ def _port_free(p: int) -> bool:
 
 
 def _free_base() -> int:
-    # (below the kernel's ephemeral range, clear of the C tests' 10200..12000 and the acceptance
+    # (below the kernel's ephemeral range, clear of 10200..12000 and the acceptance
     # shards' 12100 on)
     base = 13000 + 3 * (os.getpid() % 300)
     for _ in range(300):

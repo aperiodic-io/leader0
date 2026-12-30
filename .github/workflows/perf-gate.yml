@@ -1,12 +1,13 @@
-# The wall-clock perf gate, on the pull requests that change what it measures (the nodes, the SDKs,
-# the bench) or the gate, and on any labelled `perf` (perf-label.yml calls this one). A workflow of
-# its own, for its `paths` (ci.yml says why).
+# The perf gates, wall-clock (`perf-gate`) and instruction counts (`instructions`), on the pull
+# requests that change what they measure (the nodes, the SDKs, the bench) or the gates, and on any
+# labelled `perf` (perf-label.yml calls this one). A workflow of its own, for its `paths` (ci.yml
+# says why).
 name: perf-gate
 run-name: "${{ github.event.pull_request.draft && 'draft: lint alone' || '' }}"
 on:
   pull_request:
     # (what the measured binaries are built from: scripts/ci-paths.py holds it to that)
-    paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/object/**", "crates/cell/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
+    paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/export/**", "crates/object/**", "crates/cell/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
     inputs:
@@ -91,3 +92,48 @@ jobs:
       # writes, which the gate then reports instead of a number)
       - run: rm -rf target && df -h "$RUNNER_TEMP"
       - run: python3 bench/perf-gate/gate.py --base "$RUNNER_TEMP/base" --head "$RUNNER_TEMP/head"
+  # Instructions per operation of small CPU paths of one process (crates/bench/src/bin/instructions.rs),
+  # the pull request against its merge base, counted by valgrind's cachegrind
+  # (bench/perf-gate/instructions.py): identical code counts the same on any runner, so it fails
+  # at 2% where the wall-clock rows need 15%. It sees no syscall, fsync, wait or thread: the
+  # wall-clock job's. A job of its own: its binary alone is built, and its verdict is its own. The
+  # base's binary is kept per merge base and workflow, as the wall-clock job's are.
+  instructions:
+    if: inputs.labelled || !github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'perf')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { fetch-depth: 0 }
+      - run: python3 bench/perf-gate/test_instructions.py
+      - id: base
+        run: |
+          base=$(git merge-base HEAD "origin/${{ github.base_ref || 'main' }}")
+          { echo "sha=$base"; echo "key=instructions-base-v1-$base-${{ hashFiles('.github/workflows/perf-gate.yml') }}"; } >> "$GITHUB_OUTPUT"
+      - id: kept
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: "${{ runner.temp }}/base", key: "${{ steps.base.outputs.key }}" }
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "false", shared-key: node-release }
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends valgrind
+      - id: build
+        run: |
+          build() { # <dir>
+            mkdir -p "$1"
+            # (a merge base from before this gate has no benches: the gate judges none of it)
+            [ -f crates/bench/src/bin/instructions.rs ] || return 0
+            cargo build --release --locked -p leader0-bench --bin instructions
+            cp target/release/instructions "$1"/ && strip "$1"/instructions
+          }
+          if [ "${{ steps.kept.outputs.cache-hit }}" != true ]; then
+            git checkout -q ${{ steps.base.outputs.sha }}
+            build "$RUNNER_TEMP/base"
+            # (nothing kept of a base with no benches)
+            if [ -f "$RUNNER_TEMP/base/instructions" ]; then echo "built=true" >> "$GITHUB_OUTPUT"; fi
+            git checkout -q ${{ github.sha }}
+          fi
+          build "$RUNNER_TEMP/head"
+      - if: steps.build.outputs.built == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: "${{ runner.temp }}/base", key: "${{ steps.base.outputs.key }}" }
+      - run: python3 bench/perf-gate/instructions.py --base "$RUNNER_TEMP/base" --head "$RUNNER_TEMP/head"

@@ -1,6 +1,6 @@
-"""A fake node in the test's event loop (as clients/c/tests/test_client.c has them): it says hello
-with a peer protocol, and answers each frame as its handler says: frames to write back with the
-request's id, HANG (no answer) or CLOSE (the connection closed)."""
+"""A fake node in the test's event loop: it says hello with a peer protocol, and answers each frame
+as its handler says: frames to write back with the request's id, HANG (no answer) or CLOSE (the
+connection closed)."""
 
 from __future__ import annotations
 

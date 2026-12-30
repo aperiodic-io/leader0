@@ -41,18 +41,12 @@ use crate::node::{NodeConfig, blocking};
 use crate::proto::{Batch, LogId, decode_log_key, encode_log_key};
 use crate::summary::Db;
 use anyhow::{Context, Result};
-use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{ReadableDatabase, ReadableTable};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
-/// Each id exported within the window: by the table's scope, when its event was accepted (ms),
-/// its log's key and its sequence; the dedup key itself (`proto::id_digest`'s seed is a
-/// process's own).
-pub(crate) const IDS: TableDefinition<(&str, u64, &[u8], u64), &[u8]> =
-    TableDefinition::new("export_ids");
-/// How far `IDS` holds all a log's ids: by the table's scope and the log's key.
-pub(crate) const MARKS: TableDefinition<(&str, &[u8]), u64> = TableDefinition::new("export_marks");
+pub(crate) use leader0_export::summary::{IDS, MARKS};
 
 /// How much of a log `fill` reads at a time (a test: a batch).
 const READ_BYTES: usize = if cfg!(test) { 1 } else { 4 << 20 };
@@ -70,9 +64,23 @@ pub(crate) struct Id {
     pub key: Vec<u8>,
 }
 
-impl Db {
+/// What the export keeps of its ids in the node's database (`IDS`, `MARKS`).
+pub(crate) trait Ids {
+    fn export_ids(&self, scope: &str) -> Result<(Vec<Id>, HashMap<LogId, u64>)>;
+    fn set_export_ids(
+        &self,
+        scope: &str,
+        ids: &[Id],
+        marks: &[(LogId, u64)],
+        before: u64,
+    ) -> Result<()>;
+    fn export_logs(&self) -> Result<std::collections::BTreeSet<LogId>>;
+    fn forget_export_ids(&self, dead: &HashSet<LogId>) -> Result<()>;
+}
+
+impl Ids for Db {
     /// The ids and the marks of the table `scope`.
-    pub(crate) fn export_ids(&self, scope: &str) -> Result<(Vec<Id>, HashMap<LogId, u64>)> {
+    fn export_ids(&self, scope: &str) -> Result<(Vec<Id>, HashMap<LogId, u64>)> {
         let tx = self.redb().begin_read()?;
         let (mut ids, mut marks) = (vec![], HashMap::new());
         for kv in tx.open_table(IDS)?.range((scope, 0, &[][..], 0)..)? {
@@ -103,7 +111,7 @@ impl Db {
     /// Lets go of the ids of the table `scope` accepted before `before`, adds `ids`, and moves
     /// its marks up to `marks` (none goes back), durable before it returns: the marks in the
     /// last commit, so that none is ahead of its ids.
-    pub(crate) fn set_export_ids(
+    fn set_export_ids(
         &self,
         scope: &str,
         ids: &[Id],
@@ -140,7 +148,7 @@ impl Db {
     }
 
     /// Every log with a mark, of every table: every log with ids has one.
-    pub(crate) fn export_logs(&self) -> Result<std::collections::BTreeSet<LogId>> {
+    fn export_logs(&self) -> Result<std::collections::BTreeSet<LogId>> {
         (self.redb().begin_read()?.open_table(MARKS)?.iter()?)
             .map(|kv| decode_log_key(kv?.0.value().1))
             .collect()
@@ -148,7 +156,7 @@ impl Db {
 
     /// Deletes the ids and the marks of the logs `dead`, in commits of `CHUNK` ids, the marks
     /// last: until then a later call finds what is left.
-    pub(crate) fn forget_export_ids(&self, dead: &HashSet<LogId>) -> Result<()> {
+    fn forget_export_ids(&self, dead: &HashSet<LogId>) -> Result<()> {
         let dead: HashSet<Vec<u8>> = dead.iter().map(encode_log_key).collect();
         let mut keys = vec![];
         for kv in self.redb().begin_read()?.open_table(IDS)?.iter()? {

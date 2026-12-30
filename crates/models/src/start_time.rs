@@ -1,7 +1,7 @@
 //! Where a reader that starts at a time starts in a writer log (`Client::cursor_at` in
 //! `clients/rust/src/lib.rs` and its `start_at` in `start.rs`, `startAt` in
 //! `clients/go/client.go` and `clients/typescript/src/wire.ts`, `start_at` in the Python SDK's
-//! `codec.py` and the C SDK's `wire.c`, the gateway's frames door that answers with it), against what the stream's
+//! `codec.py`, the gateway's frames door that answers with it), against what the stream's
 //! nodes hold (`Control::CursorAt` in `crates/node/src/node/rpc.rs`, `Store::cursor_at`).
 //!
 //! A producer sends a log's batches in order, several in flight: a node may hold a later one and

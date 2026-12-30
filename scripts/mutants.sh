@@ -136,8 +136,9 @@ EOF
   [ ! -e "$t/target/debug/incremental" ] || fail "kept the incremental cache"
   # leader0-node's mutants built with `export` (export.rs compiles only with it), the rest apart
   ! grep -- 'drops CARGO_BIN_EXE_x-y' "$t/args" || fail "the coverage run's wrapper or runner drops an env var with a -"
-  grep -q -- '-p leader0-node --features export' "$t/args" || fail "node's run without export"
+  grep -q -- '-p leader0-node -p leader0-export --features export' "$t/args" || fail "node's run without export"
   grep -qF -- "-e crates/node/src/**" "$t/args" || fail "the rest's run took node's mutants too"
+  grep -qF -- "-e crates/export/src/**" "$t/args" || fail "the rest's run took the export crate's mutants"
   # (the acceptance suite's World and steps: test support the scenarios run, which no unit test kills)
   grep -qF -- "-e crates/acceptance/**" "$t/args" || fail "the rest's run took the acceptance suite's mutants"
   [ -s "$t/out/mutants.out/node/missed.txt" ] && [ -s "$t/out/mutants.out/rest/missed.txt" ] \
@@ -491,6 +492,9 @@ ms = json.loads(open(sys.argv[1]).read() or "[]")
 for p in sorted({m["package"] for m in ms}): print("-p\n" + p)' \
     "$d/list.json")
   [ "${#pk[@]}" -gt 0 ] || return 0
+  # (what leader0-node shares with the cell, crates/export, is tested by both: the node's models of
+  # the archive and the object store go through it)
+  [ "$name" != node ] || pk+=(-p leader0-node -p leader0-export)
   mapfile -t ps < <(printf '%s\n' "${pk[@]}" | grep -vx -- -p)
   # (the node process that some of their tests start, built before any mutant is: a copy, since a
   # mutant of the node's own crates would be built in its place)
@@ -544,8 +548,8 @@ print("\n".join(s["binary-path"] for s in json.load(sys.stdin)["rust-suites"].va
   [ "$x" -le "$c" ] || c=$x
 }
 ws= diff=$run/root.diff
-mutate node export -p leader0-node --features export "$@"
-mutate rest '' -e 'crates/node/src/**' -e 'crates/acceptance/**' "$@"
+mutate node export -p leader0-node -p leader0-export --features export "$@"
+mutate rest '' -e 'crates/node/src/**' -e 'crates/export/src/**' -e 'crates/acceptance/**' "$@"
 if [ -s "$run/apps.diff" ]; then
   ws=apps diff=$run/apps.diff
   mutate apps '' -e 'acceptance/**' "$@"

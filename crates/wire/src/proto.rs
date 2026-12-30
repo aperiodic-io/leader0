@@ -269,7 +269,7 @@ impl Batch {
 
     /// `ident` 0: the batch is its own identity.
     /// `events` each read as a raw event by `raw` (no vector of them first: `Batch::encode`
-    /// is the bench gate's `encode_batch`).
+    /// is the instruction gate's `batch_encode`).
     fn encode_events<'a, E>(
         log: &LogId,
         first_seq: u64,
@@ -422,7 +422,7 @@ impl Batch {
             z = codec.map(|codec| (body.len() - n, raw_len, codec));
         } else {
             for _ in 0..count {
-                // (`take_event`, written out: the bench gate's `parse_batch`)
+                // (`take_event`, written out: the instruction gate's `batch_parse`)
                 ensure!(c.remaining() >= 14, "truncated event");
                 c.advance(8);
                 let (k, n) = (c.get_u16_le() as usize, c.get_u32_le());

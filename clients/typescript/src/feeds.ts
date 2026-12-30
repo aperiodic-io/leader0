@@ -1,5 +1,5 @@
-// Live feeds, each on connections of its own: a Tail of one stream from a cursor (Go's Tail, the C
-// client's l0_tail), and a Follow of a set of streams, a part on each stream's preferred node
+// Live feeds, each on connections of its own: a Tail of one stream from a cursor (Go's Tail), and
+// a Follow of a set of streams, a part on each stream's preferred node
 // (Go's Follow, Rust's subscribe_many).
 
 import type { Client } from "./client.ts";

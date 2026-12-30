@@ -1,4 +1,4 @@
-"""Leader0's wire formats (crates/wire/src/proto.rs; the Go SDK's wire.go, the C SDK's wire.c)::
+"""Leader0's wire formats (crates/wire/src/proto.rs; the Go SDK's wire.go)::
 
   frame := u32 len | u8 kind | u64 req_id | body            (len covers kind..body)
   batch := "PCB4" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq

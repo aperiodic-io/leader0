@@ -19,6 +19,7 @@ crc32c = "0.6"
 hashbrown = "0.17"
 mimalloc = { version = "0.1", default-features = false }
 # (`export` for its setting to be known, and refused, in whatever build)
+leader0-export = { path = "../export" }
 leader0-node = { path = "../node", features = ["export"] }
 leader0-storage = { path = "../storage" }
 leader0-wire = { path = "../wire", features = ["serve"] }

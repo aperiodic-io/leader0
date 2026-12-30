@@ -42,7 +42,7 @@ EXEMPT = {
     "crates/cell/src/main.rs": "the leader0-node binary: argument parsing and process setup",
     "crates/node/src/bin/": "the leader0-node-single CLI: argument parsing and process setup",
     "crates/node/src/community.rs": "the leader0-node-single CLI's body, which a build with an addon's binary runs too",
-    "crates/node/src/sigterm.rs": "process setup: SIGTERM's thread (the drain it starts is gated)",
+    "crates/export/src/sigterm.rs": "process setup: SIGTERM's thread (the drain it starts is gated)",
     "crates/node/src/panics.rs": "process setup: the panic hook, which aborts (an abort writes no coverage; its rule and its abort are tested, spec/README.md)",
     "crates/wire/src/transport.rs": "TCP dialing and DNS resolution",
     "clients/rust/src/testkit.rs": "Docker testkit harness for standalone Rust SDK tests",
@@ -55,8 +55,8 @@ EXEMPT = {
 # Files of declarations only (`mod`, `pub use`): llvm-cov gives them no record at all.
 # What a build `--without` a feature holds (ci.yml's test-leader0, the design notes §6.5): the
 # formal-coverage job judges every other crate's lines
-WITHOUT = ("crates/wire/src/", "crates/node/src/", "crates/cell/src/", "clients/rust/src/")
-DECLARATIONS = {"clients/codec/src/lib.rs", "crates/cell/src/lib.rs", "crates/node/src/lib.rs", "crates/storage/src/lib.rs", "crates/wire/src/import.rs", "crates/wire/src/lib.rs"}
+WITHOUT = ("crates/wire/src/", "crates/node/src/", "crates/export/src/", "crates/cell/src/", "clients/rust/src/")
+DECLARATIONS = {"clients/codec/src/lib.rs", "crates/cell/src/lib.rs", "crates/export/src/lib.rs", "crates/node/src/lib.rs", "crates/storage/src/lib.rs", "crates/wire/src/import.rs", "crates/wire/src/lib.rs"}
 
 
 def hits(lcov):

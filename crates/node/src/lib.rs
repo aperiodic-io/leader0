@@ -6,7 +6,7 @@
 compile_error!("the leader0 node runs on Linux only (README.md); the client SDKs build anywhere");
 
 pub mod addon;
-pub mod archive;
+pub use leader0_export::archive;
 pub mod backup;
 pub mod community;
 pub use leader0_storage::clock;
@@ -16,19 +16,18 @@ pub mod dedup;
 #[cfg(feature = "export")]
 pub mod export;
 pub mod gate;
-pub mod manifest;
-pub mod metrics;
+pub use leader0_export::metrics;
 pub mod node;
-pub mod obj;
+pub use leader0_export::obj;
 pub mod owned;
 pub mod owner;
 pub mod panics;
 mod smallmap;
+pub use leader0_export::sigterm;
 pub use leader0_wire::proto;
 pub use leader0_wire::rpc;
-pub mod sigterm;
 pub mod store;
-pub mod summary;
+pub use leader0_export::summary;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod tier;

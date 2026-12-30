@@ -4,7 +4,7 @@ checked against a reference model after every step.
 
 - ModelMesh: appends (new, retried with their bytes, conflicting) while each node is ok, down,
   silent after storing, answering unknown after storing, or rejecting. Each append's outcome is
-  the reference's (``reference_append``: the C SDK's settle over the nodes in turn), every node's
+  the reference's (``reference_append``: the settle over the nodes in turn), every node's
   store is the reference's, a NotSent append reached no node, and every frame of an append
   carries its very bytes.
 - ModelProducer: flushes, syncs and faults on the producer's nodes. The window holds at most 128
@@ -85,7 +85,7 @@ def reference_append(
     ident: Ident,
     batch: bytes,
 ) -> tuple[str, list[dict[Ident, bytes]]]:
-    """What an append does to the nodes, and its outcome (the C SDK's settle, append_from): the
+    """What an append does to the nodes, and its outcome (the mesh's settle, append_from): the
     nodes tried in turn from the preferred one (``home``), or from the one that took a batch in
     its place (``detours``, which this keeps), round after round till one settles it or the
     deadline, the modes fixed throughout."""
