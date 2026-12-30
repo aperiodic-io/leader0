@@ -1797,12 +1797,16 @@ mod model_latest {
             for turn in 0..are.len() {
                 for times in [false, true] {
                     let its = Arc::new(std::sync::OnceLock::<Vec<Member>>::new());
-                    let mut nodes = vec![];
+                    let (mut nodes, mut down) = (vec![], vec![]);
                     for i in 0..are.len() {
                         let (is, its) = (are[(i + turn) % are.len()], its.clone());
                         if is == Down {
-                            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                            // (its port held, not listened on: it refuses, and no node of the
+                            // case is given the port again, to answer for it)
+                            let l = tokio::net::TcpSocket::new_v4().unwrap();
+                            l.bind("127.0.0.1:0".parse().unwrap()).unwrap();
                             nodes.push(format!("tcp://{}", l.local_addr().unwrap()));
+                            down.push(l);
                             continue;
                         }
                         let mut held = BytesMut::new();
@@ -1862,6 +1866,7 @@ mod model_latest {
                     });
                     let got = got.map(|b| usize::from(!b.is_empty()));
                     assert_eq!(got, want, "{are:?} from {turn}, times: {times}");
+                    drop(down);
                 }
             }
         }
