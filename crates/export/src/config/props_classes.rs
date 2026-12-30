@@ -135,3 +135,22 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    /// Why: a stream named in `streams` by itself is configured as its operator wrote it, even
+    /// where a class (`prefix*`) also matches it; without its own entry, the longest such class
+    /// says what it is.
+    #[test]
+    fn a_stream_s_own_entry_comes_before_any_class(name in "[a-z]{1,8}", cut in 0usize..9) {
+        let prefix = &name[..cut.min(name.len())];
+        let mut streams = std::collections::BTreeMap::new();
+        streams.insert(format!("{prefix}*"), 2u8);
+        streams.insert("*".to_string(), 3u8);
+        streams.insert(name.clone(), 1u8);
+        prop_assert_eq!(class_of(&streams, &name), Some((name.as_str(), &1)));
+        streams.remove(&name);
+        let class = format!("{prefix}*");
+        let want = if prefix.is_empty() { 3 } else { 2 };
+        prop_assert_eq!(class_of(&streams, &name), Some((class.as_str(), &want)));
+    }
+}
