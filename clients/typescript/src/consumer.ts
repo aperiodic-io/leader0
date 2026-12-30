@@ -1,4 +1,4 @@
-// A reader of one stream (Go's Consumer, the C client's l0_consumer): from a cursor valid on every
+// A reader of one stream (Go's Consumer): from a cursor valid on every
 // node, from the stream's nodes, the one read last first; an empty poll is the end only when
 // enough of them say so (EndCoversAcked).
 

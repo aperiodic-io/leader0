@@ -26,7 +26,6 @@ turmoil = { version = "0.7.2", optional = true, features = ["unstable-fs"] }
 
 [dev-dependencies]
 serde_json = "1"
-gungraun = "0.19.4"
 proptest = "1"
 rand = "0.9"
 tempfile = "3"
@@ -37,11 +36,6 @@ libc = "0.2"
 [[test]]
 name = "sim_disk"
 required-features = ["sim"]
-
-# Instruction-count gate (CI fails a PR that adds more than 2% instructions)
-[[bench]]
-name = "gate"
-harness = false
 
 # The concurrency models' engine (`model_shuttle`), built only for them (`--cfg shuttle`)
 [target.'cfg(shuttle)'.dev-dependencies]

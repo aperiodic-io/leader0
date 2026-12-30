@@ -16,7 +16,7 @@
 use crate::proto::Fence;
 use crate::summary::Db;
 use anyhow::{Context, Result, bail};
-use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{ReadableDatabase, ReadableTable};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,7 +32,7 @@ use replica::{Action, Answer, Event, Observe, Replica};
 /// this one) is refused by name (`decode_named`).
 const VERSION: u8 = 4;
 /// The copies, a table of `streams.redb`.
-pub(crate) const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("owned");
+pub(crate) use leader0_export::summary::OWNED as TABLE;
 
 /// A node's copy of one owned stream (the model's `Replica`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

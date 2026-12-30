@@ -15,7 +15,7 @@ from leader0_client.codec import EventIn
 
 
 def test_a_batch_ends_at_u64_at_most() -> None:
-    # (a batch's last event is first_seq + count - 1: the nodes, C and the decoder refuse an end
+    # (a batch's last event is first_seq + count - 1: the nodes and the decoder refuse an end
     # past u64; the encoder let first_seq + count == 2^64 through)
     b = codec.encode_batch("s", "w", codec.U64, codec.U64 - 1, [EventIn(1)])
     d = codec.decode_batch(b)

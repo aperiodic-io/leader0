@@ -4,8 +4,8 @@ over to the next node with its very bytes, backing off after each round, till it
 R2, R4); a request that reached no node is NotSent and never makes an outcome unknown (R5); a
 refusal after an attempt that may have stored it is OutcomeUnknown (R3); quorums of
 n - min(n, 2) + 1 (R11); an owner's request whose node cannot be dialled goes to the next (R8).
-What each call does mirrors the C SDK's (clients/c/src/client.c) and the Go SDK's: the comments
-name the function."""
+What each call does mirrors the Go SDK's (clients/go/client.go), which mirrors the Rust SDK's: the
+comments name the function."""
 
 from __future__ import annotations
 
@@ -141,8 +141,8 @@ class Mesh:
         if self._ssl is None:
             ctx = ssl.create_default_context(cafile=self._ca_file)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            # (as the C and Go SDKs check a node's chain: Python 3.13's strict X.509 checks also
-            # refuse a CA without a key usage extension, which they take)
+            # (as the Go SDK checks a node's chain: Python 3.13's strict X.509 checks also
+            # refuse a CA without a key usage extension, which it takes)
             ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
             self._ssl = ctx
         return self._ssl

@@ -1154,6 +1154,7 @@ dependencies = [
  "leader0-wire",
  "libc",
  "parking_lot",
+ "redb",
  "tokio",
  "tracing",
 ]
@@ -1224,7 +1225,6 @@ dependencies = [
  "parquet",
  "rand 0.9.5",
  "redb",
- "ring",
  "serde",
  "serde_json",
  "tokio",

@@ -102,6 +102,7 @@ in the pull request.
 | Formal-coverage gate | `cargo llvm-cov nextest --workspace --exclude leader0-models -E 'test(/(^\|::)(props\|model)(_[a-z_]+)?::/)' --lcov --output-path formal.lcov && scripts/formal-gate.py formal.lcov origin/main` |
 | Coverage gate | `cargo llvm-cov nextest --workspace --lcov --output-path lcov.info && scripts/coverage-gate.sh lcov.info` |
 | Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cell -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` job builds both sides (the merge base's kept per base) and runs every row; `--shard k/n` runs a part of them |
+| Instruction-count perf gate | `python3 bench/perf-gate/test_instructions.py`, then `python3 bench/perf-gate/instructions.py --base <dir> --head <dir>` (valgrind): each dir holds `instructions` (`cargo build --release -p leader0-bench --bin instructions`); CI's `instructions` job builds both sides (bench/perf-gate/README.md) |
 | Mutants of a diff | `scripts/mutants.sh` (in a worktree of its own; result in `./mutants.out`; the tests' fsync is a no-op, `LEADER0_MUTANTS_SYNC=1` keeps it) |
 | Several pull requests merged as one | `scripts/train-check.sh <pr>...` (merges them onto main in order in a worktree of its own, compiles, runs the unit tests and the scenarios they reach, and names the first that breaks the rest) |
 | Whether a pull request's CI is still good after a merge of main | `scripts/green-since.sh <pr>` (its last green head, and whether main alone came in since; needs `gh`) |
@@ -157,7 +158,7 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | `bench/agentflow`, `bench/traces-export` | benches run by hand: an agent workflow platform on Leader0 and on PostgreSQL (a workspace of its own), and what the traces export stores of what it was sent |
 | `crates/models` | `leader0-models`: the protocol models and their checker |
 | `integrations/config-suite` | the tools that need configuration only, each run as `docs/integrations/` prints it and read back (its README) |
-| `clients/` | the SDKs (Rust, Go, C, C++, Python, TypeScript), the Rust SDK's agent features (`rust-agents`) and the trace codec behind its C ABI (`codec`; the codec itself is `leader0-wire`'s) |
+| `clients/` | the SDKs (Rust, Go, Python, TypeScript), the Rust SDK's agent features (`rust-agents`) and the trace codec behind its C ABI (`codec`; the codec itself is `leader0-wire`'s) |
 | `fuzz/`, `jepsen/` | fuzz targets; the Jepsen suite |
 | `spec/README.md` | what is verified, how, to what bound, and what is not |
 

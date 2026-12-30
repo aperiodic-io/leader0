@@ -16,7 +16,6 @@ pub mod dedup;
 #[cfg(feature = "export")]
 pub mod export;
 pub mod gate;
-pub mod manifest;
 pub use leader0_export::metrics;
 pub mod node;
 pub use leader0_export::obj;
@@ -28,7 +27,7 @@ pub use leader0_export::sigterm;
 pub use leader0_wire::proto;
 pub use leader0_wire::rpc;
 pub mod store;
-pub mod summary;
+pub use leader0_export::summary;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod tier;

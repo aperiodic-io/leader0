@@ -2,8 +2,10 @@
 // A thread is a JSON stream of the gateway's Durable Streams door, `<prefix>/<thread>` under the
 // key's first prefix, which holds the checkpoints of all its namespaces, the values of their
 // channels and the writes of their tasks. Every append says where the thread ended when this
-// process read it, so the state held here is always the stream's: another process's records are
-// read before this one's go after them. The Python SDK's (leader0_client.langgraph) keeps the same
+// process read it, as the next batch of the producer whose batch it read last, so the state held
+// here is always the stream's: another process's records are read before this one's go after
+// them, and a stream deleted and created again, whose offsets start again, refuses the records
+// of a process that held the one deleted. The Python SDK's (leader0_client.langgraph) keeps the same
 // records, of values its own serializer wrote. Model: crates/models/src/checkpoint_saver.rs.
 // Tested with @langchain/langgraph-checkpoint 1.2.3.
 import { createHash } from 'node:crypto';
@@ -222,6 +224,9 @@ class Thread {
   /** the stream's own id, in each of its messages, and its last message's */
   #birth;
   #last;
+  /** the producer of the last batch of this thread's read that had one, and the seq of its next
+   *  (model rule `producer`) */
+  #producer;
   /** the numbers of the latest whole state record's first message, and of one begun since */
   #from;
   #starts;
@@ -244,7 +249,7 @@ class Thread {
 
   #forget() {
     this.#state = new State();
-    this.#end = this.#birth = this.#last = this.#from = undefined;
+    this.#end = this.#birth = this.#last = this.#from = this.#producer = undefined;
     [this.#count, this.#grown, this.#due] = [0, 0, SIZES.every];
   }
 
@@ -252,6 +257,11 @@ class Thread {
     if (m.k === 'state' || (m.k === 'state part' && m.n === 0)) this.#starts = this.#count;
     this.#state.apply(m);
     [this.#birth, this.#last] = [m.b, m.i];
+    // (of this thread's own, since another's last: a copy is a fork, which holds its source's
+    // records but knows none of its producers, the thread's before a delete among them; a
+    // record that does not say its thread is an older release's, which had none)
+    if (m.t !== undefined && m.t !== this.#id) this.#producer = undefined;
+    else if (m.p) this.#producer = [m.p[0], m.p[1] + 1];
     this.#count++;
     this.#grown += bytes;
     if (m.k === 'state' || (m.k === 'state part' && m.n === m.of - 1 && !this.#state.parts.has('state'))) {
@@ -351,12 +361,16 @@ class Thread {
     return bodies;
   }
 
-  /** Stores `messages` where the state held ends, or `Moved`. */
+  /** Stores `messages` where the state held ends, or `Moved`. As the batch of the producer of
+   *  the last one read (`p`), or of a new one: a stream deleted and created again since does not
+   *  know it, and refuses it though it ends where the state held does, as its offsets start
+   *  again (model rule `producer`). */
   async #post(messages) {
     const b = this.#birth ?? crypto.randomUUID();
+    const p = this.#producer ?? [crypto.randomUUID(), 0];
     // (`t`: the thread's id, which a listing of every thread reads)
-    const sent = messages.map((m) => ({ ...m, t: this.#id, b, s: this.#from }));
-    this.#end = await this.#stream.append(json(sent), { expected: this.#end });
+    const sent = messages.map((m) => ({ ...m, t: this.#id, b, s: this.#from, p }));
+    this.#end = await this.#stream.append(json(sent), { expected: this.#end, producer: p });
     for (const m of sent) this.#apply(m);
   }
 
@@ -395,9 +409,9 @@ class Thread {
         if (e instanceof Moved) {
           // (model rule `by_id`: moved by this append itself, whose answer was lost)
           if ((await this.#sync()).has(bodies[n][0].i)) n++;
-          else if (this.#end === end) throw e;
-          // (deleted since, and written again: what of the record was in it is gone)
+          // (deleted since, and created again: what of the record was in it is gone)
           else if (this.#birth !== birth) n = 0;
+          else if (this.#end === end) throw e;
         } else if (e.status === 404) {
           // (deleted since: the record begins the thread again)
           this.#forget();

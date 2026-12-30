@@ -106,7 +106,7 @@ pub struct CellClass {
 }
 
 /// Dropped for good (docs/SIMPLIFICATION.md, "One engine"), and what holds instead.
-const DROPPED: [(&str, &str); 2] = [
+const DROPPED: [(&str, &str); 4] = [
     (
         "copy_ratio",
         "dropped: a cell copies nothing forward in its log; what streams keep past the cap is in a \
@@ -115,6 +115,15 @@ const DROPPED: [(&str, &str); 2] = [
     (
         "compacted_stream_bytes_max",
         "dropped with compacted streams, which are not before 1.0",
+    ),
+    (
+        "archive",
+        "dropped: object_store took its place; rename the section object_store (its pack field \
+         dropped)",
+    ),
+    (
+        "packs",
+        "dropped: the packs store is gone; name the store as object_store",
     ),
 ];
 
@@ -166,8 +175,13 @@ const MESH: [&str; 16] = [
 ];
 
 /// A class's, as `DROPPED` and `NOT_BUILT`.
-const CLASS_DROPPED: [(&str, &str); 1] =
-    [("compacted", "dropped: compacted streams are not before 1.0")];
+const CLASS_DROPPED: [(&str, &str); 2] = [
+    ("compacted", "dropped: compacted streams are not before 1.0"),
+    (
+        "pack",
+        "dropped: the packs store is gone; its place is a class's tier, which a cell has not built yet",
+    ),
+];
 const CLASS_NOT_BUILT: [(&str, &str); 4] = [
     (
         "copies",
@@ -219,19 +233,21 @@ fn refused(v: &Value) -> Vec<String> {
     no
 }
 
-/// serde's `unknown field` said as a setting that is none, at `at`; any other refusal said with
-/// the setting it is of, `which`.
+/// A refusal of the config at `at` (`""`, or `streams.<class>.`), said with the setting it is of,
+/// `which`: an unknown field that is that setting is none of the node's; one of a section (`tls`,
+/// a token, `object_store`) is that section's; and one with no setting to name is said of `at`.
 fn unknown(e: serde_json::Error, at: &str, which: Option<String>) -> anyhow::Error {
     let said = e.to_string();
-    match said
+    let field = said
         .strip_prefix("unknown field `")
-        .and_then(|r| r.split_once('`'))
-    {
-        Some((name, _)) => anyhow!("{at}{name}: not a setting of a cell's node"),
-        None => match which {
-            Some(name) => anyhow!("{at}{name}: {e}"),
-            None => anyhow!(e),
-        },
+        .and_then(|r| r.split_once('`'));
+    match (field, which) {
+        (Some((name, _)), of) if of.as_deref().is_none_or(|of| of == name) => {
+            anyhow!("{at}{name}: not a setting of a cell's node")
+        }
+        (_, Some(of)) => anyhow!("{at}{of}: {e}"),
+        (None, None) if !at.is_empty() => anyhow!("{}: {e}", at.trim_end_matches('.')),
+        (_, None) => anyhow!(e),
     }
 }
 
@@ -443,6 +459,76 @@ mod props {
             assert!(
                 said.as_ref()
                     .is_some_and(|s| s.contains(&format!("missing field `{name}`"))),
+                "{name}: {said:?}"
+            );
+        }
+    }
+
+    /// Why: a field that a section of the config does not know (a misspelt `ca` of `tls`, a
+    /// token's `raed`) is the section's: naming it as a setting of the node's sends the operator
+    /// to look for it at the top.
+    #[test]
+    fn a_field_a_section_does_not_know_is_named_with_its_section() {
+        for (section, field, more) in [
+            (
+                "tls",
+                "cas",
+                json!({ "tls": { "cert": "c", "key": "k", "cas": "a" } }),
+            ),
+            (
+                "object_store",
+                "upload_bytes_per_second",
+                json!({ "object_store": { "url": "file:///s", "upload_bytes_per_second": 1 } }),
+            ),
+            (
+                "tokens",
+                "raed",
+                json!({ "tokens": [{ "token": "t", "prefixes": ["a/"], "raed": true }] }),
+            ),
+        ] {
+            let said = refused(more);
+            assert!(
+                said.starts_with(&format!("the node's config: {section}: "))
+                    && said.contains(field),
+                "{section}.{field}: {said:?}"
+            );
+        }
+    }
+
+    /// Why: a class of streams that is not an object is refused with the class it is.
+    #[test]
+    fn a_class_that_is_no_object_is_named() {
+        let said = refused(json!({ "streams": { "a/*": 5 } }));
+        assert!(
+            said.starts_with("the node's config: streams.a/*: "),
+            "{said:?}"
+        );
+    }
+
+    /// Why: a config of the releases before that still says `archive` or `packs` (or a class's
+    /// `pack`) is told what took their place.
+    #[test]
+    fn the_sections_of_the_releases_before_say_what_took_their_place() {
+        for (name, more, took) in [
+            (
+                "archive",
+                json!({ "archive": { "url": "file:///s" } }),
+                "object_store",
+            ),
+            (
+                "packs",
+                json!({ "packs": { "url": "file:///s" } }),
+                "object_store",
+            ),
+            (
+                "streams.a/*.pack",
+                json!({ "streams": { "a/*": { "pack": true } } }),
+                "tier",
+            ),
+        ] {
+            let said = refused(more);
+            assert!(
+                said.contains(&format!("{name}: dropped")) && said.contains(took),
                 "{name}: {said:?}"
             );
         }

@@ -59,7 +59,7 @@ source = ["leader0_client"]
 branch = true
 
 [tool.coverage.report]
-# the floor: lines of src/ the suites reach, as the C and Go clients' (90)
+# the floor: lines of src/ the suites reach (90)
 fail_under = 90
 show_missing = true
 skip_covered = true

@@ -2,7 +2,7 @@
 
 A pure-Python client for [Leader0](https://github.com/aperiodic-io/leader0)'s native protocol. It
 speaks the nodes' binary wire over TCP or TLS, with the same batches, retry rules and errors as
-the Rust, Go and C SDKs, written natively: no C extension, no HTTP door, no Rust toolchain. It
+the Rust and Go SDKs, written natively: no C extension, no HTTP door, no Rust toolchain. It
 is asyncio first, with a blocking client of the same shape (`leader0_client.sync`). It needs
 Python 3.10 or later and is typed (`mypy --strict` clean).
 
@@ -73,7 +73,7 @@ with sync.Client(nodes, "my-token") as c:
 ## Layers
 
 The package follows [clients/ARCHITECTURE.md](../ARCHITECTURE.md), the one architecture every
-client of the native protocol shares (Rust, Go, C/C++, TypeScript, Python). Each layer is a
+client of the native protocol shares (Rust, Go, TypeScript, Python). Each layer is a
 module, and the rules (R1 to R17) and errors are named the same as in the other clients:
 
 | Module | Layer |
@@ -109,16 +109,16 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
   `rpc_timeout` (1.5 s) bounds a request and a dial.
 - **Errors.** Every error is a `Leader0Error` and follows the other SDKs' classification:
 
-  | Python | Go | C | Means |
-  |---|---|---|---|
-  | `Refused` (`reason`: `conflict`, `rejected`) | `ErrRefused` | `L0_REFUSED` | none of the batch is stored |
-  | `OwnerRefused` (a `Refused`; `reason`: `fenced`, `deleted`, `malformed`; `epoch`) | `*Refused` | `L0_REFUSED` + `l0_owner_refusal` | nothing stored |
-  | `Reclaim` (an `OwnerAnswer`) | `*OwnerAnswer` "reclaim" | `L0_REMOTE` + "reclaim" | the owner's node holds the claim no more: own again |
-  | `OutcomeUnknown` | `ErrOutcomeUnknown` | `L0_OUTCOME_UNKNOWN` | it may be stored; not sent again |
-  | `StillInFlight` (`sent`) | `ErrStillInFlight` | `L0_OUTCOME_UNKNOWN` (kept) | the oldest batch is unsettled at its deadline; kept and sent again by the next `flush` / `sync` |
-  | `NotSent` | `notSent` | `L0_IO`, never sent | no node could be dialled: the request did nothing |
-  | `OldProtocol` | `ErrOldProtocol` | `L0_OLD_PROTOCOL` | the node is older than this client takes |
-  | `Closed` | `ErrClosed` | `L0_CLOSED` | the client or feed is closed |
+  | Python | Go | Means |
+  |---|---|---|
+  | `Refused` (`reason`: `conflict`, `rejected`) | `ErrRefused` | none of the batch is stored |
+  | `OwnerRefused` (a `Refused`; `reason`: `fenced`, `deleted`, `malformed`; `epoch`) | `*Refused` | nothing stored |
+  | `Reclaim` (an `OwnerAnswer`) | `*OwnerAnswer` "reclaim" | the owner's node holds the claim no more: own again |
+  | `OutcomeUnknown` | `ErrOutcomeUnknown` | it may be stored; not sent again |
+  | `StillInFlight` (`sent`) | `ErrStillInFlight` | the oldest batch is unsettled at its deadline; kept and sent again by the next `flush` / `sync` |
+  | `NotSent` | `notSent` | no node could be dialled: the request did nothing |
+  | `OldProtocol` | `ErrOldProtocol` | the node is older than this client takes |
+  | `Closed` | `ErrClosed` | the client or feed is closed |
 
   `TransportError` (sent, and the connection failed before its answer: it may have been
   applied; `NotSent` and `Timeout` are kinds of it), `ProtocolError` (bytes that do not read),
@@ -157,13 +157,13 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
 - **Threads.** A `Client` lives in one event loop. A `sync.Client` runs its own loop, so it
   belongs to one thread: give each thread its own client.
 - **TLS.** A `tls://host:port` node's certificate is checked against the system's CAs, or
-  `ca_file` / `ssl_context`, for the address's host or `server_name`. As with the C and Go SDKs,
+  `ca_file` / `ssl_context`, for the address's host or `server_name`. As with the Go SDK,
   a CA without a key-usage extension is accepted (Python 3.13's strict X.509 flag is cleared).
   Clients are known by their token, not by a certificate.
 
 ### Not here, compared with the Go SDK
 
-The C SDK does not have these either: a producer coalescing flushes into one batch while acks
+Not ported: a producer coalescing flushes into one batch while acks
 are out, a consumer's dedup window of the ids it delivered, folding a cursor of more than 1024
 writer logs (past 4096, a poll is refused), lz4 for writing (lz4 batches are read), and Go's
 `AppendWindow` of AppendMany frames per node.

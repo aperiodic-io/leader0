@@ -6,9 +6,6 @@
 #   scripts/release.sh binaries <version> <target> <out>
 #                                                  leader0-<version>-<target>.tar.gz of target/<target>/release,
 #                                                  with target/THIRD-PARTY.txt (third-party)
-#   scripts/release.sh c-tarballs <version> <out>  leader0-client-{c,cpp}-<version>.tar.gz
-#   scripts/release.sh c-check <version> <out>     each C/C++ tarball configured, built and installed
-#                                                  alone, and an example built against the install
 #   scripts/release.sh python-dists <version> <out>  the Python SDK's sdist, its pure wheel and its
 #                                                  Linux wheel with the trace codec (build, twine and
 #                                                  auditwheel on the PATH)
@@ -55,9 +52,6 @@ if py.exists():
     m = re.search(r'^__version__ = "([^"]+)"', init, re.M)
     if m:
         line("clients/python/src/leader0_client/__init__.py", m.group(1))
-for p in ("clients/c/CMakeLists.txt", "clients/cpp/CMakeLists.txt"):
-    line(p, re.search(r"project\(\S+ VERSION (\S+)", (root / p).read_text()).group(1))
-line("clients/c/include/leader0.h", re.search(r'#define LEADER0_VERSION "([^"]+)"', (root / "clients/c/include/leader0.h").read_text()).group(1))
 line("clients/rust/src/testkit.rs IMAGE", re.search(r'pub const IMAGE: &str = "ghcr.io/aperiodic-io/leader0:([^"]+)"', (root / "clients/rust/src/testkit.rs").read_text()).group(1))
 EOF
 }
@@ -104,69 +98,6 @@ third_party() {
   mkdir -p "$(dirname "$out")"
   "$root/scripts/third-party.py" > "$out"
   echo "$out"
-}
-
-# A client's directory as a tarball holds it: headers, sources, the build file, its pkg-config
-# template, examples, the licence; not its tests, fuzz targets or CI script.
-copy_client() {
-  local from=$1 to=$2
-  mkdir -p "$to"
-  (cd "$from" && cp -R CMakeLists.txt ./*.pc.in include src examples LICENSE NOTICE README.md "$to/")
-}
-
-c_tarballs() {
-  local v=$1 out=$2 dir; dir=$(mktemp -d)
-  local c="leader0-client-c-$v" cpp="leader0-client-cpp-$v"
-  mkdir -p "$out"
-  copy_client "$root/clients/c" "$dir/$c"
-  # (libleader0-client++ builds libleader0-client beside it, from ../c: the tarball holds both)
-  copy_client "$root/clients/cpp" "$dir/$cpp/cpp"
-  copy_client "$root/clients/c" "$dir/$cpp/c"
-  cp "$root/LICENSE" "$root/NOTICE" "$dir/$cpp/"
-  cat > "$dir/$cpp/README.md" <<EOF
-# leader0-client for C++ $v (libleader0-client++)
-
-The C++ client (\`cpp/\`, [its README](cpp/README.md)) and the C client it is built on (\`c/\`).
-
-    cmake -S cpp -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && cmake --install build
-EOF
-  for t in "$c" "$cpp"; do
-    tar -C "$dir" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out/$t.tar.gz" "$t"
-    echo "$out/$t.tar.gz"
-  done
-  rm -rf "$dir"
-}
-
-# One install of a tarball's client: its pkg-config module `name` at version `v`, and its library
-# `lib<name>.a` (or `.so`) beside it; prints the directory of its .pc file.
-c_installed() {
-  local prefix=$1 name=$2 v=$3 pc
-  pc=$(find "$prefix" -name "$name.pc" -printf '%h')
-  [ -n "$pc" ] || die "no $name.pc installed"
-  [ "$(PKG_CONFIG_PATH=$pc pkg-config --modversion "$name")" = "$v" ] || die "$name.pc is not $v"
-  [ -e "$(dirname "$pc")/lib$name.a" ] || [ -e "$(dirname "$pc")/lib$name.so" ] || die "no lib$name.a or .so installed"
-  echo "$pc"
-}
-
-c_check() {
-  local v=$1 out=$2 dir; dir=$(mktemp -d)
-  local c="leader0-client-c-$v" cpp="leader0-client-cpp-$v" pc
-  tar -C "$dir" -xzf "$out/$c.tar.gz"
-  tar -C "$dir" -xzf "$out/$cpp.tar.gz"
-  cmake -S "$dir/$c" -B "$dir/c-build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$dir/c-prefix" > /dev/null
-  cmake --build "$dir/c-build" -j > /dev/null
-  cmake --install "$dir/c-build" > /dev/null
-  pc=$(c_installed "$dir/c-prefix" leader0-client "$v")
-  # shellcheck disable=SC2046
-  cc -o "$dir/produce" "$dir/$c/examples/produce.c" $(PKG_CONFIG_PATH=$pc pkg-config --cflags --libs --static leader0-client)
-  cmake -S "$dir/$cpp/cpp" -B "$dir/cpp-build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$dir/cpp-prefix" > /dev/null
-  cmake --build "$dir/cpp-build" -j > /dev/null
-  cmake --install "$dir/cpp-build" > /dev/null
-  pc=$(c_installed "$dir/cpp-prefix" 'leader0-client++' "$v")
-  # shellcheck disable=SC2046
-  c++ -std=c++17 -o "$dir/tail" "$dir/$cpp/cpp/examples/tail.cpp" $(PKG_CONFIG_PATH=$pc pkg-config --cflags --libs --static 'leader0-client++')
-  echo "the C and C++ tarballs build, install and link an example ($v)"
-  rm -rf "$dir"
 }
 
 notes() {
@@ -279,9 +210,6 @@ edit("clients/typescript/package.json", once(r'"version": "' + q + '"', '"versio
 edit("clients/typescript/package-lock.json", lambda t: re.sub(r'"version": "' + q + '"', '"version": "' + new + '"', t, count=2))
 edit("clients/python/pyproject.toml", once(r'^version = "' + q + '"', 'version = "' + new + '"', re.M))
 edit("clients/python/src/leader0_client/__init__.py", once(r'^__version__ = "' + q + '"', '__version__ = "' + new + '"', re.M))
-for c in ("clients/c/CMakeLists.txt", "clients/cpp/CMakeLists.txt"):
-    edit(c, once(r'(project\(\S+ VERSION )' + q, r'\g<1>' + new))
-edit("clients/c/include/leader0.h", once(r'#define LEADER0_VERSION "' + q + '"', '#define LEADER0_VERSION "' + new + '"'))
 edit("clients/rust/src/testkit.rs", once(r'(ghcr\.io/aperiodic-io/leader0:)' + q + '"', r'\g<1>' + new + '"'))
 edit("clients/go/README.md", lambda t: t.replace("clients/go@v" + old, "clients/go@v" + new))
 # every version reference in the README: the install table and the quickstart's image tags
@@ -333,8 +261,8 @@ crates_to_publish() {
 # The files a version lives in (`manifests`, `set_version`), as a scratch copy holds them.
 VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock jepsen/sidecar/Cargo.lock clients/rust/Cargo.toml
   clients/rust/src/testkit.rs clients/typescript/package.json clients/typescript/package-lock.json
-  clients/python/pyproject.toml clients/python/src/leader0_client/__init__.py clients/c/CMakeLists.txt
-  clients/c/include/leader0.h clients/cpp/CMakeLists.txt CHANGELOG.md README.md clients/go/README.md"
+  clients/python/pyproject.toml clients/python/src/leader0_client/__init__.py CHANGELOG.md README.md
+  clients/go/README.md"
 
 # A job that can publish (a registry's secret, or a token that may write anything, which is every
 # step's of its job) runs no build, which would run its dependencies' code. The builds are a list
@@ -350,7 +278,7 @@ assert re.search(r"(?m)^permissions: \{ contents: read \}$", head) and not re.se
 jobs = dict(re.findall(r"^  ([\w-]+):[^\n]*\n(.*?)(?=^  [\w-]+:|\Z)", body, re.M | re.S))
 can = {n for n, b in jobs.items() if re.search(credential, b)}
 assert can == {"draft", "images", "crates-publish", "npm-publish", "pypi-publish", "release"}, f"jobs that can publish: {can}"
-builds = (r"\bnpm\b.* (ci|i|install|pack|run|test)\b|\bnpx\b|-m +build\b|\buv +build|python-dists|c-check|\bcmake\b|\bgo +(build|install|run|test|vet)\b|\b(build|ci)\.sh"
+builds = (r"\bnpm\b.* (ci|i|install|pack|run|test)\b|\bnpx\b|-m +build\b|\buv +build|python-dists|\bcmake\b|\bgo +(build|install|run|test|vet)\b|\b(build|ci)\.sh"
           r"|\bpip3? +install +(?!-q --only-binary :all: twine$)|\bcargo +(\+\S+ +)?(b|build|check|rustc|r|run|t|test|nextest|install|package)\b"
           r"|\bcargo +publish(?!.*--no-verify)|\bnpm +publish(?!.*--ignore-scripts)")
 for n in sorted(can):
@@ -446,8 +374,6 @@ case $cmd in
   versions) versions "$@" ;;
   third-party) third_party "$@" ;;
   binaries) binaries "$@" ;;
-  c-tarballs) c_tarballs "$@" ;;
-  c-check) c_check "$@" ;;
   python-dists) python_dists "$@" ;;
   notes) notes "$@" ;;
   sums) sums "$@" ;;

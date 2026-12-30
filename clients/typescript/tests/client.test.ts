@@ -1,6 +1,6 @@
 // The client against fake nodes in the process (tests/fake.ts): every ack status, a node's
 // error, silence, a closed connection; AppendMany's acks; the producer's window; quorum reads;
-// tails and follows; deletes; owners. What each test pins is what the Go and C clients do.
+// tails and follows; deletes; owners. What each test pins is what the Go client does.
 import assert from "node:assert/strict";
 import { after, describe, test } from "node:test";
 
@@ -1174,7 +1174,7 @@ describe("owner", () => {
 });
 
 describe("the error taxonomy (clients/ARCHITECTURE.md)", () => {
-  test("NotSent and Timeout are kinds of Transport; Reclaim of OwnerAnswer; each with its C code", async () => {
+  test("NotSent and Timeout are kinds of Transport; Reclaim of OwnerAnswer; each with its code", async () => {
     const { TransportError, NotSentError: NS, TimeoutError: TO, ReclaimError: RC, OwnerAnswerError: OA, RefusedError: RF, Leader0Error } = await import("../src/index.ts");
     const ns = new NS("x");
     const to = new TO("x");

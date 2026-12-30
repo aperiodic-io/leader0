@@ -235,7 +235,8 @@ fn a_cell_s_host_reads_one_log_at_a_time_and_nothing_of_a_node_that_stops() {
             .is_some_and(|s| s.logs.iter().all(|l| l.next == 2) && s.logs.len() == 2)
     });
     let cfg = n.cfg.clone();
-    let db = |name: &str| leader0_node::summary::Db::open(&dir.path().join(name), 1 << 20).unwrap();
+    let db =
+        |name: &str| leader0_export::summary::Db::open(&dir.path().join(name), 1 << 20).unwrap();
     // (a node is its loop's: the host's asks are run by this thread, the host's calls by another)
     let (tx, asks) = std::sync::mpsc::channel::<crate::export::Ask>();
     let tx = parking_lot::Mutex::new(tx);
@@ -295,7 +296,7 @@ fn a_cell_s_host_reads_a_log_whose_start_went_from_the_first_it_kept() {
         next == Some(40) && kept(&n).is_some_and(|f| f > 0)
     });
     let first = kept(&n).unwrap();
-    let db = leader0_node::summary::Db::open(&dir.path().join("a.redb"), 1 << 20).unwrap();
+    let db = leader0_export::summary::Db::open(&dir.path().join("a.redb"), 1 << 20).unwrap();
     let (tx, asks) = std::sync::mpsc::channel::<crate::export::Ask>();
     let tx = parking_lot::Mutex::new(tx);
     let send = Box::new(move |f| tx.lock().send(f).is_ok());
