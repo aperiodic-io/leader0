@@ -249,7 +249,8 @@ jobs:
       fail-fast: false
       matrix: { sdks: ["TypeScript", "Python, Go"] }
     name: clients (${{ matrix.sdks }})
-    env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node" }
+    # (LEADER0_BIN_DIR: the node and gateway the SDKs' live tests run, tests/gateway/community.*)
+    env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node", LEADER0_BIN_DIR: "${{ github.workspace }}/target/release" }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -265,7 +266,9 @@ jobs:
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with: { go-version-file: clients/go/go.mod, cache-dependency-path: clients/go/go.sum }
       - id: node
-        run: cargo build --release --locked --bin leader0-node
+        run: |
+          cargo build --release --locked -p leader0-cell --bin leader0-node \
+            -p leader0-node-agents --bin leader0-node-single-agents -p leader0-gateway-community --bin leader0-gateway-community
       - name: TypeScript
         if: ${{ !cancelled() && matrix.sdks != 'Python, Go' && steps.node.outcome == 'success' }}
         env: { TS_FUZZ_ITERS: "200000" }
