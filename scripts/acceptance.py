@@ -34,7 +34,7 @@ BUILDS = {
     "agents": ["-p", "leader0-node-agents", "--bin", "leader0-node-single-agents", "-p", "leader0-node", "--features", "leader0-node/enterprise,leader0-node/export,leader0-node/test-util", "--bin", "leader0-node-single"],
 }
 SMOKE = [CORE + "single-node.feature", CORE + "core-cluster.feature"]
-NODES = ("crates/cell/", "crates/storage/", "crates/node/", "crates/wire/", "crates/object/", "crates/acceptance/")
+NODES = ("crates/cell/", "crates/storage/", "crates/node/", "crates/export/", "crates/wire/", "crates/object/", "crates/acceptance/")
 # Under every scenario, so a change of one reaches them all: what the steps and the nodes talk by
 UNDER = ("crates/wire/src/", "clients/rust/src/")
 # (words of a path that say nothing of what it does)

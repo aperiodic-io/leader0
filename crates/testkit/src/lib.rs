@@ -436,6 +436,64 @@ pub async fn sent_by(node: SocketAddr) -> (String, Seen, Sent) {
     (at, seen, sent)
 }
 
+/// A relay to `node` that holds the frames a client sends while `true` is sent on the
+/// channel, and counts them on the returned receiver: a link paused before the node. A
+/// test cancels a request provably in flight with it: polled once, the request's frame is
+/// on its connection's way out, and once the link holds it (the count grows) the whole
+/// frame has left the client and the node has not seen it, so no answer can come. Let go,
+/// the link drops what it held (the sender modelled as gone, one way a cancelled
+/// request's outcome comes out; its owner could not know it) and forwards what is sent
+/// new. (A client that connects while the link is paused is held at its hello.)
+pub async fn paused(
+    node: SocketAddr,
+) -> (
+    SocketAddr,
+    tokio::sync::watch::Sender<bool>,
+    tokio::sync::watch::Receiver<u64>,
+) {
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let via = relay.local_addr().unwrap();
+    let (pause, paused) = tokio::sync::watch::channel(false);
+    let (taken, held) = tokio::sync::watch::channel(0u64);
+    tokio::spawn(async move {
+        while let Ok((from, _)) = relay.accept().await {
+            let (paused, taken) = (paused.clone(), taken.clone());
+            tokio::spawn(async move {
+                let (mut asks, mut answers) = from.into_split();
+                let (mut said, mut to) = TcpStream::connect(node).await.unwrap().into_split();
+                tokio::spawn(async move { tokio::io::copy(&mut said, &mut answers).await });
+                let (mut buf, mut out) = (bytes::BytesMut::new(), bytes::BytesMut::new());
+                let mut on_hold = vec![];
+                while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut asks, &mut buf).await {
+                    if *paused.borrow() {
+                        on_hold.push(f);
+                        taken.send_modify(|n| *n += 1);
+                        continue;
+                    }
+                    // (let go: what the link held died on it, and what is sent new flows)
+                    on_hold.clear();
+                    f.encode_into(&mut out);
+                    if to.write_all(&out).await.is_err() {
+                        break;
+                    }
+                    out.clear();
+                }
+            });
+        }
+    });
+    (via, pause, held)
+}
+
+/// Waits until a paused link (`paused`) holds more than `before` frames: a request sent
+/// through it is then provably in flight, its whole frame held before the node. Fails
+/// after 30 s (a slow runner's frame takes seconds to cross a relay).
+pub async fn frame_held(held: &mut tokio::sync::watch::Receiver<u64>, before: u64) {
+    tokio::time::timeout(Duration::from_secs(30), held.wait_for(|n| *n > before))
+        .await
+        .expect("no frame reached the paused link in 30 s")
+        .unwrap();
+}
+
 #[cfg(test)]
 mod props {
     use super::*;

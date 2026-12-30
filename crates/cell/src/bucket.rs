@@ -1,6 +1,6 @@
 //! A cell's archive: what a segment's objects hold, and which objects a restore takes (the model
 //! `CellBucket`, crates/models/src/cell_bucket.rs). Batches are kept in the mesh's archive
-//! format (`leader0_node::archive`), which outlives the cell's own file formats: a restore is how
+//! format (`leader0_export::archive`), which outlives the cell's own file formats: a restore is how
 //! data crosses a change of those, not one of Core's batch format (format 4 reads no chunk of an
 //! earlier one). What says the rest (floors, owners, positions, moved tenants) is
 //! the `State` of a run. A run is what one call stores: the entries from the first that is not
@@ -12,10 +12,10 @@ use crate::mv::{self, Mark, Page, Pull, Row};
 use crate::restore::{live, own};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use leader0_node::archive::{
+use leader0_export::archive::{
     Entry, Item, decode_chunk, encode_chunk, encode_pack, pack_index, scope,
 };
-use leader0_node::obj::{self, Bucket};
+use leader0_export::obj::{self, Bucket};
 use leader0_node::proto::{Batch, LogId};
 use leader0_node::tier::ObjectStoreConfig;
 use leader0_wire::control::{Command, Suspension};

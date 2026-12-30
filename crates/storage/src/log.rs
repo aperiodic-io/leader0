@@ -4021,13 +4021,22 @@ mod proofs {
             );
             assert!(at <= end);
             // the runs and the key records each start at the section's start, in order: a run
-            // ends at the next one's start (the last at n), a key at the next one's record
-            assert!(keys.first().is_none_or(|k| *k == (0, 0)));
-            for w in keys.windows(2) {
-                assert!(w[0].1 <= w[1].1 && w[0].0 + 10 <= w[1].0);
+            // ends at the next one's start (the last at n), a key at the next one's record.
+            // (Checked on a copy of the keys, read once in order: reading the decoder's vector
+            // where it was, by `windows(2)`, `first` and `last`, took CBMC near 10 GB a harness,
+            // and CI runs two at once on a runner of 16)
+            let mut ks = [(0u32, 0u32); 2];
+            for (i, k) in keys.iter().enumerate().take(ks.len()) {
+                ks[i] = *k;
+            }
+            let ks = &ks[..keys.len().min(ks.len())];
+            assert!(keys.len() <= ks.len());
+            assert!(ks.first().is_none_or(|k| *k == (0, 0)));
+            for i in 1..ks.len() {
+                assert!(ks[i - 1].1 <= ks[i].1 && ks[i - 1].0 + 10 <= ks[i].0);
             }
             assert!(
-                keys.last()
+                ks.last()
                     .is_none_or(|k| k.1 <= n && at + k.0 as u64 + 10 <= end)
             );
         }

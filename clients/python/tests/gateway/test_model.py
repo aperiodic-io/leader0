@@ -14,10 +14,29 @@ import threading
 import time
 import unittest
 import unittest.mock
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 from leader0_client.gateway import Leader0, Leader0Error, Unauthorized
 
 from .fake import Fake
+
+
+class _Refuses(BaseHTTPRequestHandler):
+    """A door that answers every request 401: a refusal that trying again cannot change."""
+
+    def do_GET(self) -> None:
+        body = b'{"error": "unauthorized"}'
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_POST = do_PUT = do_DELETE = do_GET
+
+    def log_message(self, *_: Any) -> None:
+        pass
 
 
 class Model(unittest.TestCase):
@@ -90,9 +109,10 @@ class Model(unittest.TestCase):
     # says nothing; what can change (a connection refused, as while the gateway restarts)
     # must not end it.
     def test_a_tail_ends_on_what_trying_again_cannot_change_and_outlasts_what_it_can(self):
-        def ended(url: str, within: float = 2.0):
-            """What the tail raised, or None if it was still trying after `within` seconds."""
-            said = []
+        def ended(url: str, within: float = 2.0) -> tuple[Exception | None, threading.Thread, list[Exception]]:
+            """What the tail raised (None: still trying after `within` seconds), its thread, and
+            what it has raised by then (filled in while the thread runs)."""
+            said: list[Exception] = []
 
             def run():
                 try:
@@ -103,7 +123,7 @@ class Model(unittest.TestCase):
             t = threading.Thread(target=run, daemon=True)
             t.start()
             t.join(within)
-            return said[0] if said else None
+            return (said[0] if said else None), t, said
 
         # (no such host as the resolver says it, whatever the machine's does with the name)
         def unresolved(host, *args, **kwargs):
@@ -113,7 +133,7 @@ class Model(unittest.TestCase):
 
         resolve = socket.getaddrinfo
         with unittest.mock.patch("socket.getaddrinfo", unresolved):
-            self.assertIsInstance(ended("http://no-such-host.invalid"), socket.gaierror)
+            self.assertIsInstance(ended("http://no-such-host.invalid")[0], socket.gaierror)
 
         with tempfile.TemporaryDirectory() as d:
             key, cert = os.path.join(d, "key.pem"), os.path.join(d, "cert.pem")
@@ -142,31 +162,48 @@ class Model(unittest.TestCase):
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(cert, key)
         untrusted = socket.create_server(("127.0.0.1", 0))
-        self.addCleanup(untrusted.close)
+        untrusted.settimeout(0.05)  # (so accept() notices the socket closed; a blocked one does not)
 
         def handshakes():
             while True:
                 try:
                     conn, _ = untrusted.accept()
+                except TimeoutError:
+                    continue
                 except OSError:
                     return
+                conn.settimeout(None)
                 with contextlib.suppress(OSError), tls.wrap_socket(conn, server_side=True):
                     pass
 
-        threading.Thread(target=handshakes, daemon=True).start()
+        t = threading.Thread(target=handshakes, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 5)
+        self.addCleanup(untrusted.close)
         port = untrusted.getsockname()[1]
-        self.assertIsInstance(ended(f"https://127.0.0.1:{port}"), ssl.SSLCertVerificationError)
+        self.assertIsInstance(ended(f"https://127.0.0.1:{port}")[0], ssl.SSLCertVerificationError)
 
         s = Fake()
         self.addCleanup(s.close)
         Leader0(s.url, "good").append("acme/s", b"x")
         s.garble = True
-        self.assertIsInstance(ended(s.url), ValueError)
+        self.assertIsInstance(ended(s.url)[0], ValueError)
 
         closed = socket.create_server(("127.0.0.1", 0))
         port = closed.getsockname()[1]
         closed.close()
-        self.assertIsNone(ended(f"http://127.0.0.1:{port}", within=0.2))
+        still, t, said = ended(f"http://127.0.0.1:{port}", within=0.2)
+        self.assertIsNone(still)
+        # (end the thread: a door on the port that refuses for good. Left trying, it would dial
+        # the port for the rest of the process, and a later test's server that binds the port
+        # would read its HTTP request as a frame of the binary protocol — issue #325)
+        door = ThreadingHTTPServer(("127.0.0.1", port), _Refuses)
+        threading.Thread(target=door.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(door.server_close)
+        self.addCleanup(door.shutdown)
+        t.join(5)
+        self.assertFalse(t.is_alive(), "the tail tries on, though the port refuses for good")
+        self.assertIsInstance(said[0], Unauthorized)
 
 
 if __name__ == "__main__":

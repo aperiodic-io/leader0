@@ -18,6 +18,7 @@ pub mod archive;
 pub mod bucket;
 pub mod cli;
 pub mod clock;
+pub mod config;
 pub mod copy;
 pub mod core;
 pub mod dedup;
