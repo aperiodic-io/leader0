@@ -226,7 +226,7 @@ To `leader0-wire`, in two modules behind the feature `serve`, which is off by de
 | Module | Holds | From |
 |---|---|---|
 | `leader0_wire::keys` | `parse_key`, `digest`, `constant_time_eq`, `is_id`, `LEDGER`, `reaches_ledger`, the audit stream's name, the key's times, `Presented` | `crates/node/src/keys.rs`, whole |
-| `leader0_wire::serve` | what any server of the protocol checks: `Need`, `need`, `names_its_writers`, `answer_bound`, `TokenConfig`, `key_allows`, `TlsConfig`, `warn_unbounded`, `Limiter`, `rate_key`, `Feeds`, `Stalled`, `retried`, the connection's bounds, `private_dir`, `private_file` | `node.rs`, `node/config.rs`, `node/feeds.rs`, `stalled.rs` |
+| `leader0_wire::serve` | what any server of the protocol checks: `Need`, `need`, `names_its_writers`, `answer_bound`, `TokenConfig`, `key_allows`, `TlsConfig`, `warn_unbounded`, `Limiter`, `rate_key`, `Feeds`, `Stalled`, `retried`, the connection's bounds, `private_dir`, `private_file` | `node.rs`, `leader0-export`'s `config.rs`, `node/feeds.rs`, `stalled.rs` |
 
 - **The key code moves and is never copied.** The file moves whole, in a pull request that changes
   nothing else, so its diff is a rename. The old paths go in the same pull request, with no

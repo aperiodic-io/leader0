@@ -55,7 +55,7 @@ The cell links `leader0-node` for more than the export. Today it uses all of the
 
 | From `leader0-node` | Used by the cell for | Size there |
 |---|---|---:|
-| `node::{NodeConfig, StreamConfig, PeerConfig}` | its whole config. `node.rs::unserved` lists ~30 mesh fields it ignores and ~15 it refuses | `node/config.rs` 1,035 |
+| `node::{NodeConfig, StreamConfig, PeerConfig}` | its whole config. `node.rs::unserved` lists ~30 mesh fields it ignores and ~15 it refuses | `node/config.rs` 1,035 (now `leader0-export`'s `config.rs`, E1) |
 | `export::{Exporter, Host, ExportConfig, ids}` | the Parquet + Delta export | `export*` 17,569 (Iceberg 4,686 of it) |
 | `archive`, `obj::Bucket`, `tier::ObjectStoreConfig` | the off-site archive and `restore` | 1,026 + 672 + a struct of `tier.rs` (4,838) |
 | `node::digests` | dedup's digest | small |
