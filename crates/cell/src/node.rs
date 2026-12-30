@@ -1887,7 +1887,7 @@ impl Node {
                 let _ = tx.send(b);
                 let _ = waker.wake();
             };
-            let got = s.run(&|d| say(Back::Rotten(run, d)));
+            let got = caught(|| s.run(&|d| say(Back::Rotten(run, d))));
             say(Back::Scrubbed(run, to, got));
         })?;
         self.scrubs = Some(Scrubs(stop, Some(t)));

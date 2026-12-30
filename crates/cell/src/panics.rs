@@ -11,8 +11,12 @@
 //! - `scrub` runs in `caught`: a scrub that panicked says it failed, and the next may start;
 //! - `send-copy` serves one peer's copy of the files: the peer sees the connection cut and asks
 //!   again;
-//! - `still` says a lent connection is still held, and `name` looks up a peer: each is asked
-//!   again by the loop, and neither holds anything the node's promises rest on.
+//! - `still` says a lent connection is still held, and `name` looks up a peer (a name that does
+//!   not resolve is no answer, and a thread that died says nothing): each is asked again by the
+//!   loop, and neither holds anything the node's promises rest on;
+//! - `export` makes the passes of the exports: a panic ends its passes, the node's own promises
+//!   do not rest on them, and the log says where;
+//! - the unnamed `report` thread only tells; its panic loses a report.
 
 /// The threads whose panic ends the process (`std::thread::Builder::name`).
 const CORE: [&str; 1] = ["log"];

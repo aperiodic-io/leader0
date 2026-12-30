@@ -537,8 +537,10 @@ impl Node {
                 return;
             };
             let checked = decode_append(b).map(|(copies, batch)| {
-                if let Ok(b) = Batch::parse(batch.clone()) {
-                    crate::panics::fault(|| format!("append {}", b.id.log.stream));
+                if cfg!(any(test, feature = "test-util")) {
+                    if let Ok(b) = Batch::parse(batch.clone()) {
+                        crate::panics::fault(|| format!("append {}", b.id.log.stream));
+                    }
                 }
                 let crc = ack_crc(batch_ident(&batch));
                 (copies, self.checked(t, &batch).err(), batch, crc)

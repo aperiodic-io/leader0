@@ -49,3 +49,4 @@ Feature: A node whose core thread panics stops and comes back whole; a read that
     When node 0 is started
     Then every acknowledged batch is held by all 1 nodes
     When a writer appends 5 batches of 100 bytes to stream "session-2" with 1 copy
+    Then every acknowledged batch is held by all 1 nodes
