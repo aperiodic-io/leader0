@@ -3768,7 +3768,8 @@ there (the scenarios of `features/export*.feature` do that), and Iceberg (the sa
 **A cell's config (`crates/cell/src/config.rs`).** What an operator writes is read into `CellConfig`, which
 holds only what a cell serves (`deny_unknown_fields`, of its classes too). `config::props`: each setting that was
 dropped, each not built yet, and each of the mesh is refused by its name, saying which, whatever its value;
-an unknown field is refused by its name, at the top or in a class (256 random names each); and a config of
+an unknown field is refused by its name, at the top or in a class (256 random names each), and one that a
+section does not know (`tls`, a token, `object_store`) with the section's; and a config of
 what a cell serves becomes the engine's `NodeConfig` as the releases before's parse made it (256 random
 configs of the served fields, a class among them), so the change refuses settings and changes no served
 one. Not verified: that `CellConfig` names every `NodeConfig` field the engine reads (read, at the code: each
