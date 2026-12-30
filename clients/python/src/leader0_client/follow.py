@@ -348,9 +348,10 @@ class Home:
         # (none is walked for one append: only a move, or the home's connection's end, goes over all)
         self.out: OrderedDict[Out, None] = OrderedDict()
         self._due: OrderedDict[Out, None] = OrderedDict()  # those to be sent to it, once it is reached
-        self.count = 0  # which home this is, counted
+        self.count = -1  # which home this is, counted (0 once begun below: none begun by an answer yet)
         self.since = -math.inf  # since when it is
         self._stored = Stores()  # when it last stored an append, and what other nodes took
+        self._own = False  # it stored one of its own appends since it became the home (listed)
         self._failed = 0  # how many homes in a row failed the appends, none answering one
         self._watched = False
         self.begin(at)
@@ -361,6 +362,11 @@ class Home:
         self._link = link  # what the appends go out on, once the home is reached
         self._dials = False
         self._rest = 0  # after how many rounds of nodes that failed them it is dialled
+        # (a home of its own, as ``go`` makes one: a late ack of the one before is not its own,
+        # nor is what another node took then)
+        self.count += 1
+        self._stored.moved()
+        self._own = False
 
     def go(self, to: int, rest: int = 0) -> None:
         """Node ``to`` is the home from now on, and is sent all that is waited for."""
@@ -368,8 +374,20 @@ class Home:
         self.count += 1
         self.since = asyncio.get_running_loop().time()
         self._stored.moved()
+        self._own = False
         self._due = OrderedDict.fromkeys(o for o in self.out if o.refused is None)
         self._flush()
+
+    def _took(self, by_home: bool, since: float, now: float) -> None:
+        """An append that waited since ``since`` was stored at ``now``, by the home or another node."""
+        self._stored.stored(by_home, since, now)
+        self._own = self._own or by_home
+
+    def listed(self, first: int) -> int:
+        """The node the appends are to go to, now that an answer that names a leader lists ``first``
+        first: the home if it stored one of its own appends since it became the home, else
+        ``first`` (R21, rule 6). A home that fails is left by the rules of failure all the same."""
+        return self.at if self._own else first
 
     def _next(self) -> None:
         """The home failed its appends: the next node in turn is the home, whoever leads, after the
@@ -537,7 +555,7 @@ class Home:
                 t.add_done_callback(o.alone.discard)
         elif by_home and self._c._settle(o.tries, err, kind, ack) == (True, None):
             now = asyncio.get_running_loop().time()  # (another node's ack told it first)
-            self._stored.stored(True, now, now)
+            self._took(True, now, now)
         if left:
             self._next()
 
@@ -569,7 +587,7 @@ class Home:
         for t in list(o.alone):
             t.cancel()
         if out is None:
-            self._stored.stored(by_home, o.since, asyncio.get_running_loop().time())
+            self._took(by_home, o.since, asyncio.get_running_loop().time())
         elif o.tries.unknown and not isinstance(out, OutcomeUnknown):
             reason = out.reason if isinstance(out, Refused) else ""
             out = OutcomeUnknown(f"{out}, after an attempt whose outcome was unknown", reason)

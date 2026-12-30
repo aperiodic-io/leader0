@@ -394,6 +394,8 @@ type moves struct {
 	failed, turn, old int
 	// when the home last stored one, and since when those another node took waited
 	stored stores
+	// it stored one of its own appends since it became the home (listed)
+	own bool
 	// what looks after them (watch), and when it does so next (zero: not while none waits)
 	timer *time.Timer
 	looks time.Time
@@ -436,7 +438,7 @@ func (g *gate) give(o *outgoing) {
 	g.wait(o)
 	switch {
 	case g.count == 0:
-		if first && !g.stored.ever() {
+		if first && !g.own {
 			g.at = o.node
 		}
 		g.count, g.turn, g.since = 1, g.at, o.start
@@ -446,12 +448,12 @@ func (g *gate) give(o *outgoing) {
 	g.flush(o.cl)
 }
 
-// start makes `home` the first home: the node that a node's answer lists first. One that stored an
-// append stays (R21, rule 6).
+// start makes `home` the first home: the node that a node's answer lists first. One that stored one
+// of its own appends stays (R21, rule 6: listed).
 func (g *gate) start(cl *Client, home int) {
-	if !g.stored.ever() && (g.count == 0 || g.at != home) {
-		g.move(home)
-		g.turn = home
+	if to := g.listed(home); g.count == 0 || g.at != to {
+		g.move(to)
+		g.turn = to
 		g.flush(cl)
 	}
 }
@@ -462,6 +464,7 @@ func (g *gate) move(to int) {
 	g.count++
 	g.since = time.Now()
 	g.stored.moved()
+	g.own = false
 	g.sent = g.head
 	for _, o := range g.out[g.head:] {
 		o.due = o.refused == nil && !o.done
@@ -574,7 +577,7 @@ func (o *outgoing) take(a answer, home uint64) {
 	switch {
 	case o.done && settled && err == nil && byHome: // (another node told it first)
 		now := time.Now()
-		g.stored.store(true, now, now)
+		g.took(true, now, now)
 	case o.done:
 	case settled && err == nil:
 		g.finish(o, nil, byHome)
@@ -681,7 +684,7 @@ func (g *gate) finish(o *outgoing, err error, byHome bool) {
 		g.head, g.sent = 0, g.sent-g.head
 	}
 	if err == nil {
-		g.stored.store(byHome, o.start, time.Now())
+		g.took(byHome, o.start, time.Now())
 	} else if home := o.node % len(o.cl.addrs); o.refused == nil && !o.cl.leads() && o.cl.from(home) == o.at {
 		// (unsettled at its deadline: sent again, it goes to the next node)
 		g.at = (o.at + 1) % len(o.cl.addrs)
@@ -756,8 +759,21 @@ func (s *stores) begins(now time.Time) {
 // moved notes that the home moved: those another node took are forgotten.
 func (s *stores) moved() { s.elsewhere, s.took = time.Time{}, time.Time{} }
 
-// ever is whether one was stored, by the home or another node.
-func (s *stores) ever() bool { return !s.home.IsZero() || !s.elsewhere.IsZero() }
+// took notes an append that waited since `since`, stored at `now` by the home or another node.
+func (g *gate) took(byHome bool, since, now time.Time) {
+	g.stored.store(byHome, since, now)
+	g.own = g.own || byHome
+}
+
+// listed is the node the appends are to go to, now that an answer that names a leader lists `first`
+// first: the home if it stored one of its own appends since it became the home, else `first` (R21,
+// rule 6). A home that fails is left by the rules of failure all the same.
+func (g *gate) listed(first int) int {
+	if g.own {
+		return g.at
+	}
+	return first
+}
 
 // late is when the appends have waited lateAfter, none stored by the home in that time (zero: none waits); one
 // past its deadline is told so.

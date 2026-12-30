@@ -417,6 +417,43 @@ async def test_model_a_move_or_a_pause_forgets_what_another_node_took(k: Nodes) 
     assert st.elsewhere == math.inf, vars(st)
 
 
+@test(3)
+async def test_model_a_first_home_begun_again_is_a_home_of_its_own(k: Nodes) -> None:
+    """Why: a producer whose appends begin at another home (its move, ``Producer._move``) starts it
+    as ``go`` starts one: what another node took is forgotten, and the home is counted anew, so a
+    late ack of the home left is not the new one's own (Rust's
+    ``a_late_ack_of_the_home_left_is_not_the_new_home_s_own``)."""
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    await k.put(p)
+    await p.sync()
+    h = p._moves
+    st, was = h._stored, h.count
+    st.stored(False, now(), now())
+    h.begin(1)
+    assert (st.elsewhere, st.took, h.count) == (math.inf, math.inf, was + 1), vars(st)
+
+
+@test(3)
+async def test_model_a_listed_node_takes_a_home_that_stored_none_of_its_own_as_every_sdk_does(k: Nodes) -> None:
+    """Why (R21, rule 6): a home that stored one of its own appends since it became the home stays
+    when an answer that names a leader lists another first; any other gives way. A home that fails
+    is left all the same, and the next starts with none of its own stored. The runs every SDK takes
+    (``first`` of conformance/follow.json)."""
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    for run in json.loads(RUNS.read_text())["first"]:
+        h = follow.Home(p._c, "s0", run["home"], p)
+        for s in run["steps"]:
+            if "stored" in s:
+                h._took(s["stored"] == "home", now(), now())
+            if s.get("fails"):
+                h._next()
+            at = h.listed(s["listed"]) if "listed" in s else h.at
+            if "to" in s:
+                assert at == s["to"], run["name"]
+
+
 def test_props_asking_decides_as_the_rules_read() -> None:
     """Why: for any answers in any order, it goes where the rules say, over all that was said."""
     r = random.Random(21)
@@ -561,7 +598,7 @@ async def test_model_a_home_that_fails_is_not_the_next_in_its_own_turn(k: Nodes)
     await asyncio.sleep(0.005)
     k[1].kill()
     assert await k.told(p, one) <= 0.01
-    assert home(p) == 2 and p._moves.count == 2
+    assert home(p) == 2 and p._moves.count == 3
 
 
 @test(4)
@@ -598,7 +635,7 @@ async def test_model_a_dial_of_a_home_left_meanwhile_moves_nothing(k: Nodes) -> 
     k.elect(1, 2, 1, 2)
     assert await k.told(p, await k.put(p)) <= 0.13
     await asyncio.sleep(1)
-    assert home(p) == 1 and p._moves.count == 1
+    assert home(p) == 1 and p._moves.count == 2
     assert k[1].sent == seqs(0, 0) and not k[2].sent
 
 
