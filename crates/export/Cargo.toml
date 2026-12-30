@@ -20,7 +20,8 @@ sim = []
 # export's items those tests read, hidden)
 test-util = []
 # (the export's small reads and commits of its ids, as its own tests have them: leader0-node's
-# tests alone, by their dev-dependency; never a binary's build)
+# tests, by their dev-dependency, and the binaries a workspace test run builds with them (feature
+# unification); never a shipped or an acceptance build: scripts/shipped-features.sh)
 test-sizes = []
 
 [dependencies]

@@ -446,7 +446,7 @@ already runs a gateway. B would build a general feature for one user of it.
 - **`crates/table`**: what writes a table, with no edge to the node or to `leader0-storage`, whose
   positions and clock it uses today and gets through the trait (floors, classes and the log are
   asked through a trait that the node implements): the Delta and Iceberg logs, Parquet, the
-  partitions, compaction, checkpoints. It comes out of `crates/node/src/export.rs` and its modules,
+  partitions, compaction, checkpoints. It comes out of `crates/export/src/export.rs` and its modules,
   and the node's exporter uses it for the envelope and for `columns`, as today.
 - **`apps/traces`**: `leader0-gateway-community export-traces --config`. It reads with a consumer,
   asks for accept times (`ReadCursor`'s `times`), decodes chains as any reader does, and writes the
