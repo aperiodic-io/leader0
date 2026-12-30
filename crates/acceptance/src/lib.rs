@@ -5137,27 +5137,6 @@ pub fn last_start(log: &str) -> Vec<&str> {
     lines[from..].to_vec()
 }
 
-#[then(regex = r"^node (\d+)'s log says how far each phase of its recovery was$")]
-pub async fn recovery_logged(w: &mut Mesh, i: usize) {
-    let phases = [
-        "log segments",
-        "index replay",
-        "compacted replay",
-        "dedup window",
-    ];
-    let on_the_way = phases_logged(w, i, &phases);
-    // the dedup window's records are all of the log here (written within it): a line of
-    // that phase on the way says so
-    let held = w.status(i).await.unwrap().batches;
-    if let Some(l) = (on_the_way.iter()).find(|l| field(l, "phase") == Some("dedup window")) {
-        assert_eq!(field(l, "unit"), Some("records"), "{l}");
-        assert!(
-            field(l, "total").unwrap().parse::<u64>().unwrap() >= held,
-            "{l}"
-        );
-    }
-}
-
 #[then(regex = r"^node (\d+)'s log says how far each phase of its recovery from its snapshot was$")]
 pub async fn cell_recovery_logged(w: &mut Mesh, i: usize) {
     phases_logged(w, i, &["snapshot", "log segments", "log replay"]);
@@ -5201,17 +5180,6 @@ pub async fn killed_starting(w: &mut Mesh, i: usize, times: u32) {
         tokio::time::sleep(Duration::from_millis(3 + 12 * k as u64)).await;
         w.kill(i);
     }
-}
-
-#[then(regex = r"^node (\d+)'s last start replayed the index of fewer than (\d+) records$")]
-pub async fn replayed_fewer(w: &mut Mesh, i: usize, n: u64) {
-    let log = plain(&w.node_log(i));
-    let steps = recovered_steps(&log, "index replay");
-    let held = w.status(i).await.unwrap().batches;
-    assert!(
-        steps < n && n < held,
-        "{steps} records replayed of {held}:\n{log}"
-    );
 }
 
 #[then(regex = r"^node (\d+)'s last start applied fewer than (\d+) log entries past its snapshot$")]
@@ -7839,7 +7807,6 @@ pub async fn batches_in_ram(w: &mut Mesh, secs: u64, i: usize, n: u64) {
     }
 }
 
-/// The commit delay's waits a node began since its start (`leader0_commit_delay_waits_total`).
 /// `leader0_logs_held_at_gap` of node `i` is `n` within `secs`.
 #[then(
     regex = r"^within (\d+) seconds node (\d+)'s metrics count (\d+) writer logs? held at a gap$"
@@ -7857,12 +7824,6 @@ pub async fn held_at_gap(w: &mut Mesh, secs: u64, i: usize, n: u64) {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-#[then(regex = r"^node (\d+)'s metrics count (no wait|waits) of the commit delay$")]
-pub async fn commit_delay_waits(w: &mut Mesh, node: usize, how: String) {
-    let n = metric(w, node, "leader0_commit_delay_waits_total").await;
-    assert_eq!(n > 0, how == "waits", "{n} waits");
 }
 
 /// A metric of a node without labels.
@@ -9031,6 +8992,48 @@ pub async fn fork_not_in_build(w: &mut Mesh, i: usize, stream: String) {
     assert!(e.contains("a fork is not in this build"), "{e}");
 }
 
+/// The first batch of the last writer, fetched from node `i` and parsed as a client does: the
+/// parse's refusal, if there is one.
+pub async fn fetch_first_parse(w: &Mesh, i: usize) -> Result<(), String> {
+    let ws = w.writers.last().unwrap();
+    let id = BatchId {
+        log: LogId {
+            stream: ws.stream.clone(),
+            writer: ws.name.clone(),
+            epoch: ws.epoch,
+        },
+        first_seq: 0,
+    };
+    let body = Bytes::from(serde_json::to_vec(&Control::Fetch { ids: vec![id] }).unwrap());
+    let f = w
+        .client()
+        .call(i, Kind::Control, body)
+        .await
+        .expect("fetch");
+    assert_eq!(f.kind, Kind::Batches);
+    assert!(f.body.len() > 8, "no batch served: {:?}", f.body);
+    let n = u32::from_le_bytes(f.body[..4].try_into().unwrap()) as usize;
+    // (the batch served is the rewritten one, not an empty answer that fails to parse as well)
+    assert!(
+        n >= 4 && f.body.len() >= 4 + n && &f.body[4..7] == b"PCB",
+        "{:?}",
+        f.body
+    );
+    Batch::parse(f.body.slice_ref(&f.body[4..4 + n]))
+        .map(|_| ())
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// A cell does not look into the batches of its log when it starts: it serves them as stored, and
+/// a client's decoder refuses one of a format it does not read, naming the format.
+#[then(regex = r#"^the first batch node (\d+) serves is refused by a client, saying "([^"]+)"$"#)]
+pub async fn first_batch_refused(w: &mut Mesh, i: usize, said: String) {
+    let e = fetch_first_parse(w, i)
+        .await
+        .expect_err("a batch of another format");
+    assert!(e.contains(&said), "{e}");
+}
+
 /// The first batch in node `i`'s log rewritten to say format `format` (its uncompressed magic,
 /// `PCB<format>`), its checksum and its record's made good again: a log whose oldest batch
 /// another release wrote (crates/storage/src/record.rs: magic, len, CRC-32C of
@@ -9039,13 +9042,32 @@ pub async fn fork_not_in_build(w: &mut Mesh, i: usize, stream: String) {
     regex = r"^the first batch in node (\d+)'s log is rewritten as format (\d+), under valid checksums$"
 )]
 pub async fn rewrite_batch_format(w: &mut Mesh, i: usize, format: u8) {
-    let path = w.root().join(format!("n{i}/log/seg-{:016}.log", 1));
+    let path = std::fs::read_dir(w.log_dir(i))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name().unwrap().to_string_lossy().starts_with("seg-")
+                && p.extension().is_some_and(|x| x == "log")
+        })
+        .min()
+        .unwrap();
     let mut b = std::fs::read(&path).unwrap();
-    let (at, len) = records(&path).1[0];
+    // (a cell's record holds an entry: the first record that holds a batch, the batch at its end)
+    let (at, len) = records(&path)
+        .1
+        .into_iter()
+        .find(|&(at, len)| {
+            let rec = &b[at as usize..at as usize + len];
+            rec.windows(4)
+                .any(|x| &x[..3] == b"PCB" && x[3].is_ascii_digit())
+        })
+        .expect("a record of a batch");
     let rec = &mut b[at as usize..at as usize + len];
-    let key = u16::from_le_bytes(rec[12..14].try_into().unwrap()) as usize;
-    let batch = &mut rec[record::HEADER + key..];
-    assert_eq!(&batch[..3], b"PCB", "an uncompressed batch");
+    let from = rec
+        .windows(4)
+        .position(|x| &x[..3] == b"PCB" && x[3].is_ascii_digit())
+        .unwrap();
+    let batch = &mut rec[from..];
     batch[3] = b'0' + format;
     let end = batch.len() - 4;
     let crc = crc32c::crc32c(&batch[..end]);

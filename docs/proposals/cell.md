@@ -176,6 +176,7 @@ packs alone are read and do nothing. A restore from the archive is built.
 ## Known limits
 
 - **An event sent again under its dedup key just after a new leader took over may be stored twice**; a consumer of the SDK still delivers it once.
+- **A cell does not check its log's batch formats at its start.** A batch of another format is stored and served as it is, and every SDK's decoder refuses it, naming the format (`formats.feature`).
 
 ## Not decided here
 

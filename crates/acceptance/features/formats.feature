@@ -1,4 +1,4 @@
-@formats @community
+@formats @core
 Feature: A node refuses data of another format than it reads, before it writes anything
   A release that changes a format bumps its version. A node rolled back onto a log
   a newer release wrote, or sent a batch of a newer format, refuses it and says so: which file,
@@ -64,15 +64,18 @@ Feature: A node refuses data of another format than it reads, before it writes a
     And node 0 acknowledges the batch again as a retry
     And stream "s" holds 1 event on node 0
 
-  # The log's files keep their format where only the batches in them changed theirs: a node that
-  # did not look would start, and fail each read of what it holds.
-  Scenario Outline: A node refuses to start on a log whose batches are of another format, and changes nothing in its data directory
+  # The log's files keep their format where only the batches in them changed theirs. A cell does
+  # not look into its batches at its start: it serves them as stored, and a client's decoder
+  # refuses each one, naming the format (a node of the old engine refused to start).
+  Scenario Outline: A client is refused the batches of a log of another format, and reads them again once they are of the format a node reads
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 10 batches of 1000 bytes with 1 copy
     And node 0 is stopped
     And the first batch in node 0's log is rewritten as format <format>, under valid checksums
-    Then node 0 refuses to start, saying "<said>", and writes nothing in its data directory
-    When the first batch in node 0's log is rewritten as format 4, under valid checksums
+    And node 0 is started
+    Then the first batch node 0 serves is refused by a client, saying "<said>"
+    When node 0 is stopped
+    And the first batch in node 0's log is rewritten as format 4, under valid checksums
     And node 0 is started
     Then every acknowledged batch is readable from node 0
 
