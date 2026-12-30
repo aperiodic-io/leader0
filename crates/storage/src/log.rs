@@ -11,9 +11,8 @@
 //!   into place on a roll. A background thread keeps `Config::spares` of them.
 //! - `MANIFEST`: two checksummed slots, written alternately: segments, generations, the retention
 //!   floor. The manifest is a cache of what the segment headers already say: a successor segment
-//!   with a valid header and contiguous LSNs is adopted even if the manifest missed it. Its
-//!   segments may have gaps between them, where one was dropped from the middle of the log
-//!   (`Log::drop_segments`); an LSN in a gap reads as one below the floor.
+//!   with a valid header and contiguous LSNs is adopted even if the manifest missed it. A log is
+//!   always one contiguous run from its floor to its end.
 //!
 //! Durability: `append` returns after `fdatasync`, or, with a deferred flush
 //! (`Config::flush_delay_ms`), once written: the fsync then follows within the delay or once
@@ -53,12 +52,12 @@ const IDX_MAGIC: u32 = u32::from_le_bytes(*b"PCIX");
 const MF_MAGIC: u32 = u32::from_le_bytes(*b"PCMF");
 /// The manifest's version: 3 says the active segment is written with write caching
 /// (`Manifest::caching`), which recovery decides a lost tail by, and is written only then: a log
-/// written with an fsync per group writes 2, which lists segments with gaps between them, where
-/// a segment was dropped from the middle of the log, and is read as a log written without
+/// written with an fsync per group writes 2, and is read as a log written without
 /// caching (the fail-closed reading: damage before a later group is refused, never dropped as
-/// a lost tail). Both are this release's.
+/// a lost tail). Both are this release's. A log is one contiguous run of segments: a manifest
+/// listing a gap between two is not whole and is refused on open.
 const MF_VERSION: u32 = 3;
-/// The oldest manifest format this build reads: 2, its own without caching. 1 (no gaps), of the
+/// The oldest manifest format this build reads: 2, its own without caching. 1, of the
 /// releases before, is refused by name (`older_manifest`).
 const OLDEST_MF_VERSION: u32 = 2;
 /// A segment's format, the format of the records it holds (`record::FORMAT`): 3 holds records
@@ -689,9 +688,6 @@ struct Shared {
     next_lsn: Bound,
     cache: RwLock<TailCache>,
     cache_hits: AtomicU64,
-    /// The segments listed have a gap between two of them (`Log::drop_segments`): a reader
-    /// then looks for the segment of an LSN before it answers.
-    holes: AtomicBool,
     /// Why the index write a roll handed off failed (`Log::roll`): the log is fenced from
     /// then on, as by a failed fsync of its own (`Log::refuse_if_failed`).
     seal_failed: OnceLock<String>,
@@ -878,10 +874,8 @@ impl Reader {
         {
             let mut hits = 0u64;
             let c = s.cache.read().unwrap();
-            // (a hole's records may be in the cache: a segment of copies sealed just before)
-            let holes = s.holes.load(Ordering::Acquire);
             for (i, &lsn) in lsns.iter().enumerate() {
-                if !(first..next).contains(&lsn) || holes && self.trimmed(lsn) {
+                if !(first..next).contains(&lsn) {
                     continue;
                 }
                 if let Some(b) = c.get_payload(lsn) {
@@ -980,18 +974,8 @@ impl Reader {
     }
 
     /// Below the retention floor.
-    /// Below the floor, or in a hole: a sealed segment dropped from the middle of the log.
     fn trimmed(&self, lsn: Lsn) -> bool {
-        let s = &self.shared;
-        if lsn < s.first_lsn.load(Ordering::Acquire) {
-            return true;
-        }
-        if !s.holes.load(Ordering::Acquire) {
-            return false;
-        }
-        let segs = s.segs.read().unwrap();
-        let i = segs.partition_point(|g| g.base_lsn <= lsn);
-        i == 0 || (segs[i - 1].sealed.load(Ordering::Acquire) && lsn >= segs[i - 1].end_lsn())
+        lsn < self.shared.first_lsn.load(Ordering::Acquire)
     }
 
     /// Index entries from `from`, at most `limit`, of durable records only (a sealed segment's
@@ -1049,21 +1033,6 @@ impl Reader {
         };
         let seg = seg.ok_or_else(|| Error::Invalid(format!("no segment starts at {base}")))?;
         seg.each_keys(chunk, &mut f)
-    }
-
-    /// The segment that started at `base` is no longer in the log: below its floor or dropped
-    /// from its middle (the store's ranges in it are gone; the Emptiest model's
-    /// `gone_by_listing`).
-    pub fn gone(&self, base: Lsn) -> bool {
-        let s = &self.shared;
-        if base < s.first_lsn.load(Ordering::Acquire) {
-            return true;
-        }
-        if !s.holes.load(Ordering::Acquire) {
-            return false;
-        }
-        let segs = s.segs.read().unwrap();
-        segs.binary_search_by_key(&base, |g| g.base_lsn).is_err()
     }
 
     /// The sealed segments in the log: (first LSN, end LSN), oldest first.
@@ -1260,19 +1229,18 @@ impl Manifest {
     /// What every manifest this log writes holds (TigerStyle R1, paired): segment ids strictly
     /// increasing, generations never decreasing (the open adopts a segment the manifest missed
     /// of the generation before the next one: `Log::open`), both below the next ones, every
-    /// segment but the last sealed, and each sealed one ending at or before where the next
-    /// begins (a gap: a segment dropped from the middle, `Log::drop_segments`). Checked on
-    /// load, as damage the checksum missed (`open_manifest`), and asserted before each write
-    /// (`write_manifest`).
+    /// segment but the last sealed, and each sealed one ending where the next begins (a log is
+    /// one contiguous run). Checked on load, as damage the checksum missed (`open_manifest`),
+    /// and asserted before each write (`write_manifest`).
     fn whole(&self) -> std::result::Result<(), String> {
         for w in self.segs.windows(2) {
             let (a, b) = (&w[0], &w[1]);
             if a.id >= b.id || a.generation > b.generation {
                 return Err(format!("segment {} listed after {}", b.id, a.id));
             }
-            if !a.sealed || a.end_lsn > b.base_lsn {
+            if !a.sealed || a.end_lsn != b.base_lsn {
                 return Err(format!(
-                    "segment {} does not end before {} begins",
+                    "segment {} does not end where {} begins",
                     a.id, b.id
                 ));
             }
@@ -1401,11 +1369,6 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
 }
 fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
-}
-
-/// Whether two segments the manifest lists have a gap between them.
-fn has_holes(m: &Manifest) -> bool {
-    m.segs.windows(2).any(|w| w[0].end_lsn < w[1].base_lsn)
 }
 
 /// Makes what the page cache holds of `file` durable, then drops the file's clean pages, so
@@ -2243,15 +2206,11 @@ impl Log {
                 return Ok(true);
             }
             // one among them the manifest does not list: an empty one the open dropped
-            // (`grow_empty`) goes, and one that starts in a gap of the manifest, dropped from
-            // the middle of the log (`drop_segments`; Emptiest's `sweep_holes`); one that holds
-            // a record elsewhere is a manifest that lost it, refused
+            // (`grow_empty`) goes; one that holds a record elsewhere is a manifest that lost
+            // it, refused
             let path = seg_path(dir, id);
             let f = File::open(&path)?;
-            let in_gap =
-                |b: Lsn| (manifest.segs.windows(2)).any(|w| w[0].end_lsn <= b && b < w[1].base_lsn);
             let held = match read_seg_header(&f) {
-                Some((_, _, b)) if in_gap(b) => false,
                 Some((_, g, b)) => !scan(&f, g, b, None, None)?.entries.is_empty(),
                 None => true,
             };
@@ -2310,7 +2269,6 @@ impl Log {
                 ..Default::default()
             }),
             cache_hits: AtomicU64::new(0),
-            holes: AtomicBool::new(has_holes(&manifest)),
             seal_failed: OnceLock::new(),
             indexed: Default::default(),
         });
@@ -3281,17 +3239,6 @@ impl Log {
         self.drop_until_with(end, true)
     }
 
-    /// Drops the sealed segments that start at `bases`, wherever they lie (the cleaner's
-    /// emptiest: the Emptiest model, `crates/models/src/emptiest.rs`), as `drop_until_with` the
-    /// oldest: everything written made durable first, the manifest written without them, then
-    /// their files removed or recycled. The first LSN moves only when the first segment goes.
-    /// Returns the new first LSN.
-    pub fn drop_segments(&mut self, bases: &[Lsn], recycle: bool) -> Result<Lsn> {
-        let (floor, files) = self.begin_drop_segments(bases, recycle)?;
-        files.finish()?;
-        Ok(floor)
-    }
-
     /// `drop_until`, and with `recycle` false no dropped file becomes a spare: a spare keeps
     /// the bytes it held until a roll writes over them, and what a delete dooms must leave the
     /// disk (the owner's deletion bound).
@@ -3317,22 +3264,9 @@ impl Log {
     /// `finish` removes or recycles the files off the log's lock (a crash before `finish`
     /// sweeps any segment below the manifest's first on the next open).
     pub fn begin_drop(&mut self, end: Lsn, recycle: bool) -> Result<(Lsn, DropFiles)> {
-        let bases: Vec<Lsn> = (self.manifest.segs.iter())
-            .take_while(|s| s.sealed && s.end_lsn <= end)
-            .map(|s| s.base_lsn)
-            .collect();
-        self.begin_drop_segments(&bases, recycle)
-    }
-
-    /// The durable part of `drop_segments`, as `begin_drop` is of `drop_until_with`.
-    pub fn begin_drop_segments(
-        &mut self,
-        bases: &[Lsn],
-        recycle: bool,
-    ) -> Result<(Lsn, DropFiles)> {
         self.flush()?; // a fenced log refuses
         let ids: HashSet<u64> = (self.manifest.segs.iter())
-            .filter(|s| s.sealed && bases.contains(&s.base_lsn))
+            .take_while(|s| s.sealed && s.end_lsn <= end)
             .map(|s| s.id)
             .collect();
         if ids.is_empty() {
@@ -3356,12 +3290,10 @@ impl Log {
             old <= floor && floor <= self.next_lsn(),
             "retention moved the floor from {old} to {floor}"
         );
-        let holes = has_holes(&m);
         self.manifest = m;
         let mut segs = self.shared.segs.write().unwrap();
         // (under the segments' lock: a reader that sees either sees both)
         self.shared.first_lsn.store(floor, Ordering::Release);
-        self.shared.holes.store(holes, Ordering::Release);
         segs.retain(|g| !ids.contains(&g.id));
         assert!(
             segs.iter()
@@ -4565,192 +4497,6 @@ mod props_fsync {
 }
 
 #[cfg(test)]
-mod props_holes {
-    //! A segment dropped from the middle of the log (an earlier change; the Emptiest model,
-    //! `crates/models/src/emptiest.rs`): the log reads as before around the hole, answers in it as
-    //! below its floor, and opens again after a crash at any step of the drop.
-    use super::*;
-    use proptest::prelude::*;
-
-    /// A log of `n` sealed segments of 3 records each, and an active one with a record.
-    fn log_of(dir: &Path, n: usize) -> (Log, Vec<Sealed>) {
-        let mut cfg = Config::new(dir);
-        (cfg.segment_size, cfg.spares) = (16 << 10, 0);
-        let mut log = Log::open(cfg).unwrap();
-        for i in 0..3 * n as u64 + 1 {
-            let meta = Meta {
-                key: i.to_le_bytes().to_vec(),
-                ..Meta::default()
-            };
-            log.append(&[(meta, &[7u8; 100][..])]).unwrap();
-            if i % 3 == 2 {
-                log.seal_active().unwrap();
-            }
-        }
-        log.wait_index().unwrap();
-        let segs = log.segments().0;
-        assert_eq!(segs.len(), n);
-        (log, segs)
-    }
-
-    /// What the log reads: each LSN below its end, the record's key or none, and the entries
-    /// from its first LSN on.
-    fn reads(log: &Log) -> (Vec<Option<Vec<u8>>>, Vec<Lsn>) {
-        let r = log.reader();
-        let each: Vec<Option<Vec<u8>>> = (0..r.next_lsn())
-            .map(|l| r.read(l).unwrap().map(|x| x.meta.key))
-            .collect();
-        let entries = r
-            .entries(0, 1 << 10)
-            .unwrap()
-            .iter()
-            .map(|e| e.lsn)
-            .collect();
-        // (the batch read, from the cache or the disk, answers as the single one)
-        let all: Vec<Lsn> = (0..r.next_lsn()).collect();
-        let many: Vec<bool> = (r.read_payload_many(&all).into_iter())
-            .map(|x| x.unwrap().is_some())
-            .collect();
-        assert_eq!(many, each.iter().map(Option::is_some).collect::<Vec<_>>());
-        (each, entries)
-    }
-
-    /// What it should read with the segments `dropped` (by index) gone.
-    fn want(segs: &[Sealed], dropped: &[usize], next: Lsn) -> (Vec<Option<Vec<u8>>>, Vec<Lsn>) {
-        let gone = |l: Lsn| (dropped.iter()).any(|&i| segs[i].base <= l && l < segs[i].end);
-        let each: Vec<_> = (0..next)
-            .map(|l| (!gone(l)).then(|| l.to_le_bytes().to_vec()))
-            .collect();
-        let entries = (0..next).filter(|&l| !gone(l)).collect();
-        (each, entries)
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(32))]
-        /// Why: the cleaner drops the emptiest segment, which may be any sealed one. Records in
-        /// the segments still listed read as before, from the cache or the disk; one in a hole
-        /// reads as one below the floor does (none, never an error); the entries step over a
-        /// hole (repair's inventory pages the log by them); the log's first LSN moves only when
-        /// its first segment goes; and a reopen reads the same.
-        #[test]
-        fn a_log_reads_around_segments_dropped_from_its_middle(
-            drops in proptest::collection::vec(0usize..5, 1..4),
-        ) {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut log, segs) = log_of(dir.path(), 5);
-            let next = log.next_lsn();
-            let mut dropped = vec![];
-            for i in drops {
-                let first = log.first_lsn();
-                let floor = log.drop_segments(&[segs[i].base], true).unwrap();
-                if !dropped.contains(&i) {
-                    dropped.push(i);
-                }
-                let listed = log.segments().0;
-                prop_assert_eq!(floor, log.first_lsn());
-                let head = log.manifest.segs.first().map_or(log.next_lsn(), |s| s.base_lsn);
-                prop_assert_eq!(floor, head);
-                prop_assert!(floor >= first, "the floor went back");
-                prop_assert!(listed.iter().all(|s| !log.reader().gone(s.base)));
-                prop_assert!(log.reader().gone(segs[i].base));
-                prop_assert_eq!(reads(&log), want(&segs, &dropped, next));
-            }
-            let cfg = log.cfg.clone();
-            drop(log);
-            let log = Log::open(cfg).unwrap();
-            prop_assert_eq!(log.next_lsn(), next);
-            prop_assert_eq!(reads(&log), want(&segs, &dropped, next));
-        }
-
-        /// Why: a drop writes the manifest before it removes the file; a crash between leaves a
-        /// file the manifest does not list, in the middle of the log. The open removes it (it
-        /// lies in a gap of the manifest) and reads the log as the drop left it; one that lies
-        /// in no gap and holds records is still a manifest that lost it, refused.
-        #[test]
-        fn an_open_removes_a_middle_segment_a_drop_left(i in 1usize..4) {
-            let dir = tempfile::tempdir().unwrap();
-            let (log, segs) = log_of(dir.path(), 4);
-            let (mut cfg, next) = (log.cfg.clone(), log.next_lsn());
-            drop(log);
-            cfg.failpoints.fail_at = Some("retain:after_manifest");
-            let mut log = Log::open(cfg.clone()).unwrap();
-            prop_assert!(log.drop_segments(&[segs[i].base], true).is_err());
-            drop(log);
-            let id = |base| {
-                fs::read_dir(dir.path()).unwrap().flatten()
-                    .filter_map(|e| e.file_name().to_str()?.strip_prefix("seg-")?
-                        .strip_suffix(".log")?.parse::<u64>().ok())
-                    .find(|&id| File::open(seg_path(dir.path(), id)).ok()
-                        .and_then(|f| read_seg_header(&f)).is_some_and(|h| h.2 == base))
-            };
-            prop_assert!(id(segs[i].base).is_some(), "the file is still there");
-            cfg.failpoints.fail_at = None;
-            let log = Log::open(cfg).unwrap();
-            prop_assert!(id(segs[i].base).is_none(), "the open removed it");
-            prop_assert_eq!(reads(&log), want(&segs, &[i], next));
-        }
-    }
-
-    /// Why: a record of a dropped segment is gone, which is an answer. Its LSN lies past the end
-    /// of the segment before the hole, and the read of that one's index is of nothing: not a
-    /// read past the file's end, which is damage.
-    #[test]
-    fn a_record_of_a_dropped_segment_between_two_is_gone_not_damaged() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut log, _) = log_of(dir.path(), 12);
-        log.reader().wait_indexed();
-        // (a hole longer than the index of the segment before it: past its file's end too)
-        let gone = log.segments().0[1..11].to_vec();
-        let bases: Vec<Lsn> = gone.iter().map(|s| s.base).collect();
-        log.drop_segments(&bases, true).unwrap();
-        let r = log.reader();
-        for lsn in bases[0]..gone[9].end {
-            assert!(matches!(r.read_disk(lsn), Ok(None)), "{lsn}");
-            assert!(matches!(r.time_ms(lsn), Ok(None)), "{lsn}");
-            assert!(matches!(r.accept_ms(lsn), Ok(None)), "{lsn}");
-        }
-    }
-
-    /// Why: formats are versioned, and this release reads only its own. A manifest of version 1
-    /// (the releases before holes) in either slot is refused by name, saying what the operator
-    /// does, and the directory is left as it was: never read as damage, nor rewritten.
-    #[test]
-    fn a_manifest_of_version_1_is_refused_by_name_and_left_as_it_was() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut log, _) = log_of(dir.path(), 3);
-        let cfg = log.cfg.clone();
-        let mut m = log.manifest.clone();
-        m.seq += 1;
-        let mut b = m.encode().unwrap();
-        b[4..8].copy_from_slice(&1u32.to_le_bytes());
-        let h = crc32c::crc32c_append(
-            crc32c::crc32c(&b[..20]),
-            &b[24..24 + u32_at(&b, 16) as usize],
-        );
-        b[20..24].copy_from_slice(&h.to_le_bytes());
-        let f = OpenOptions::new()
-            .write(true)
-            .open(dir.path().join("MANIFEST"))
-            .unwrap();
-        f.write_all_at(&b, (m.seq % 2) * MF_SLOT as u64).unwrap();
-        log.close();
-        drop(log);
-        let before = fs::read(dir.path().join("MANIFEST")).unwrap();
-        let e = Log::open(cfg)
-            .err()
-            .expect("a manifest of version 1 opened");
-        assert!(matches!(e, Error::Older(_)), "{e}");
-        let said = "MANIFEST is format 1: this release reads only formats 2 and 3";
-        assert!(e.to_string().contains(said), "{e}");
-        assert!(
-            e.to_string().contains("start on an empty data directory"),
-            "{e}"
-        );
-        assert_eq!(fs::read(dir.path().join("MANIFEST")).unwrap(), before);
-    }
-}
-
-#[cfg(test)]
 mod props_sweep {
     use super::*;
     use proptest::prelude::*;
@@ -5046,7 +4792,7 @@ mod props_empty_segment {
         /// Why: recovery fails closed. A segment file the manifest does not list among its
         /// segments is swept only if it holds no record (an empty one the open dropped); one
         /// that holds a record is damage (a manifest that lost it), refused, the file kept;
-        /// one that starts where a listed segment starts too lies in no gap, and is refused.
+        /// one that starts where a listed segment starts is refused too.
         #[test]
         fn an_unlisted_segment_that_holds_a_record_is_refused_not_swept(
             n in 1usize..4,
@@ -5166,7 +4912,7 @@ mod props_manifest {
     use proptest::prelude::*;
 
     /// A log of three sealed segments and its active one, and its manifest damaged by `d` (none
-    /// past 6).
+    /// past 8).
     fn damaged(dir: &Path, d: u8) -> (Log, Manifest) {
         let mut cfg = Config::new(dir);
         (cfg.segment_size, cfg.spares) = (16 << 10, 0);
@@ -5191,20 +4937,20 @@ mod props_manifest {
             4 => m.next_segment_id = m.segs[n].id,
             5 => m.next_generation = m.segs[n].generation,
             6 => (m.segs[n].sealed, m.segs[n].end_lsn) = (true, m.segs[n].base_lsn - 1),
+            7 => m.segs[0].end_lsn -= 1,
             _ => {}
         }
         (log, m)
     }
 
     proptest! {
-        /// Why: the manifest says which segments hold the log, in order, none overlapping the
-        /// next (R1, paired; a gap is a segment dropped from the middle, `props_holes`): a
-        /// manifest whose checksum holds but which is not whole (out of order, an overlap, a
-        /// segment not below the next ids, one ending before it begins) is damage,
-        /// refused on open as `Corrupt`, never asserted on: one bad file must not make a crash
-        /// loop.
+        /// Why: the manifest says which segments hold the log, in order, each sealed one ending
+        /// where the next begins (R1, paired: a log is one contiguous run): a manifest whose
+        /// checksum holds but which is not whole (out of order, an overlap, a gap, a segment not
+        /// below the next ids, one ending before it begins) is damage, refused on open as
+        /// `Corrupt`, never asserted on: one bad file must not make a crash loop.
         #[test]
-        fn a_manifest_that_is_not_whole_is_refused_on_open(d in 0u8..7) {
+        fn a_manifest_that_is_not_whole_is_refused_on_open(d in 0u8..8) {
             let dir = tempfile::tempdir().unwrap();
             let (log, mut m) = damaged(dir.path(), d);
             prop_assert!(m.whole().is_err());
@@ -5228,7 +4974,7 @@ mod props_manifest {
     #[test]
     fn a_log_that_adopts_a_segment_of_the_generation_before_opens_again() {
         let dir = tempfile::tempdir().unwrap();
-        let (log, m) = damaged(dir.path(), 7);
+        let (log, m) = damaged(dir.path(), 8);
         let mut cfg = log.cfg.clone();
         drop(log);
         // (a roll's file the manifest missed: its header, the rest of it zeros)
@@ -5257,7 +5003,7 @@ mod props_manifest {
     #[test]
     fn a_sealed_last_segment_with_no_record_is_whole() {
         let dir = tempfile::tempdir().unwrap();
-        let (_log, mut m) = damaged(dir.path(), 7);
+        let (_log, mut m) = damaged(dir.path(), 8);
         let last = m.segs.last_mut().unwrap();
         (last.sealed, last.end_lsn) = (true, last.base_lsn);
         assert_eq!(m.whole(), Ok(()));
@@ -5300,7 +5046,7 @@ mod props_manifest {
             cut in 0usize..24,
         ) {
             let dir = tempfile::tempdir().unwrap();
-            let (_log, mut m) = damaged(dir.path(), 7);
+            let (_log, mut m) = damaged(dir.path(), 8);
             m.caching = c;
             let b = m.encode().unwrap();
             prop_assert_eq!(Manifest::decode(&b), Some(m.clone()));
@@ -5394,6 +5140,66 @@ mod props_manifest {
         let dir = tempfile::tempdir().unwrap();
         let (mut log, mut m) = damaged(dir.path(), 2);
         let _ = log.write_manifest(&mut m);
+    }
+
+    /// Why: formats are versioned, and this release reads only its own. A manifest of version 1
+    /// in either slot is refused by name, saying what the operator does, and the directory is
+    /// left as it was: never read as damage, nor rewritten.
+    #[test]
+    fn a_manifest_of_version_1_is_refused_by_name_and_left_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = damaged(dir.path(), 8);
+        let cfg = log.cfg.clone();
+        let mut m = log.manifest.clone();
+        m.seq += 1;
+        let mut b = m.encode().unwrap();
+        b[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let h = crc32c::crc32c_append(
+            crc32c::crc32c(&b[..20]),
+            &b[24..24 + u32_at(&b, 16) as usize],
+        );
+        b[20..24].copy_from_slice(&h.to_le_bytes());
+        let f = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("MANIFEST"))
+            .unwrap();
+        f.write_all_at(&b, (m.seq % 2) * MF_SLOT as u64).unwrap();
+        log.close();
+        drop(log);
+        let before = fs::read(dir.path().join("MANIFEST")).unwrap();
+        let e = Log::open(cfg)
+            .err()
+            .expect("a manifest of version 1 opened");
+        assert!(matches!(e, Error::Older(_)), "{e}");
+        let said = "MANIFEST is format 1: this release reads only formats 2 and 3";
+        assert!(e.to_string().contains(said), "{e}");
+        assert!(
+            e.to_string().contains("start on an empty data directory"),
+            "{e}"
+        );
+        assert_eq!(fs::read(dir.path().join("MANIFEST")).unwrap(), before);
+    }
+
+    /// Why: a log is one contiguous run of segments. A manifest that lists a gap between two
+    /// segments (as a drop from the middle of the log would leave) is not whole and is
+    /// refused on open as `Corrupt`, never read as a log with a hole in it.
+    #[test]
+    fn a_manifest_that_lists_a_gap_is_refused_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, mut m) = damaged(dir.path(), 7);
+        assert!(m.whole().is_err());
+        let cfg = log.cfg.clone();
+        drop(log);
+        m.seq += 1;
+        let f = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("MANIFEST"))
+            .unwrap();
+        f.write_all_at(&m.encode().unwrap(), (m.seq % 2) * MF_SLOT as u64)
+            .unwrap();
+        let e = Log::open(cfg).err().expect("a manifest with a gap opened");
+        assert!(matches!(e, Error::Corrupt(_)), "{e}");
+        assert!(e.to_string().contains("does not end where"), "{e}");
     }
 }
 

@@ -49,7 +49,6 @@ mod dedup_read;
 mod deletes;
 mod door_room;
 mod durable;
-mod emptiest;
 mod export;
 mod export_compactor;
 mod export_iceberg;
@@ -162,7 +161,6 @@ fn all_cases() -> Vec<Case> {
     out.extend(cell_told::cases());
     out.extend(failover::cases());
     out.extend(store::cases());
-    out.extend(emptiest::cases());
     out.extend(import::cases());
     out.extend(suspend::cases());
     out.extend(sync::cases());
@@ -216,7 +214,6 @@ mod tests {
                 ("cursor", cursor::cases().len(), 25),
                 ("db_log", db_log::cases().len(), 19),
                 ("deletes", deletes::cases().len(), 30),
-                ("emptiest", emptiest::cases().len(), 10),
                 ("export", export::cases().len(), 22),
                 ("export parts", export::parts_cases().len(), 5),
                 ("export window", export::window_cases().len(), 5),
@@ -268,7 +265,7 @@ mod tests {
                 ("cell_sync", cell_sync::cases().len(), 19),
                 ("cell_told", cell_told::cases().len(), 17),
                 ("failover", failover::cases().len(), 35),
-                ("store", store::cases().len(), 39),
+                ("store", store::cases().len(), 38),
                 ("import", import::cases().len(), 10),
                 ("suspend", suspend::cases().len(), 11),
                 ("sync", sync::cases().len(), 12),

@@ -104,7 +104,7 @@ All in `crates/cell/src`; `lib.rs` lists every module.
 | `node.rs` | The node: one thread reads the sockets, runs the cell's log and answers. What came in while the last group was written is the next group: one frame a peer, one `fdatasync`. Other threads only read, write indexes and carry copies. |
 | `core.rs` | A node without its sockets, clock and threads: Raft, the log, the table and the requests that wait. The node and the simulator (`model_cell`) run this same code. |
 | `op.rs`, `peer.rs` | What an entry holds (a group of ops, its bytes made once: the log's record, the peers' frame and the segment being filled), and what nodes say to each other. |
-| `wal.rs` | Raft's log and vote on leader0's segment log (`leader0_storage::Log`): an entry is a record, and the node's only copy of the batches. |
+| `wal.rs` | Raft's log and vote on leader0's segment log (`leader0_storage::Log`): an entry is a record, and the node's only copy of the batches; a vote is a record whose `Meta` holds it all, so a start reads it from a segment's index. |
 | `table.rs` | The table of streams the log comes to, decided as each entry is applied. |
 | `seg.rs`, `old.rs` | The indexes (`idx-N`) and snapshots (`snap-N`) a node derives from its log, off the loop; and what streams keep past the log's cap, copied to a file of the node's own before the log lets it go. |
 | `read.rs`, `reads.rs`, `serve.rs` | Reads of applied entries alone, from files that do not change; reader groups' positions, each commit an op of the log; what clients ask, in the wire protocol of `crates/wire`. |
@@ -553,12 +553,9 @@ form of the rule, with the credit counted since the node's start and no cap on i
   already. A cut raises the log's floor, so repair does not bring the batches back.
 
 Not built: copies in segments of their own and a drop of the emptiest segment, which would
-remove the rewriting and so the trade (an earlier change). Modelled first (`CopyBound` (`crates/models/src/store.rs`),
-`MC_copybound_emptiest`): at a stream retaining 7 of a cap of 8 it copies no more than the
-node takes in and cuts nothing, where the oldest-first drop copies more. It drops segments
-from the middle of the log, which the storage log allows (`Log::begin_drop_segments`) and the
-store and the node do not use yet; `Emptiest` (`crates/models/src/emptiest.rs`) models that, and
-says what each needs (spec/README.md).
+remove the rewriting and so the trade. A capped log drops only its oldest segments: the storage
+log's drop from the middle, which nothing used, was deleted (leader0#311).
+[proposals/node-scale-up.md](proposals/node-scale-up.md) proposes it.
 
 1. Each stream's own retention runs first: it forgets the stream's oldest batches, oldest first
    by (append time, sequence, LSN), logically (`Store::trim_stream`).
@@ -1194,57 +1191,9 @@ format 9, which the release before refuses by name; one that never had any is as
 
 ### Copying a prefix into another cluster
 
-Releases up to 0.10 had this command; this release does not. Nothing copies streams into a cell
-yet ([Not built yet](#not-built-yet)): keep the 0.10 cluster.
-
-`leader0-node copy --from old.json --cluster new.json --prefix a/` copies every stream of a prefix
-from one cluster into another, so that its writers and readers go on there where they were. The
-batches keep their bytes, their identity `(stream, writer, epoch, first_seq)` and the time they
-were accepted, so a batch sent again after the move is a duplicate there too. The Import model
-(`crates/models/src/import.rs`) has a switch for each rule here. In order:
-
-1. `suspend --reads --token T` the prefix in the target, so that nobody uses it half copied.
-2. `copy --token T`, while its clients still write to the source. Repeat it as often as it helps:
-   each run goes on from what every node of the target holds.
-3. `suspend` the prefix's writes in the source, and `copy --token T` once more: now the target has
-   every acknowledged batch.
-4. `resume --token T` the prefix in the target, and point the clients at it.
-
-- **What is copied.** What any of the source's nodes holds of a stream goes to each of the
-  target's nodes for it, what is past a gap too, and what only the source's object store still
-  holds (to be uploaded again to the target's). Then the ranges of each log that retention took,
-  without which a reader would wait for them (a gap stays one while enough of the source's nodes to
-  acknowledge a batch would still take it, though one that dropped what lay around it says it is
-  gone); the epoch below which a stream was deleted; an owned stream's
-  acknowledged end and checkpoint; and the readers' positions, which only move on.
-- **When it ends**, each node of the target has all that on its disk (a position: a majority of
-  them). One that ends early is run again. It says how many batches no node of the target took, as
-  the retention there was past them.
-- **Every node is needed**: each of the source's, and those of the target that hold the streams. If
-  one does not answer, or `--from` leaves one out, or either cluster is still handing streams to
-  other nodes (a change of its list), the copy fails. So it does for a stream deleted in the target
-  and not in the source, whose batches the target refuses for good, and while the disk of a node of
-  the target is under the floor of its write gate, and where a node of the source holds a batch back
-  that the stream's nodes do not agree on yet (a repair settles it).
-- **Under its own suspension only.** With `--token` a node takes a batch only while the prefix is
-  under that run's suspension, without it only while it is under none, so a request of a copy that
-  died, arriving late, writes nothing under a later run.
-
-Limits: the values of a compacted stream that only its snapshot still holds stay behind, as they do
-when a node hands a stream to another. What the target's own configuration says of a stream (its
-class, retention, its owner) is the target's: give it the source's first. The batches go through
-the machine the command runs on.
-
-- A tenant's audit stream is left out unless `--prefix` is its whole name: each cluster writes it
-  itself, and two clusters' records are different batches of one identity.
-- The target's retention keeps an owned stream from its owner's checkpoint while it is copied. A node
-  that starts again between a copy's batches and its end forgets that, and if its retention passes
-  the checkpoint then, the copy fails and does so again: replace that node empty. A copy that died and
-  is not run again leaves its streams kept so until the node starts again.
-- A target's own disk counts a stream's age (`retention_ms`) and answers a seek by time from when the
-  batch was copied; its object store goes by when the source accepted it.
-- With a dedup window, the target knows no event id of the source's: an event sent again in another
-  batch, once in each cluster, is kept twice (a batch sent again is a duplicate).
+Releases up to 0.10 had `leader0-node copy`. A cell has none, and none will be built: there is no
+data of an earlier release to move, and an old data directory is refused by name
+([SIMPLIFICATION.md](SIMPLIFICATION.md), "One engine").
 
 ## The audit log: what was done to a tenant, in its own stream
 
@@ -2943,15 +2892,15 @@ What the switch release says):
 
 The cell's engine ([proposals/cell.md](proposals/cell.md)) does not have these yet, whatever the
 sections above say of today's. A config that asks for one of the settings named is refused by name,
-except `compacted_stream_bytes_max`, `copy_ratio`, `dormant_after_ms`, `hot_streams_bytes` and the two of the
-object store's packs, which are read and do nothing. A restore from the archive is built.
+saying it is not built yet or dropped (`crates/cell/src/config.rs`), and so is one of the
+releases before's mesh and one that is no setting at all; the two settings of the object store's
+packs alone are read and do nothing. A restore from the archive is built.
 
-- **Compacted streams, postponed (`compacted`, `compacted_stream_bytes_max`).** Until they are back a stream cannot keep the newest value of each key: it is kept by age and size alone. Scenarios removed: "A compacted stream at its cap refuses a new key and takes an overwrite of no more bytes"; "A stream past a cap lowered across a restart still serves its values, and only growth is refused"; "The newest values of a stream too large for one answer say to read it from a consumer"; "A consumer reads every put of a compacted stream's key, on a node with a dedup window"; "The archive holds every put of a compacted stream's key, and a restore gives back the newest"; "Dedup ids on many streams, a compacted stream of many keys, many reader groups"; "The newest values hold a put that node <node> missed"; "A value deleted while node <node> was down does not come back"; "A node that refuses a damaged compacted snapshot is recovered from its peers, as the runbook says". They come back with the feature.
+- **Compacted streams (`compacted`, `compacted_stream_bytes_max`): dropped, not before 1.0.** A stream cannot keep the newest value of each key: it is kept by age and size alone. They come back, if ever, on the cell, with their model first. Scenarios removed: "A compacted stream at its cap refuses a new key and takes an overwrite of no more bytes"; "A stream past a cap lowered across a restart still serves its values, and only growth is refused"; "The newest values of a stream too large for one answer say to read it from a consumer"; "A consumer reads every put of a compacted stream's key, on a node with a dedup window"; "The archive holds every put of a compacted stream's key, and a restore gives back the newest"; "Dedup ids on many streams, a compacted stream of many keys, many reader groups"; "The newest values hold a put that node <node> missed"; "A value deleted while node <node> was down does not come back"; "A node that refuses a damaged compacted snapshot is recovered from its peers, as the runbook says".
 - **Write caching (`flush_delay_ms`).** Until it is back every append waits for a disk sync: no lower latency is to be had by giving that up. Scenarios removed: "With write caching, a subscriber that stops reading while 900 batches are written gets each of them once and in order when it reads again"; "With write caching, what a node acknowledged and lost in a power cut is still on its peers"; "With write caching, two nodes that lose power at the same moment lose nothing the third still holds"; "With write caching, a node back from a power cut tells no reader that it has all of a stream until it followed its peers"; "With write caching and one copy, a power cut loses batches the node acknowledged"; "A node that lost power under write caching starts though its operator has turned write caching off"; "Damage followed by later data stops the node, though its operator has turned write caching on"; "Appends are answered within seconds while a capped log rolls and retention copies forward"; "A write-caching node whose config does not name the spare fill writes no spare of zeros and keeps acknowledging across rolls"; "A node whose fsync fails while a client holds its drain exits 70 at the deadline". They come back with the feature.
 - **A cap on a stream's writer logs (`max_writer_logs_per_stream`).** Until it is back nothing stops one stream from gathering writer logs without end. Scenarios removed: "A stream at its cap refuses a new writer and takes its writers' retries, across a restart". They come back with the feature.
 - **The agents' features on more than one node** (context extents, forks, the extents event read, the traces export: `leader0-node-single-agents` alone). `leader0-node` has none of them and refuses their settings and requests by name. Until they are back an operator who needs them runs one node, and loses what the other two give: writes and reads stop while it is down, and a lost disk takes what the object store's archive does not have yet. Scenarios removed: the agents' scenarios of several nodes; those of the Kafka listener and of the Claude Agent SDK and LangGraph stores run on one node.
-- **`copy` into a cell.** Until it is back the streams of a running cluster cannot be moved into a cell: keep the 0.10 cluster. Scenarios removed: "Writers and readers go on in the other cluster where they were"; "A stream whose beginning retention took is read to its end in the other cluster". They come back with the feature.
-- **A one-node file backup and its restore (`backup`).** Until it is back one node has no backup to a file: its copy off the node is the object store's archive. Scenarios removed: "The operator backs up a stopped Community node, wipes it, and restores it: every acknowledged event and the saved positions come back"; "A restore killed in the middle leaves a node that refuses to start until the restore is run again, which finishes it"; "A restore killed in the middle and run again with another backup file of the same length is refused, and finishes with its own file's streams alone"; "A backup file <how> is refused, and the node is left empty"; "The operator backs up a stopped node that has an object store: the file holds its disk, and says the store is not in it". They come back with the feature.
+- **A one-node file backup and its restore (`backup`): dropped.** The cell's archive covers it: an object store, a directory (`file:///dir`) included, and `leader0-node restore` from it. `leader0-node backup` is refused by name. Scenarios removed: "The operator backs up a stopped Community node, wipes it, and restores it: every acknowledged event and the saved positions come back"; "A restore killed in the middle leaves a node that refuses to start until the restore is run again, which finishes it"; "A restore killed in the middle and run again with another backup file of the same length is refused, and finishes with its own file's streams alone"; "A backup file <how> is refused, and the node is left empty"; "The operator backs up a stopped node that has an object store: the file holds its disk, and says the store is not in it". The archive's own scenarios (`archive.feature`) hold a restore's promise.
 - **Fair group filling between prefixes.** Until it is back one busy prefix can make a small writer under another wait behind its backlog. Scenarios removed: "A small writer is acknowledged ahead of a neighbour's backlog of several groups". They come back with the feature.
 - **A bound on when deleted bytes leave the disk and the store (`delete_within_ms`, and a store's retention).** Until it is back there is no promise when deleted or expired bytes are gone from the disk or the store, and the store is told of neither a delete nor retention. Near a full disk a delete frees no room soon: it waits for the log's oldest segments to go. Scenarios removed: "A delete's rewrite of old batches past a dedup key's hides it from no restart within the window"; "A delete reaches the store as a mark, and the packs are rid of the deleted stream's bytes"; "Retention reaches the store as a mark, and the packs are rid of what it dropped"; "Writes are refused near a full disk, taken again once a delete frees room, and nothing acknowledged is lost". They come back with the feature.
 - **A key for each node (`node_key`, `require_node_keys`).** Until it is back nodes are told apart by the shared peer token alone: one node cannot be shut out without changing it on all. Scenarios removed: "A node whose key the operator takes out of the list is refused by the others, which go on". They come back with the feature.
@@ -2960,7 +2909,7 @@ object store's packs, which are read and do nothing. A restore from the archive 
 - **Moving a tenant from one cell to another.** The mover is built (`crates/cell/src/mover.rs`, the model `CellMove`), and no command runs it. Until it is, a cell's tenants stay in it: more capacity is a new cell for new tenants. Nor does a cell take a node out for good or a fourth node: it is of the nodes its configs name, one or three (`leader0-node voters` and `place` are refused by name; docs/runbooks/replace-a-node.md).
 - **A panicking request failing alone.** Until it is back one bad request can take the node down. Scenarios removed: "A read that panics fails alone, and the node goes on serving"; "An append that panics leaves what is acknowledged after its frame readable"; "A node whose WAL thread panics aborts, and comes back whole on restart".
 - **Idle streams leaving memory (`dormant_after_ms`, `hot_streams_bytes`).** Until it is back the node's memory grows with every stream that was ever written, idle or not. Scenarios removed: "Streams that come faster than their segment fills leave RAM all the same".
-- **A bound on what retention copies forward (`copy_ratio`).** Until it is back an operator cannot bound those copies, and is not warned that streams retain most of the cap. Scenarios removed: "A node says at its start that its streams retain most of its cap"; "A node told to bound its copies copies forward no more than it takes in"; "A node whose class of streams retains more than its copies allow says so when it first cuts one"; "A node whose streams retain more than its copies allow cuts them, with no copy_ratio set".
+- **A bound on what retention copies forward (`copy_ratio`): dropped.** A cell copies nothing forward in its log: what streams keep past the cap is in a file of its own (`old-N`), at most half the cap. Scenarios removed: "A node says at its start that its streams retain most of its cap"; "A node told to bound its copies copies forward no more than it takes in"; "A node whose class of streams retains more than its copies allow says so when it first cuts one"; "A node whose streams retain more than its copies allow cuts them, with no copy_ratio set".
 - **Some metrics (appends per token prefix, index entries in memory, what appends waited for, peer links).** Until they are back an operator cannot see which tenant sends the traffic, what the index takes, what held up an append, or whether a peer's link is up. Scenarios removed: "A tenant's traffic is counted under its prefix, and no token is in the metrics"; "A node counts what its index holds in RAM"; "A node says what its appends waited for and who held it up"; "A node closes its idle connections to its peers, says they are up, and opens them again for an append".
 
 ## Not implemented

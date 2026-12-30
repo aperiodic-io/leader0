@@ -19,6 +19,7 @@ crc32c = "0.6"
 hashbrown = "0.17"
 mimalloc = { version = "0.1", default-features = false }
 # (`export` for its setting to be known, and refused, in whatever build)
+leader0-export = { path = "../export" }
 leader0-node = { path = "../node", features = ["export"] }
 leader0-storage = { path = "../storage" }
 leader0-wire = { path = "../wire", features = ["serve"] }
@@ -33,7 +34,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustc-hash = "2"
 # (`no_huge_pages`; and in tests the file calls that `core/model_cell/disk` sees)
 libc = "0.2"
-rustix = { version = "1", features = ["time"] }
+rustix = { version = "1", features = ["net", "time"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 slog = "2"

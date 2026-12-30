@@ -7,7 +7,7 @@
 //! crates/models/src/cell_sync.rs's). Whatever else changes the log writes what is under way
 //! first.
 use crate::op::u64_at;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use bytes::Bytes;
 use leader0_storage::record::Meta;
 use leader0_storage::{Config, Log, Lsn, Reader, Sealed, Stats};
@@ -25,8 +25,11 @@ pub const PLACES: u64 = u64::MAX / 2;
 const ENTRY: &[u8] = b"e";
 /// A change of the cell's members (`ConfChangeV2`).
 const CONF: &[u8] = b"c";
-/// `u64 term | u64 vote | u64 commit`.
+/// A vote: its term, its vote and what was committed, in its record's `Meta` (`hard_record`).
 const HARD: &[u8] = b"h";
+/// The `count` of a vote's record: 2 since cell disk format 2 (`core::DISK`); a build before wrote
+/// 1, with the vote in its payload alone.
+const HARD_FORMAT: u32 = 2;
 /// An entry written again, from a peer: the record it was no longer reads.
 const AGAIN: &[u8] = b"r";
 
@@ -529,6 +532,7 @@ impl Wal {
             ..State::default()
         };
         let mut from = log.first_lsn();
+        let mut vote = None;
         loop {
             let es = reader.entries(from, 1 << 16)?;
             let Some(last) = es.last() else { break };
@@ -546,16 +550,26 @@ impl Wal {
                         s.hard.commit = s.hard.commit.max(m.accept_ms);
                     }
                     AGAIN => _ = s.again.insert(m.first_seq, e.lsn),
+                    // (from the index alone: a segment cut short or damaged past it does not
+                    // take the vote with it, and only the newest one, by its place in the log, counts)
                     HARD => {
-                        let r = reader.read(e.lsn)?.context("a vote's record is gone")?;
-                        let (term, vote, commit) =
-                            hard_of(&r.payload).context("a vote's record is short")?;
-                        (s.hard.term, s.hard.vote) = (term, vote);
-                        s.hard.commit = s.hard.commit.max(commit);
+                        let v = vote_of(m).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "corrupt: a vote's record of another format ({}) in the log",
+                                m.count
+                            )
+                        })?;
+                        if vote.is_none_or(|(at, _)| at < e.lsn) {
+                            vote = Some((e.lsn, v));
+                        }
                     }
                     k => anyhow::bail!("corrupt: a record of an unknown kind {k:?} in the log"),
                 }
             }
+        }
+        if let Some((_, (term, vote, commit))) = vote {
+            (s.hard.term, s.hard.vote) = (term, vote);
+            s.hard.commit = s.hard.commit.max(commit);
         }
         // (a hole: entries a peer's copy or a torn write left out)
         for w in s.runs.windows(2) {
@@ -920,22 +934,25 @@ fn time_of(e: &Entry) -> u64 {
     u64_at(&e.data, 0).filter(|_| op).unwrap_or(0)
 }
 
-/// A vote's record read: its term, its vote and what was committed.
-fn hard_of(b: &[u8]) -> Option<(u64, u64, u64)> {
-    Some((u64_at(b, 0)?, u64_at(b, 8)?, u64_at(b, 16)?))
+/// A vote's record: all of it is in its `Meta`, which the segment's index holds as well as the
+/// record's header (the term is its tag, the vote its `first_seq`, what was committed its
+/// `accept_ms`), so a start reads it from the index and a segment cut short does not lose it.
+/// A vote's record's `Meta`, as the index or a record's header gave it back: its term, its vote
+/// and what was committed. None: one of another format (`hard_record`).
+fn vote_of(m: &Meta) -> Option<(u64, u64, u64)> {
+    (m.count == HARD_FORMAT).then_some((m.tag, m.first_seq, m.accept_ms))
 }
 
 fn hard_record(h: &HardState) -> (Meta, Bytes) {
-    let mut b = Vec::with_capacity(24);
-    [h.term, h.vote, h.commit]
-        .iter()
-        .for_each(|x| b.extend(x.to_le_bytes()));
     let m = Meta {
         key: HARD.into(),
-        count: 1,
-        ..Meta::default()
+        first_seq: h.vote,
+        count: HARD_FORMAT,
+        tag: h.term,
+        time_ms: 0,
+        accept_ms: h.commit,
     };
-    (m, b.into())
+    (m, Bytes::new())
 }
 
 #[cfg(test)]
@@ -1574,9 +1591,19 @@ mod model {
     #[test]
     fn a_log_that_is_not_one_is_refused() {
         type With = fn(&mut Wal);
-        let bad: [(&str, With); 2] = [
+        let bad: [(&str, With); 3] = [
             ("from entry 2 to 5", |w| {
                 w.write(&[entry(5, 1, 9)], None, 0, false).unwrap()
+            }),
+            // (disk format 1's: the vote in its payload alone)
+            ("a vote's record of another format (1)", |w| {
+                let m = Meta {
+                    key: HARD.into(),
+                    count: 1,
+                    ..Meta::default()
+                };
+                let b = Bytes::from([[3u8; 8], [1; 8], [2; 8]].concat());
+                w.writer.log.lock().append_bytes(&[(m, b)]).unwrap();
             }),
             ("unknown kind", |w| {
                 let m = Meta {
@@ -1605,18 +1632,6 @@ mod model {
         }
     }
 
-    proptest! {
-        /// Why: the vote has no other copy: what is read is what was written, and a record cut
-        /// short is refused.
-        #[test]
-        fn a_vote_reads_back_and_a_cut_one_is_refused(x: [u64; 3], cut in 0usize..24) {
-            let h = HardState { term: x[0], vote: x[1], commit: x[2], ..HardState::default() };
-            let (_, b) = hard_record(&h);
-            prop_assert_eq!(hard_of(&b), Some((x[0], x[1], x[2])));
-            prop_assert_eq!(hard_of(&b[..cut]), None);
-        }
-    }
-
     /// Why: an entry's place is added to: one that no log reaches is damage, not an overflow.
     #[test]
     fn an_entry_at_no_place_a_log_has_is_refused() {
@@ -1638,17 +1653,315 @@ mod model {
 
 #[cfg(kani)]
 mod proofs {
+    use super::*;
+
+    /// A vote's `Meta` from any index or header bytes: no panic, read only of format 2, and then
+    /// as `hard_record` writes it (`props_vote::a_vote_reads_back_as_it_was_written`).
     #[kani::proof]
-    fn a_vote_is_read_of_24_bytes_or_refused() {
-        let b: [u8; 26] = kani::any();
-        let n: usize = kani::any();
-        kani::assume(n <= b.len());
-        match super::hard_of(&b[..n]) {
-            Some((term, _, commit)) => {
-                assert!(n >= 24 && term == u64::from_le_bytes(b[..8].try_into().unwrap()));
-                assert!(commit == u64::from_le_bytes(b[16..24].try_into().unwrap()));
+    fn a_vote_is_read_of_its_format_alone_and_never_panics() {
+        let m = Meta {
+            key: vec![],
+            first_seq: kani::any(),
+            count: kani::any(),
+            tag: kani::any(),
+            time_ms: kani::any(),
+            accept_ms: kani::any(),
+        };
+        match vote_of(&m) {
+            Some(v) => assert!(m.count == HARD_FORMAT && v == (m.tag, m.first_seq, m.accept_ms)),
+            None => assert!(m.count != HARD_FORMAT),
+        }
+    }
+}
+
+/// A vote whose record's segment was cut short or damaged after it was sealed (features/damage.feature,
+/// the oldest sealed segment cut short: a start failed reading the vote's record from the cut file).
+#[cfg(test)]
+mod props_vote {
+    use super::*;
+    use leader0_storage::SEG_HEADER;
+    use leader0_storage::record::{Decoded, HEADER, decode};
+    use proptest::prelude::*;
+    use std::path::{Path, PathBuf};
+
+    fn entry(index: u64, term: u64, len: usize) -> Entry {
+        Entry {
+            index,
+            term,
+            data: vec![index as u8; len].into(),
+            ..Entry::default()
+        }
+    }
+
+    fn cfg(dir: &Path) -> Config {
+        Config {
+            segment_size: 32 << 10,
+            spares: 0,
+            ..Config::new(dir.join("log"))
+        }
+    }
+
+    /// The log's segment files, oldest first.
+    fn segments(dir: &Path) -> Vec<PathBuf> {
+        let mut v: Vec<_> = std::fs::read_dir(dir.join("log"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name().unwrap().to_string_lossy().starts_with("seg-")
+                    && p.extension().is_some_and(|x| x == "log")
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The offsets of a segment's records and the ends of their bytes.
+    fn records(seg: &[u8]) -> Vec<(u64, u64)> {
+        numbered(seg).into_iter().map(|(o, e, _)| (o, e)).collect()
+    }
+
+    /// `records`, each with its record's number in the log.
+    fn numbered(seg: &[u8]) -> Vec<(u64, u64, Lsn)> {
+        let generation = u64::from_le_bytes(seg[16..24].try_into().unwrap());
+        let (mut off, mut v) = (SEG_HEADER as usize, vec![]);
+        while let Decoded::Record { header, next, .. } = decode(seg, off, generation) {
+            v.push((off as u64, (off + header.len as usize) as u64, header.lsn));
+            off = next;
+        }
+        v
+    }
+
+    /// What a start says of the log: its vote, its last entry and that entry's term.
+    fn said(w: &Wal) -> ((u64, u64, u64), u64, Option<u64>) {
+        let h = w.store.hard();
+        let last = w.store.last();
+        ((h.term, h.vote, h.commit), last, w.store.term_of(last))
+    }
+
+    fn vote(w: &mut Wal, term: u64, vote: u64, commit: u64) {
+        let h = HardState {
+            term,
+            vote,
+            commit,
+            ..HardState::default()
+        };
+        w.write(&[], Some(&h), 0, true).unwrap();
+    }
+
+    fn append(w: &mut Wal, n: u64, term: u64, len: usize) {
+        let at = w.store.last() + 1;
+        let es: Vec<_> = (at..at + n).map(|i| entry(i, term, len)).collect();
+        w.write(&es, None, 0, false).unwrap();
+    }
+
+    proptest! {
+        /// Why: the vote has no other copy than its record's `Meta`: what is read is what was
+        /// written, and one of another format is refused.
+        #[test]
+        fn a_vote_reads_back_as_it_was_written(x: [u64; 3], count: u32) {
+            let h = HardState { term: x[0], vote: x[1], commit: x[2], ..HardState::default() };
+            let (mut m, b) = hard_record(&h);
+            prop_assert_eq!(vote_of(&m), Some((x[0], x[1], x[2])));
+            prop_assert!(b.is_empty() && m.key == HARD);
+            m.count = count;
+            prop_assert_eq!(vote_of(&m).is_some(), count == HARD_FORMAT);
+        }
+    }
+
+    /// Why: a disk may hand a sealed segment back shorter. A start reads only its index (the
+    /// entries are fetched from a peer when a read of one fails), so it starts at any cut, and
+    /// with the vote it gave: one forgotten is a second vote in a term. (Failed first: a cut past
+    /// a vote's record failed the start, "failed to fill whole buffer".)
+    #[test]
+    fn a_start_keeps_the_newest_vote_wherever_its_oldest_sealed_segment_is_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Wal::open(cfg(dir.path()), ConfState::default(), (0, 0)).unwrap();
+        vote(&mut w, 1, 1, 0);
+        append(&mut w, 4, 1, 700);
+        vote(&mut w, 2, 2, 3);
+        append(&mut w, 4, 2, 700);
+        vote(&mut w, 3, 0, 6);
+        append(&mut w, 4, 3, 700);
+        // (the newest one, past some entries)
+        vote(&mut w, 3, 3, 9);
+        append(&mut w, 2, 3, 700);
+        assert!(w.end().unwrap());
+        append(&mut w, 3, 3, 700);
+        let want = said(&w);
+        assert_eq!(want, ((3, 3, 9), 17, Some(3)));
+        drop(w);
+        let segs = segments(dir.path());
+        assert_eq!(segs.len(), 2, "{segs:?}");
+        let seg = &segs[0];
+        let whole = std::fs::read(seg).unwrap();
+        let recs = records(&whole);
+        assert_eq!(recs.len(), 18, "4 votes and 14 entries");
+        let mut cuts = vec![SEG_HEADER];
+        for &(off, end) in &recs {
+            cuts.extend([
+                off + 1,
+                off + HEADER as u64 / 2,
+                (off + end) / 2,
+                end - 1,
+                end,
+            ]);
+        }
+        for cut in cuts {
+            std::fs::write(seg, &whole).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(seg).unwrap();
+            f.set_len(cut).unwrap();
+            drop(f);
+            let w = Wal::open(cfg(dir.path()), ConfState::default(), (0, 0));
+            let w = w.unwrap_or_else(|e| panic!("cut at {cut}: {e:#}"));
+            assert_eq!(said(&w), want, "cut at {cut}");
+        }
+    }
+
+    /// Why: until a segment is sealed its index is the records' headers, and a sealed one whose
+    /// index file is gone (a crash before it was written) or does not read is indexed again from
+    /// the segment: the vote is in a record's header, synced with it before the vote is answered
+    /// (`Wal::write`, rule `told`), and found there.
+    #[test]
+    fn the_newest_vote_is_found_in_the_segment_when_its_index_is_gone_or_damaged() {
+        for damage in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut w = Wal::open(cfg(dir.path()), ConfState::default(), (0, 0)).unwrap();
+            vote(&mut w, 1, 1, 0);
+            append(&mut w, 3, 1, 700);
+            vote(&mut w, 2, 0, 2);
+            append(&mut w, 3, 2, 700);
+            vote(&mut w, 2, 2, 5);
+            assert!(w.end().unwrap());
+            append(&mut w, 2, 2, 700);
+            let want = said(&w);
+            drop(w);
+            let idx = segments(dir.path())[0].with_extension("idx");
+            match damage {
+                true => {
+                    let mut b = std::fs::read(&idx).unwrap();
+                    let at = b.len() / 2;
+                    b[at] ^= 0xA5;
+                    std::fs::write(&idx, b).unwrap();
+                }
+                false => std::fs::remove_file(&idx).unwrap(),
             }
-            None => assert!(n < 24),
+            let w = Wal::open(cfg(dir.path()), ConfState::default(), (0, 0)).unwrap();
+            assert_eq!(said(&w), want, "index damaged: {damage}");
+            assert_eq!(said(&w).0, (2, 2, 5));
+        }
+    }
+
+    /// Why: the active segment's index is its records' headers, and a start cuts a torn last
+    /// group. A vote is answered only once its group is synced (`Wal::write`, rule `told`), so
+    /// a torn one was never answered, and the start may say the vote before it; a vote's group
+    /// torn with a later one after it is damage, and the start fails. (Here the newest vote's
+    /// group stands for one that a power cut caught before its sync.)
+    #[test]
+    fn a_torn_last_group_s_vote_was_never_answered_and_the_one_before_it_is_kept() {
+        for later in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut w = Wal::open(cfg(dir.path()), ConfState::default(), (0, 0)).unwrap();
+            vote(&mut w, 1, 1, 0);
+            append(&mut w, 3, 1, 700);
+            vote(&mut w, 2, 2, 2);
+            append(&mut w, 2, 2, 700);
+            let before = said(&w);
+            let torn = w.next_lsn();
+            vote(&mut w, 3, 1, 4);
+            if later {
+                append(&mut w, 2, 3, 700);
+            }
+            drop(w);
+            let seg = segments(dir.path()).pop().unwrap();
+            let b = std::fs::read(&seg).unwrap();
+            let (off, end, _) = numbered(&b).into_iter().find(|r| r.2 == torn).unwrap();
+            let at = off + HEADER as u64 / 2;
+            patch(&seg, at, &vec![0u8; (end - at) as usize]);
+            match (
+                Wal::open(cfg(dir.path()), ConfState::default(), (0, 0)),
+                later,
+            ) {
+                (Ok(w), false) => assert_eq!(said(&w), before),
+                (Err(e), true) => assert!(format!("{e:#}").contains("corrupt"), "{e:#}"),
+                (Ok(w), true) => panic!("a torn group before a later one: {:?}", said(&w)),
+                (Err(e), false) => panic!("a torn last group: {e:#}"),
+            }
+        }
+    }
+
+    fn patch(p: &Path, at: u64, b: &[u8]) {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.write_all_at(b, at).unwrap();
+    }
+
+    #[derive(Clone, Debug)]
+    enum Do {
+        /// A vote: the term `up` above the last, for `vote`, what is committed `on` more.
+        Vote {
+            up: u64,
+            vote: u64,
+            on: u64,
+        },
+        Append {
+            n: u64,
+            len: usize,
+        },
+        Seal,
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, ..Default::default() })]
+        /// Why: Raft is safe only if a node keeps the last vote it gave. Whatever votes were
+        /// written, and wherever a sealed segment is cut (its index damaged too, or not), a start
+        /// says the newest vote, the term and what it said was committed, and every entry; or it
+        /// fails. It never says an older vote.
+        #[test]
+        fn a_start_says_the_newest_vote_or_fails(
+            steps in prop::collection::vec(prop_oneof![
+                2 => (0u64..2, 0u64..4, 0u64..3).prop_map(|(up, vote, on)| Do::Vote { up, vote, on }),
+                3 => (1u64..6, 8usize..3000).prop_map(|(n, len)| Do::Append { n, len }),
+                1 => Just(Do::Seal),
+            ], 1..30),
+            which in any::<prop::sample::Index>(),
+            at in 0.0f64..1.0,
+            index_damaged: bool,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut w = Wal::open(cfg(dir.path()), ConfState::default(), (0, 0)).unwrap();
+            let mut newest = (1, 0, 0);
+            vote(&mut w, 1, 0, 0);
+            for s in steps {
+                match s {
+                    Do::Vote { up, vote: v, on } => {
+                        let term = newest.0 + up;
+                        let commit = (newest.2 + on).min(w.store.last());
+                        newest = (term, v, commit);
+                        vote(&mut w, term, v, commit);
+                    }
+                    Do::Append { n, len } => append(&mut w, n, newest.0, len),
+                    Do::Seal => _ = w.end().unwrap(),
+                }
+            }
+            let want = said(&w);
+            prop_assert_eq!(want.0, newest);
+            drop(w);
+            let segs = segments(dir.path());
+            // (the last is the active one)
+            if segs.len() > 1 {
+                let seg = &segs[which.index(segs.len() - 1)];
+                let len = std::fs::metadata(seg).unwrap().len();
+                let cut = SEG_HEADER + ((len - SEG_HEADER) as f64 * at) as u64;
+                let f = std::fs::OpenOptions::new().write(true).open(seg).unwrap();
+                f.set_len(cut).unwrap();
+                if index_damaged {
+                    std::fs::remove_file(seg.with_extension("idx")).unwrap();
+                }
+            }
+            match Wal::open(cfg(dir.path()), ConfState::default(), (0, 0)) {
+                Ok(w) => prop_assert_eq!(said(&w), want),
+                Err(e) => prop_assert!(index_damaged && segs.len() > 1, "{:#}", e),
+            }
         }
     }
 }

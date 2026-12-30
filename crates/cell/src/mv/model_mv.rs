@@ -944,6 +944,24 @@ fn a_copy_that_begins_anew_has_what_waits_too() {
     assert_eq!(append(&mut to, s, 1), Done::Stored(1));
 }
 
+/// Why: a row that names one writer's epoch twice has two logs where one is looked for (`Logs::at`): a node that
+/// took the page and one that reads its snapshot could each find another.
+#[test]
+fn a_row_that_names_a_log_twice_is_refused() {
+    let s = STREAMS[0];
+    let (mut from, mut to) = (Cell::new(), Cell::new());
+    to.step(1, Step::Hold { src: (7, 0) }).unwrap();
+    append(&mut from, s, 0);
+    while copy(&from, &mut to, 1, 999).is_some() {}
+    from.step(1, Step::Fence).unwrap();
+    let mut p = (pages(&from).into_iter())
+        .find(|p| p.rows.iter().any(|r| r.name == s))
+        .expect("a page of it");
+    let r = p.rows.iter_mut().find(|r| r.name == s).unwrap();
+    r.logs.push(r.logs[0].clone());
+    assert!(matches!(to.step(1, Step::Rows(p)), Err(Why::Malformed)));
+}
+
 /// Why: what only waited in the target is no copy to begin anew: what comes again is counted once. And a
 /// page that is sent twice, as its answer was lost, is passed over.
 #[test]

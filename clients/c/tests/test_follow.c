@@ -134,6 +134,7 @@ struct node {
     uint64_t wild; /* the id it gives its answers to questions (0: theirs) */
     int64_t slow_seq;
     int says;
+    bool says_once; /* that to the next append only */
     int64_t leader;
     uint64_t term;
     sent *got;
@@ -223,6 +224,7 @@ static bool answers(link_ *l, uint8_t kind, uint64_t id, const uint8_t *body, si
         l0_batch b;
         REQUIRE(kind == K_APPEND && l0_batch_decode(body + 1, n - 1, &b) == L0_OK);
         int says = f->says;
+        if (f->says_once) f->says = 0, f->says_once = false;
         if (f->rnd) {
             static const int all[] = {4, 4, 4, 4, 4, 2, 3, 0, DAMAGED, CLOSES, HANGS, ERRS};
             says = all[below(&f->rnd, sizeof all / sizeof *all)];
@@ -947,6 +949,138 @@ static void model_an_answer_without_an_outcome_takes_that_batch_on_alone(void) {
     }
 }
 
+/* Why: an append the home answered without an outcome, and that went on alone to another node, is
+ * not the home's, and one the home stores is, also one that went on alone round the nodes and back
+ * to it: counted the other way round, appends at a home whose every append went elsewhere were never
+ * late, and it was never left. */
+static void model_only_the_homes_own_attempt_is_its_store(void) {
+    OPEN(3, 3, 1500, 30000);
+    puts_one(p);
+    follow_stores was = producer_stores(p);
+    CHECK(was.homed && !was.away);
+    SET(k, 0, says = 3);
+    puts_one(p);
+    follow_stores st = producer_stores(p);
+    CHECK(got(k, 1) == 1 && st.home == was.home && st.away);
+    SET(k, 0, says = 0);
+    sleep_ms(2); /* (the clock is of ms) */
+    puts_one(p);
+    st = producer_stores(p);
+    CHECK(st.home > was.home && !st.away);
+    was = st;
+    SET(k, 0, says = 3);
+    SET(k, 0, says_once = true);
+    kills(k, 1);
+    kills(k, 2);
+    sleep_ms(2);
+    puts_one(p);
+    st = producer_stores(p);
+    CHECK(got(k, 0) == 5 && st.home > was.home);
+    SHUT();
+}
+
+/* Why: an ack of the home left, after the move, is not the new home's, and the new home's own ack
+ * of the same append, after it, is: counted the other way round, a new home that works would be
+ * late, and one that does not would not. */
+static void model_the_home_left_acks_for_another_node_and_the_new_home_after_it_for_itself(void) {
+    OPEN(3, 3, 1500, 30000);
+    puts_one(p);
+    follow_stores was = producer_stores(p);
+    SET(k, 0, frozen = true);
+    SET(k, 1, slow = 400);
+    SET(k, 1, slow_seq = 1);
+    elects(k, 1, 2, 6);
+    later l;
+    does_later(&l, k, 250, thaws_0);
+    CHECK(put(p) == L0_OK && l0_producer_sync(p) == L0_OK);
+    since(&l);
+    CHECK(got(k, 1) == 1 && producer_stores(p).home == was.home);
+    /* (the next is stored by node 2, after node 1's ack of the one before) */
+    SET(k, 1, says = 3);
+    SET(k, 2, slow = 300);
+    CHECK(put(p) == L0_OK && l0_producer_sync(p) == L0_OK);
+    CHECK(got(k, 2) == 1 && producer_stores(p).home > was.home);
+    SHUT();
+}
+
+static void node_1_follows_0(cluster *k) { elects(k, 0, 2, 2); }
+
+/* Why: an ack of an attempt sent to the home before the appends moved away and came back is not
+ * the home's own: the home it was sent to was left, whatever it stored since (every SDK: R21). */
+static void model_an_ack_from_before_the_home_was_left_and_came_back_to_is_not_its_own(void) {
+    OPEN(2, 2, 1500, 30000);
+    puts_one(p);
+    follow_stores was = producer_stores(p);
+    SET(k, 0, slow = 400);
+    SET(k, 0, slow_seq = 1);
+    SET(k, 1, says = CLOSES); /* (left for node 1, which closes: back to node 0) */
+    elects(k, 1, 2, 2);
+    later l;
+    does_later(&l, k, 75, node_1_follows_0);
+    CHECK(put(p) == L0_OK && l0_producer_sync(p) == L0_OK);
+    since(&l);
+    CHECK(got(k, 1) >= 1 && got(k, 0) >= 3 && producer_stores(p).home == was.home);
+    SHUT();
+}
+
+/* Why: an ack that the home left sends late, of a batch the new home stored already, is not the
+ * new home's: counted as its own, a new home whose appends go elsewhere would never be late. */
+static void model_a_late_ack_of_the_home_left_is_not_the_new_homes_own(void) {
+    OPEN(3, 3, 1500, 30000);
+    puts_one(p);
+    SET(k, 0, frozen = true);
+    elects(k, 1, 2, 6);
+    CHECK(put(p) == L0_OK && l0_producer_sync(p) == L0_OK);
+    follow_stores was = producer_stores(p);
+    CHECK(got(k, 1) == 1 && was.homed && !was.away);
+    /* (the next goes on alone from node 1 to node 2, slowly; node 0 thaws meanwhile and stores the
+     * one before, sent to it while it was the home) */
+    SET(k, 1, says = 3);
+    SET(k, 2, slow = 300);
+    later l;
+    does_later(&l, k, 100, thaws_0);
+    CHECK(put(p) == L0_OK && l0_producer_sync(p) == L0_OK);
+    since(&l);
+    follow_stores st = producer_stores(p);
+    CHECK(got(k, 0) == 2 && got(k, 2) == 1 && st.home == was.home && st.away);
+    SHUT();
+}
+
+/* Why: what another node took before the home moved says nothing of the new home, nor one long
+ * before an append that begins with none waiting: kept, those appends were late at once. */
+static void model_a_move_or_a_pause_forgets_what_another_node_took(void) {
+    {
+        OPEN(3, 3, 1500, 30000);
+        puts_one(p);
+        SET(k, 0, says = 3);
+        puts_one(p);
+        CHECK(producer_stores(p).away);
+        SET(k, 0, says = 0);
+        SET(k, 0, slow = LONG);
+        sleep_ms(60);
+        CHECK(put(p) == L0_OK);
+        CHECK(!producer_stores(p).away);
+        SHUT();
+    }
+    OPEN(3, 3, 1500, 30000);
+    puts_one(p);
+    SET(k, 0, says = 3);
+    puts_one(p);
+    follow_stores was = producer_stores(p);
+    CHECK(was.away);
+    /* (the home freezes and is left for node 1, which answers without an outcome; node 2 stores) */
+    SET(k, 0, frozen = true);
+    SET(k, 1, says = 3);
+    SET(k, 1, slow = 300);
+    elects(k, 1, 2, 6);
+    sleep_ms(2); /* (the clock is of ms: kept, those before were as old as this one) */
+    CHECK(put(p) == L0_OK && l0_producer_sync(p) == L0_OK);
+    follow_stores st = producer_stores(p);
+    CHECK(got(k, 2) == 1 && st.away && st.away_since > was.away_since);
+    SET(k, 0, frozen = false);
+    SHUT();
+}
+
 /* Why: a home that is heard while it takes longer than the timeout over a batch is at work: that
  * batch goes on to another node, and the producer's others stay, on the same connection; nor does a
  * slow request that is no append have it left. */
@@ -1195,6 +1329,27 @@ static void model_a_caller_that_waits_in_short_steps_goes_round_all_nodes(void) 
         CHECK(st == L0_OK && got(k, (at + 3) % 4) == 1);
         SHUT();
     }
+}
+
+/* Why: a batch that a caller's short waits take round the nodes, stored by one that is not the
+ * home, is not the home's own: the home stored none of it, and it waited (every SDK: R21). */
+static void model_a_batch_taken_round_the_nodes_is_not_the_homes_own(void) {
+    OPEN(4, 4, 200, 60);
+    elects(k, NOTHING, 1, 15);
+    puts_one(p);
+    size_t at = 0;
+    while (at < 3 && !got(k, at)) at++;
+    follow_stores was = producer_stores(p);
+    for (size_t i = 0; i < 4; i++) SET(k, i, frozen = i != (at + 3) % 4);
+    CHECK(put(p) == L0_OK);
+    uint64_t from = ms_now();
+    l0_status st;
+    while ((st = l0_producer_sync(p)) == L0_OUTCOME_UNKNOWN && ms_now() - from < 5000)
+        CHECK(l0_producer_in_flight(p) == 1);
+    follow_stores now = producer_stores(p);
+    CHECK(st == L0_OK && got(k, (at + 3) % 4) == 1);
+    CHECK(now.away && now.home == was.home);
+    SHUT();
 }
 
 /* Why: "for ever" as a deadline must not wrap to one that is past. */
@@ -1708,6 +1863,11 @@ int main(int argc, char **argv) {
         T(model_a_refusal_after_a_dial_that_failed_is_a_refusal),
         T(model_an_answer_that_comes_late_from_the_home_left_counts),
         T(model_an_answer_without_an_outcome_takes_that_batch_on_alone),
+        T(model_only_the_homes_own_attempt_is_its_store),
+        T(model_the_home_left_acks_for_another_node_and_the_new_home_after_it_for_itself),
+        T(model_a_move_or_a_pause_forgets_what_another_node_took),
+        T(model_a_late_ack_of_the_home_left_is_not_the_new_homes_own),
+        T(model_an_ack_from_before_the_home_was_left_and_came_back_to_is_not_its_own),
         T(model_a_home_that_is_heard_is_not_left_for_a_batch_that_timed_out),
         T(model_what_came_while_the_caller_was_away_came_in_time),
         T(model_a_client_of_one_node_asks_nobody),
@@ -1718,6 +1878,7 @@ int main(int argc, char **argv) {
         T(model_an_older_attempt_that_ends_sends_nothing),
         T(model_an_old_node_is_passed_over_unless_all_are_old),
         T(model_a_caller_that_waits_in_short_steps_goes_round_all_nodes),
+        T(model_a_batch_taken_round_the_nodes_is_not_the_homes_own),
         T(model_a_deadline_of_for_ever),
         T(model_a_refused_epoch_does_not_move),
         T(model_the_oldest_batch_told_unknown_moves_first),

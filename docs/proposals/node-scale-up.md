@@ -1,6 +1,7 @@
 # Proposal: a node that uses a large machine, and keeps what it promised to retain
 
-Status: proposed; the owner's decisions are [recorded](#decisions) (2026-12-23). Nothing here is
+Status: option A's storage support (drops from the middle of the log, the gaps in the manifest and
+the `Emptiest` model) was deleted in leader0#311 and would have to be built again. Proposed; the owner's decisions are [recorded](#decisions) (2026-12-23). Nothing here is
 built unless it says so. Line numbers are of `77dc67c`
 (2026-12-23). No benchmark was run for this plan: a number is from the code, from the docs, or
 marked *estimate*. The engine it plans for is to be replaced ([cell.md](cell.md)), so what is not
@@ -20,8 +21,9 @@ group** commits positions.
 
 1. **Retention comes first.** A node at its cap can cut a stream short of the retention its
    operator configured, and can cut a small stream because of a large one. Drop the emptiest
-   segment instead of the oldest, which the storage log already supports and `Emptiest` already
-   models, and reserve each stream a share of the cap, within what the node can afford to copy.
+   segment instead of the oldest, which the storage log and the `Emptiest` model supported
+   until leader0#311, and reserve each stream a share of the cap, within what the node can
+   afford to copy.
 2. **Then the manifest.** A log holds at most 1,336 segments, 1.3 TiB at the default size. Let the
    manifest's slots grow, writing the new format only once a log needs it.
 3. **Then the append path's locks.** Every client append took the dedup lock, even with dedup off,
@@ -46,7 +48,7 @@ group** commits positions.
 | A roll stalls about 300 ms to write an index | already fixed, before the public history | the `leader0-seal` thread, `log.rs:3083` |
 | One `streams.redb`, one write transaction at a time | confirmed | `Db::shared`, `crates/node/src/summary.rs:728` |
 | Retention cut short, a small stream cut for a large one | confirmed; counted and logged, not silent | `fit`, `crates/node/src/node/retention.rs:463` |
-| Segments dropped from the middle of the log | partly built: storage has it, the node does not use it | `begin_drop_segments`, `log.rs:3204` |
+| Segments dropped from the middle of the log | not built: the storage support was deleted | leader0#311 |
 | At most 32 nodes, masks of node ids | already fixed: #135 | `MAX_NODES`, `crates/wire/src/proto.rs:1050` |
 | `__positions` and `__floors` on every node | confirmed | `nodes_of`, `crates/cluster/src/node.rs:2251` |
 | Any three nodes share streams | confirmed; #127 (model) and #143 (code), open | `crates/wire/src/placement.rs:18` |
@@ -85,7 +87,7 @@ batches go only once the object store holds them (`trim_tiered`).
 
 | Option | For | Against |
 |---|---|---|
-| **A. Drop the emptiest segment**, copies in segments of their own (`Emptiest`) | No file format changes: manifest 2 lists gaps. In the model's steady mix, a stream retaining 7 of a cap of 8 is copied once and then stays | Copies are bounded, not gone. When appends land among a pass's copies, the model shows only that the node copies no more than it takes in |
+| **A. Drop the emptiest segment**, copies in segments of their own (`Emptiest`) | Needs storage's middle drop again, and a manifest that may list gaps (refused today). In the deleted model's steady mix, a stream retaining 7 of a cap of 8 is copied once and then stays | Copies are bounded, not gone. When appends land among a pass's copies, the model shows only that the node copies no more than it takes in |
 | **B. Credit and cap by stream** | A neighbour cannot spend a stream's share | Alone, it leaves the rewriting |
 | **C. A log per retention class** | A class whose streams all keep the same time needs no copies | An fsync per class, a store per log. It is section 4's work with another key |
 | **D. A file per stream** | No copies at all | Millions of small streams: an fsync and a file each. This is what the shared log exists to avoid |
@@ -99,14 +101,14 @@ mix. B makes sure a stream within its share does not pay for another.
 
 ### Design
 
-**A. The store and the node use middle drops.** `spec/README.md` ("What it says the code needs")
-lists it, and item 1, storage, is built.
+**A. The store and the node use middle drops.** The storage part was deleted in
+leader0#311 and has to be built again.
 
-- *Store:* a range is gone when its segment is not listed (`Reader::gone`), not when it is below the
+- *Store:* a range is gone when its segment is not listed (a new `Reader` query), not when it is below the
   log's first LSN. The callers are `Inner::trimmed`, `Inner::went`, `Inner::reconcile`,
   `Store::begins` and `Store::trim`. Two more places rest on a log without holes:
   - The replay at a start (`crates/node/src/store/replay.rs:107`) steps by LSN and takes LSNs to be
-    dense. `entries` skips a hole, so a step that crosses one would return records the next step
+    dense. `entries` would skip a hole, so a step that crosses one would return records the next step
     returns again. It must go on from the last LSN returned.
   - A rebuild of `streams.redb` asks whether retention cut the log by `first_lsn() > 0`
     (`crates/node/src/node/start.rs:387`). It must ask whether anything was dropped, a hole included.
@@ -129,7 +131,7 @@ and the node says so at its start.
   credit pays for today (half with no `copy_ratio` bound). So a share costs no copies beyond the
   present bound, and B does not wait for A. There is no margin at that point, and today's model
   checks one stream at a quarter of the cap. If `RetainShare` finds a cut at the full figure,
-  reserve less. A larger part can be reserved after A, once `Emptiest` with bytes shows how much.
+  reserve less. A larger part can be reserved after A, once a model of A with bytes shows how much.
 - **Shares are copied first.** A pass copies what streams hold within their shares before anything
   else. What streams hold past them is copied only from the credit that remains once a whole turn
   of the log's shares is set aside. So a large stream cannot spend what a small one needs.
@@ -150,16 +152,16 @@ and the node says so at its start.
 - *Ack means durable:* a copy is synced before the manifest drops its source, with write caching too
   (`durable_before_drop`). The checkpoint precedes the drop, as now.
 - *Self-validating records:* a copy keeps its key, sequences, tag, times and payload.
-- *Directory entries:* `begin_drop_segments` and `DropFiles::finish` write the manifest durably, then
-  remove the file, then sync the directory.
+- *Directory entries:* a middle drop must, as `DropFiles::finish` does, write the manifest
+  durably, then remove the file, then sync the directory.
 - *Batch identity:* only the LSN changes. A drop never raises a log's floor past a batch an older
   segment holds (`CapForgetsOldestFirst`), so repair does not fetch back what retention took.
 
 ### Formats, mixed versions and rollback
 
-No file or wire format changes. The manifest has listed gaps since format 2, and the release before
-reads them. **That release's store does not understand them, though.** It takes a range as gone only
-below the first LSN, so after a rollback it could derive a floor too low and have repair fetch old
+No wire format changes. The manifest listed gaps in format 2 until leader0#311; a gap is now
+refused as damage, so the manifest's part has to be planned again. **An older release that reads
+gaps does not understand them in its store.** It takes a range as gone only below the first LSN, so after a rollback it could derive a floor too low and have repair fetch old
 batches again: the model's `gone_by_listing` rule. **Decided: one release** (see
 [Decisions](#decisions)). The store's change and the node's first middle drop ship together, and a
 log's first middle drop also marks its manifest so that the release before refuses the log by name
@@ -175,8 +177,8 @@ classes are left for a later change.
 
 ### Verification
 
-- `Emptiest` gains bytes, two streams with retention of their own, and one of its *not in the model*
-  items, repair by LSN over a hole.
+- `Emptiest`, written again, gains bytes, two streams with retention of their own, and repair by
+  LSN over a hole.
 - A new model, `RetainShare`, extends `CopyBound` to several streams, with a switch for each rule:
   `shares_first`, `turn_set_aside`, `reserve_within_ratio`. Each has a config that turns it off and
   must fail `ShareKept`; `WritesOnceMore` holds throughout. It runs with the shares at exactly what
@@ -475,9 +477,9 @@ Safety first, then capacity, then speed.
 
 | PR | What | Lines (*estimate*) | Needs | Kind |
 |---|---|---:|---|---|
-| 1 | `test(models)`: `Emptiest` with bytes and repair over a hole; `RetainShare` | 900 | | safety |
+| 1 | `test(models)`: `Emptiest` again, with bytes and repair over a hole; `RetainShare` | 900 | | safety |
 | 2 | `feat(node)`: shares copied first; `reserve_bytes`, `retention_strict` | 900 | 1 | safety |
-| 3 | `feat(node)`: the store reads a dropped segment as gone wherever it was | 700 | 1 | safety |
+| 3 | `feat(node)`: storage's middle drop again; the store reads a dropped segment as gone wherever it was | 700 | 1 | safety |
 | 4 | `feat(node)`: drop the emptiest segment, copies in segments of their own; the release before refuses such a log | 1,000 | 3; the restart window fix (in progress) | safety |
 | 5 | `feat(storage)`: read manifest format 4; warn and close the write gate near the bound | 700 | | capacity |
 | 6 | `feat(storage)`: start manifest format 4 when a log needs it | 600 | 5 (same release) | capacity |

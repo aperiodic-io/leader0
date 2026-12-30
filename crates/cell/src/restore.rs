@@ -782,6 +782,7 @@ mod props {
             start in 0u64..4, next in 4u64..9, held in prop::collection::btree_set(9u64..12, 0..3),
         ) {
             let row = Row {
+                forgot: false,
                 name: "s".into(), floor: 0, newest: (9, 9), own: None,
                 aged: Default::default(),
                 logs: vec![RowLog {
@@ -835,6 +836,7 @@ mod props {
             was in 0u64..10, again in 0u64..10,
         ) {
             let row = |n: &u8| Row {
+                forgot: false,
                 name: format!("{n:02}"), floor: 0, newest: (0, 0), logs: vec![], own: None,
                 aged: Default::default(),
             };
@@ -899,6 +901,7 @@ mod props {
             let page = Page {
                 rows: (logs.iter().enumerate())
                     .map(|(i, &n)| Row {
+                forgot: false,
                         name: format!("{i:02}"), floor: 0, newest: (0, 0), own: None,
                         aged: Default::default(),
                         logs: vec![log.clone(); n],
@@ -1141,6 +1144,7 @@ mod props {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("run")).unwrap();
         let row = Row {
+            forgot: false,
             name: "s".into(),
             aged: Default::default(),
             floor: 0,
@@ -1304,6 +1308,7 @@ mod props {
             newest: (0, 0),
             logs: vec![],
             own: None,
+            forgot: false,
         };
         let mut streams = State::default();
         streams.page.rows = vec![row("_route/c/x"), row("cc/x")];
@@ -1360,6 +1365,7 @@ mod props {
                 rows: names
                     .iter()
                     .map(|name| Row {
+                        forgot: false,
                         aged: Default::default(),
                         name: name.to_string(),
                         floor: 0,
@@ -1625,6 +1631,7 @@ mod props {
     #[test]
     fn a_page_takes_what_fits_and_no_more() {
         let row = |name: &str, writer: usize| Row {
+            forgot: false,
             name: name.into(),
             floor: 0,
             newest: (0, 0),
@@ -1663,6 +1670,7 @@ mod props {
     #[test]
     fn a_large_cell_takes_the_rows_in_a_page_that_says_until_when_a_gap_is_refused() {
         let row = |name: &str| Row {
+            forgot: false,
             name: name.into(),
             aged: Default::default(),
             floor: 0,
@@ -1700,6 +1708,7 @@ mod props {
     #[test]
     fn a_restore_counts_what_it_sent_and_says_what_was_refused() {
         let row = |name: &str, newest| Row {
+            forgot: false,
             name: name.into(),
             aged: Default::default(),
             floor: 0,
@@ -1801,6 +1810,7 @@ mod props {
             floor: 0,
             newest: (0, 0),
             own: None,
+            forgot: false,
             logs: vec![RowLog {
                 writer: "w".into(),
                 epoch: 1,

@@ -9,7 +9,7 @@ use crate::peer::{Peer, Rate};
 use crate::read::{self, Place, View, batches};
 use crate::scrub::Found;
 use crate::seg::Segs;
-use crate::table::{Done, Log, MOST_HELD, Rec, Refusal, Stream};
+use crate::table::{Done, LOGS_MAX, Log, MOST_HELD, Rec, Refusal, Stream};
 use crate::wal::Store;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -178,6 +178,13 @@ pub const CUT: &str = "a majority of the cell did not answer: this node cannot s
 pub const JSON: usize = 16;
 /// What a request takes that waits, past its own bytes and its view's.
 pub const HELD: usize = 512;
+
+impl Parked {
+    /// It waits for a barrier, or did.
+    pub fn asks(&self) -> bool {
+        !self.own && !matches!(self.ask, Ask::Early(_) | Ask::Nodes(_))
+    }
+}
 
 impl Got {
     pub fn len(&self) -> usize {
@@ -392,6 +399,7 @@ fn refusal(r: Refusal) -> (OwnerCode, u64) {
         // (it claims again, and reads: by then of the cell that has the stream)
         Refusal::Moving | Refusal::Share(_) => (OwnerCode::Unknown, 0),
         Refusal::Malformed
+        | Refusal::Logs
         | Refusal::Far
         | Refusal::Lost(_)
         | Refusal::Edition(_)
@@ -1019,6 +1027,12 @@ impl Node {
             self.say_full(n, &why);
             return self.undone(a.req, &why);
         }
+        if let (Some(Done::Refused(Refusal::Logs)), Req::Append { batch, .. }) = (&a.done, &a.req) {
+            let of = Head::of(batch).map_or("", |h| h.stream);
+            let why = format!("stream {of} has {LOGS_MAX} writer logs, and has no more");
+            // (no share's number)
+            self.say_full(u64::MAX - 1, &why);
+        }
         self.said_of(a, "no majority answered in time: it may be done or not");
     }
 
@@ -1521,7 +1535,16 @@ impl Node {
                 few(&cursor)?;
                 let end = self.conns.get(&to.0).map(|c| &c.end);
                 if let Some(End::Scoped(_) | End::Key(_)) = end {
-                    let logs = t.get(&stream).into_iter().flat_map(|s| &s.logs);
+                    // (a reader goes on naming a log that went, which has nothing more to read)
+                    let of = t.get(&stream);
+                    let went = |w: &str, e| {
+                        of.is_some_and(|s| {
+                            s.log_of(w, e).is_none()
+                                && (s.forgot || s.logs.newest(w).is_some_and(|n| n > e))
+                        })
+                    };
+                    cursor.retain(|(w, e, _)| !went(w, *e));
+                    let logs = of.into_iter().flat_map(|s| &s.logs);
                     let has: HashSet<_> = logs.map(|l| (l.writer.to_string(), l.epoch)).collect();
                     names_its_writers(&stream, &cursor, &has)?;
                 }
@@ -1545,14 +1568,16 @@ impl Node {
             } => {
                 few(cursor)?;
                 let from = cursor_from_wire(cursor.clone(), stream);
-                let v = View::of(t, stream, |l| {
+                let most = (max_bytes as usize).min(MAX_FRAME_BYTES - (1 << 20));
+                // (a cursor far behind would have every record past it held, for one page)
+                let range = |l: &Log| {
                     let at = position(&from, &log_id(stream, &l.writer, l.epoch));
                     (at.unwrap_or(0).min(l.next), l.next)
-                });
+                };
+                let v = View::paged(t, stream, range, most);
                 let held = v.as_ref().map_or(0, View::held);
                 let more = |v: &View| v.logs.iter().any(|w| w.from < w.to);
                 if let Some(v) = v.filter(more) {
-                    let most = (max_bytes as usize).min(MAX_FRAME_BYTES - (1 << 20));
                     let cold = v.on_disk();
                     let again = c.clone();
                     let run: Run = Box::new(move |segs, store| {
@@ -1847,7 +1872,11 @@ impl Node {
                 let all = |t: &crate::table::Table, s: &Stream| {
                     let held = s.logs.iter().flat_map(|l| l.held.values());
                     let held = held.fold((0, 0), |n, r| (n.0 + 1, n.1 + r.len as u64));
-                    Some((View::of(t, &s.name, |l| (l.start, l.next))?, held))
+                    // (what is in memory is counted here, and let go of: a view of each stream waits,
+                    // that names its logs alone)
+                    let mut v = View::of(t, &s.name, |l| (l.start, l.next))?;
+                    let (n, bytes) = v.tally();
+                    Some((v.on_disk().then_some(v), (held.0 + n, held.1 + bytes)))
                 };
                 let size = self.size + HELD;
                 self.waits_for(to.0, size);
@@ -1874,8 +1903,10 @@ impl Node {
                         let run = move |segs: &_, _: &_| {
                             let (_one, mut streams, mut bytes) = (&one, 0, 0);
                             for (v, held) in &views {
-                                let recs = v.clone().records(segs)?.0;
-                                streams += (recs.len() + held.0 > 0) as u64;
+                                let recs =
+                                    v.as_ref().map(|v| v.clone().records(segs)).transpose()?;
+                                let recs = recs.map_or(vec![], |r| r.0);
+                                streams += (recs.len() as u64 + held.0 > 0) as u64;
                                 bytes += held.1 + recs.iter().map(|r| r.len as u64).sum::<u64>();
                             }
                             Ok(json(&ControlResp::Stored { streams, bytes }))
@@ -2182,12 +2213,17 @@ impl Node {
             OwnerReq::Read {
                 from, max_bytes, ..
             } => {
-                let v = view(self, from, len);
+                let most = (max_bytes as usize).clamp(1, MAX_BATCH_BYTES / 2);
+                let v = View::paged(
+                    &self.core.table,
+                    &stream,
+                    |l| (from.clamp(l.start, l.next.max(l.start)), len.min(l.next)),
+                    most,
+                );
                 let held = v.as_ref().map_or(0, View::held);
                 let run = move |segs: &_, store: &_| {
                     let v = v.as_ref().context("the owner's stream has no row")?;
                     let (recs, _) = v.clone().records(segs)?;
-                    let most = (max_bytes as usize).clamp(1, MAX_BATCH_BYTES / 2);
                     let (mut events, mut bytes) = (vec![], 0);
                     for (b, _) in batches(place(v, segs, store), &recs, most)? {
                         for e in Batch::parse(b)?.try_events()? {
@@ -2509,11 +2545,12 @@ impl Node {
                 continue;
             }
             let name = &self.core.table.streams[f.row as usize].name;
-            let v = View::of(&self.core.table, name, |l| {
+            let range = |l: &Log| {
                 let from = at.get(&(l.writer.to_string(), l.epoch)).copied();
                 let past = position(&f.past, &log_id(name, &l.writer, l.epoch));
                 (from.max(past).unwrap_or(0), l.next)
-            });
+            };
+            let v = View::paged(&self.core.table, name, range, FEED_READ);
             let Some(v) = v.filter(|v| v.logs.iter().any(|w| w.from < w.to)) else {
                 let s = &self.core.table.streams[f.row as usize];
                 let f = self.feeds.get_mut(&id).expect("just seen");
@@ -2527,7 +2564,7 @@ impl Node {
             *reads.entry(to).or_default() += 1;
             self.behind.push(id);
             let run = move |segs: &_, store: &_| {
-                let (recs, logs) = v.clone().records(segs)?;
+                let (recs, logs, cut) = v.clone().records_cut(segs)?;
                 let (got, all) = read::page(
                     Place {
                         stream: &v.stream,
@@ -2540,7 +2577,7 @@ impl Node {
                 let to = logs.iter().map(|l| (l.writer.to_string(), l.epoch, l.to));
                 Ok(Got::Feed(
                     got.into_iter().map(|b| b.0).collect(),
-                    all,
+                    all && !cut,
                     to.collect(),
                 ))
             };
@@ -2923,7 +2960,7 @@ mod props {
             };
             let s = Stream {
                 name: "s".into(), floor, tail: (0, 0), next_lid: 0,
-                logs: logs.iter().map(log).collect(), own: None, bytes: 0, from: (0, 0),
+                logs: logs.iter().map(log).collect::<Vec<_>>().into(), forgot: false, looked: 0, own: None, bytes: 0, from: (0, 0),
             };
             let mut got: Cursor = past.iter()
                 .map(|((w, e), n)| (log_id("s", &w.to_string(), *e), *n)).collect();

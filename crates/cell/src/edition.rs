@@ -171,6 +171,12 @@ pub trait Local: Send {
     fn metrics(&self, _now_ms: u64) -> String {
         String::new()
     }
+    /// Whether the export keeps a table a scope, the one the state names a stream's (the scope its
+    /// readers are counted under): each scope's streams at `<url>/<scope>`, its table emptied once
+    /// `State::deleted` names it, and the rest at `<url>/_`. Not: every stream in the one table at `<url>`.
+    fn tables(&self) -> bool {
+        false
+    }
 }
 
 impl Local for () {}
@@ -474,7 +480,8 @@ pub mod model {
     /// good or for now, and its reads; `key:K` has the key of tenant `t` and id `K` open `t/`, and
     /// `unkey:K` not any more, nor past the time of `ends:K`, only to read with `reads:K`, and at 1000 bytes a
     /// second with `slow:K`, till `fast:K`; `note:S` has the cell write a batch to `S`; and
-    /// `tell:S` has a delete of `S` told first, once. (So many are written.) `keep:S:A` has it keep what is
+    /// `tell:S` has a delete of `S` told first, once; `scope:T` is the scope of the streams under `T/`, and
+    /// `gone:T` one that was deleted. (So many are written.) `keep:S:A` has it keep what is
     /// no older than `A`, `most:T:N` has `N` reader groups at most hold positions under `T/`, and `aged:S:T` is that its floor is `T` (`sure:S:T`: `Floor::sure`).
     #[derive(Default)]
     pub struct Names(pub Vec<(String, u64, u64, u32)>, pub BTreeMap<String, u64>);
@@ -565,10 +572,15 @@ pub mod model {
         fn hides(&self, stream: &str) -> Option<&'static str> {
             (self.has("hide:", stream)).then_some("the edition hides it")
         }
-        /// (one that `keep:` names)
+        /// (one that `keep:`, `scope:` or `gone:` names)
         fn tenant<'a>(&self, stream: &'a str) -> Option<&'a str> {
             let (t, _) = stream.split_once('/')?;
-            self.of("keep:").any(|k| k.0 == t).then_some(t)
+            let named = self.has("scope:", t) || self.has("gone:", t);
+            (named || self.of("keep:").any(|k| k.0 == t)).then_some(t)
+        }
+        fn deleted(&self) -> Vec<String> {
+            let gone = self.0.iter().filter_map(|n| n.0.strip_prefix("gone:"));
+            gone.map(String::from).collect()
         }
         fn groups_max(&self, stream: &str) -> Option<u64> {
             let (t, _) = stream.split_once('/')?;
@@ -645,7 +657,16 @@ pub mod model {
 
     /// (the tests of a process share it: nothing else in them logs a command)
     pub fn of_the_tests() {
-        set(names, |_| Ok(Box::new(())));
+        set(names, |cfg| Ok(Box::new(Tables(cfg.control))));
+    }
+
+    /// A node's part of the edition of the tests: a table a scope where its config says `control`.
+    struct Tables(bool);
+
+    impl Local for Tables {
+        fn tables(&self) -> bool {
+            self.0
+        }
     }
 
     /// Why: a node of Core's build in a cell with tenants that went on would hold another state than

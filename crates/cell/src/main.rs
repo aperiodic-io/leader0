@@ -1,6 +1,7 @@
 //! A cell's node: `init` writes a cell's configs, `serve` runs one.
 use anyhow::{Context, Result, bail, ensure};
 use leader0_cell::cli;
+use leader0_cell::config::CellConfig;
 use leader0_cell::mover::Cell;
 use leader0_cell::node::Stop;
 use leader0_cell::restore::Says;
@@ -50,7 +51,11 @@ const NOT_HERE: [(&str, &str); 3] = [
         "place",
         "each of its nodes has every stream; what one cell cannot hold goes to another",
     ),
-    ("backup", "not built; it comes with the archive"),
+    (
+        "backup",
+        "dropped: the archive does it, to an object store or a directory (`object_store`, \
+         `file:///dir`), and `restore` takes it back",
+    ),
 ];
 
 /// `--name value`, or None.
@@ -129,35 +134,41 @@ fn init(args: &[String]) -> Result<()> {
             Some(d) => d.clone(),
             None => std::path::absolute(dir.join(format!("n{i}")))?,
         };
-        let mut cfg = NodeConfig::single(i, &format!("domain-{i}"), data, token.clone());
-        cfg.listen_tcp = Some(listen(i).parse()?);
         let at = match &hosts {
             Some(_) => format!("0.0.0.0:{metrics}"),
             None => format!("127.0.0.1:{}", metrics + i as u64),
         };
-        cfg.listen_metrics = (metrics > 0).then(|| at.parse()).transpose()?;
-        cfg.tls = tls.as_ref().map(|d| TlsConfig {
-            cert: d.join("node.pem"),
-            key: d.join("node.key"),
-            ca: ca.clone(),
-        });
-        cfg.peer_token = (nodes > 1).then(|| peers.clone());
-        cfg.target_copies = copies_of(nodes as usize);
-        cfg.peers = (0..nodes)
-            .filter(|&j| j != i)
-            .map(|j| PeerConfig {
-                group: None,
-                id: j,
-                domain: format!("domain-{j}"),
-                addr: addr(j),
-            })
-            .collect();
-        cfg.rpc_timeout_ms = number(args, "--rpc-timeout-ms", 1000)?;
-        cfg.segment_size = number(args, "--segment-mb", 1024)? << 20;
         let retention = number(args, "--retention-mb", 0)?;
-        cfg.retention_bytes = (retention > 0).then_some(retention << 20);
-        cfg.retention_ms = Some(hours * 3_600_000);
-        let b = serde_json::to_vec_pretty(&cfg.as_written())?;
+        let cfg = CellConfig {
+            id: i,
+            domain: format!("domain-{i}"),
+            data_dir: data,
+            token: token.clone(),
+            listen_tcp: Some(listen(i).parse()?),
+            listen_metrics: (metrics > 0).then(|| at.parse()).transpose()?,
+            tls: tls.as_ref().map(|d| TlsConfig {
+                cert: d.join("node.pem"),
+                key: d.join("node.key"),
+                ca: ca.clone(),
+            }),
+            peer_token: (nodes > 1).then(|| peers.clone()),
+            target_copies: Some(copies_of(nodes as usize)),
+            peers: (0..nodes)
+                .filter(|&j| j != i)
+                .map(|j| PeerConfig {
+                    group: None,
+                    id: j,
+                    domain: format!("domain-{j}"),
+                    addr: addr(j),
+                })
+                .collect(),
+            rpc_timeout_ms: Some(number(args, "--rpc-timeout-ms", 1000)?),
+            segment_size: Some(number(args, "--segment-mb", 1024)? << 20),
+            retention_bytes: (retention > 0).then_some(retention << 20),
+            retention_ms: Some(hours * 3_600_000),
+            ..CellConfig::default()
+        };
+        let b = serde_json::to_vec_pretty(&cfg)?;
         private_file(&dir.join(format!("node-{i}.json")), &b)?;
     }
     let nodes: Vec<String> = (0..nodes).map(addr).collect();
@@ -178,12 +189,8 @@ fn init(args: &[String]) -> Result<()> {
 fn config(args: &[String]) -> Result<(NodeConfig, Shares)> {
     let path = arg(args, "--config")?.context(USAGE)?;
     let text = std::fs::read(Path::new(&path)).with_context(|| path.clone())?;
-    let mut all: serde_json::Value = serde_json::from_slice(&text)?;
-    let shares = all.as_object_mut().and_then(|a| a.remove("log_shares"));
-    let cfg = NodeConfig::parse(&serde_json::to_vec(&all)?)?;
-    let shares = shares.map(serde_json::from_value).transpose();
-    let shares = shares.context("log_shares are bytes, by the prefix of a tenant's streams")?;
-    let shares = Shares::of(&cfg, shares.unwrap_or_default())?;
+    let (cfg, shares) = leader0_cell::config::read(&text).with_context(|| path.clone())?;
+    let shares = Shares::of(&cfg, shares)?;
     Ok((cfg, shares))
 }
 
@@ -214,7 +221,7 @@ fn serve_config(args: &[String]) -> Result<(NodeConfig, Shares)> {
 /// `node::run`, till a SIGTERM.
 fn serve(
     (mut cfg, shares): (NodeConfig, Shares),
-    term: &leader0_node::sigterm::Stop,
+    term: &leader0_export::sigterm::Stop,
 ) -> Result<Option<anyhow::Error>> {
     let deadline = Duration::from_millis(cfg.drain_timeout_ms);
     // (a fault of the storage ends `run` at once: the thread that waits for the deadline need not
@@ -353,7 +360,7 @@ fn run() -> Result<()> {
             let cfg = serve_config(&args)?;
             says();
             // (before any other thread starts)
-            let term = leader0_node::sigterm::watch();
+            let term = leader0_export::sigterm::watch();
             if let Some(e) = serve(cfg, &term)? {
                 eprintln!("the node's storage failed: {e:#}");
                 std::process::exit(70);
