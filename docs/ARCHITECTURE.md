@@ -43,6 +43,12 @@ Raft. [proposals/cell.md](proposals/cell.md) says why, and what is not built.
   Remembering the end a node acknowledged across a change of leader is deferred
   (docs/SIMPLIFICATION.md, section 6). Scenarios: `features/damage.feature`, the lost records
   refused, and a node met by a leader of a later term filled again.
+  That leader, out of touch with the node while it was down, is told where its log ends and would
+  take it back there; it leaves that answer out for 5 ticks (`Core::keeps_match`, rule
+  `keeps_match`), and its heartbeat ends the node first. Two cases are filled again, as before,
+  not refused: a node whose log differs from the leader's below the commit but is not shorter (a
+  copy of its disk put back, with an old term's entries there), which no heartbeat ends (rule
+  `ends_first`), and a node whose heartbeats are all lost in those 5 ticks.
 
 ### Shares of the log (`log_shares`)
 

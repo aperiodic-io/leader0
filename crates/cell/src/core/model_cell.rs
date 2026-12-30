@@ -1752,6 +1752,147 @@ fn a_log_that_ends_before_what_the_leader_counts_on_is_said_to() {
     assert!(format!("{e:#}").starts_with("a message of a peer"), "{e:#}");
 }
 
+/// Why: a node whose disk lost what it told the leader it has says so where it starts, the next
+/// heartbeat it takes (`Short`). Raft's leader, when it had lost touch with the node (`Probe`),
+/// would take its answer that its log ends sooner and fill it again from there, and the node would
+/// run on as if its disk had kept what it synced (rule `keeps_match` of `CellRewind`, damage.feature).
+/// Only for a while: a log that is not shorter but other below the commit (a copy put back) no
+/// heartbeat ends, and it is filled as before (`ends_first`).
+#[test]
+fn a_leader_does_not_fill_again_from_below_what_a_node_told_it_it_had() {
+    let mut s = Sim::new(0);
+    while s.acked.len() < 20 {
+        s.step(false);
+    }
+    s.quiet = true;
+    while !(s.whole() && (0..N).any(|n| s.core(n).leads())) {
+        s.step(false);
+    }
+    let lead = (0..N).find(|&n| s.core(n).leads()).unwrap();
+    let f = (lead + 1) % N;
+    let id = s.core(f).me;
+    let Node { core, out, .. } = &mut s.nodes[lead as usize];
+    let c = core.as_mut().unwrap();
+    let (term, from) = (c.term(), id);
+    let r = &mut c.raft.as_mut().unwrap().raft;
+    let committed = r.raft_log.committed;
+    let pr = r.mut_prs().get_mut(id).unwrap();
+    let matched = pr.matched;
+    assert!(matched > 2 && committed >= matched, "{matched} {committed}");
+    pr.become_probe();
+    let hint = matched - 2;
+    let hint_term = r.raft_log.term(hint).unwrap();
+    let rejects = |c: &mut Core<_>, out: &mut _| {
+        let next = c
+            .raft
+            .as_ref()
+            .unwrap()
+            .raft
+            .prs()
+            .get(id)
+            .unwrap()
+            .next_idx;
+        let mut m = Message {
+            to: c.me,
+            from,
+            term,
+            index: next - 1,
+            reject: true,
+            reject_hint: hint,
+            log_term: hint_term,
+            ..Message::default()
+        };
+        m.set_msg_type(MessageType::MsgAppendResponse);
+        c.heard(f, Peer::Raft(Box::new(m), 0, 0), out).unwrap();
+        let pr = c.raft.as_ref().unwrap().raft.prs().get(id).unwrap();
+        (pr.matched, pr.next_idx)
+    };
+    let (m, next) = rejects(c, out);
+    assert_eq!(m, matched);
+    assert!(
+        next > matched,
+        "filled again from {next}, past {matched} it had"
+    );
+    // (the leader's heartbeat names its match, past the node's end: `Short` there)
+    let beat = c
+        .raft
+        .as_ref()
+        .unwrap()
+        .raft
+        .prs()
+        .get(id)
+        .unwrap()
+        .matched
+        .min(committed);
+    assert!(beat > hint);
+    // (and once its while is over, the node is filled as before)
+    for t in 0..crate::core::ELECTION_TICKS as u64 / 3 {
+        c.tick(t);
+    }
+    assert!(c.leads());
+    let (_, next) = rejects(c, out);
+    assert!(next <= hint + 1, "not filled again: {next}");
+}
+
+/// Why: what the leader leaves out is an answer to its appends, in its term, that a peer's log
+/// ends before its match and the commit, and only for its while: anything else is Raft's, and a
+/// peer that took an append again has its while begun afresh, another peer's going on.
+#[test]
+fn a_leader_leaves_out_only_a_peer_s_answer_that_it_lost_what_it_had() {
+    let mut s = Sim::new(0);
+    while s.acked.len() < 20 {
+        s.step(false);
+    }
+    s.quiet = true;
+    while !(s.whole() && (0..N).any(|n| s.core(n).leads())) {
+        s.step(false);
+    }
+    let lead = (0..N).find(|&n| s.core(n).leads()).unwrap();
+    let (f, g) = (s.core((lead + 1) % N).me, s.core((lead + 2) % N).me);
+    let c = s.core(lead);
+    let term = c.term();
+    let matched = |c: &Core<_>, id| c.raft.as_ref().unwrap().raft.prs().get(id).unwrap().matched;
+    let says = |from, kind, term, reject, hint| {
+        let mut m = Message {
+            from,
+            term,
+            reject,
+            reject_hint: hint,
+            ..Message::default()
+        };
+        m.set_msg_type(kind);
+        m
+    };
+    let lost = |c: &Core<_>, from| {
+        says(
+            from,
+            MessageType::MsgAppendResponse,
+            term,
+            true,
+            matched(c, from) - 2,
+        )
+    };
+    assert!(c.keeps_match(&lost(c, f)));
+    // (not an answer to its appends, nor of its term, nor one of a log that ends past the match)
+    let mut other = lost(c, g);
+    other.set_msg_type(MessageType::MsgHeartbeatResponse);
+    assert!(!c.keeps_match(&other));
+    let old = says(g, MessageType::MsgAppendResponse, term - 1, true, 0);
+    assert!(!c.keeps_match(&old));
+    let short = says(g, MessageType::MsgAppendResponse, term, true, matched(c, g));
+    assert!(!c.keeps_match(&short));
+    assert!(c.keeps_match(&lost(c, g)));
+    // (past the while, as Raft has it)
+    c.ticks += KEEPS_MATCH;
+    assert!(!c.keeps_match(&lost(c, f)));
+    assert!(!c.keeps_match(&lost(c, g)));
+    // (`f` took an append: its while begins again, `g`'s goes on)
+    let took = says(f, MessageType::MsgAppendResponse, term, false, 0);
+    assert!(!c.keeps_match(&took));
+    assert!(c.keeps_match(&lost(c, f)));
+    assert!(!c.keeps_match(&lost(c, g)));
+}
+
 /// Why: a node that was behind the log copies a peer's files, and the cell takes writes meanwhile. It
 /// then says where its log is, and is to be sent the rest at once: were it a second later, a cell
 /// that is written to fast would have dropped that by then, and the node would copy for ever.
