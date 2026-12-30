@@ -317,6 +317,24 @@ mod model {
         assert_eq!((open, b.text()), (false, &b"last"[..]));
     }
 
+    /// Why: the loop has one thread. A connection that is sent to as fast as it is read would have all of
+    /// a turn, and the others none of it.
+    #[test]
+    fn as_much_is_read_of_a_connection_at_once_as_is_asked() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut far = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        far.write_all(&[1; 1000]).unwrap();
+        let near = l.accept().unwrap().0;
+        while near.peek(&mut [0; 1000]).unwrap() < 1000 {}
+        near.set_nonblocking(true).unwrap();
+        let mut w = Wire::new(TcpStream::from_std(near), None);
+        let mut scratch = [0; 10];
+        for left in [50, 100, 150] {
+            assert!(w.fill(&mut scratch, 50).unwrap());
+            assert_eq!((w.text().len(), w.readable), (left, true));
+        }
+    }
+
     /// Both ends' TLS, or neither's.
     fn ends(tls: bool) -> [Option<Box<Connection>>; 2] {
         static OF: std::sync::OnceLock<(tempfile::TempDir, crate::tls::Tls)> =

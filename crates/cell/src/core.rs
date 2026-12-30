@@ -154,9 +154,10 @@ fn mark(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What `cell.json` says its disk is written as: 1 from Core's batch format 4 on. A change to
-/// what a log's entries hold that a build before would misread bumps it.
-const DISK: u32 = 1;
+/// What `cell.json` says its disk is written as: 1 from Core's batch format 4 on, 2 from a vote's
+/// record kept in its `Meta` (`wal::hard_record`). A change to what a log's records hold that a
+/// build before would misread bumps it.
+const DISK: u32 = 2;
 
 /// `cell.json`: what a disk is.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2838,8 +2839,10 @@ impl Disk {
         let d: Disk = serde_json::from_slice(d)?;
         ensure!(
             d.format == DISK,
-            "a disk of an earlier build, whose batches this one does not read: empty the data \
-             directory for the node to join as a new disk"
+            "a disk of an earlier build (format {}: this one reads only format {DISK}), whose \
+             records this one does not read: empty the data directory for the node to join as \
+             a new disk",
+            d.format
         );
         ensure!(d.bytes() == b, "its hash is another");
         Ok(d)
@@ -2904,5 +2907,7 @@ mod props {
     }
 }
 
+#[cfg(test)]
+mod gaps;
 #[cfg(test)]
 mod model_cell;

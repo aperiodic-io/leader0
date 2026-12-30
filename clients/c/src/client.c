@@ -1233,6 +1233,9 @@ typedef struct way {
     /* gone: the last one that was given up on: an answer to it, or one before, is none to a later */
     uint32_t out[MAX_IN_FLIGHT], last[MAX_IN_FLIGHT], gone[MAX_IN_FLIGHT];
     uint64_t at[MAX_IN_FLIGHT], mark[MAX_IN_FLIGHT];
+    /* the last attempt sent while its node was the home, and that home's count + 1 (R21: the home's
+     * own is an attempt sent to the node that was the home then, the appends not moved since) */
+    uint64_t own[MAX_IN_FLIGHT], own_home[MAX_IN_FLIGHT];
 } way;
 
 struct l0_producer {
@@ -1280,7 +1283,8 @@ struct l0_producer {
     /* the node its appends go to, since when, and whether the nodes name their leader (led): then it
      * is their home (R21), else the one of from_node */
     size_t at;
-    uint64_t since, stored; /* stored: when a batch last was (0: none) */
+    uint64_t since, homes; /* homes: how many it had, counted (home_to) */
+    follow_stores stored;  /* when the home last stored a batch, and what other nodes took */
     uint64_t unasked;       /* till when no asks move its home again: they did twice within LATE_MS */
     bool led;
     /* the homes that failed in a row, the last that the appends then went to, how many in a row were
@@ -1469,11 +1473,16 @@ static struct flight *oldest_due(l0_producer *p) {
     return p->due < p->tail ? nth(p, p->due) : NULL;
 }
 
-static void finish(l0_producer *p, struct flight *f, l0_status st, uint64_t now) {
+/* by_home: the home's attempt had it stored */
+static void finish_by(l0_producer *p, struct flight *f, l0_status st, uint64_t now, bool by_home) {
     turns_to(p, f, DONE);
     f->outcome = st;
-    if (!st) p->stored = now;
+    if (!st) stores_stored(&p->stored, by_home, (int64_t)f->start, (int64_t)now);
 }
+
+static void finish(l0_producer *p, struct flight *f, l0_status st, uint64_t now) { finish_by(p, f, st, now, false); }
+
+follow_stores producer_stores(const l0_producer *p) { return p->stored; }
 
 /* a refusal settles once no attempt is out: as an outcome unknown if one that ended may have stored
  * the batch */
@@ -1523,6 +1532,7 @@ static bool post(l0_producer *p, way *w, struct flight *f, uint64_t now) {
     w->last[slot] = f->newest = no;
     w->at[slot] = now;
     w->mark[slot] = w->k->heard;
+    if (w->node == p->at) w->own[slot] = s << TRY_BITS | no, w->own_home[slot] = p->homes + 1;
     f->out++;
     f->node = w->node;
     f->t.attempt++;
@@ -1580,6 +1590,8 @@ static void ended(l0_producer *p, struct flight *f, uint32_t n, bool newest, boo
 static void home_to(l0_producer *p, size_t to, uint64_t now) {
     p->at = to;
     p->since = now;
+    p->homes++;
+    stores_moved(&p->stored);
     p->rest = 0;
     p->old = 0;
     p->wake = 0;
@@ -1645,18 +1657,23 @@ static void takes(l0_producer *p, way *w, uint8_t kind, uint64_t id, uint64_t no
     l0_client *c = p->c;
     const buf *b = &w->k->in;
     uint64_t s = id >> TRY_BITS;
-    if (s < p->head || s >= p->tail) return; /* (of a batch whose outcome was told) */
-    struct flight *f = nth(p, s);
     size_t slot = s % MAX_IN_FLIGHT;
+    bool reads = kind == K_ACK && b->len && ack_len(b->p, b->len) == b->len;
+    uint8_t status = reads ? b->p[0] & (uint8_t)~ACK_BY_ID : 3;
+    bool own = w->own[slot] == id && w->own_home[slot] == p->homes + 1;
+    if (s >= p->tail) return;
+    if (s < p->head || nth(p, s)->state == DONE) { /* (of a batch whose outcome was told) */
+        if (own && status <= 1) stores_stored(&p->stored, true, (int64_t)now, (int64_t)now);
+        if (s < p->head) return;
+    }
+    struct flight *f = nth(p, s);
     bool out = w->out[slot] && (((uint32_t)id - w->gone[slot]) & TRY_MASK) - 1 < TRY_MASK / 2, newest = (id & TRY_MASK) == f->newest;
     if (out && !--w->out[slot]) w->nout--;
     if (out) f->out--;
     if (kind == K_ACK) p->failed = 0;
     if (f->state == DONE) return;
-    bool reads = kind == K_ACK && b->len && ack_len(b->p, b->len) == b->len;
-    uint8_t status = reads ? b->p[0] & (uint8_t)~ACK_BY_ID : 3;
     if (status <= 1) { /* (Ok or Duplicate; that of an attempt given up on too) */
-        finish(p, f, L0_OK, now);
+        finish_by(p, f, L0_OK, now, own);
     } else if (out && (status == 2 || status == 4)) {
         f->t.refusal = status;
         held(p, f, now);
@@ -1754,7 +1771,9 @@ static void leads_now(l0_producer *p) {
 }
 
 /* From when on f, the oldest waiting, has waited, none stored since. */
-static uint64_t waits_from(const l0_producer *p, const struct flight *f) { return max64(f->start, p->stored); }
+static uint64_t waits_from(const l0_producer *p, const struct flight *f) {
+    return (uint64_t)stores_from(&p->stored, (int64_t)f->start);
+}
 
 /* Once the appends are late: moves them by what the asks of their home gave, or asks it and another
  * node whom they follow. Whether it did either. */
@@ -1894,12 +1913,13 @@ static l0_status settle_oldest(l0_producer *p) {
         size_t node = f->t.expired ? f->node + 1 : after_node(c, p->home, p->at); /* (on round the nodes) */
         f->t.expired = false;
         f->t.unknown = f->t.unknown || f->out; /* (given up on, those that are queued still too) */
+        uint64_t homes = p->homes;
         l0_status st = append_from(c, node, &f->body, &f->t, f->deadline, p->home, &f->node);
         if (f->t.expired) {
             f->deadline = now_ms() + c->append_ms; /* (its next try's) */
             return st;
         }
-        finish(p, f, st, now_ms());
+        finish_by(p, f, st, now_ms(), f->node == p->at && p->homes == homes); /* (the home's own) */
     }
     l0_status st = f->outcome;
     if (st == L0_OK) {
@@ -1931,6 +1951,8 @@ static void launch(l0_producer *p, struct flight *f, uint64_t now) {
         }
         p->at = node;
         p->since = now;
+        p->homes++;
+        stores_moved(&p->stored);
     }
     turns_to(p, f, DUE);
     send_due(p, now);
@@ -1949,7 +1971,7 @@ static void starts(l0_producer *p, const jdoc *d, size_t by) {
     follow_said s;
     int64_t first;
     leads_now(p);
-    if (!whom(p->c, by, d, &s, &first) || first < 0 || !p->led || p->stored) return;
+    if (!whom(p->c, by, d, &s, &first) || first < 0 || !p->led || stores_ever(&p->stored)) return;
     if ((size_t)first != p->at) home_to(p, (size_t)first, now_ms());
     p->turn = p->at;
 }
@@ -2050,6 +2072,7 @@ l0_status l0_producer_flush(l0_producer *p) {
     uint64_t now = now_ms(), till = now + c->rpc_ms;
     f->start = now;
     f->deadline = now + c->append_ms;
+    if (!oldest_waiting(p)) stores_begins(&p->stored, (int64_t)now);
     p->tail++;
     p->fl_bytes += f->body.len;
     p->next += p->n;

@@ -23,7 +23,7 @@ import pytest
 
 from leader0_client import Client, codec, connection, errors, follow, mesh, producer
 from leader0_client.codec import EventIn
-from leader0_client.follow import ANSWERS, LATE, LEADERLESS, Asking, Said
+from leader0_client.follow import ANSWERS, LATE, LEADERLESS, Asking, Said, Stores
 from leader0_client.producer import Producer
 
 RUNS = Path(__file__).parents[2] / "conformance" / "follow.json"
@@ -95,6 +95,7 @@ class Node:
         self.alias = False  # it knows the others by a second address of theirs
         self.slow = self.hello = 0.0  # it answers an append, or a hello, this much later
         self.says = 0  # and an append with this
+        self.says_once = False  # that to the next append only
         self.sent: list[Batch] = []
         self.outcome: list[tuple[Batch, int]] = []  # what its answers to appends said, once written
         self.asked = 0
@@ -146,6 +147,8 @@ class Node:
                     self._write(
                         w, self.slow, codec.K_ACK, rid, bytes([codec.ACK_BY_ID | self.says, 2]) + bytes(6), batch
                     )
+                    if self.says_once:
+                        self.says, self.says_once = 0, False
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
@@ -291,6 +294,114 @@ def test_model_asking_takes_the_steps_every_sdk_takes() -> None:
                 a.said(i, asked, at, Said(*said) if said else None)
             if "to" in s:
                 assert a.to(at, r["since"]) == s["to"], name
+
+
+def test_model_stores_count_the_homes_own_as_every_sdk_does() -> None:
+    """Why: an append another node took was not stored by the home: counted so, appends that other
+    nodes took never waited LATE, and a frozen home was never left. Every SDK takes these runs."""
+    runs = json.loads(RUNS.read_text())["late"]
+    assert runs
+    for r in runs:
+        st = Stores()
+        for s in r["steps"]:
+            if "stored" in s:
+                since, by = s["stored"]
+                st.stored(by == "home", since, s["at"])
+            if s.get("does") == "begins":
+                st.begins(s["at"], 50)
+            elif s.get("does") == "moves":
+                st.moved()
+            else:
+                assert "does" not in s, s
+            if "waits" in s:
+                assert st.since(s["waits"]) == s["from"], f"{r['name']}: {s}"
+
+
+@test(3)
+async def test_model_only_the_homes_own_attempt_is_its_store(k: Nodes) -> None:
+    """Why: an append the home answered without an outcome, and that went on alone to another node,
+    is not the home's, and one the home stores is, also one that went on alone round the nodes and
+    back to it: counted the other way round, appends at a home whose every append went elsewhere were
+    never late, and it was never left."""
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    k[0].says = 3
+    await k.put(p)
+    await p.sync()
+    assert k[1].sent == seqs(0, 0)
+    st = p._moves._stored
+    assert st.home == -math.inf and st.elsewhere < math.inf, vars(st)
+    k[0].says = 0
+    await k.put(p)
+    await p.sync()
+    assert st.home > -math.inf and st.elsewhere == math.inf, vars(st)
+    k[0].says, k[0].says_once = 3, True
+    k[1].kill()
+    k[2].kill()
+    before = st.home
+    await k.put(p)
+    await p.sync()
+    assert k[0].sent == seqs(0, 0, 1, 2, 2) and st.home > before, (k[0].sent, vars(st))
+
+
+@test(3)
+async def test_model_the_home_left_acks_for_another_node_and_the_new_home_after_it_for_itself(k: Nodes) -> None:
+    """Why: an ack of the home left, after the move, is not the new home's, and the new home's own
+    ack of the same append, after it, is: counted the other way round, a new home that works would be
+    late, and one that does not would not."""
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    st = p._moves._stored
+    k[0].runs.clear()
+    k[1].slow = 0.3
+    k.elect(1, 2, 1, 2)
+    await k.put(p)
+    await asyncio.sleep(0.2)
+    assert k[1].sent == seqs(0, 0)
+    k[0].runs.set()
+    await p.sync()
+    assert st.home == -math.inf, vars(st)
+    await asyncio.sleep(0.2)
+    assert st.home > -math.inf, vars(st)
+
+
+@test(3)
+async def test_model_a_late_ack_of_the_home_left_is_not_the_new_homes_own(k: Nodes) -> None:
+    """Why: an ack that the home left sends late, of an append the new home stored already, is not
+    the new home's: counted as its own, a new home whose appends go elsewhere would never be late."""
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    st = p._moves._stored
+    k[0].runs.clear()
+    k.elect(1, 2, 1, 2)
+    await k.put(p)
+    await p.sync()
+    was = st.home
+    assert k[1].sent == seqs(0, 0) and was > -math.inf, vars(st)
+    await asyncio.sleep(0.01)
+    k[0].runs.set()
+    await asyncio.sleep(0.2)
+    assert k[0].sent == seqs(0, 0) and st.home == was, (k[0].sent, vars(st))
+
+
+@test(3)
+async def test_model_a_move_or_a_pause_forgets_what_another_node_took(k: Nodes) -> None:
+    """Why: what another node took before the home moved says nothing of the new home, nor one long
+    before an append that begins with none waiting: kept, those appends were late at once."""
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    k[0].says = 3
+    await k.put(p)
+    await p.sync()
+    st = p._moves._stored
+    assert st.elsewhere < math.inf
+    k[0].says, k[0].slow = 0, 60
+    await asyncio.sleep(LATE)
+    await k.put(p)
+    assert st.elsewhere == math.inf, vars(st)
+    st.stored(False, now(), now())
+    p._moves.go(1)
+    assert st.elsewhere == math.inf, vars(st)
 
 
 def test_props_asking_decides_as_the_rules_read() -> None:

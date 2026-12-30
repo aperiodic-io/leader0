@@ -16,6 +16,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+/// No answer: the deadline, or a test's fault.
+pub fn lost() -> object_store::Error {
+    object_store::Error::Generic {
+        store: "archive",
+        source: "no answer (the deadline, or a test's fault)".into(),
+    }
+}
+
 /// The store's calls in flight at once, in two lanes (nestor's, audit §7.1): a cursor's GET of
 /// a cold chunk (`Uploader::read_cold`) in `FOREGROUND`, and every other call (a pass's puts,
 /// lists and reads, compaction, the archive's destinations, the export) in `BACKGROUND`, so a
@@ -40,7 +48,7 @@ pub async fn bounded<T>(
     };
     tokio::time::timeout(deadline, call)
         .await
-        .unwrap_or_else(|_| Err(crate::tier::lost()))
+        .unwrap_or_else(|_| Err(lost()))
 }
 
 /// The node's background uploads' byte rate (audit §7.2; `ObjectStoreConfig`'s
