@@ -38,7 +38,7 @@ Feature: An operator's scrub finds what a node's disk damaged and restores it fr
     And every acknowledged batch is readable from node 1
 
   # A node that still has the batch in memory puts it back; one that started since has it nowhere.
-  @community
+  @core
   Scenario: A scrub of a node alone says what is damaged, and that no peer holds it
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 1 copy

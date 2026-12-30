@@ -124,7 +124,7 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     And a scrub of node 1 restores every damaged entry it finds
     And a scrub of node 1 finds no damaged batch
 
-  @node
+  @core
   Scenario: A node whose sealed segment's index file is damaged rebuilds it from the segment
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 1 copy
@@ -135,7 +135,7 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     And a scrub of node 0 finds no damaged batch
 
   # (a running node answers from its table in memory: it reads no index file)
-  @node
+  @core
   Scenario Outline: A consumer of a node whose index is <damage> while it runs reads on, and seeks by time to the first batch
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 1 copy
@@ -148,7 +148,7 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
       | emptied |
       | zeroed  |
 
-  @node
+  @core
   Scenario: A node whose manifest is damaged in both slots refuses to start, and one slot alone is survived
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 1 copy
@@ -180,25 +180,3 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     And node 2 is started
     Then node 1's log says "waits for a leader" within 30 seconds
     And node 0's log says "data directory was emptied" within 30 seconds
-
-  # (put at the end for it, the consumer would go past every batch it was never given)
-  @node
-  Scenario: A consumer that seeks by time on a node that cannot read its index is told so, and is placed once the node has rebuilt it
-    Given a 1-node cluster with 1 MiB segments
-    When a writer appends 600 batches of 4000 bytes with 1 copy
-    And node 0's index of its oldest sealed segment is emptied while it runs
-    Then a consumer that seeks to the first batch by time on node 0 is refused, saying "reading"
-    And with no restart a consumer that seeks to the first batch by time on node 0 starts at the first batch
-
-  @node
-  Scenario Outline: A consumer of a node whose index is <damage> is given an error, not an end, and reads on once the node has rebuilt it
-    Given a 1-node cluster with 1 MiB segments
-    When a writer appends 600 batches of 4000 bytes with 1 copy
-    And node 0's index of its oldest sealed segment is <damage> while it runs
-    Then a consumer that reads from the start on node 0 is given an error, not an end
-    And with no restart a consumer that reads from the start on node 0 is given the first batch
-
-    Examples:
-      | damage  |
-      | emptied |
-      | zeroed  |
