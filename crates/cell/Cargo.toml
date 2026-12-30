@@ -11,6 +11,10 @@ publish = false
 name = "leader0-node"
 path = "src/main.rs"
 
+# (`test-util`: the faults the scenarios name in `LEADER0_PANIC_AT`, `panics::fault`; a release has none)
+[features]
+test-util = []
+
 [dependencies]
 anyhow = "1"
 bytes = "1"
