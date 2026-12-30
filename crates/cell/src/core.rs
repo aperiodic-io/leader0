@@ -1089,7 +1089,8 @@ impl<R> Core<R> {
     /// `lease_over` of `CellDeleteAck`, crates/models/src/cell_delete_ack.rs): as a leader, by what each
     /// said, leaving out one it heard nothing of for longer than a lease, whose lease is over (each
     /// counted as heard when this node began to lead); else as the leader said it. Never more than
-    /// this node applied.
+    /// this node applied. (Rule `asks`: a member's lease is the answer to its own ReadIndex, counted from
+    /// when it asked, and the leader heard that ask: a member whose messages are lost begins none.)
     pub fn done_by_all(&self) -> u64 {
         let Some(r) = &self.raft else {
             return self.applied;

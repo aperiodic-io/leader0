@@ -549,7 +549,7 @@ A reader asks more than one node and takes what any of them has (R11 of clients/
 The node asked answered a delete once it had applied it, and a follower that had not learnt of the
 commit yet still served the stream under its lease: a read right after the answer showed the deleted
 events (the TypeScript client's acceptance scenario C05, about one round in a hundred under load).
-Now each node says how far it applied the log in `Peer::Raft` (peer protocol 35), the leader says
+Now each node says how far it applied the log in `Peer::Raft` (peer protocol 38), the leader says
 how far every member did (`Core::done_by_all`), leaving out one it heard nothing of for a lease and
 more (`SILENT`), and the node asked answers once that covers the delete, or once it applied it a lease
 and more ago (`Node::answer_deletes`); so too a delete sent again, and a floor above 0
@@ -557,16 +557,24 @@ and more ago (`Node::answer_deletes`); so too a delete sent again, and a floor a
 
 | Model | Invariant | Rules (each off fails it) | Bound |
 |---|---|---|---|
-| `CellDeleteAck` | `Unseen`: no node shows the stream to a reader once the delete was answered | `every`, `after_apply`, `lease_over`, `lapsed` | a leader and two followers, either of whom may be cut off and back, the answer at the leader or at a follower, a lease of three steps (six nightly) |
+| `CellDeleteAck` | `Unseen`: no node shows the stream to a reader once the delete was answered; `InTime`: it is answered a lease and two steps after the node asked applied it at the latest | `every`, `after_apply`, `lease_over`, `asks`, `lapsed` (`Unseen`); `skips` with `falls_back` (`InTime`) | a leader and two followers, each way between them losing all it carries from any step and carrying again (one way, or both: a follower down), a follower's clock standing still a step in each lease, the answer at the leader or at a follower, a lease of three steps (six nightly) |
+
+Appends need no such wait: a node behind returns fewer batches, never one that is not in the
+log, and tells a reader it is at the end only once it applied all of its log (`whole_tail` of
+`CellOrder`, `Core::may_end`), so a reader counts it caught up only with every acknowledged batch
+(`ReadsAcked`). A delete takes away, and what a node behind still has is what a reader must not see.
 
 The code's checks: the simulator's scene `deleted_everywhere` (`model_sim.rs`: a stream written,
 deleted and read of every node at once, thirty times, the leader's word late to one follower; it
 failed on every seed before), `cut_off_and_read` (a node cut off shows nothing after the answer),
 and `leased` in `core::model_cell` (no node that shows what it has applied less than another node
-says every member did, after every step of every seed). Not in it: a change of leader (a new leader
-counts each member as heard when it began to lead, and what an old one said is of its time); clocks
-of other rates than the leader's (the margin of `SILENT` is a tenth of a lease, `CellLease` has the
-lease's own); and what a member applied is said at its next message to the leader, so a delete is
+says every member did, after every step of every seed). Why skipping a member by when the leader last heard it is safe under one-way loss: a
+member's lease is only ever Raft's answer to its own ReadIndex, counted from when it asked (`Core::named`),
+so the leader heard every ask that gave one (rule `asks`; `MC_delete_ack_by_heartbeat` is a lease
+that the leader's word alone would give, and fails). Not in it: a change of leader (a new leader
+counts each member as heard when it began to lead, and what an old one said is of its time); a
+clock slower than a step a lease (the margin of `SILENT` is a tenth of a lease, `CellLease` has the
+lease's own bound); and what a member applied is said at its next message to the leader, so a delete is
 answered a heartbeat or two later than before (a tick, 10 ms, each).
 
 ## What an edition hears of the cell's log: `edition::State`

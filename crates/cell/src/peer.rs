@@ -61,7 +61,7 @@ pub struct Rate {
 
 /// Raised with each change of what nodes say to each other, or make of an entry: two that differ in
 /// it have no link.
-pub const SPEAKS: u32 = 35;
+pub const SPEAKS: u32 = 38;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Peer {
