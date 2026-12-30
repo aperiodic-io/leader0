@@ -8,7 +8,7 @@ Feature: A reader's cursor across writers that never come back
   Background:
     Given a 1-node cluster with 1 MiB segments, where stream "pods" keeps 10 seconds
 
-  @node
+  @core
   Scenario: A reader reads on past more writers than a position names, once retention took what they sent, across a node killed and restarted
     When 1500 writers "pod-N" of stream "pods" send an event each, a new name each, while a reader of group "g" reads along
     And node 0 is killed and restarted

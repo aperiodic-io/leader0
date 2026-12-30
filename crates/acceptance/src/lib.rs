@@ -8486,7 +8486,7 @@ pub async fn restart_with_segments(w: &mut Mesh, mib: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// A full disk (features/diskfull.feature): the shim of lostwrites.rs refuses what would grow
+// A full disk (features/single-node.feature): the shim of lostwrites.rs refuses what would grow
 // a file while `<journal>.full` exists
 
 /// The shim's switch `flag` (`full`, `eio`) of node `i`'s disk.
@@ -8506,12 +8506,6 @@ pub async fn disk_fault(w: &mut Mesh, i: usize, what: String) {
         "disk fills up" | "fsync fails" => std::fs::write(disk_flag(w, i, flag), b"").unwrap(),
         _ => std::fs::remove_file(disk_flag(w, i, flag)).unwrap(),
     }
-}
-
-/// Node `i`'s fsyncs of `file` fail, its other files' work (`fsync works again` ends it).
-#[when(regex = r"^node (\d+)'s fsync of ([\w.]+) fails$")]
-pub async fn file_fsync_fails(w: &mut Mesh, i: usize, file: String) {
-    std::fs::write(disk_flag(w, i, "eio"), file).unwrap();
 }
 
 // The write gate (features/writegate.feature): the shim's disk of a size

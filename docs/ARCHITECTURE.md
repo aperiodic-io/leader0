@@ -187,7 +187,7 @@ batches that is ~170 MB, independent of retention.
 ## The write gate: refused before the disk is full
 
 A write or an fsync that fails is fatal ("ack means durable"): the log refuses every later
-write and the node exits for its supervisor to restart it (diskfull.feature). A disk that fills
+write and the node exits for its supervisor to restart it (single-node.feature). A disk that fills
 up must therefore not be how a node finds out it is full. The write gate (`leader0_node::gate`;
 the WriteGate model, `crates/models/src/gate.rs`) refuses new writes before then:
 
