@@ -1164,7 +1164,7 @@ fn a_fork_that_cannot_go_on_says_why_and_ends() {
     };
     // A, and B streams each with A's first event (a fork's look reads them on a thread)
     let streams = [
-        "fork/b1", "fork/b2", "fork/b3", "fork/b4", "fork/b5", "fork/b6", "fork/b7",
+        "fork/b1", "fork/b2", "fork/b3", "fork/b4", "fork/b5", "fork/b6", "fork/b7", "fork/b8",
     ];
     for s in [A].into_iter().chain(streams) {
         assert!(matches!(
@@ -1270,6 +1270,15 @@ fn a_fork_that_cannot_go_on_says_why_and_ends() {
     };
     n.expired(Req::Fork(f, 0));
     assert!(unknown(&told(&mut n, &mut to, i), "no majority answered"));
+    // a key taken back while a thread read for it (rule `once_more`, as a client's read)
+    let i = fork_(&mut n, "fork/b8", 9);
+    let j = job(&mut n);
+    n.conns.get_mut(&t).unwrap().end = End::Key(Presented::of("t", "k", [0; 32]).unwrap());
+    let got = (j.run)(&n.core.segs.clone(), &n.core.wal.store.clone());
+    n.got(j.who, j.by, got);
+    let s = told(&mut n, &mut to, i);
+    assert!(error(&s, "forbidden"), "{s:?}");
+    n.conns.get_mut(&t).unwrap().end = End::Client;
     // (and what is no fork's read ends it too, the node going on)
     let i = fork_(&mut n, "fork/b7", 9);
     let j = job(&mut n);
@@ -1335,4 +1344,121 @@ fn moving_of(n: &mut Node, of: &str) {
         phase: Phase::Closed { born: 0 },
     };
     n.core.table.marks = Marks::from([(of.into(), mark)].into());
+}
+
+/// Why: a fork asked of a node that could not say what was committed in time (its barrier not
+/// passed) is not run on what it has: it is told it is not known, as any owner's request.
+#[test]
+fn a_fork_that_waited_too_long_is_told_its_node_cannot_say() {
+    let (_dir, mut n, mut to, t) = lone(|_| {});
+    n.park(None, Ask::Owner(fork(A, 0, A, 1)), (t, 9));
+    let now = n.now;
+    n.parked.values_mut().for_each(|p| p.until = now);
+    // (no barrier passed for it: its time is up first)
+    n.wake_parked().unwrap();
+    until("it is answered", || {
+        n.turn().unwrap();
+        n.parked.is_empty() && n.conns[&t].wire.queued == 0
+    });
+    let s = said(to.answer(9));
+    let cut = matches!(&s, Said::Owner(OwnerResp::Refused { code: OwnerCode::Unknown, why, .. }) if why == CUT);
+    assert!(cut, "{s:?}");
+}
+
+/// Why: a stream claimed by an owner that wrote nothing is empty: a fork into it copies at once,
+/// its empty claim no change of what was compared (rule `unchanged` counts runs that hold events).
+#[test]
+fn a_fork_into_a_stream_claimed_and_never_written_copies_at_once() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    let a = small(2);
+    owned(&mut to, A, &a);
+    assert_eq!(claim(&mut to, "fork/b", 1), Ok(Some(0)));
+    let r = forked(&mut to, &fork(A, 2, "fork/b", 2));
+    assert!(
+        matches!(
+            r,
+            OwnerResp::Forked {
+                whole: false,
+                epoch: 2,
+                len: 3,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
+}
+
+/// Why: forks into different streams run at once on one node, each its own: both are copied
+/// whole and answered.
+#[test]
+fn forks_into_two_streams_at_once_are_each_copied() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    let big: Bytes = vec![7u8; (128 << 10) + 1].into();
+    let a: Vec<(u64, Bytes)> = (0..12).map(|k| (k + 1, big.clone())).collect();
+    owned(&mut to, A, &a);
+    let ids: Vec<u64> = ["fork/x", "fork/y"]
+        .map(|b| {
+            to.put(Kind::Owner, &encode_owner(&fork(A, 12, b, 1), &[]))
+                .unwrap()
+        })
+        .into();
+    for id in ids {
+        let s = said(to.answer(id));
+        assert!(
+            matches!(
+                s,
+                Said::Owner(OwnerResp::Forked {
+                    whole: false,
+                    len: 13,
+                    ..
+                })
+            ),
+            "{s:?}"
+        );
+    }
+    for b in ["fork/x", "fork/y"] {
+        assert_eq!(read_all(&mut to, b).len(), 13, "{b}");
+    }
+}
+
+/// Why: each append of the copy carries as many of A's events as 256 KiB of them take, an event
+/// larger than that alone (the old engine's `FORK_BATCH_BYTES`).
+#[test]
+fn a_copy_appends_as_many_events_as_256_kib_take() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    let sizes = (0..100)
+        .map(|_| 10 << 10)
+        .chain([300 << 10])
+        .chain((0..10).map(|_| 10 << 10));
+    let a: Vec<(u64, Bytes)> = sizes
+        .enumerate()
+        .map(|(i, n)| (i as u64 + 1, vec![i as u8; n].into()))
+        .collect();
+    // (A's own batches larger than the copy's: 50 events, the large one, the rest)
+    assert_eq!(claim(&mut to, A, 1), Ok(Some(0)));
+    for (first, end) in [(0, 50), (50, 100), (100, 101), (101, 111)] {
+        let e: Vec<(u64, &[u8])> = a[first..end].iter().map(|e| (e.0, &e.1[..])).collect();
+        assert_eq!(append(&mut to, A, 1, first as u64, &e), Ok(first as u64));
+    }
+    let r = forked(&mut to, &fork(A, 111, "fork/b", 1));
+    assert!(matches!(r, OwnerResp::Forked { len: 112, .. }), "{r:?}");
+    let c = Control::ReadCursor {
+        stream: "fork/b".into(),
+        cursor: vec![],
+        max_bytes: 64 << 20,
+        times: false,
+    };
+    let mut each: Vec<(u64, usize)> = (to.read(&c).into_iter())
+        .map(|x| {
+            let b = Batch::parse(x).unwrap();
+            (b.id.first_seq, b.try_events().unwrap().len())
+        })
+        .collect();
+    each.sort();
+    let counts: Vec<usize> = each.into_iter().map(|e| e.1).collect();
+    // (25 of 10 KiB in 256 KiB, the large one alone, the rest, the fork event)
+    assert_eq!(counts, [25, 25, 25, 25, 1, 10, 1]);
 }
