@@ -13,7 +13,6 @@ from urllib.parse import quote
 
 from .gateway import Leader0, Leader0Error, _Expired
 
-
 # What the door says (400) to a producer that a stream does not know, past its first batch.
 _UNKNOWN = "Producer-Seq 0"
 
