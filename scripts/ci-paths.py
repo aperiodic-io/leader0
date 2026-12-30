@@ -221,14 +221,32 @@ def fuzzed(files):
     return any(f.startswith((*top, *deps)) for f in files)
 
 
+# The SDKs' jobs (ci.yml's `clients`): each one's own directory, what they all read (the conformance
+# corpus, the fixtures), and the crates whose binaries their tests start. The node, the
+# one-node binary and the gateway are built for them: what those are built from, the wire crate
+# among it, reaches all.
+SDKS = {"typescript": ["clients/typescript/"], "python": ["clients/python/"], "go": ["clients/go/"]}
+SHARED = ["clients/conformance/", "clients/fixtures/"]
+BUILT = ["leader0-cell", "leader0-node-agents", "leader0-gateway-community"]
+
+
+def sdks(files):
+    """The SDKs whose gate a change reaches (the root's Cargo.lock and toolchain, and the workflows, reach all)."""
+    every = (*SHARED, *closure(BUILT, optional=True), ".github/", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".config/")
+    if any(f.startswith(every) for f in files):
+        return sorted(SDKS)
+    return sorted(k for k, d in SDKS.items() if any(f.startswith(tuple(d)) for f in files))
+
+
 def ci_scope(files):
     """The lines for ci.yml's $GITHUB_OUTPUT: `mode` (all, some or none), the `cargo` arguments
     that select the packages, `packages`, whether `node` (the one without `enterprise`) is among
-    them, and whether `fuzz` runs."""
+    them, and whether `fuzz` runs and which `clients` jobs do."""
     names = reach(files)
     mode = "all" if names is None else "some" if names else "none"
     cargo = "--workspace --exclude leader0-models" if names is None else " ".join(f"-p {n}" for n in names)
-    return [f"mode={mode}", f"cargo={cargo}", f"packages={' '.join(names or [])}", f"node={str(names is None or 'leader0-node' in names).lower()}", f"fuzz={str(fuzzed(files)).lower()}"]
+    return [f"mode={mode}", f"cargo={cargo}", f"packages={' '.join(names or [])}", f"node={str(names is None or 'leader0-node' in names).lower()}", f"fuzz={str(fuzzed(files)).lower()}",
+            f"typescript={str('typescript' in (k := sdks(files))).lower()}", f"pygo={str('python' in k or 'go' in k).lower()}"]
 
 
 def undrafted(text, light=()):
@@ -352,6 +370,11 @@ def main():
         # fuzz: its own sources and what its targets are built from, not documentation or the SDKs
         assert fuzzed(["fuzz/fuzz_targets/frame.rs"]) and fuzzed(["crates/storage/src/log.rs"]) and fuzzed([".github/workflows/ci.yml"])
         assert not fuzzed(["docs/x.md", "clients/go/a.go", "crates/otlp/src/lib.rs", "Cargo.lock"])
+        # the SDKs' jobs: none for documentation, one SDK for its directory, all for the wire crate
+        assert sdks(["docs/x.md", "crates/models/src/wal.rs"]) == [] and sdks(["clients/python/a.py"]) == ["python"]
+        assert sdks(["clients/go/a.go"]) == ["go"] and sdks(["crates/wire/src/lib.rs"]) == ["go", "python", "typescript"]
+        assert sdks(["clients/conformance/follow.json"]) == ["go", "python", "typescript"] and sdks(["crates/router/src/lib.rs"]) == []
+        assert "pygo=true" in ci_scope(["clients/go/a.go"]) and "typescript=false" in ci_scope(["clients/go/a.go"])
         assert runs(ci, "Cargo.toml") and not runs(ci, "README.md") and not runs(ci, "docs/x/y.png")
         assert unmeasured(perf + ["!crates/wire/**"]) == ["crates/wire/"]
         # the adapters' workspace (apps/): its workflows run for the Core crates its manifests
