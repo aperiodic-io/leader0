@@ -9661,3 +9661,27 @@ fn one_that_pays_has_no_more_than_half_the_bound_and_the_others_pass_it() {
     );
     assert_eq!(n.waiters.len(), 9);
 }
+
+/// Why: the order is kept where the bound is the node's and not the payer's: a frame that does not fit
+/// the room that is left waits, and no later one is let in before it.
+#[test]
+fn a_frame_that_does_not_fit_the_room_that_is_left_is_not_passed() {
+    let (_dir, mut n, _to, mut all) = clients_of_a_small_node(5);
+    // (each of five pays for itself but the first two: 15 MiB each, of 64)
+    let ts: Vec<usize> = n
+        .conns
+        .iter()
+        .filter(|(_, c)| matches!(c.end, End::Client))
+        .map(|(t, _)| *t)
+        .collect();
+    for (i, t) in ts.iter().enumerate().skip(2) {
+        n.conns.get_mut(t).unwrap().end = End::Scoped(i);
+    }
+    for c in &mut all {
+        begin_frame(c, 15 << 20, 1 << 10);
+    }
+    until("four are let in and one waits", || {
+        n.turn().unwrap();
+        n.reserved == 60 << 20 && n.waiters.len() == 1
+    });
+}
