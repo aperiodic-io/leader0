@@ -2653,7 +2653,10 @@ impl Node {
         }
     }
 
-    /// Lets in those that wait, in order, while their frames fit.
+    /// Lets in those that wait, in order, while their frames fit, and no payer has more than half the bound.
+    /// Known limits: several payers that fill the bound with claims they do not send can delay others for
+    /// rounds of a frame's due time, and the due time of a client that is not read (`stopped`) is moved
+    /// for as long as it is so, which only `shed` ends.
     fn admit(&mut self) {
         if self.waiters.is_empty() {
             return;
@@ -2667,13 +2670,14 @@ impl Node {
             // (`close` takes who goes out of the line)
             let c = (self.conns.get_mut(&t)).expect("one that waits is a connection");
             let (want, payer) = (big_claim(c.wire.text()).unwrap_or(0), c.end.pays());
-            if !fits(self.reserved, want, self.all_out) {
-                break;
-            }
             // (one that pays has no more than a half of the bound: the others pass it, in their order)
             if !fits(held.get(&payer).copied().unwrap_or(0), want, cap) {
                 i += 1;
                 continue;
+            }
+            // (and what does not fit the room that is left is waited for, by all behind it)
+            if !fits(self.reserved, want, self.all_out) {
+                break;
             }
             self.waiters.remove(i);
             self.reserved += want;

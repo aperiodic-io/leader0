@@ -9794,3 +9794,43 @@ fn a_name_lookup_that_panics_answers_as_one_that_failed() {
     };
     assert_eq!((n, got.unwrap().port()), (8, 1));
 }
+
+/// Why: a frame of a payer that was past its half was judged by the room that is left first, and when
+/// that was not enough it held up every other payer's behind it: the cap is looked at before the room.
+#[test]
+fn a_frame_of_a_payer_past_its_half_does_not_hold_up_the_others_for_the_room_that_is_left() {
+    let (_dir, mut n, _to, mut all) = clients_of_a_small_node(4);
+    n.size_to(Some(256 << 20)); // (a bound of 32 MiB, and 16 for one that pays)
+    let ts: Vec<usize> = n
+        .conns
+        .iter()
+        .filter(|(_, c)| matches!(c.end, End::Client))
+        .map(|(t, _)| *t)
+        .collect();
+    let mut ts = ts;
+    ts.sort_unstable();
+    // (the first is the cell's own client, `to`)
+    let ts: Vec<usize> = ts.split_off(ts.len() - 4);
+    // (A is the first two, B the third, C the fourth)
+    n.conns.get_mut(&ts[2]).unwrap().end = End::Scoped(1);
+    n.conns.get_mut(&ts[3]).unwrap().end = End::Scoped(2);
+    for (c, claim) in all
+        .iter_mut()
+        .zip([16 << 20, 16 << 20, 100 << 10, 100 << 10])
+    {
+        // (in the order they are sent: A's two, then B's and C's small ones)
+        begin_frame(c, claim, 0);
+        for _ in 0..30 {
+            n.turn().unwrap();
+        }
+    }
+    until("A and B are let in, and A's second waits", || {
+        n.turn().unwrap();
+        n.waiters.len() == 1
+    });
+    assert_eq!(
+        n.reserved,
+        (16 << 20) + (100 << 10) * 2,
+        "C is let in past A's second"
+    );
+}
