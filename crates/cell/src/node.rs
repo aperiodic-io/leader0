@@ -531,6 +531,8 @@ pub struct Node {
     /// too (`answer_deletes`).
     pub deleting: Vec<crate::serve::Deleting>,
     pub parked: BTreeMap<u64, Parked>,
+    /// The forks it runs, and those that wait for one.
+    pub forks: crate::serve::Forks,
     /// Some of those wait for a barrier that is to be asked (`ask`).
     asks: bool,
     /// The bytes of answers made in this turn: past `CONN_OUT` the rest wait for the next, for it is
@@ -1332,6 +1334,7 @@ impl Node {
             pend: vec![],
             deleting: vec![],
             parked: BTreeMap::new(),
+            forks: Default::default(),
             asks: false,
             made: 0,
             size: 0,
@@ -2810,6 +2813,7 @@ impl Node {
         let of = match job.who {
             Who::Client((t, _), _) => Some(t),
             Who::Feed(id) => self.feeds.get(&id).map(|f| f.to.0),
+            Who::Fork(_, t) => Some(t),
             Who::Same { .. } => None,
         };
         let lane = of.and_then(|t| self.conns.get(&t));
