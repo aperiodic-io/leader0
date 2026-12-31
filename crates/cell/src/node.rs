@@ -76,6 +76,12 @@ fn budget(limit: Option<u64>) -> usize {
     }
 }
 const MAX_HELLO: usize = 64 << 10;
+/// A client that was let read, and gave no byte of a frame it began for this long, is closed.
+const STALLED: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(10)
+};
 /// Connections that have yet to say who they are, apart from the clients' `max_conns` and the peers': as many
 /// again, and no fewer than this.
 const STRANGERS: usize = 256;
@@ -192,6 +198,9 @@ pub struct Conn {
     /// It may have whole frames in hand: they wait for it to read its answers, or for its turn.
     held: bool,
     heard: Instant,
+    /// Of a frame it has begun and not finished: when it last gave a byte of it, or was kept from
+    /// giving one (`Node::read`).
+    frame_at: Option<Instant>,
     /// Since when its socket took nothing of what is queued.
     stuck: Option<Instant>,
     dirty: bool,
@@ -252,6 +261,12 @@ impl Conn {
             + self.asks
             // (the parts of a frame; a page's request is `MAX_HELLO` at the most, and is what asks for this)
             + (!matches!(self.end, End::Http) as usize) * self.wire.text().len()
+    }
+
+    /// What it has the node hold of answers it did not read and requests that wait: `holds`, but for
+    /// the parts of a frame, which `Node::read` bounds and `STALLED` ends.
+    fn unread(&self) -> usize {
+        self.holds() - (!matches!(self.end, End::Http) as usize) * self.wire.text().len()
     }
 
     fn of_client(&self) -> bool {
@@ -2103,7 +2118,7 @@ impl Node {
                 }
                 End::Http => self.now - c.heard > Duration::from_secs(5),
                 End::Peer(_) => self.now - c.heard > Duration::from_secs(3),
-                _ => false,
+                _ => c.frame_at.is_some_and(|at| self.now - at > STALLED),
             };
             let dead: Vec<_> = (self.conns.iter().filter(|c| dead(c.1)))
                 .map(|c| *c.0)
@@ -2203,6 +2218,7 @@ impl Node {
             own: 0,
             held: false,
             heard: self.now,
+            frame_at: None,
             stuck: None,
             dirty: false,
             shown: None,
@@ -2456,15 +2472,19 @@ impl Node {
         // (what the clients hold, as far as this round has read: past `all_out` none is read more, and `shed`
         // closes the most, so the bound holds before memory is taken, not after)
         let mut held = self.unsent();
+        // (the one that has most of its frame goes on, so that one is finished and let go: closing the
+        // nearest to done would have clients that send again take it in turns to be closed)
+        let leader = self.leader(&ready);
         for t in ready {
             let (full, over) = (self.full(), self.over());
-            let most = held > self.all_out;
+            let most = held > self.all_out && leader != Some(t);
             let c = self.conns.get_mut(&t);
             let Some(c) = c else { continue };
             let client = c.end.is_client();
             // (who has yet to say that it is a peer has nothing decompressed)
             let full = full || (over || most) && client;
             let before = if client { c.holds() } else { 0 };
+            let text0 = c.wire.text().len();
             let peer = matches!(c.end, End::Peer(_) | End::Dialled(..));
             if c.rest.is_some() {
                 if c.wire.ended {
@@ -2494,6 +2514,10 @@ impl Node {
                 continue; // (it is ready again once it reads, `write`)
             }
             if !peer && full {
+                // (kept from reading, which is none of its fault)
+                if most && c.frame_at.is_some() {
+                    c.frame_at = Some(self.now);
+                }
                 self.ready.push(t);
                 continue;
             }
@@ -2529,9 +2553,14 @@ impl Node {
             if owes {
                 self.dirt(t);
             }
-            if client {
-                let now = self.conns.get(&t).map_or(0, Conn::holds);
-                held = (held + now).saturating_sub(before);
+            if client && let Some(c) = self.conns.get_mut(&t) {
+                held = (held + c.holds()).saturating_sub(before);
+                let len = c.wire.text().len();
+                c.frame_at = match (len, c.frame_at) {
+                    (0, _) => None,
+                    (_, Some(at)) if len == text0 => Some(at),
+                    _ => Some(self.now),
+                };
             }
             match open {
                 Ok(true) => {}
@@ -2544,6 +2573,15 @@ impl Node {
             }
         }
         Ok(())
+    }
+
+    /// Of the clients that are ready, the one with most of a frame in hand.
+    fn leader(&self, ready: &[usize]) -> Option<usize> {
+        let frame = |t: &usize| {
+            let c = self.conns.get(t).filter(|c| c.of_client())?;
+            Some((c.wire.text().len(), std::cmp::Reverse(*t)))
+        };
+        ready.iter().filter_map(frame).max().map(|(_, t)| t.0)
     }
 
     /// The frames that `t` has whole.
@@ -2764,6 +2802,12 @@ impl Node {
         }
     }
 
+    /// Held for all clients, but for the parts of frames.
+    fn unread_all(&self) -> usize {
+        let clients = self.conns.values().filter(|c| c.of_client());
+        clients.map(Conn::unread).sum()
+    }
+
     /// Held for all clients.
     fn unsent(&self) -> usize {
         let clients = self.conns.values().filter(|c| c.of_client());
@@ -2773,18 +2817,18 @@ impl Node {
     /// Closes clients of whoever has the node hold the most, while it is too much together: by who pays, or many
     /// connections of one that read nothing would have another closed for one large answer.
     fn shed(&mut self) {
-        let mut sum = self.unsent();
+        let mut sum = self.unread_all();
         let most = self.all_out;
         if sum <= most {
             return;
         }
         let mut of = FxHashMap::<Payer, usize>::default();
         let clients = || self.conns.iter().filter(|(_, c)| c.of_client());
-        clients().for_each(|(_, c)| *of.entry(c.end.pays()).or_default() += c.holds());
+        clients().for_each(|(_, c)| *of.entry(c.end.pays()).or_default() += c.unread());
         // (who holds nothing is not closed for it, whoever it pays with)
         let mut all: Vec<_> = clients()
-            .filter(|(_, c)| c.holds() > 0)
-            .map(|(&t, c)| (of[&c.end.pays()], c.holds(), t))
+            .filter(|(_, c)| c.unread() > 0)
+            .map(|(&t, c)| (of[&c.end.pays()], c.unread(), t))
             .collect();
         all.sort_unstable();
         while let Some((_, n, t)) = all.pop().filter(|_| sum > most) {

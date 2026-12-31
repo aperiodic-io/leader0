@@ -251,8 +251,9 @@ Feature: A node stays within its memory, whatever is asked of it
   @stress @core
   Scenario: Frames that a client that said hello claims and does not finish, from many connections
     Expected: what the node holds for clients, the frames they have begun included, is bounded by
-    an eighth of its memory limit (and two frames at the least): past it no more of a frame is read and the largest holder is closed, so 200
-    connections each 15 MiB into a 16 MiB frame do not take the node's memory. (Before: the bound
+    an eighth of its memory limit (and two frames at the least): past it only the client with most of its frame is read, so 200
+    connections each 15 MiB into a 16 MiB frame do not take the node's memory, and one that gives no
+    more of its frame is closed. (Before: the bound
     was 1 GiB whatever the limit, and a node of 256 MiB was killed by the kernel.)
     Given a 1-node cluster of nodes limited to 256 MiB of memory each, with 8 MiB segments and:
       | tail_cache_bytes | 4194304 |

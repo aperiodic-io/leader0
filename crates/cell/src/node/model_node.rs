@@ -7128,6 +7128,7 @@ fn a_leader_says_that_it_leads_for_so_long_and_between_frames() {
         rest: None,
         held: false,
         heard: now(),
+        frame_at: None,
         stuck: None,
         dirty: false,
         scraped: false,
@@ -7188,6 +7189,7 @@ fn a_client_is_stopped_past_its_bounds_not_at_them() {
         rest: None,
         held: false,
         heard: now(),
+        frame_at: None,
         stuck: None,
         dirty: false,
         scraped: false,
@@ -9264,9 +9266,9 @@ fn clients_claiming_large_frames_are_not_read_past_the_bound() {
         most = most.max(n.unsent());
     }
     assert_eq!(n.all_out, 32 << 20, "the bound of 256 MiB");
-    // (what was in hand when it passed the bound, a fill of one connection)
+    // (what was in hand when it passed the bound: one frame goes on, and is finished)
     assert!(
-        most <= n.all_out + (2 << 20),
+        most <= n.all_out + MAX_FRAME_BYTES + (2 << 20),
         "{most} bytes held, the bound {}",
         n.all_out
     );
@@ -9274,4 +9276,87 @@ fn clients_claiming_large_frames_are_not_read_past_the_bound() {
         most > n.all_out / 2,
         "{most} bytes: the clients did not send"
     );
+}
+
+/// Why: a node over its bound closed the client that held the most, the frame nearest done, so clients that
+/// send again took it in turns to be closed: of six, one finished a frame and 1,918 were closed in 20 s.
+/// The one with most of its frame goes on, and every one of them is answered, none closed.
+#[test]
+fn clients_sending_frames_that_do_not_fit_together_are_all_answered() {
+    let (_dir, mut n, to, _t) = lone(|_| {});
+    n.size_to(Some(256 << 20));
+    let at = to.sock.as_ref().unwrap().peer_addr().unwrap();
+    let mut one = serde_json::to_vec(&all_of("s")).unwrap();
+    one.resize(12 << 20, b' ');
+    // (six of 12 MiB: twice what it holds)
+    let sends: Vec<_> = (0..6)
+        .map(|_| {
+            let one = one.clone();
+            std::thread::spawn(move || {
+                let mut c = To::new(at, "own");
+                let id = c.put(Kind::Control, &one).unwrap();
+                c.answer(id).map(|_| ())
+            })
+        })
+        .collect();
+    let mut closed = 0;
+    until("all are answered", || {
+        n.turn().unwrap();
+        closed = closed.max(6usize.saturating_sub(n.conns.len()));
+        sends.iter().all(|s| s.is_finished())
+    });
+    for s in sends {
+        s.join().unwrap().unwrap();
+    }
+}
+
+/// Why: a frame begun and not finished was held for ever, and many of them, small, filled the bound of a payer
+/// and had every large frame wait for them. One that gives no byte for `STALLED` is closed; one that does not
+/// wait for the rest of its frame, or has none begun, is not.
+#[test]
+fn a_client_that_begun_a_frame_and_gives_no_more_of_it_is_closed() {
+    use std::io::Write;
+    let (_dir, mut n, mut to, t) = lone(|_| {});
+    let at = to.sock.as_ref().unwrap().peer_addr().unwrap();
+    let mut greet = |n: &mut Node, of: usize| {
+        let mut c = To::bare(at);
+        let h = serde_json::json!({ "token": "own", "protocol": PEER_PROTOCOL });
+        let id = c.put(Kind::Hello, h.to_string().as_bytes()).unwrap();
+        until("it is greeted", || {
+            n.turn().unwrap();
+            n.conns
+                .values()
+                .filter(|c| matches!(c.end, End::Client))
+                .count()
+                > of
+        });
+        c.answer(id).unwrap();
+        c
+    };
+    let mut idle = greet(&mut n, 1);
+    let mut slow = greet(&mut n, 2);
+    idle.s.write_all(&(1u32 << 20).to_le_bytes()).unwrap();
+    idle.s.write_all(&[Kind::Control as u8; 100]).unwrap();
+    slow.s.write_all(&(1u32 << 20).to_le_bytes()).unwrap();
+    let end = now() + STALLED * 3;
+    let mut sent = 0;
+    while now() < end && n.conns.len() == 3 {
+        // (a byte a little before the time is up)
+        slow.s.write_all(&[Kind::Control as u8; 1]).unwrap();
+        sent += 1;
+        until("it came", || {
+            n.turn().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            true
+        });
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(sent > 5);
+    assert_eq!(
+        n.conns.len(),
+        2,
+        "who gave nothing is closed, who gave on is not"
+    );
+    assert!(n.conns.contains_key(&t));
+    let _ = (&mut to, &mut idle);
 }
