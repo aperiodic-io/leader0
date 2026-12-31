@@ -2,9 +2,16 @@
 //! first `at` committed events into B, each at its own seq, then the fork event `{from: A, at}` at
 //! seq `at`; B's own events follow from `at + 1`. The protocol is the old engine's (`fork.rs` here,
 //! `fork::fork` in crates/node-agents/src/fork.rs, `fork_resume` / `resume_step` in
-//! crates/wire-agents/src/fork.rs), unchanged; what is new is where it runs. Modelled before it is
-//! built (AGENTS.md, Formal verification 5). The code will be a `serve::fork` on the leader of B,
-//! taking `OwnerReq::Fork` (today refused by name in `serve::own`): it reads A and B as `owner_read`
+//! crates/wire/src/fork.rs), unchanged; what is new is where it runs. Modelled before it is
+//! built (AGENTS.md, Formal verification 5). The code is `serve::fork` (crates/cell/src/serve/fork.rs),
+//! on the node asked (its ops go to the leader), taking `OwnerReq::Fork` after `serve::own`'s checks
+//! and a barrier: `Node::fork` is `Start(c)`'s read, `fork_look` its compare, `fork_claim` `Claim(c)`,
+//! `fork_done` `Claimed(c)` (`same_len`, `unchanged`) and the answers, `fork_copy` `Copy(c)` and
+//! `Finish(c)` (`same_from` in `fork_moved`), `fork_write` their `Op::Own`. Its model test is
+//! crates/cell/src/node/model_node/model_fork.rs (`forks_on_a_cell_keep_the_models_invariants`,
+//! three nodes over TCP), beside the old engine's fork tests as a cell's and one per rule the
+//! interleavings seldom reach (`a_fork_whose_stream_is_written_again_as_it_claims_...`,
+//! `a_fork_whose_source_is_deleted_as_it_copies_...`, `a_fork_at_or_below_its_stream_s_owner_s_epoch_...`). It reads A and B as `owner_read`
 //! does (the table: what is committed and applied), off the cell's loop, so ops commit between
 //! its reads and its ops; and it writes the copy as the cell's own ops, as `serve::own` puts them:
 //! `Op::Claim` (`u64 epoch | stream`) and `Op::Own` (`u64 expect | ckpt | batch`), applied by
@@ -26,7 +33,7 @@
 //! from seq 0 at an epoch above the floor). That its ops share the cell's log with B's is left
 //! out: the copy reads A only as applied.
 //!
-//! Actions (the step of `serve::fork` each will be):
+//! Actions (the step of `serve::fork` each is):
 //! - `Start(c)`: ask `c` (a request, or one asked again after its leader died or while an earlier
 //!   one still copies; any `at` up to A's committed end, past it `BeyondEnd`) reads B as the table
 //!   holds it and compares it with A (`fork_resume`): this fork whole answers done and takes nothing
