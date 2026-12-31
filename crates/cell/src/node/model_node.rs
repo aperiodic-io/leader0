@@ -9497,3 +9497,69 @@ fn a_frame_is_due_at_a_floor_and_a_rate_and_who_says_nothing_is_closed_past_its_
         n
     ));
 }
+
+/// Why: a producer of frames of one size, whose reads end mid-frame, kept the clock of the frame before:
+/// the head of the next was the same claim, so it had nothing new to reserve, and it was closed as silent.
+#[test]
+fn a_client_that_streams_frames_of_one_size_is_not_closed_for_the_time_of_the_first() {
+    use std::io::Write;
+    let (_dir, mut n, _to, mut all) = clients_of_a_small_node(1);
+    let c = &mut all[0];
+    let mut one = (100u32 << 10).to_le_bytes().to_vec();
+    one.push(Kind::Control as u8);
+    one.extend(1u64.to_le_bytes());
+    one.resize(4 + (100 << 10), 0);
+    let begun = now();
+    // (each write ends in the middle of a frame, for three times the floor)
+    while now() < begun + FRAME_FLOOR * 3 {
+        let _ = c.s.write_all(&one);
+        let _ = c.s.write_all(&one[..one.len() / 2]);
+        std::thread::sleep(Duration::from_millis(20));
+        n.turn().unwrap();
+        n.conns.values().for_each(|c| {
+            assert!(c.due.is_none_or(|d| d > n.now), "closed: {:?}", c.due);
+        });
+        let _ = c.s.write_all(&one[one.len() / 2..]);
+    }
+    assert_eq!(n.conns.len(), 2, "it was closed");
+}
+
+/// Why: a client that finished a frame and began another of the size that was left, took the room that
+/// was freed before the one that waited first: three that stream 8 MiB frames kept a 16 MiB frame out of
+/// a bound of 32 MiB for good.
+#[test]
+fn room_that_is_freed_goes_to_who_waited_first() {
+    let (_dir, mut n, _to, mut all) = clients_of_a_small_node(4);
+    // (three hold 8 MiB each; the fourth claims 16 MiB and waits)
+    for c in all.iter_mut().take(3) {
+        begin_frame(c, 8 << 20, 1 << 10);
+    }
+    until("three are let in", || {
+        n.turn().unwrap();
+        n.reserved == 24 << 20
+    });
+    begin_frame(&mut all[3], 16 << 20, 1 << 10);
+    until("it waits", || {
+        n.turn().unwrap();
+        n.waiters.len() == 1
+    });
+    let waiter = n.waiters[0];
+    // (the first finishes its frame and begins another of 8 MiB: the room it frees is the waiter's)
+    let first = n
+        .conns
+        .iter()
+        .find(|(_, c)| c.reserved > 0)
+        .map(|(t, _)| *t)
+        .unwrap();
+    let c = n.conns.get_mut(&first).unwrap();
+    c.wire.input.clear();
+    c.wire.input.extend_from_slice(&(8u32 << 20).to_le_bytes());
+    n.reserved -= std::mem::take(&mut n.conns.get_mut(&first).unwrap().reserved);
+    n.reserve(first);
+    assert_eq!(
+        n.conns[&waiter].reserved,
+        16 << 20,
+        "the first that waited is let in"
+    );
+    assert_eq!(n.waiters.iter().copied().collect::<Vec<_>>(), vec![first]);
+}

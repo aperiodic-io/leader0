@@ -665,7 +665,8 @@ pub struct Node {
 /// what is reserved of the node's bound, whole, before the rest of it is read.
 fn big_claim(text: &[u8]) -> Option<usize> {
     let claim = (text.first_chunk::<4>()).map(|b| u32::from_le_bytes(*b) as usize);
-    claim.filter(|&n| n > MAX_HELLO)
+    // (one past what a frame may be is refused when it is taken, and holds nothing)
+    claim.filter(|&n| (MAX_HELLO + 1..=MAX_FRAME_BYTES).contains(&n))
 }
 
 /// Whether a frame of `want` bytes fits where `reserved` is held of `out`: one that is alone always does,
@@ -2610,20 +2611,10 @@ impl Node {
         // (it may be gone: what it sent was refused)
         if let Some(c) = self.conns.get_mut(&t) {
             let want = big_claim(c.wire.text()).filter(|_| c.end.is_client());
-            let want = want.unwrap_or(0);
-            if c.waiting || want == c.reserved {
-                return;
-            }
-            self.reserved -= c.reserved;
-            (c.reserved, c.due) = (0, None);
-            if want > 0 {
-                if fits(self.reserved, want, self.all_out) {
-                    self.reserved += want;
-                    (c.reserved, c.due) = (want, Some(due_at(self.now, want)));
-                } else {
-                    c.waiting = true;
-                    self.waiters.push_back(t);
-                }
+            // (one that holds or waits for a frame has it till it is whole: `take`)
+            if want.is_some() && c.reserved == 0 && !c.waiting {
+                c.waiting = true;
+                self.waiters.push_back(t);
             }
             self.admit();
         }
@@ -2671,6 +2662,9 @@ impl Node {
             let Some(f) = c.wire.frame(most)? else {
                 return Ok(());
             };
+            // (a frame that is whole holds nothing: what follows it is begun again)
+            self.reserved -= std::mem::take(&mut c.reserved);
+            c.due = None;
             match c.end.clone() {
                 End::New(_) => self.greet(t, f)?,
                 End::Dialled(n, _) => {
