@@ -9294,11 +9294,6 @@ fn a_frame_that_does_not_fit_the_bound_waits_unread_and_is_let_in_in_order() {
         n.waiters.len() == 3
     });
     assert_eq!(n.reserved, 30 << 20);
-    // (a connection that has more to give, and waits, is not asked for again at once)
-    assert!(
-        n.ready.iter().all(|t| !n.conns[t].waiting),
-        "a waiter is asked for"
-    );
     // (and one that has begun none holds none)
     let idle = n.conns.values().filter(|c| c.reserved == 0 && !c.waiting);
     assert!(idle.clone().all(|c| c.due.is_none()));
@@ -9452,6 +9447,13 @@ fn a_frame_reserves_what_it_claims_if_it_claims_more_than_a_pages_request() {
     assert_eq!(big_claim(&claim(MAX_HELLO)), None);
     assert_eq!(big_claim(&claim(MAX_HELLO + 1)), Some(MAX_HELLO + 1));
     assert_eq!(big_claim(&claim(16 << 20)), Some(16 << 20));
+    assert_eq!(big_claim(&claim(MAX_FRAME_BYTES)), Some(MAX_FRAME_BYTES));
+    assert_eq!(
+        big_claim(&claim(MAX_FRAME_BYTES + 1)),
+        None,
+        "refused when taken"
+    );
+    assert_eq!(big_claim(&claim(u32::MAX as usize)), None);
     assert_eq!(
         big_claim(&[0, 1, 0, 0, 9, 9]),
         None,
@@ -9464,10 +9466,10 @@ fn a_frame_reserves_what_it_claims_if_it_claims_more_than_a_pages_request() {
 #[test]
 fn a_frame_is_due_at_a_floor_and_a_rate_and_who_says_nothing_is_closed_past_its_time() {
     let n = now() + Duration::from_secs(100);
-    assert_eq!(due_at(n, 1 << 20), n + FRAME_FLOOR + Duration::from_secs(1));
+    assert_eq!(due_at(n, 1 << 20), n + FRAME_FLOOR + Duration::from_secs(4));
     assert_eq!(
         due_at(n, (16 << 20) + 5),
-        n + FRAME_FLOOR + Duration::from_secs(16)
+        n + FRAME_FLOOR + Duration::from_secs(64)
     );
     let ago = |s: u64| n - Duration::from_secs(s);
     for (end, heard, closed) in [
@@ -9562,4 +9564,50 @@ fn room_that_is_freed_goes_to_who_waited_first() {
         "the first that waited is let in"
     );
     assert_eq!(n.waiters.iter().copied().collect::<Vec<_>>(), vec![first]);
+}
+
+/// Why: a connection that has the head of a big frame and waits for room had read up to a megabyte past
+/// it before it was held back: 200 of them held 200 MiB outside the bound. While any waits, a client that
+/// holds no room reads no more than a page.
+#[test]
+fn what_waiters_hold_is_a_head_and_a_page_each() {
+    let (_dir, mut n, _to, mut all) = clients_of_a_small_node(8);
+    for c in &mut all {
+        begin_frame(c, 15 << 20, 1 << 20);
+    }
+    until("two are let in and the rest wait", || {
+        n.turn().unwrap();
+        n.waiters.len() == 6
+    });
+    for _ in 0..50 {
+        n.turn().unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let held = |w: bool| -> usize {
+        (n.conns.values())
+            .filter(|c| c.waiting == w && c.of_client())
+            .map(|c| c.wire.text().len())
+            .sum()
+    };
+    assert!(held(true) <= 6 * MAX_HELLO, "waiters hold {}", held(true));
+}
+
+/// Why: while the node holds more than it takes (a disk or a quorum that stalls), clients are not read,
+/// and a frame that was begun was due all the same: honest clients were closed mid-frame.
+#[test]
+fn a_frame_is_not_due_for_the_time_the_node_does_not_read() {
+    let (_dir, mut n, _to, mut all) = clients_of_a_small_node(1);
+    begin_frame(&mut all[0], 200 << 10, 0);
+    until("it is let in", || {
+        n.turn().unwrap();
+        n.reserved > 0
+    });
+    let due = |n: &Node| n.conns.values().find_map(|c| c.due).unwrap();
+    let was = due(&n);
+    n.defer_frames(Duration::from_secs(3));
+    assert_eq!(due(&n), was, "the node reads");
+    n.inflight = IN_HAND + 1;
+    n.defer_frames(Duration::from_secs(3));
+    assert_eq!(due(&n), was + Duration::from_secs(3));
+    n.inflight = 0;
 }

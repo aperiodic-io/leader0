@@ -31,6 +31,9 @@ impl std::error::Error for Refused {}
 
 /// How many bytes of `b` its first frame is, its length word too, or None until they are all
 /// there. A frame shorter than its head, or longer than `most`, is refused before it is read.
+/// A frame this large is not kept alive by what was read after it.
+const UNPIN: usize = 64 << 10;
+
 pub fn whole(b: &[u8], most: usize) -> Result<Option<usize>, Refused> {
     let Some(len) = crate::op::u32_at(b, 0).map(|n| n as usize) else {
         return Ok(None);
@@ -187,6 +190,10 @@ impl Wire {
             return Ok(None);
         };
         let mut f = self.input.split_to(n).freeze();
+        if n > UNPIN {
+            // (what is left would keep the frame's whole allocation, long after the frame is gone)
+            self.input = BytesMut::from(&self.input[..]);
+        }
         let kind = Kind::from_u8(f[4])?;
         let req_id = crate::op::u64_at(&f, 5).unwrap_or(0);
         f.advance(HEAD);
@@ -332,6 +339,29 @@ mod model {
         for left in [50, 100, 150] {
             assert!(w.fill(&mut scratch, 50).unwrap());
             assert_eq!((w.text().len(), w.readable), (left, true));
+        }
+    }
+
+    /// Why: what is read after a frame is a part of the buffer the frame is in: a node with a connection
+    /// that sent one frame of 15 MiB and is quiet kept the 15 MiB, though no frame was held.
+    #[test]
+    fn what_is_left_after_a_large_frame_does_not_keep_its_room() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _far = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let near = l.accept().unwrap().0;
+        near.set_nonblocking(true).unwrap();
+        let mut w = Wire::new(TcpStream::from_std(near), None);
+        for (len, small) in [(200 << 10, true), (1000, false)] {
+            let mut b = BytesMut::with_capacity(1 << 20);
+            b.extend_from_slice(&(len as u32).to_le_bytes());
+            b.extend_from_slice(&[Kind::Control as u8]);
+            b.extend_from_slice(&vec![0; len - 1]);
+            b.extend_from_slice(&[7; 10]);
+            w.input = b;
+            let f = w.frame(1 << 20).unwrap().unwrap();
+            assert_eq!(f.body.len(), len - (HEAD - 4));
+            assert_eq!(w.text(), &[7; 10]);
+            assert_eq!(w.input.capacity() < 64 << 10, small, "{len}");
         }
     }
 

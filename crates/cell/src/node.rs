@@ -83,7 +83,7 @@ const FRAME_FLOOR: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(10)
 };
-const FRAME_RATE: usize = 1 << 20;
+const FRAME_RATE: usize = 256 << 10;
 /// Connections that have yet to say who they are, apart from the clients' `max_conns` and the peers': as many
 /// again, and no fewer than this.
 const STRANGERS: usize = 256;
@@ -268,7 +268,7 @@ impl Conn {
     }
 
     /// What it has the node hold of answers it did not read and requests that wait: `holds`, but for
-    /// the parts of a frame, which `Node::read` bounds and `STALLED` ends.
+    /// the parts of a frame, which `Node::read` bounds and `FRAME_FLOOR` ends.
     fn unread(&self) -> usize {
         self.holds() - (!matches!(self.end, End::Http) as usize) * self.wire.text().len()
     }
@@ -1642,6 +1642,14 @@ impl Node {
         self.inflated > INFLATE || self.made > CONN_OUT
     }
 
+    /// While this node holds more than it takes, clients are not read: that is no fault of a client's, and
+    /// the frame it began is due `by` later for each stretch of it.
+    fn defer_frames(&mut self, by: Duration) {
+        if self.full() {
+            (self.conns.values_mut()).for_each(|c| c.due = c.due.map(|d| d + by));
+        }
+    }
+
     /// As much is in hand as is taken: clients wait.
     fn full(&self) -> bool {
         self.inflight > IN_HAND
@@ -2152,6 +2160,7 @@ impl Node {
             self.asks = true;
         }
         if every(500) {
+            self.defer_frames(Duration::from_millis(500));
             let dead = |c: &Conn| silent(&c.end, c.heard, c.due, self.now);
             let dead: Vec<_> = (self.conns.iter().filter(|c| dead(c.1)))
                 .map(|c| *c.0)
@@ -2569,6 +2578,10 @@ impl Node {
                 false if matches!(c.end, End::New(_)) => {
                     c.wire.fill(&mut self.scratch[..MAX_HELLO], 1)
                 }
+                // (while a big frame is in, one that holds no room reads no more than a head and a page)
+                false if client && c.reserved == 0 && self.reserved > 0 => {
+                    c.wire.fill(&mut self.scratch[..MAX_HELLO], 1)
+                }
                 false => c.wire.fill(&mut self.scratch, TURN),
             };
             let owes = c.wire.owes();
@@ -2596,8 +2609,8 @@ impl Node {
                 Ok(false) => self.close(t, "it closed"),
                 Err(e) => self.close(t, &e.to_string()),
             }
-            // (one that waits is passed by when it comes up, and not asked for again)
-            if self.conns.get(&t).is_some_and(|c| c.wire.readable) {
+            // (one that waits is not asked for again: it is let in, or let go)
+            if (self.conns.get(&t)).is_some_and(|c| c.wire.readable && !c.waiting) {
                 self.ready.push(t);
             }
         }
