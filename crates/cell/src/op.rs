@@ -90,7 +90,14 @@ pub fn put(out: &mut Vec<u8>, kind: Kind, origin: u32, tag: u64, body: &[&[u8]])
 pub fn put_as(out: &mut Vec<u8>, kind: Kind, whole: bool, origin: u32, tag: u64, body: &[&[u8]]) {
     let len: usize = body.iter().map(|b| b.len()).sum();
     debug_assert!(len <= MAX_BODY);
-    out.push(kind as u8 | if whole && kind == Kind::Append { WHOLE } else { 0 });
+    out.push(
+        kind as u8
+            | if whole && kind == Kind::Append {
+                WHOLE
+            } else {
+                0
+            },
+    );
     out.extend(origin.to_le_bytes());
     out.extend(tag.to_le_bytes());
     out.extend((len as u32).to_le_bytes());

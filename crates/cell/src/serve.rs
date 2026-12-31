@@ -40,7 +40,8 @@ pub const FEEDS_PER_CONN: usize = 1024;
 pub const NAMES_PER_CONN: usize = 64 << 10;
 /// What a client is told of a stream whose tenant is on its way to another cell, or there.
 /// Why an append to an extents class that was a class of another kind when its stream was first written, is refused.
-pub const WHOLE: &str = "the stream holds batches that were not kept whole: an extents class is to be set before its first write";
+pub const WHOLE: &str =
+    "holds batches that were not kept whole: an extents class is to be set before its first write";
 pub const MOVING: &str = "the stream is being moved to another cell, or was: try again";
 
 /// A connection and the request on it.
@@ -760,9 +761,9 @@ impl Node {
         let ago = self.now.saturating_duration_since(r.since).as_millis() as u64;
         let at = self.mono.saturating_sub(ago);
         // (kept whole is said by the node whose client wrote, by its class: the log has it from there)
-        let whole = r.kind == Op::Append && Head::of(&r.body).is_some_and(|h| {
-            self.cfg.stream(h.stream).is_some_and(|c| c.1.extents)
-        });
+        let whole = r.kind == Op::Append
+            && Head::of(&r.body)
+                .is_some_and(|h| self.cfg.stream(h.stream).is_some_and(|c| c.1.extents));
         match whole {
             true => (self.core).submit_whole(r.head, r.body, r.req, at),
             false => (self.core).submit(r.kind, r.head, r.body, r.req, at),
@@ -1141,6 +1142,15 @@ impl Node {
             // (no share's number)
             self.say_full(u64::MAX - 1, &why);
         }
+        if let (Some(Done::Refused(Refusal::Whole)), Req::Append { batch, .. }) = (&a.done, &a.req)
+        {
+            let of = Head::of(batch).map_or("", |h| h.stream);
+            // (no share's number)
+            self.say_full(
+                u64::MAX - 1,
+                &format!("append refused: stream {of:?} {WHOLE}"),
+            );
+        }
         self.said_of(a, "no majority answered in time: it may be done or not");
     }
 
@@ -1151,7 +1161,6 @@ impl Node {
             None => Err(unknown.to_string()),
             Some(Done::Refused(Refusal::Fenced(e))) => Err(Refused::Fenced(*e).to_string()),
             Some(Done::Refused(Refusal::Moving)) => Err(MOVING.into()),
-            Some(Done::Refused(Refusal::Whole)) => Err(WHOLE.into()),
             Some(Done::Refused(Refusal::Edition(no))) => Err(no.why.into()),
             Some(Done::Refused(Refusal::Groups { held, max })) => Err(format!(
                 "the tenant holds {held} of {max} reader groups: commit under one of them"

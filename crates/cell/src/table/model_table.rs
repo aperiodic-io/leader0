@@ -1778,9 +1778,15 @@ fn a_drop_with_no_cap_reads_as_it_did() {
 /// what retention took of it may be what the events after it name (rules `whole`, `opened`).
 #[derive(Clone, Debug)]
 enum Whole {
-    Append { whole: bool },
+    Append {
+        whole: bool,
+    },
     /// A drop with the node-wide limit `*`: so little, and by this age.
-    Drop { most: u64, age: u64, archive: bool },
+    Drop {
+        most: u64,
+        age: u64,
+        archive: bool,
+    },
 }
 
 fn whole_step() -> impl Strategy<Value = Whole> {

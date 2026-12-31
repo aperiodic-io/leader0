@@ -26,6 +26,8 @@ const IDX: &[u8; 8] = b"L0CIDX03";
 pub const SNAP: &[u8; 8] = b"L0CSNP27";
 /// As `SNAP`, of a build whose limits have no cap on writer logs (`Limits::logs`): read as none.
 const UNCAPPED: &[u8; 8] = b"L0CSNP25";
+/// As `SNAP`, of a build whose rows say nothing of whether a stream is kept whole (`Stream::whole`): read as not.
+const UNWHOLE: &[u8; 8] = b"L0CSNP26";
 const IDX_HEAD: u64 = 72;
 pub const REC: usize = 64;
 pub const DIR: usize = 32;
@@ -230,7 +232,11 @@ pub fn get_rec(g: &mut Get) -> Result<Rec, Unread> {
 /// (Public for the instruction gate's `snapshot_row` alone.)
 #[doc(hidden)]
 pub fn put_row(o: &mut Vec<u8>, s: &Stream) {
-    o.push(s.logs.iter().any(|l| !l.held.is_empty()) as u8 | (s.forgot as u8) << 1 | (s.whole as u8) << 2);
+    o.push(
+        s.logs.iter().any(|l| !l.held.is_empty()) as u8
+            | (s.forgot as u8) << 1
+            | (s.whole as u8) << 2,
+    );
     put_bytes(o, s.name.as_bytes());
     put_u64s(o, &[s.floor, s.bytes, s.from.0, s.from.1, s.looked]);
     [s.tail.0, s.next_lid, s.logs.len() as u32]
@@ -450,7 +456,7 @@ impl Rows {
         let mut m = [0; 8];
         r.exact(&mut m)?;
         ensure!(
-            [SNAP, UNCAPPED].contains(&&m),
+            [SNAP, UNWHOLE, UNCAPPED].contains(&&m),
             "corrupt: no snapshot this version reads"
         );
         r.head = r.part()?.context("corrupt: a snapshot with no head")?;
@@ -1461,7 +1467,8 @@ mod model {
             prop_assert_ne!(SNAP, UNCAPPED);
             prop_assert_eq!(put(SNAP, cap).unwrap(), says(cap));
             prop_assert_eq!(put(UNCAPPED, None).unwrap(), says(None));
-            for magic in [b"L0CSNP24", b"L0CSNP27"] {
+            prop_assert_eq!(put(UNWHOLE, cap).unwrap(), says(cap));
+            for magic in [b"L0CSNP24", b"L0CSNP28"] {
                 let e = format!("{:#}", put(magic, cap).unwrap_err());
                 prop_assert!(e.contains("no snapshot this version reads"), "{}", e);
             }
