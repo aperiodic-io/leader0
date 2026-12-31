@@ -994,7 +994,8 @@ impl Node {
     /// and begins none before it applies them (rules `every`, `lease_over` of `CellDeleteAck`).
     fn wait_unseen(&mut self, to: To, idx: u64, answer: Got) {
         let wait = std::time::Duration::from_millis(crate::core::SILENT);
-        let until = self.now + wait;
+        // (from now, not the turn's start: one that stood still before it read the commit would cut it short)
+        let until = crate::node::now() + wait;
         self.deleting.push(Deleting {
             to,
             idx,
@@ -2851,6 +2852,20 @@ mod model {
         n.waits.clear();
         n.admitted(one(&n, Duration::from_millis(5000)), Some(0));
         assert_eq!(n.core.oldest_wait(), Some(n.mono - 5000));
+    }
+
+    /// Why: a delete's answer that waits for no word of the members waits a lease and more from when it
+    /// applied it (rule `lapsed` of `CellDeleteAck`): counted from the start of a turn that stood still
+    /// before it read the commit, a lagging member's lease could outlive it.
+    #[test]
+    fn a_delete_s_answer_waits_from_when_it_was_applied_not_from_the_turn_s_start() {
+        let (_dir, mut n, _to, t) = lone(|_| {});
+        let ago = Duration::from_millis(crate::core::SILENT);
+        n.now = crate::node::now().checked_sub(ago).unwrap();
+        let before = crate::node::now();
+        n.wait_unseen((t, 1), u64::MAX, Got::Frame(Kind::Batches, vec![]));
+        let d = n.deleting.pop().unwrap();
+        assert!(d.until >= before + ago, "{:?} < {ago:?}", d.until - before);
     }
 
     /// Why: an owner's append before its last is refused, and the owner has to claim its stream again.
