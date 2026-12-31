@@ -5,6 +5,8 @@
 mod model_export;
 #[cfg(test)]
 mod model_power;
+#[cfg(test)]
+mod props_ext;
 
 use super::*;
 use crate::serve::{FEED_OUT, FEED_READ, FEEDS_PER_CONN, INFLATE, JSON, LOOKS, NAMES_PER_CONN};
