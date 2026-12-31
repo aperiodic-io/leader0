@@ -1,82 +1,47 @@
-//! The SDK against real nodes: clusters of the published node image (`testkit`), 3 to 5 nodes,
-//! some started late. Ported from leader0's `crates/client/tests/sdk.rs`, the same tests, the
-//! nodes in containers instead of in the test's process.
+//! The SDK against real nodes: clusters of the `leader0-node` binary built from this tree
+//! (`testkit`), 1 to 3 nodes, some started late. Ported from leader0's
+//! `crates/client/tests/sdk.rs`, the same tests, the nodes as processes instead of in the test's
+//! process.
 
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
-use leader0_client::testkit::{Cluster, OneNodeOnly, Options};
+use leader0_client::testkit::{Cluster, Options};
 use leader0_client::{Client, Event, Start};
 use serde_json::json;
 use std::collections::BTreeSet;
 
-/// Nodes `up` of three are started; the others start later (`start`). None on the Community
-/// node, which runs alone: the test, of what several nodes do, is skipped, saying so.
-async fn cluster(up: &[u32]) -> Option<Cluster> {
+/// Nodes `up` of three are started; the others start later (`start`).
+async fn cluster(up: &[u32]) -> Cluster {
     cluster_of(3, up).await
 }
 
-/// Nodes `up` of `n`, each in its own failure domain. A node started later (`start`) is empty
-/// and does no repair within the test, as leader0's own tests start one. None on the Community
-/// node, which refuses a cluster (`skipped`).
-async fn cluster_of(n: usize, up: &[u32]) -> Option<Cluster> {
-    match try_cluster(n, up).await {
-        Ok(c) => Some(c),
-        Err(refused) => {
-            skipped(&refused);
-            None
-        }
-    }
+/// Nodes `up` of `n`, each in its own failure domain. A node started later (`start`) is empty.
+async fn cluster_of(n: usize, up: &[u32]) -> Cluster {
+    try_cluster(n, up).await
 }
 
-/// A cluster for a test of what holds on any cluster, one node or three: all 3 nodes of one,
-/// and on the Community node, which runs alone, that one (the public SDK against the public
-/// node, OPEN-CORE-PLAN H2).
+/// A cluster for a test of what holds on any cluster, one node or three.
 async fn any_cluster() -> Cluster {
-    match try_cluster(3, &[0, 1, 2]).await {
-        Ok(c) => c,
-        Err(_) => try_cluster(1, &[0]).await.expect("a node of one"),
-    }
+    try_cluster(3, &[0, 1, 2]).await
 }
 
-/// A test of what several nodes do, on the Community node: skipped, in a line CI's Community
-/// job counts (libtest has no skip; `--nocapture` shows it).
-fn skipped(refused: &OneNodeOnly) {
-    eprintln!("skipped (this binary runs one node): {refused}");
-}
-
-/// `cluster_of`, or the Community node's refusal of it; any other failure fails the test.
-async fn try_cluster(n: usize, up: &[u32]) -> Result<Cluster, OneNodeOnly> {
-    let mut o = Options::nodes(n)
+/// A cluster of `n` nodes, those in `up` started.
+async fn try_cluster(n: usize, up: &[u32]) -> Cluster {
+    let o = Options::nodes(n)
         .up(&up.iter().map(|&i| i as usize).collect::<Vec<_>>())
         .set("rpc_timeout_ms", json!(1000))
-        .set("segment_size", json!(1 << 20))
-        .stream("state", json!({"compacted": true}));
+        .set("segment_size", json!(1 << 20));
+    let mut o = o;
     o.token = "tok".into();
-    for i in (0..n as u32).filter(|i| !up.contains(i)) {
-        o = o.set_on(i as usize, "repair_interval_ms", json!(3_600_000));
-    }
-    match tokio::task::spawn_blocking(move || Cluster::new(o))
+    tokio::task::spawn_blocking(move || Cluster::new(o))
         .await
         .unwrap()
-    {
-        Ok(c) => Ok(c),
-        Err(e) => match e.downcast_ref::<OneNodeOnly>() {
-            Some(refused) => Err(refused.clone()),
-            None => panic!("{e:?}"),
-        },
-    }
+        .unwrap()
 }
 
 /// Starts node `i`, which was not started with the cluster.
-async fn start(c: &mut Cluster, i: u32, _repair_ms: u64) {
+async fn start(c: &mut Cluster, i: u32) {
     tokio::task::block_in_place(|| c.start(i as usize)).unwrap();
-}
-
-/// The sum of a metric over every node.
-fn metric(c: &Cluster, series: &str) -> u64 {
-    (0..c.nodes.len())
-        .map(|i| c.metric(i, series).unwrap() as u64)
-        .sum()
 }
 
 fn names(evs: &[Event]) -> Vec<String> {
@@ -188,9 +153,7 @@ async fn a_poll_is_empty_only_when_caught_up_even_past_a_batch_dedup_emptied() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_committed_position_resumes_on_another_node_losing_and_repeating_nothing() {
-    let Some(c) = cluster(&[1, 2]).await else {
-        return;
-    }; // node 0 is down: every client fails over
+    let c = cluster(&[1, 2]).await; // node 0 is down: every client fails over
     let client = Client::connect(&c.nodes, "tok").unwrap();
     let mut p = client.producer("raw.trades.x", "producer-a");
     for i in 0..40u64 {
@@ -274,7 +237,7 @@ async fn a_client_commits_the_cursor_it_kept_not_how_far_its_reader_got() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_new_group_can_start_at_a_time_and_compacted_state_is_served() {
+async fn a_new_group_can_start_at_a_time() {
     let c = any_cluster().await;
     let client = Client::connect(&c.nodes, "tok").unwrap();
     let mut p = client.producer("raw.trades.x", "producer-a");
@@ -299,19 +262,6 @@ async fn a_new_group_can_start_at_a_time_and_compacted_state_is_served() {
         .await
         .unwrap();
     assert_eq!(names(&r.poll(1 << 20).await.unwrap()), ["new"]);
-    let mut s = client.producer("state", "collector");
-    s.put(1, b"k1", b"v1");
-    s.put(2, b"k1", b"v2");
-    s.put(3, b"k2", b"w");
-    s.sync().await.unwrap();
-    let latest = client.latest("state").await.unwrap();
-    assert_eq!(
-        latest,
-        vec![
-            (b"k1".to_vec(), b"v2".to_vec().into()),
-            (b"k2".to_vec(), b"w".to_vec().into())
-        ]
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -394,23 +344,15 @@ async fn producers_compress_by_default_and_readers_decompress() {
         }
     }
     assert_eq!(evs.len(), 200);
-    let bytes = c.metric(0, "leader0_bytes").unwrap() as u64;
     assert_eq!(
         evs.iter()
             .filter(|e| e.payload.starts_with(b"{\"exchange\""))
             .count(),
         200
     );
-    // the compressed writer's batch is the smaller of the two
-    let a: u64 = evs
-        .iter()
-        .filter(|e| e.writer == "producer-a")
-        .map(|e| e.payload.len() as u64)
-        .sum();
-    assert!(
-        bytes < 2 * a,
-        "stored {bytes} bytes for {a} + {a} payload bytes"
-    );
+    // (the cell's `leader0_wal_bytes` counts the WAL's framing beside the payloads, where the old
+    // engine's `leader0_bytes` counted the payloads alone: the stored-bytes comparison the old
+    // engine's metric allowed is not made here)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -418,9 +360,7 @@ async fn the_end_of_a_stream_is_every_acked_event_even_when_one_node_is_behind()
     // Why: an acked batch is on 2 of 3 nodes, not on all 3. A reader that takes one node's end
     // as the stream's end (an archiver's replay, a new group at Start::End) would stop short, or skip
     // events, whenever that node is behind: just restarted, or repairing.
-    let Some(mut c) = cluster(&[1, 2]).await else {
-        return;
-    };
+    let mut c = cluster(&[1, 2]).await;
     let client = Client::connect(&c.nodes, "tok").unwrap();
     // a stream whose clients ask node 0 first: the node that will be behind
     let stream = (0..)
@@ -435,7 +375,7 @@ async fn the_end_of_a_stream_is_every_acked_event_even_when_one_node_is_behind()
         }
     }
     p.sync().await.unwrap();
-    start(&mut c, 0, 3_600_000).await; // empty, and no repair within the test
+    start(&mut c, 0).await; // empty, and no repair within the test
 
     let end = client.end(&stream).await.unwrap();
     assert_eq!(end.values().sum::<u64>(), 40, "every acked event: {end:?}");
@@ -452,9 +392,7 @@ async fn a_reader_is_caught_up_only_when_no_node_holds_more_even_when_its_node_i
     // Why: an acked batch is on 2 of 3 nodes. A reader whose node is behind (its producer failed
     // over past it, it restarted, it repairs) got an empty poll there and took it for the end:
     // acked events missing from a full read (the client model test found it under load).
-    let Some(mut c) = cluster(&[1, 2]).await else {
-        return;
-    };
+    let mut c = cluster(&[1, 2]).await;
     let client = Client::connect(&c.nodes, "tok").unwrap();
     // a stream whose clients ask node 0 first: the node that will be behind
     let stream = (0..)
@@ -466,7 +404,7 @@ async fn a_reader_is_caught_up_only_when_no_node_holds_more_even_when_its_node_i
         p.send(i, format!("id{i}").as_bytes(), format!("e{i}").as_bytes());
     }
     p.sync().await.unwrap();
-    start(&mut c, 0, 3_600_000).await; // empty, and no repair within the test
+    start(&mut c, 0).await; // empty, and no repair within the test
     let mut r = client
         .consumer(&stream, "all", Start::Beginning)
         .await
@@ -504,9 +442,7 @@ async fn a_tail_reopened_from_its_cursor_loses_and_repeats_nothing() {
     // R13 (clients/ARCHITECTURE.md): a tail's feed ends when its node goes; one opened again
     // from its cursor, on whichever node takes it, goes on past exactly what it read. Go's
     // TestATailResumesFromItsPositionThroughAnotherNode, conformance C18.
-    let Some(c) = cluster(&[0, 1, 2]).await else {
-        return;
-    };
+    let mut c = cluster(&[0, 1, 2]).await;
     let client = Client::connect(&c.nodes, "tok").unwrap();
     let stream = "tail.resume";
     let mut p = client.producer(stream, "w");

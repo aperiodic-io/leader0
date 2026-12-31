@@ -396,6 +396,44 @@ jobs:
         working-directory: clients/go
         run: go test -race ./...
 
+  # The Rust SDK's testkit suite (sdk, model, smoke) against the leader0-node binary built from
+  # this tree, on loopback (clients/rust/src/testkit.rs: LEADER0_NODE_BIN, else the target
+  # directory's). Issue #409: the suite ran against a pinned published image whose protocol the
+  # SDK on main had moved past, and with a config the current cell refuses.
+  clients-rust:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { fetch-depth: 2 }
+      # (a pull request runs this job only if its diff reaches the Rust SDK or what its tests
+      # start, the node, is built from)
+      - id: scope
+        env: { EVENT: "${{ github.event_name }}" }
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            if git diff --name-only 'HEAD^1...HEAD' | grep -qE '^(clients/rust/|crates/|Cargo.lock|Cargo.toml|rust-toolchain.toml|\.config/)'; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.scope.outputs.run != 'true'
+        run: echo "::notice::the change reaches no input of the Rust SDK, so there is nothing to run"
+      - if: steps.scope.outputs.run == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: node-release }
+      - if: steps.scope.outputs.run == 'true'
+        id: node
+        run: cargo build --release --locked -p leader0-cell --bin leader0-node
+      - name: Rust SDK testkit
+        if: ${{ steps.scope.outputs.run == 'true' && !cancelled() && steps.node.outcome == 'success' }}
+        env: { LEADER0_NODE_BIN: "${{ github.workspace }}/target/release/leader0-node" }
+        run: cargo test --release --locked -p leader0-client --features testkit --test sdk --test smoke --test model
+
   # The acceptance scenarios, a suite a job:
   # - node: crates/acceptance/features against the one-node binary (`@node`,
   #   `@community`), built with its test hooks: the scenarios' faults, `LEADER0_PANIC_AT`; a

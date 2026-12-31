@@ -220,7 +220,7 @@ jobs:
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: crates }
       # (both at once: cargo builds leader0-client against the leader0-wire it packages)
       - run: cargo publish --dry-run --locked -p leader0-wire -p leader0-client
-      # the testkit's default image is this release's (a feature no other job builds)
+      # the testkit's config is one this release's node accepts (a feature no other job builds)
       - run: cargo test --locked -p leader0-client --features testkit --lib testkit::props
 
   npm:

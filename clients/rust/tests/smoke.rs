@@ -1,10 +1,10 @@
 //! Why: the client is of use only if it speaks the protocol of the nodes that run: one event
-//! produced through it is read back through it from a node of the published image.
+//! produced through it is read back through it from a node built from this tree.
 use leader0_client::testkit::{Cluster, Options};
 use leader0_client::{Client, Start};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_event_produced_is_read_back_from_a_node_of_the_published_image() {
+async fn an_event_produced_is_read_back_from_a_node_built_from_this_tree() {
     let c = tokio::task::spawn_blocking(|| Cluster::new(Options::nodes(1)))
         .await
         .unwrap()
