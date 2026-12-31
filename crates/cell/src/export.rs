@@ -118,7 +118,12 @@ impl Export {
             .spawn(move || {
                 let mut led = None;
                 while !stopped.load(Relaxed) {
-                    rt.block_on(step(&its, &cell, &mut led));
+                    // (a pass that panicked starts afresh: it may have left what it led half done)
+                    if !crate::panics::guarded("an export's pass", || {
+                        rt.block_on(step(&its, &cell, &mut led))
+                    }) {
+                        led = None;
+                    }
                     std::thread::sleep(every);
                 }
             })?;

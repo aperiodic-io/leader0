@@ -1293,7 +1293,7 @@ fn what_waits_to_be_answered_is_bounded_too() {
         ids.iter().for_each(|&id| drop(to.answer(id).unwrap()));
     });
     let mut most = 0;
-    for _ in 0..200 {
+    for _ in 0..2000 {
         n.conns.get_mut(&t).unwrap().wire.came(false);
         n.ready.push(t);
         n.read().unwrap();
@@ -9210,4 +9210,18 @@ fn a_node_whose_log_thread_is_gone_stops_at_its_first_write() {
         ),
         "{e:#}"
     );
+}
+
+/// Why: a lookup of a peer's name that panicked sent nothing, and the loop, which skips a peer it
+/// waits for (`dial`), never dialled it again before a restart. It is an answer that failed.
+#[test]
+fn a_name_lookup_that_panics_answers_as_one_that_failed() {
+    let Back::Found(n, got) = looked_up(7, || panic!("the resolver")) else {
+        panic!("not an answer of a lookup");
+    };
+    assert_eq!((n, got.is_err()), (7, true));
+    let Back::Found(n, got) = looked_up(8, || Ok("127.0.0.1:1".parse().unwrap())) else {
+        panic!("not an answer of a lookup");
+    };
+    assert_eq!((n, got.unwrap().port()), (8, 1));
 }

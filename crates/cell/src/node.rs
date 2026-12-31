@@ -1111,6 +1111,12 @@ fn caught<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     got.unwrap_or_else(|_| Err(anyhow::anyhow!("it panicked: the node's log says where")))
 }
 
+/// What a lookup of peer `n`'s name says: a panic in it is a lookup that failed, for the loop
+/// waits for the peer's answer (`dial`) and dials it again once it has one.
+fn looked_up(n: u32, f: impl FnOnce() -> Result<std::net::SocketAddr>) -> Back {
+    Back::Found(n, caught(f))
+}
+
 /// The answer of what was asked of the files before (`Node::again`).
 fn over() -> anyhow::Error {
     anyhow::anyhow!("this node starts over: ask again")
@@ -2251,7 +2257,11 @@ impl Node {
         for (n, addr) in to {
             let (tx, waker) = (self.back.0.clone(), self.waker.clone());
             let look = move || {
-                let _ = tx.send(Back::Found(n, resolve(&addr)));
+                let found = looked_up(n, || {
+                    crate::panics::fault(|| format!("name {n}"));
+                    resolve(&addr)
+                });
+                let _ = tx.send(found);
                 let _ = waker.wake();
             };
             match spawn_named("name", look) {
