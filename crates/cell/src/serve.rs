@@ -1035,7 +1035,7 @@ impl Node {
         }
         if let (Some(Done::Refused(Refusal::Logs)), Req::Append { batch, .. }) = (&a.done, &a.req) {
             let of = Head::of(batch).map_or("", |h| h.stream);
-            let cap = self.core.table.max_writer_logs;
+            let cap = self.core.table.most_logs();
             let held = self.core.table.get(of).map_or(0, |s| s.logs.len());
             let why = format!(
                 "append refused: stream {of:?} would open a writer log past max_writer_logs_per_stream \

@@ -65,10 +65,10 @@ pub struct CellConfig {
     pub dedup_max_entries: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedup_max_total_entries: Option<usize>,
-    /// The most writer logs one stream may hold that a client's append opens
-    /// (`max_writer_logs_per_stream`, docs/MEMORY.md finding 8): an append that would open one
-    /// more is refused, before any side effect. A log the stream holds, a retry of a batch
-    /// stored, a peer's copy and repair are never refused, so nothing acknowledged is dropped.
+    /// The most writer logs that a stream may have for a client's append to open one more: past it that is
+    /// refused, with nothing stored. A log that is there takes more, and a retry of what is stored is answered.
+    /// 10,000 at most (`table::LOGS_MAX`), and with none. The leader's is the cell's, through the log
+    /// (`Limits::logs`): the same on every node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_writer_logs_per_stream: Option<u64>,
     #[serde(default)]
