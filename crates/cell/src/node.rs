@@ -509,6 +509,8 @@ pub struct Count {
     pub fsyncs: u64,
     /// By token, as `cfg.tokens`: the us its appends waited for its rate, and those refused.
     pub rated: FxHashMap<Payer, [u64; 2]>,
+    /// By who paid, as `rated`: the appends acknowledged and their bytes (`serve`'s `ack`).
+    pub traffic: FxHashMap<Payer, [u64; 2]>,
 }
 
 pub struct Node {
@@ -1181,6 +1183,12 @@ impl Round {
 fn caught<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     got.unwrap_or_else(|_| Err(anyhow::anyhow!("it panicked: the node's log says where")))
+}
+
+/// What a lookup of peer `n`'s name says: a panic in it is a lookup that failed, for the loop
+/// waits for the peer's answer (`dial`) and dials it again once it has one.
+fn looked_up(n: u32, f: impl FnOnce() -> Result<std::net::SocketAddr>) -> Back {
+    Back::Found(n, caught(f))
 }
 
 /// The answer of what was asked of the files before (`Node::again`).
@@ -2344,7 +2352,11 @@ impl Node {
         for (n, addr) in to {
             let (tx, waker) = (self.back.0.clone(), self.waker.clone());
             let look = move || {
-                let _ = tx.send(Back::Found(n, resolve(&addr)));
+                let found = looked_up(n, || {
+                    crate::panics::fault(|| format!("name {n}"));
+                    resolve(&addr)
+                });
+                let _ = tx.send(found);
                 let _ = waker.wake();
             };
             match spawn_named("name", look) {
@@ -3271,26 +3283,37 @@ impl Node {
             put(&of("failures_total"), n.unstored);
             put(&of("chunks_total"), n.chunks);
         }
-        // (by the token's prefixes, never the token)
-        let mut by = BTreeMap::from([("*".to_string(), [0; 2])]);
-        for (i, t) in self.cfg.tokens.iter().enumerate() {
-            let sum = by.entry(t.prefixes.join(",")).or_default();
-            let of = n.rated.get(&Payer::Token(i)).copied().unwrap_or_default();
-            (sum[0], sum[1]) = (sum[0] + of[0], sum[1] + of[1]);
-        }
-        // (a tenant whose keys had a rate counted, by the prefix that they all have)
-        for (p, of) in &n.rated {
-            let Some(p) = p.prefix() else { continue };
-            let sum = by.entry(p).or_default();
-            (sum[0], sum[1]) = (sum[0] + of[0], sum[1] + of[1]);
-        }
-        for (i, what) in ["rate_wait_microseconds", "over_rate"].iter().enumerate() {
-            for (name, n) in &by {
-                let name = label(name);
-                put(
-                    &format!("leader0_token_{what}_total{{token=\"{name}\"}}"),
-                    n[i],
-                );
+        // (by the token's prefixes, never the token: a secret; tokens with the same prefixes count
+        // together, and the unscoped token is `*`)
+        let by_prefix = |of: &FxHashMap<Payer, [u64; 2]>| {
+            let first = of.get(&Payer::Cell).copied().unwrap_or_default();
+            let mut by = BTreeMap::from([("*".to_string(), first)]);
+            for (i, t) in self.cfg.tokens.iter().enumerate() {
+                let sum = by.entry(t.prefixes.join(",")).or_default();
+                let of = of.get(&Payer::Token(i)).copied().unwrap_or_default();
+                (sum[0], sum[1]) = (sum[0] + of[0], sum[1] + of[1]);
+            }
+            // (a tenant whose keys were counted, by the prefix that they all have)
+            for (p, of) in of {
+                let Some(p) = p.prefix() else { continue };
+                let sum = by.entry(p).or_default();
+                (sum[0], sum[1]) = (sum[0] + of[0], sum[1] + of[1]);
+            }
+            by
+        };
+        for (of, names) in [
+            (&n.rated, ["rate_wait_microseconds", "over_rate"]),
+            (&n.traffic, ["appends", "append_bytes"]),
+        ] {
+            let by = by_prefix(of);
+            for (i, what) in names.iter().enumerate() {
+                for (name, n) in &by {
+                    let name = label(name);
+                    put(
+                        &format!("leader0_token_{what}_total{{token=\"{name}\"}}"),
+                        n[i],
+                    );
+                }
             }
         }
         for (i, what) in ["lag_events", "commit_age_seconds"].iter().enumerate() {

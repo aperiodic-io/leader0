@@ -1306,13 +1306,17 @@ caught up or will show when it is next written or read. A stream the config name
 a Kafka deployment's alerts expect, and so does a stream no config covers: a deployment with
 sessions gives them a class (`"*"` covers every stream).
 
-**Traffic, per token.** `leader0_token_{appends,append_bytes,requests,sent_bytes,refused}_total`,
-labelled with the token's prefixes (`token="acme/"`; the unscoped token is `token="*"`), never
-the token: it is a secret, and `/metrics` is not behind one. Tokens with the same prefixes count
-together, as two tokens of one tenant do during a rotation. `append_bytes` counts acknowledged
-appends' batches as sent; `sent_bytes` what reads and live feeds returned. A peer's requests
-are the cluster's own and are counted under no token. These are per node: a tenant's total is
-the sum over nodes.
+**Traffic, per token.** `leader0_token_{appends,append_bytes}_total`, labelled with the token's
+prefixes (`token="acme/"`; the unscoped token is `token="*"`), never the token: it is a secret,
+and `/metrics` is not behind one. Tokens with the same prefixes count together, as two tokens of
+one tenant do during a rotation. `appends` counts the appends a token is acknowledged and
+`append_bytes` their batches' bytes, as the old engine did (`serve`'s `ack`, on a successful
+ack): one refused, over its share or its rate or by the leader, is never acknowledged and is not
+counted here, and one sent again and acknowledged again (a duplicate) is. An owner's appends (an
+owned stream's) are not in either, as they were not in the old engine's. A peer's writes are the cluster's own and are
+counted under no token. These are per node: a tenant's total is the sum over nodes. (The old
+engine counted `requests`, `sent_bytes` and `refused` too; the cell does not yet:
+docs/SIMPLIFICATION.md section 4.)
 
 **What retention and deletes did.** `leader0_retention_trimmed_batches_total{stream}` counts the
 batches a stream's own retention forgot, under its config key (its name, or its class), and
@@ -1336,9 +1340,11 @@ Limits.
 
 Tests: `node::props_metrics` (the series of a scrape against the rule spelled out, as a
 property; position expiry against a reference through restarts; a scrape that loads no stream;
-each token's counters; trims and deletes) and `features/metrics.feature` (real node processes:
-as many series at 25 sessions as at 5, a tenant's traffic under its prefix on each node, a
-position gone from every node after its stream's age limit and after a restart).
+each token's counters; trims and deletes), `node::model_node::a_tenant_s_appends_are_counted_under_its_tokens_prefixes`
+on the cell (a scoped token's appends under its prefixes, two tokens with the same prefixes
+together, the unscoped token's under `*`, and no token in the page) and `features/metrics.feature`
+(real node processes: as many series at 25 sessions as at 5, a tenant's traffic under its prefix
+on each node, a position gone from every node after its stream's age limit and after a restart).
 
 ## Fair shares: an append rate per token
 
@@ -2946,7 +2952,7 @@ packs alone are read and do nothing. A restore from the archive is built.
 - **A panicking append failing alone.** A panic in a read's job fails that read (`node::caught`) and the node goes on; a panic on the log's thread aborts the node (`panics`), which restarts whole. An append that panics in the node's loop ends the node (exit status 101) too: one bad append takes it down, and what it acknowledged is held when it comes back (`panic.feature`).
 - **Idle streams leaving memory (`dormant_after_ms`, `hot_streams_bytes`).** Until it is back the node's memory grows with every stream that was ever written, idle or not. Scenarios removed: "Streams that come faster than their segment fills leave RAM all the same".
 - **A bound on what retention copies forward (`copy_ratio`): dropped.** A cell copies nothing forward in its log: what streams keep past the cap is in a file of its own (`old-N`), at most half the cap. Scenarios removed: "A node says at its start that its streams retain most of its cap"; "A node whose streams retain half of its cap says nothing of it"; "A node told to bound its copies copies forward no more than it takes in"; "A node whose class of streams retains more than its copies allow says so when it first cuts one"; "A node whose streams retain more than its copies allow cuts them, with no copy_ratio set".
-- **Some metrics (appends per token prefix, index entries in memory, what appends waited for, peer links).** Until they are back an operator cannot see which tenant sends the traffic, what the index takes, what held up an append, or whether a peer's link is up. Scenarios removed: "A tenant's traffic is counted under its prefix, and no token is in the metrics"; "A node counts what its index holds in RAM"; "A node says what its appends waited for and who held it up"; "A node closes its idle connections to its peers, says they are up, and opens them again for an append".
+- **Some metrics (index entries in memory, what appends waited for, peer links).** The appends per token prefix are back (`leader0_token_appends_total` and `leader0_token_append_bytes_total`, "Metrics and positions that do not grow with the sessions"). Until the rest are back an operator cannot see what the index takes, what held up an append, or whether a peer's link is up. Scenarios removed: "A node counts what its index holds in RAM"; "A node says what its appends waited for and who held it up"; "A node closes its idle connections to its peers, says they are up, and opens them again for an append".
 
 ## Not implemented
 
