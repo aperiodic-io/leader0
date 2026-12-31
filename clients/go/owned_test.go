@@ -348,6 +348,34 @@ func TestAnAppendItsNodeDidNotAnswerIsAnOutcomeUnknown(t *testing.T) {
 	}
 }
 
+// Why: an append no node could be dialled for was sent nothing: it is notSent, not
+// ErrOutcomeUnknown, and the owner takes another (R8; the TypeScript and Python clients do as
+// much). Here every node is a closed port, so no dial takes.
+func TestAnAppendNoNodeCouldBeDialledForIsNotSentAndDoesNotStopTheOwner(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close() // (nobody listens there now)
+	cl, err := Connect([]string{"tcp://" + addr, "tcp://" + addr}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	o := &Owner{cl: cl, node: 0, stream: "s", epoch: 1, len: 0}
+	ctx := context.Background()
+	for _, p := range []string{"x", "y"} {
+		_, err := o.Append(ctx, []OwnedEvent{{0, []byte(p)}})
+		if !errors.As(err, new(notSent)) {
+			t.Fatalf("append %s: %v; want notSent", p, err)
+		}
+		if errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("append %s: %v; should not be ErrOutcomeUnknown", p, err)
+		}
+	}
+}
+
 // Why: an owner's append, or a delete, that is out as the client closes may be done by its node; so
 // may one whose answer does not read. Told anything else, the caller would do it again.
 func TestAnAppendOrADeleteOutAtCloseOrAnsweredByNoiseIsAnOutcomeUnknown(t *testing.T) {
