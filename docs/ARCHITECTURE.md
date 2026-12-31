@@ -1311,8 +1311,9 @@ prefixes (`token="acme/"`; the unscoped token is `token="*"`), never the token: 
 and `/metrics` is not behind one. Tokens with the same prefixes count together, as two tokens of
 one tenant do during a rotation. `appends` counts the appends a token is acknowledged and
 `append_bytes` their batches' bytes, as the old engine did (`serve`'s `ack`, on a successful
-ack): one refused, over its share or its rate or by the leader, is never acknowledged and is
-counted in its own refusal counter, not here. A peer's writes are the cluster's own and are
+ack): one refused, over its share or its rate or by the leader, is never acknowledged and is not
+counted here, and one sent again and acknowledged again (a duplicate) is. An owner's appends (an
+owned stream's) are not in either, as they were not in the old engine's. A peer's writes are the cluster's own and are
 counted under no token. These are per node: a tenant's total is the sum over nodes. (The old
 engine counted `requests`, `sent_bytes` and `refused` too; the cell does not yet:
 docs/SIMPLIFICATION.md section 4.)

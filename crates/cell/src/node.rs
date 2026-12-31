@@ -3126,8 +3126,9 @@ impl Node {
             (&n.rated, ["rate_wait_microseconds", "over_rate"]),
             (&n.traffic, ["appends", "append_bytes"]),
         ] {
+            let by = by_prefix(of);
             for (i, what) in names.iter().enumerate() {
-                for (name, n) in &by_prefix(of) {
+                for (name, n) in &by {
                     let name = label(name);
                     put(
                         &format!("leader0_token_{what}_total{{token=\"{name}\"}}"),

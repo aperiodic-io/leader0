@@ -8019,14 +8019,34 @@ fn a_tenant_s_appends_are_counted_under_its_tokens_prefixes() {
         let f = asked_of(&mut n, &mut to, t, Kind::Append, &encode_append(1, &b));
         assert_eq!(Ack::decode(f.body).unwrap().status, AckStatus::Ok);
     }
-    let page = n.scrape(&Lags::default());
-    for (name, appends, bytes) in [("*", 1, star), ("a/", 2, prefix)] {
-        for (what, n) in [("appends", appends), ("append_bytes", bytes)] {
-            let l = format!("leader0_token_{what}_total{{token=\"{name}\"}} {n}\n");
-            assert!(page.contains(&l), "{l}");
+    let counts = |n: &mut Node, appends: u64, bytes: u64| {
+        let page = n.scrape(&Lags::default());
+        for (name, appends, bytes) in [("*", 1, star), ("a/", appends, bytes)] {
+            for (what, n) in [("appends", appends), ("append_bytes", bytes)] {
+                let l = format!("leader0_token_{what}_total{{token=\"{name}\"}} {n}\n");
+                assert!(page.contains(&l), "{l}");
+            }
         }
-    }
-    assert!(!page.contains("secret-one") && !page.contains("secret-two"));
+        assert!(!page.contains("secret"), "a part of a token");
+    };
+    counts(&mut n, 2, prefix);
+    // (one frame: what is refused as it came, and as it is applied, is no traffic, whatever is beside it. One sent
+    // again, whose answer was lost, is acknowledged once more, and counts as that)
+    n.conns.get_mut(&t).unwrap().end = End::Scoped(0);
+    let again = batch(&l, sent - 5, 5, 0);
+    let many = [
+        batch(&log("b/s", "w", 1), 0, 5, 0),
+        batch(&log("a/s", "w", 0), 0, 5, 0),
+        again.clone(),
+    ];
+    let many: Vec<_> = many.iter().map(|b| encode_append(1, b)).collect();
+    let many = encode_append_many(&many);
+    let f = asked_of(&mut n, &mut to, t, Kind::AppendMany, &many);
+    let acks = decode_acks(f.body, 3).unwrap();
+    let said: Vec<_> = acks.iter().map(|a| a.status).collect();
+    use AckStatus::{Duplicate, Rejected};
+    assert_eq!(said, [Rejected, Rejected, Duplicate]);
+    counts(&mut n, 3, prefix + again.len() as u64);
 }
 
 /// Why: an owner's appends must be in the log as they were sent, and an operator may take a class's rate away
