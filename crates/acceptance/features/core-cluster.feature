@@ -4,6 +4,9 @@ Feature: A cluster is Core: two nodes keep two copies, with no tenant in it
   for the lesser of three copies and the nodes, and a two-node cluster acknowledges a batch only
   once both hold it, so either serves every acknowledged batch alone. The same rule is the
   default of a config that does not say (`target_copies`).
+  A client forks an owned stream on a cell of any size: the fork holds the stream's first `at`
+  events, each at its number and time, then the fork event, and the fork's owner's own; asked again
+  after its leader died mid-copy, it goes on where the copy got to.
 
   @cluster
   Scenario: init asks for no more copies than there are nodes
@@ -32,6 +35,14 @@ Feature: A cluster is Core: two nodes keep two copies, with no tenant in it
     Then every acknowledged batch is readable from node 1
 
   @cluster
-  Scenario: A cell refuses a fork by name
-    Given a 1-node cluster with 1 MiB segments
-    Then a client asking node 0 to fork stream "acme/a" is told a fork is not in this build
+  Scenario: A fork reads as the stream's first events, then its own, even once its leader was killed mid-fork
+    Given a 3-node cluster with 1 MiB segments
+    When owner "writer" takes stream "acme/big" over
+    And owner "writer" appends 800 events of 4 KiB to stream "acme/big"
+    And the node that leads is killed while a client forks stream "acme/big" at 700 to stream "acme/copy" through it
+    And the killed node is started
+    And client "fork" forks stream "acme/big" at 700 to stream "acme/copy", owning it
+    And owner "fork" appends 2 events to stream "acme/copy"
+    Then owner "fork" reads every acknowledged event of stream "acme/copy" at its number, 703 of them
+    And forking stream "acme/big" at 700 to stream "acme/copy" finds it whole
+    And forking stream "acme/big" at 600 to stream "acme/copy" is refused as a conflict

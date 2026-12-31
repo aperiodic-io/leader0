@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::thread::JoinHandle;
 
 #[cfg(test)]
+mod model_fork;
+#[cfg(test)]
 mod model_lease;
 #[cfg(test)]
 mod model_move;
@@ -3697,20 +3699,24 @@ fn a_connection_is_what_its_token_makes_it() {
     let r: FeedChanged = serde_json::from_slice(&f.body).unwrap();
     assert_eq!(r.refused, [("b".to_string(), "forbidden".to_string())]);
 
+    // a fork reads the stream it is from and writes the one it is to (crates/node/src/node/rpc.rs)
+    for (from, to_) in [("b", "a/f"), ("a", "b")] {
+        let fork = OwnerReq::Fork {
+            from: from.into(),
+            at: 0,
+            to: to_.into(),
+            epoch: 1,
+        };
+        let f = to.ask(Kind::Owner, &encode_owner(&fork, &[])).unwrap();
+        assert_eq!((f.kind, &f.body[..]), (Kind::Error, &b"forbidden"[..]));
+    }
     // what is no request of a client's
-    let fork = OwnerReq::Fork {
-        from: "own".into(),
-        at: 0,
-        to: "x".into(),
-        epoch: 1,
-    };
     let bad = [
         (Kind::HashOnly, vec![]),
         (Kind::ReplicateMany, vec![]),
         (Kind::Push, vec![]),
         (Kind::AppendMany, encode_append_many(&[]).to_vec()),
         (Kind::Control, b"{}".to_vec()),
-        (Kind::Owner, encode_owner(&fork, &[]).to_vec()),
     ];
     for (kind, body) in bad {
         assert_eq!(own.ask(kind, &body).unwrap().kind, Kind::Error, "{kind:?}");
@@ -5582,28 +5588,31 @@ fn each_outcome_has_its_answer() {
         ),
         "{r:?}"
     );
-    assert_eq!(n.refused, [0, 3]);
-    n.room(LIST + 1);
-    assert!(!n.no_room);
-    // what this release does not serve is said to be so
+    // and a fork, whose copies are writes, before anything is read (the write gate)
     let fork = OwnerReq::Fork {
         from: "a".into(),
         at: 0,
         to: "b".into(),
         epoch,
     };
+    own(&mut n, &fork, &[]);
+    let (r, _) = decode_owner::<OwnerResp>(&to.frame().unwrap().body).unwrap();
+    assert!(
+        matches!(&r, OwnerResp::Refused { code: OwnerCode::Unknown, why, .. } if why == "the log is full"),
+        "{r:?}"
+    );
+    assert_eq!(n.refused, [0, 4]);
+    n.room(LIST + 1);
+    assert!(!n.no_room);
+    // what this release does not serve is said to be so
     let peer = OwnerReq::Peer {
         own: Control::Status,
     };
-    for (r, said) in [
-        (fork, "a fork is not in this build"),
-        (peer, "a peer's owner request is not in this build"),
-    ] {
-        own(&mut n, &r, &[]);
-        let f = to.frame().unwrap();
-        assert_eq!(f.kind, Kind::Error, "{r:?}");
-        assert_eq!(String::from_utf8_lossy(&f.body), said);
-    }
+    own(&mut n, &peer, &[]);
+    let f = to.frame().unwrap();
+    assert_eq!(f.kind, Kind::Error, "{peer:?}");
+    let said = "a peer's owner request is not in this build";
+    assert_eq!(String::from_utf8_lossy(&f.body), said);
     let c = serde_json::to_vec(&Control::Voters { change: None }).unwrap();
     n.frame(t, Frame::new(Kind::Control, 5, c.into()));
     n.wake_parked().unwrap(); // (as a turn ends)
@@ -5619,14 +5628,6 @@ fn each_outcome_has_its_answer() {
     n.wake_parked().unwrap();
     n.flush();
     assert_eq!(to.frame().unwrap().kind, Kind::Error);
-    let from = OwnerReq::Fork {
-        from: "a".into(),
-        at: 0,
-        to: "b".into(),
-        epoch,
-    };
-    n.park(Some(0), Ask::Owner(from), (t, 9));
-    n.wake_parked().unwrap();
     // no append at all, and bytes that are no batch
     n.frame(t, Frame::new(Kind::Append, 6, Bytes::new()));
     n.flush();

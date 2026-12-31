@@ -481,3 +481,63 @@ async fn a_reader_is_caught_up_only_when_no_node_holds_more_even_when_its_node_i
     }
     assert_eq!(got.len(), 40, "every acked event: {:?}", names(&got));
 }
+
+/// The tail's next `n` events, each within 10 s: a lost one fails the test, and does not hang it.
+#[cfg(feature = "wire")]
+async fn take(tl: &mut leader0_wire::client::Tail, n: usize) -> Vec<String> {
+    let mut got = vec![];
+    while got.len() < n {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(10), tl.next());
+        let batch = match next.await {
+            Ok(Some(batch)) => batch.unwrap(),
+            Ok(None) => panic!("the tail ended after {got:?}"),
+            Err(_) => panic!("nothing more within 10 s of {got:?}"),
+        };
+        got.extend(names(&batch.events().collect::<Vec<_>>()));
+    }
+    got
+}
+
+#[cfg(feature = "wire")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tail_reopened_from_its_cursor_loses_and_repeats_nothing() {
+    // R13 (clients/ARCHITECTURE.md): a tail's feed ends when its node goes; one opened again
+    // from its cursor, on whichever node takes it, goes on past exactly what it read. Go's
+    // TestATailResumesFromItsPositionThroughAnotherNode, conformance C18.
+    let Some(c) = cluster(&[0, 1, 2]).await else {
+        return;
+    };
+    let client = Client::connect(&c.nodes, "tok").unwrap();
+    let stream = "tail.resume";
+    let mut p = client.producer(stream, "w");
+    for i in 0..3 {
+        p.send(1, b"", format!("e{i}").as_bytes());
+        p.sync().await.unwrap();
+    }
+    let mut tl = client.tail(stream, &Default::default()).await.unwrap();
+    assert_eq!(take(&mut tl, 3).await, ["e0", "e1", "e2"]);
+    // (the node that serves the tail: `tail` asks the stream's preferred one first)
+    tokio::task::block_in_place(|| c.kill(client.preferred(stream))).unwrap();
+    let end = tokio::time::timeout(std::time::Duration::from_secs(10), tl.next()).await;
+    let end = end.expect("the tail did not end within 10 s of its node's kill");
+    assert!(
+        !matches!(end, Some(Ok(_))),
+        "the tail went on past its node"
+    );
+    for i in 3..5 {
+        p.send(1, b"", format!("e{i}").as_bytes());
+        p.sync().await.unwrap();
+    }
+    let log = |writer, epoch| leader0_client::LogId {
+        stream: stream.into(),
+        writer,
+        epoch,
+    };
+    let cursor = (tl.cursor().into_iter())
+        .map(|(writer, epoch, next)| (log(writer, epoch), next))
+        .collect();
+    let mut tl = client.tail(stream, &cursor).await.unwrap();
+    assert_eq!(take(&mut tl, 2).await, ["e3", "e4"]);
+    let more = tokio::time::timeout(std::time::Duration::from_secs(1), tl.next()).await;
+    assert!(more.is_err(), "the reopened tail gave more than was left");
+}
