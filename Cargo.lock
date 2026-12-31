@@ -1612,6 +1612,7 @@ dependencies = [
  "leader0-node",
  "leader0-storage",
  "leader0-wire",
+ "leader0-wire-agents",
  "libc",
  "proptest",
  "rand 0.9.5",
