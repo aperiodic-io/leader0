@@ -5949,6 +5949,72 @@ fn a_class_s_streams_lose_what_is_past_its_age_and_take_no_other_writer() {
     }
 }
 
+/// Why: an extents class stores each event as what it adds to the events before it, so what retention takes
+/// out of the middle of a stream cannot be read: a class of the kind is kept whole, till it is deleted
+/// (docs/SIMPLIFICATION.md, E3), and every setting that would trim it is refused by name, not ignored.
+#[test]
+fn an_extents_class_is_kept_whole_and_what_would_trim_it_is_refused() {
+    let of = |json: &str| serde_json::from_str::<StreamConfig>(json).unwrap();
+    let mut c = NodeConfig::single(0, "d", "/nowhere".into(), "own".into());
+    (c.target_copies, c.retention_ms) = (1, Some(50));
+    c.streams.insert("x/*".into(), of(r#"{"extents": true}"#));
+    check(&c).unwrap();
+    assert_eq!(
+        keeps(&c)["x/*"],
+        Some((u64::MAX, None)),
+        "all of it, for ever"
+    );
+    for (more, said) in [
+        (
+            r#"{"extents": true, "retention_ms": 7}"#,
+            "streams.x/*.retention_ms",
+        ),
+        (
+            r#"{"extents": true, "retention_bytes": 7}"#,
+            "streams.x/*.retention_bytes",
+        ),
+        (r#"{"extents": true, "owned": true}"#, "streams.x/*.owned"),
+    ] {
+        let mut c = c.clone();
+        c.streams.insert("x/*".into(), of(more));
+        let e = check(&c).unwrap_err().to_string();
+        assert!(e.contains(said) && e.contains("extents"), "{e}");
+    }
+    // (the node's cap would cut it, as it cuts any stream)
+    let mut capped = c.clone();
+    capped.retention_bytes = Some(1 << 20);
+    let e = check(&capped).unwrap_err().to_string();
+    assert!(
+        e.contains("retention_bytes") && e.contains("extents"),
+        "{e}"
+    );
+}
+
+/// Why: an extents stream is kept past the node's age, and a batch whose events carry dedup keys is
+/// refused: a key the broker took for one it had dropped would leave a hole in a chain that
+/// later events name. (An event with an empty key is never deduplicated.)
+#[test]
+fn an_extents_stream_outlives_the_node_s_age_and_takes_no_dedup_key() {
+    let of = |json: &str| serde_json::from_str::<StreamConfig>(json).unwrap();
+    let cell = Cell::new(1, |c| {
+        c.retention_ms = Some(1000);
+        c.streams = [("x/*".to_string(), of(r#"{"extents": true}"#))].into();
+    });
+    let mut to = cell.to(0);
+    let keyed = Batch::encode_keyed(&log("x/s", "w", 1), 0, &[(1, b"k", b"a")]).unwrap();
+    assert_eq!(to.append(1, &keyed).status, AckStatus::Rejected);
+    let (kept, other) = (
+        batch(&log("x/s", "w", 1), 0, 2, 0),
+        batch(&log("y", "w", 1), 0, 2, 0),
+    );
+    assert_eq!(to.store(1, &kept), AckStatus::Ok);
+    assert_eq!(to.store(1, &other), AckStatus::Ok);
+    // (the node's age, and a drop after it: what is not extents is gone)
+    until("its age is past", || to.read(&all_of("y")).is_empty());
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(to.read(&all_of("x/s")), [kept]);
+}
+
 /// Why: what a gap holds back is counted for a feed over all its streams, and one past the bound
 /// is told so and ended, not left to wait without end; one that opens after it is not.
 #[test]

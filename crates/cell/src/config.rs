@@ -109,6 +109,9 @@ pub struct CellClass {
     pub export: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned: Option<bool>,
+    /// Each event is stored as what it adds to those before it: the class is kept whole, till it is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extents: Option<bool>,
 }
 
 /// Dropped for good (docs/SIMPLIFICATION.md, "One engine"), and what holds instead.
@@ -184,12 +187,11 @@ const CLASS_DROPPED: [(&str, &str); 2] = [
         "dropped: the packs store is gone; its place is a class's tier, which a cell has not built yet",
     ),
 ];
-const CLASS_NOT_BUILT: [(&str, &str); 4] = [
+const CLASS_NOT_BUILT: [(&str, &str); 3] = [
     (
         "copies",
         "a number of copies of its own: every stream has the cell's",
     ),
-    ("extents", "the agents' extents"),
     ("tier", "tiered streams"),
     ("remote_retention_ms", "tiered streams"),
 ];
@@ -390,10 +392,6 @@ mod props {
             (
                 "streams.a/*.copies",
                 json!({ "streams": { "a/*": { "copies": 1 } } }),
-            ),
-            (
-                "streams.a/*.extents",
-                json!({ "streams": { "a/*": { "extents": true } } }),
             ),
             (
                 "streams.a/*.tier",

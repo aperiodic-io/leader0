@@ -910,6 +910,11 @@ impl Node {
         ensure!(!s.starts_with("__"), "a stream of the node's");
         let class = self.cfg.stream(s);
         ensure!(class.is_none_or(|c| !c.1.owned), "of an owned class");
+        // (an event the broker took for one it had dropped would leave a hole in a chain)
+        ensure!(
+            class.is_none_or(|c| !c.1.extents) || b.keys().all(|k| k.is_none_or(|k| k.is_empty())),
+            "a dedup id on an extents stream"
+        );
         ensure!(
             batch.len() <= self.core.batch_most(),
             "larger than a segment"
