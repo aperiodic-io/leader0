@@ -179,10 +179,9 @@ Feature: Kafka clients read and write through the experimental Kafka listener
     Then the Kafka consumer recovers the checkpoint metadata and leader epoch
 
   @cluster
-  Scenario: A node killed during a produce loses nothing acknowledged
+  Scenario: The leader killed during a produce loses nothing acknowledged
     Given a 3-node cluster with 8 MiB segments
     And a Kafka listener where tenant "acme" holds a token for "acme/"
     When a Kafka client for tenant "acme" creates topic "orders" with 1 partitions
-    And the Kafka client for tenant "acme" produces the sample records to "orders" partition 0 with no compression
-    When node 0 is killed and restarted
-    Then the Kafka client for tenant "acme" reads the sample records back from "orders" partition 0 byte for byte
+    And the node that leads is killed while the Kafka client for tenant "acme" produces to "orders" partition 0
+    Then every record the Kafka client for tenant "acme" was told is stored is in "orders" partition 0 at its offset

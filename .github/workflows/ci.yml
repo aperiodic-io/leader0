@@ -379,7 +379,9 @@ jobs:
   #   `@community`), built with its test hooks: the scenarios' faults, `LEADER0_PANIC_AT`; a
   #   release builds it without. `enterprise` and `export` as the release's build has them;
   # - cluster: the same features against the cluster's binary (`@cluster`, `@core`);
-  # - agents: crates/acceptance-agents/features against theirs, `leader0-node-single-agents`.
+  # - agents: crates/acceptance-agents/features against theirs, `leader0-node-single-agents`, and
+  #   the `@cluster` ones against `leader0-node`; then the Kafka listener's own tests against
+  #   `leader0-node` too (`test` runs them against testkit's node).
   # Not the scenarios that need a cgroup or minutes (`@memory`, `@nightly`, `@stress`): scale.yml,
   # by hand, runs Core's. Nor these, which no job runs: `@disk` (it compares two
   # writers' rates on a disk of their own, and a runner's is shared) and the agents' one
@@ -408,6 +410,8 @@ jobs:
         with: { path: target/debug/packs-s3-server, key: "${{ steps.s3.outputs.cache-primary-key }}" }
       # (the suites' binaries, tags and Python packages are the script's: a run by hand is this one)
       - run: scripts/acceptance.py ${{ matrix.suite }}
+      - if: ${{ matrix.suite == 'agents' && !cancelled() }}
+        run: LEADER0_NODE_BIN=$PWD/target/debug/leader0-node cargo test --locked -p leader0-kafka --lib
 
   # The tools that need configuration only (integrations/config-suite): each at a pinned
   # version, run as docs/integrations/ prints it against `leader0-gateway-community dev`, and

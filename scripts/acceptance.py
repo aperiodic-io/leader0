@@ -34,7 +34,7 @@ SUITES = {
 BUILDS = {
     "node": ["-p", "leader0-node", "--features", "enterprise,export,test-util", "--bin", "leader0-node-single", "--bin", "leader0-export-compactor"],
     "cluster": ["-p", "leader0-cell", "--bin", "leader0-node", "-p", "leader0-node", "--features", "leader0-node/export,leader0-cell/test-util", "--bin", "leader0-export-compactor"],
-    "agents": ["-p", "leader0-node-agents", "--bin", "leader0-node-single-agents", "-p", "leader0-node", "--features", "leader0-node/enterprise,leader0-node/export,leader0-node/test-util", "--bin", "leader0-node-single", "-p", "leader0-cell", "--bin", "leader0-node"],
+    "agents": ["-p", "leader0-node-agents", "--bin", "leader0-node-single-agents", "-p", "leader0-node", "--features", "leader0-node/enterprise,leader0-node/export,leader0-node/test-util", "--bin", "leader0-node-single", "-p", "leader0-cell", "--features", "leader0-cell/test-util", "--bin", "leader0-node"],
 }
 SMOKE = [CORE + "single-node.feature", CORE + "core-cluster.feature"]
 NODES = ("crates/cell/", "crates/storage/", "crates/node/", "crates/export/", "crates/wire/", "crates/object/", "crates/acceptance/")
@@ -196,6 +196,11 @@ def test():
     assert set(BUILDS) == set(SUITES)
     # `leader0-node` is the engine's, and the single node beside the agents' is the build without them
     assert BUILDS["cluster"][1] == "leader0-cell" and "leader0-node-single" in BUILDS["agents"]
+    # each suite builds every node its runs name, and `leader0-node` with the faults in each: the
+    # last suite built leaves it for all of them
+    for s, (_, _, runs) in SUITES.items():
+        assert all(node in BUILDS[s] for node, _ in runs), s
+        assert "leader0-cell" not in BUILDS[s] or "leader0-cell/test-util" in ",".join(BUILDS[s]).split(","), s
     # the power cuts run in both suites, and for a change of the log before CI's
     cuts = CORE + "lostwrites.feature"
     assert not any("not @lostwrites" in tags for s in SUITES.values() for _, tags in s[2])

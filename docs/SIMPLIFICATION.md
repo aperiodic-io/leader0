@@ -254,16 +254,17 @@ is deleted. Here is what blocks it, item by item, in order:
 through `leader0-client` (`Client` and `Owner`), and the cell serves every owner request except
 `Fork`, which the listener doesn't send.
 
-- **`cargo test -p leader0-kafka`**, 58 tests. All 58 pass with `LEADER0_NODE_BIN` set to the old
-  engine and to `leader0-node` (a one-node cell). The test node sets `retention_ms` (the cell
-  refuses a stream with no age limit) and segments of 8 MiB (the cell caps a batch at about half
-  a segment, `Core::batch_most`, so a batch of the listener's `MAX_RECORDS_BYTES`, 4 MiB, fits).
-  The door answers the cell's refusal of an oversized batch (`Refused::Malformed`) as
-  `MESSAGE_TOO_LARGE`, not `REQUEST_TIMED_OUT`, which a client would retry; a test of a node of
-  1 MiB segments reaches that refusal.
-- **`kafka-listener.feature` and `kafka.feature`**, 24 scenarios. All pass on the old engine. The
-  `@cluster` scenario of `kafka-listener.feature` runs on a three-node cell (`leader0-node`): it
-  kills a node during a produce and reads back every acknowledged record.
+- **`cargo test -p leader0-kafka`** passes with `LEADER0_NODE_BIN` set to the old engine and to
+  `leader0-node` (a one-node cell); CI's `test` job runs the first and its `acceptance` job the
+  second. The test node sets `retention_ms` (the cell refuses a stream with no age limit) and
+  segments of 8 MiB (the cell caps a batch at a little under half a segment, `Core::batch_most`,
+  and the tests send records of 3 MiB). The door answers the cell's refusal of an oversized batch
+  (`Refused::Malformed`) as `MESSAGE_TOO_LARGE`, not `REQUEST_TIMED_OUT`, which a client retries.
+  Batches that waited and were appended as one, too large only together, are appended again one at
+  a time.
+- **`kafka-listener.feature`** has a `@cluster` scenario, on a three-node cell: the node that leads
+  is killed with a produce in flight, and every record acknowledged, before the kill and after it,
+  is read back at its offset. The other scenarios run on the old engine until E5.
 
 K needed no change of the listener's design. E4 (testkit's default binary and config on the cell)
 is a separate step.
