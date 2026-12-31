@@ -272,6 +272,7 @@ pub fn body(one: One) -> Option<(Kind, Vec<u8>)> {
                         halved,
                         most,
                         taken: stored.map(Num::n),
+                        logs: None,
                     },
                 ))
                 .ok()?,

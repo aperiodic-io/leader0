@@ -23,6 +23,7 @@ fn config(dir: &Path) -> Config {
         waits_ms: 800,
         dedup: None,
         shares: Default::default(),
+        max_writer_logs_per_stream: LOGS_MAX as u64,
     }
 }
 

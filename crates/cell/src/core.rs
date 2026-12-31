@@ -16,7 +16,7 @@ use crate::peer::{Peer, SPEAKS, Said};
 use crate::read::Damaged;
 use crate::seg::{self, Index, Segs, SnapHead};
 use crate::share::{Count, Shares, Tail};
-use crate::table::{Done, Keep, Limits, Rec, Table};
+use crate::table::{Done, Keep, LOGS_MAX, Limits, Rec, Table};
 use crate::wal::{READ, Store, Wal};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -117,6 +117,9 @@ pub struct Config {
     pub dedup: Option<dedup::Window>,
     /// What each tenant may have in the log.
     pub shares: Arc<Shares>,
+    /// The most writer logs that a stream may have for a client's append to open one more (`Limits::logs`): the
+    /// leader's says it for the cell. More than `table::LOGS_MAX` is that.
+    pub max_writer_logs_per_stream: u64,
 }
 
 /// The directory of a cell's log, in the node's: not where leader0 up to 0.10 looks for one.
@@ -1793,6 +1796,11 @@ impl<R> Core<R> {
         done && (!self.leads() || self.over(now_ms).is_none())
     }
 
+    /// `Limits::logs` by this node's config.
+    fn logs(&self) -> Option<u64> {
+        Some(self.cfg.max_writer_logs_per_stream).filter(|&n| n < LOGS_MAX as u64)
+    }
+
     /// The leader puts in the log what retention takes, for every node to take the same (rule
     /// `drop_by_log`): the segments of its own log past the cell's bounds, but for what streams
     /// keep of them.
@@ -1843,6 +1851,7 @@ impl<R> Core<R> {
             // (as the table has it, or it would be said for ever, and with no limit too: rules `as_table`,
             // `always_said` of `CellOwed`)
             taken: self.cfg.archive.map(|_| was.taken.unwrap_or(0)),
+            logs: self.logs(),
         };
         if to.is_none() && limits == was {
             // (and by now the table knows of the archive, if there is one: rule `stored_first`)
@@ -2465,6 +2474,11 @@ impl<R> Core<R> {
                 !(once(w.kind) && (w.given || *tag < sent))
             });
             (self.own, self.with) = (tags.into(), 0);
+            // (before the first write that it takes: what a stream opened by the next look it would keep)
+            let said = self.table.left.limits.last().and_then(|l| l.1.logs);
+            if leader == self.me && said != self.logs() {
+                self.retain(now_ms);
+            }
         }
         // (Raft would refuse them, and who sent a peer's gives them no second time. Not before `given` is
         // this leader: what came till then would be thrown away as another's.
