@@ -2431,7 +2431,11 @@ fn a_member_that_applies_nothing_holds_up_what_all_applied_only_while_it_may_sho
         held,
         "what the full one did not apply was said to be applied by all"
     );
-    while s.now < since + LEASE + 500 {
+    // (the leader still proposes entries of its own, the drops of retention: each is applied by the one
+    // that is well a heartbeat or so after it. So wait for a moment with none under way. The full one is
+    // entries behind and heard throughout: while it holds this up, there is no such moment)
+    let behind = |c: &mut Core<Req>| c.done_by_all() < c.applied;
+    while s.now < since + LEASE + 500 || behind(s.core(lead)) && s.now < since + LEASE + 1000 {
         fill(&mut s);
         s.turn(&[]);
         clocks(&mut s);
