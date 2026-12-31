@@ -2604,33 +2604,31 @@ impl Node {
     /// rest of it is read: one that does not fit waits its turn (first come, first served) and is not
     /// read, so that what is let in can always be finished and let go. A page's request is none.
     fn reserve(&mut self, t: usize) {
-        let Some(c) = self.conns.get_mut(&t) else {
-            return;
-        };
-        let counts = !matches!(c.end, End::New(_) | End::Http) && c.end.is_client();
-        let want = big_claim(c.wire.text()).filter(|_| counts).unwrap_or(0);
-        if c.waiting || want == c.reserved {
-            return;
+        // (it may be gone: what it sent was refused)
+        if let Some(c) = self.conns.get_mut(&t) {
+            let counts = !matches!(c.end, End::New(_) | End::Http) && c.end.is_client();
+            let want = big_claim(c.wire.text()).filter(|_| counts).unwrap_or(0);
+            if c.waiting || want == c.reserved {
+                return;
+            }
+            self.reserved -= c.reserved;
+            (c.reserved, c.due) = (0, None);
+            if want > 0 && (self.reserved == 0 || self.reserved + want <= self.all_out) {
+                self.reserved += want;
+                (c.reserved, c.due) = (want, Some(due_at(self.now, want)));
+            } else if want > 0 {
+                c.waiting = true;
+                self.waiters.push_back(t);
+            }
+            self.admit();
         }
-        self.reserved -= c.reserved;
-        (c.reserved, c.due) = (0, None);
-        if want > 0 && (self.reserved == 0 || self.reserved + want <= self.all_out) {
-            self.reserved += want;
-            (c.reserved, c.due) = (want, Some(due_at(self.now, want)));
-        } else if want > 0 {
-            c.waiting = true;
-            self.waiters.push_back(t);
-        }
-        self.admit();
     }
 
     /// Lets in those that wait, in order, while their frames fit.
     fn admit(&mut self) {
         while let Some(&t) = self.waiters.front() {
-            let Some(c) = self.conns.get_mut(&t) else {
-                self.waiters.pop_front();
-                continue;
-            };
+            // (`close` takes who goes out of the line)
+            let c = (self.conns.get_mut(&t)).expect("one that waits is a connection");
             let want = big_claim(c.wire.text()).unwrap_or(0);
             if self.reserved != 0 && self.reserved + want > self.all_out {
                 break;
