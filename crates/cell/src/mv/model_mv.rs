@@ -1798,3 +1798,26 @@ proptest! {
         }
     }
 }
+
+/// Why: a stream that is kept whole is so in the cell it is moved to, whatever that cell's config says: its
+/// class is not looked up there, and its batches would be trimmed in the middle (rule `whole` of the table).
+#[test]
+fn a_stream_kept_whole_is_so_where_it_is_moved_to() {
+    let mut a = Cell::new();
+    append(&mut a, STREAMS[0], 0);
+    let at = a.t.row(STREAMS[0]);
+    a.t.streams[at as usize].whole = true;
+    let mut row = Row::of(&a.t, a.t.get(STREAMS[0]).unwrap()).unwrap();
+    assert!(row.whole);
+    let row_back = serde_json::from_value::<Row>(serde_json::to_value(&row).unwrap()).unwrap();
+    assert!(row_back.whole);
+    row.newest = (0, 0);
+    let mut b = Cell::new();
+    b.step(1, HOLD).unwrap();
+    let page = Page {
+        rows: vec![row],
+        ..Page::default()
+    };
+    b.step(1, Step::Rows(page)).unwrap();
+    assert!(b.t.get(STREAMS[0]).unwrap().whole);
+}

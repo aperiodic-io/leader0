@@ -6015,6 +6015,48 @@ fn an_extents_stream_outlives_the_node_s_age_and_takes_no_dedup_key() {
     assert_eq!(to.read(&all_of("x/s")), [kept]);
 }
 
+/// Why: an extents class set on a node that has trimmed other streams keeps what it is given from its first
+/// write, across a restart, a snapshot and a node that lacks the class: kept whole is said by the append
+/// that opens the stream, and no node's config takes it back. A stream that held batches before the class
+/// was set is refused, not trimmed in the middle.
+#[test]
+fn a_class_set_on_a_running_node_keeps_its_new_streams_and_refuses_an_old_one() {
+    let of = |json: &str| serde_json::from_str::<StreamConfig>(json).unwrap();
+    let mut cell = Cell::new(1, |c| {
+        c.retention_ms = Some(1000);
+        c.streams = [("y/*".to_string(), of(r#"{"retention_ms": 1000}"#))].into();
+    });
+    let mut to = cell.to(0);
+    let old = batch(&log("x/old", "w", 1), 0, 1, 0);
+    assert_eq!(to.store(1, &old), AckStatus::Ok);
+    until("a drop is logged", || to.read(&all_of("y/s")).is_empty());
+    drop(to);
+    cell.stop(0);
+    cell.cfgs[0]
+        .streams
+        .insert("x/*".into(), of(r#"{"extents": true}"#));
+    cell.start(0);
+    let mut to = cell.to(0);
+    let kept = batch(&log("x/s", "w", 1), 0, 2, 0);
+    assert_eq!(to.store(1, &kept), AckStatus::Ok);
+    // (what held batches before: refused, with why)
+    let more = batch(&log("x/old", "w", 1), 1, 1, 0);
+    let a = to.append(1, &more);
+    assert_eq!(a.status, AckStatus::Rejected);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(to.read(&all_of("x/s")), std::slice::from_ref(&kept));
+    // (and a node that is told no more of the class, after a restart, takes none of it back)
+    drop(to);
+    cell.stop(0);
+    cell.cfgs[0].streams.remove("x/*");
+    cell.start(0);
+    let mut to = cell.to(0);
+    let next = batch(&log("x/s", "w", 1), 2, 1, 0);
+    assert_eq!(to.store(1, &next), AckStatus::Ok);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(to.read(&all_of("x/s")), [kept, next]);
+}
+
 /// Why: what a gap holds back is counted for a feed over all its streams, and one past the bound
 /// is told so and ended, not left to wait without end; one that opens after it is not.
 #[test]

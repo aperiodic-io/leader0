@@ -39,6 +39,8 @@ pub const FEEDS_PER_CONN: usize = 1024;
 /// 50 MiB of them.
 pub const NAMES_PER_CONN: usize = 64 << 10;
 /// What a client is told of a stream whose tenant is on its way to another cell, or there.
+/// Why an append to an extents class that was a class of another kind when its stream was first written, is refused.
+pub const WHOLE: &str = "the stream holds batches that were not kept whole: an extents class is to be set before its first write";
 pub const MOVING: &str = "the stream is being moved to another cell, or was: try again";
 
 /// A connection and the request on it.
@@ -428,6 +430,7 @@ fn refusal(r: Refusal) -> (OwnerCode, u64) {
         | Refusal::Lost(_)
         | Refusal::Edition(_)
         | Refusal::Groups { .. }
+        | Refusal::Whole
         | Refusal::Positions => (OwnerCode::Malformed, 0),
     }
 }
@@ -756,7 +759,14 @@ impl Node {
         // (its client counts from when it asked: `Core::expire`, and by when a delete is in the log)
         let ago = self.now.saturating_duration_since(r.since).as_millis() as u64;
         let at = self.mono.saturating_sub(ago);
-        (self.core).submit(r.kind, r.head, r.body, r.req, at);
+        // (kept whole is said by the node whose client wrote, by its class: the log has it from there)
+        let whole = r.kind == Op::Append && Head::of(&r.body).is_some_and(|h| {
+            self.cfg.stream(h.stream).is_some_and(|c| c.1.extents)
+        });
+        match whole {
+            true => (self.core).submit_whole(r.head, r.body, r.req, at),
+            false => (self.core).submit(r.kind, r.head, r.body, r.req, at),
+        }
     }
 
     /// The rate that `t` writes by, and who else is under it.
@@ -1141,6 +1151,7 @@ impl Node {
             None => Err(unknown.to_string()),
             Some(Done::Refused(Refusal::Fenced(e))) => Err(Refused::Fenced(*e).to_string()),
             Some(Done::Refused(Refusal::Moving)) => Err(MOVING.into()),
+            Some(Done::Refused(Refusal::Whole)) => Err(WHOLE.into()),
             Some(Done::Refused(Refusal::Edition(no))) => Err(no.why.into()),
             Some(Done::Refused(Refusal::Groups { held, max })) => Err(format!(
                 "the tenant holds {held} of {max} reader groups: commit under one of them"
@@ -3114,6 +3125,7 @@ mod props {
                 last: (0, 0, 0), newest: Default::default(), held: BTreeMap::new(),
             };
             let s = Stream {
+                whole: false,
                 name: "s".into(), floor, tail: (0, 0), next_lid: 0,
                 logs: logs.iter().map(log).collect::<Vec<_>>().into(), forgot: false, looked: 0, own: None, bytes: 0, from: (0, 0),
             };

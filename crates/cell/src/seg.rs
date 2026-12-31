@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const IDX: &[u8; 8] = b"L0CIDX03";
-pub const SNAP: &[u8; 8] = b"L0CSNP26";
+pub const SNAP: &[u8; 8] = b"L0CSNP27";
 /// As `SNAP`, of a build whose limits have no cap on writer logs (`Limits::logs`): read as none.
 const UNCAPPED: &[u8; 8] = b"L0CSNP25";
 const IDX_HEAD: u64 = 72;
@@ -225,11 +225,12 @@ pub fn get_rec(g: &mut Get) -> Result<Rec, Unread> {
     Ok(r)
 }
 
-/// A row: first whether a log of it holds a batch past a gap, and whether some went (`Stream::forgot`).
+/// A row: first whether a log of it holds a batch past a gap, whether some went (`Stream::forgot`), and
+/// whether it is kept whole (`Stream::whole`).
 /// (Public for the instruction gate's `snapshot_row` alone.)
 #[doc(hidden)]
 pub fn put_row(o: &mut Vec<u8>, s: &Stream) {
-    o.push(s.logs.iter().any(|l| !l.held.is_empty()) as u8 | (s.forgot as u8) << 1);
+    o.push(s.logs.iter().any(|l| !l.held.is_empty()) as u8 | (s.forgot as u8) << 1 | (s.whole as u8) << 2);
     put_bytes(o, s.name.as_bytes());
     put_u64s(o, &[s.floor, s.bytes, s.from.0, s.from.1, s.looked]);
     [s.tail.0, s.next_lid, s.logs.len() as u32]
@@ -280,7 +281,8 @@ pub fn names(dir: &Path, of: BTreeSet<u128>) -> Result<BTreeMap<u128, String>> {
 
 fn get_row(b: &[u8], last: u32) -> Result<Stream, Unread> {
     let mut g = Get(b);
-    let forgot = g.u8()? & 2 != 0;
+    let flags = g.u8()?;
+    let (forgot, whole) = (flags & 2 != 0, flags & 4 != 0);
     let (name, floor, bytes) = (g.str()?, g.u64()?, g.u64()?);
     let (from, looked) = ((g.u64()?, g.u64()?), g.u64()?);
     let (seg, next_lid) = (g.u32()?, g.u32()?);
@@ -298,6 +300,7 @@ fn get_row(b: &[u8], last: u32) -> Result<Stream, Unread> {
         own: None,
         bytes,
         from,
+        whole,
     };
     for _ in 0..g.n(85)? {
         let (lid, writer) = (g.u32()?, g.str()?);
@@ -1920,6 +1923,7 @@ mod model {
         put_head(&mut head, &h, &Table::new(2));
         let mut row = vec![];
         let s = Stream {
+            whole: false,
             from: (0, 0),
             name: "s".into(),
             floor: 0,
@@ -1946,6 +1950,31 @@ mod model {
         };
         let no = seal(dir.path(), (&wal.store, &Segs::default()), &h, &|_| true).unwrap_err();
         assert!(format!("{no:#}").contains("segment to come"), "{no:#}");
+    }
+
+    /// Why: a stream that is kept whole is so after a snapshot and a restart, whatever the node's config
+    /// says then, and one that is not stays so.
+    #[test]
+    fn a_row_keeps_whether_its_stream_is_kept_whole() {
+        for whole in [true, false] {
+            let s = Stream {
+                whole,
+                from: (0, 0),
+                name: "s".into(),
+                floor: 0,
+                tail: (2, NONE),
+                next_lid: 0,
+                logs: vec![].into(),
+                forgot: !whole,
+                looked: 0,
+                own: None,
+                bytes: 0,
+            };
+            let mut row = vec![];
+            put_row(&mut row, &s);
+            let got = get_row(&row, 2).unwrap();
+            assert_eq!((got.whole, got.forgot), (whole, !whole));
+        }
     }
 
     /// Why: a size that a damaged or a made-up file names must be an error, never an overflow
@@ -2003,6 +2032,7 @@ mod model {
             put_head(&mut head, &h, &Table::new(2));
             let mut row = vec![];
             let s = Stream {
+                whole: false,
                 from: (0, 0),
                 name: "s".into(),
                 floor: 0,

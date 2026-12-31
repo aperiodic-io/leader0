@@ -155,6 +155,11 @@ pub struct Stream {
     pub bytes: u64,
     /// How far its batches are copied from another cell (`mv`).
     pub from: crate::mv::Upto,
+    /// Kept whole: no age, limit or floor takes a batch of it, for each is stored as what it adds to those
+    /// before it, and no part of the stream is of use without the rest (an extents class). Set once, by the
+    /// append that opens the stream (`Op::whole`, which the node that took it says by its class), on every
+    /// node alike, and a snapshot and the stream's deletion are all that end it: no node's config does.
+    pub whole: bool,
 }
 
 impl Stream {
@@ -166,6 +171,7 @@ impl Stream {
             && self.tail == (0, 0)
             && self.logs.is_empty()
             && self.own.is_none()
+            && !self.whole
     }
 
     pub fn log(&self, lid: u32) -> Option<&Log> {
@@ -283,6 +289,8 @@ pub enum Refusal {
     Groups { held: usize, max: u64 },
     /// Of a reader group, where those of the streams of one name hold as many bytes as they may (`Table::room`).
     Positions,
+    /// An append that says its stream is kept whole, to a stream that holds batches and is not.
+    Whole,
 }
 
 /// The records of the segment being filled, or of the one before it while its index is written.
@@ -459,6 +467,7 @@ impl Left {
             };
         }
         Sees {
+            whole: s.whole,
             oldest: self.oldest,
             limited_to: self.limited_to(),
             bytes: s.bytes,
@@ -496,6 +505,8 @@ struct Most {
 /// first that it does not see: no batch is younger than one after it (`Left::ms`).
 #[derive(Clone, Debug)]
 pub struct Sees {
+    /// `Stream::whole`.
+    whole: bool,
     oldest: u64,
     /// `Left::limited_to`.
     limited_to: u64,
@@ -516,6 +527,10 @@ impl Sees {
     }
 
     pub fn has(&self, m: Born) -> bool {
+        // (no age, no limit, no floor of an edition: a part of such a stream is of no use without the rest)
+        if self.whole {
+            return m.idx > 0;
+        }
         let pinned = self.ckpt.is_some_and(|c| m.first >= c);
         if !pinned && self.counted(m.idx, m.accept_ms) < past(self.floor, m.idx, self.aged_to) {
             return false;
@@ -735,8 +750,18 @@ impl Table {
                 own: None,
                 bytes: 0,
                 from: (0, 0),
+                whole: false,
             })
         })
+    }
+
+    /// An append that says its stream is kept whole: it opens it so, or it is so. (A stream that holds batches
+    /// and is not, is refused: what retention took of it may be what the later events name.)
+    fn opens_whole(&mut self, name: &str) -> bool {
+        let at = self.row(name);
+        let s = &mut self.streams[at as usize];
+        s.whole |= s.logs.is_empty() && s.own.is_none() && s.bytes == 0;
+        s.whole
     }
 
     /// The logs that wait at a gap, each with its stream's row.
@@ -1010,6 +1035,9 @@ impl Table {
                     (events, bytes) = (events + r.count as u64, bytes + r.len as u64);
                     show(at, r)
                 };
+                if op.whole && !self.opens_whole(h.stream) {
+                    return Done::Refused(Refusal::Whole);
+                }
                 let done = match op.kind {
                     Kind::Append => {
                         // (what the cell writes itself is owed: it would be written again for ever)

@@ -178,6 +178,22 @@ Feature: A single node keeps the promises a cluster keeps
     Then the oldest batch of stream "other/session-2" is gone from every node
     And a cursor reads every batch of stream "acme/session-1" from every node
 
+  @storage
+  Scenario: A class that becomes extents on a node that has trimmed other streams keeps what it is given, and refuses a stream that held batches
+    Given a 1-node cluster with 1 MiB segments, where stream "other/*" keeps 2 seconds
+    When the operator sets "retention_ms" to 2000 in node 0's config
+    And node 0 is killed and restarted
+    And a writer appends 20 batches of 1000 bytes to stream "other/session-2" with 1 copy
+    And a writer appends 20 batches of 1000 bytes to stream "acme/old" with 1 copy
+    And the operator writes "extents": true into the class "acme/*" of node 0's config
+    And node 0 is killed and restarted
+    And a writer appends 20 batches of 1000 bytes to stream "acme/session-1" with 1 copy
+    And a writer appends an event to stream "acme/old" and is refused
+    And 6 seconds pass
+    And retention has run on every node
+    Then the oldest batch of stream "other/session-2" is gone from every node
+    And a cursor reads every batch of stream "acme/session-1" from every node
+
   @core
   Scenario: A batch with a dedup key is refused by a stream of an extents class, and stored by any other
     Given a 1-node cluster with 4 MiB segments, where stream "acme/*" is extents

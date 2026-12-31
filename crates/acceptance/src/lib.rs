@@ -1626,6 +1626,19 @@ pub async fn keyed_twice_refused(w: &mut Mesh, a: String, b: String, key: String
     }
 }
 
+/// An event appended to a stream that is refused, none stored.
+#[when(regex = r#"^a writer appends an event to stream "([\w/-]+)" and is refused$"#)]
+pub async fn append_refused(w: &mut Mesh, stream: String) {
+    let log = LogId {
+        stream,
+        writer: "late".into(),
+        epoch: 1,
+    };
+    let batch = Batch::encode(&log, 0, &[(0, &b"e"[..])]).unwrap();
+    let e = w.client().append(0, &batch, 1).await.unwrap_err();
+    assert!(e.to_string().contains("Rejected"), "{e}");
+}
+
 /// The stream's first, second or third node, as the cluster says where the stream is; while
 /// a node a step stopped as that node is down, that node (the cluster may name another its
 /// `k`th node then, which a step starting it again would start a second time).
