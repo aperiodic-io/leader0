@@ -9263,6 +9263,7 @@ fn clients_claiming_large_frames_are_not_read_past_the_bound() {
         n.read().unwrap();
         most = most.max(n.unsent());
     }
+    assert_eq!(n.all_out, 32 << 20, "the bound of 256 MiB");
     // (what was in hand when it passed the bound, a fill of one connection)
     assert!(
         most <= n.all_out + (2 << 20),
