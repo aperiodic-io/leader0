@@ -116,6 +116,15 @@ pub(crate) fn fenced(e: &leader0_client::Error) -> Option<u64> {
     }
 }
 
+/// Whether the node refused the append as `Malformed`: of a batch the listener's own client
+/// encoded, that it is larger than the node's segments take.
+pub(crate) fn malformed(e: &leader0_client::Error) -> bool {
+    matches!(
+        e.downcast_ref::<OwnerRefused>(),
+        Some(OwnerRefused::Malformed)
+    )
+}
+
 pub(crate) fn now_us() -> u64 {
     crate::clock::system_now()
         .duration_since(UNIX_EPOCH)

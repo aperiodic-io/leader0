@@ -90,7 +90,8 @@ waits for those before it). A request's partitions are stored together, and the 
 arrive for a partition while its append is in flight are stored as one append, in the order
 they came, each answered once that append is acknowledged by a majority: a partition has one
 append in flight at a time, as before. A partition's record set over 4 MiB,
-on the wire or decompressed, is refused (`MESSAGE_TOO_LARGE`); gzip, snappy (raw and xerial),
+on the wire or decompressed, or over what the node takes (a little under half its
+`segment_size`), is refused (`MESSAGE_TOO_LARGE`); gzip, snappy (raw and xerial),
 lz4 and zstd are read. Fetch answers uncompressed batches, and at least one record past a
 partition's `max_bytes` (KIP-74). There are no fetch sessions (KIP-227): every partition is
 answered every time.
