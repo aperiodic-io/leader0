@@ -372,33 +372,22 @@ pub fn event(at: Place, recs: &[Rec], seq: u64) -> Result<Option<Vec<u8>>> {
     let Some(i) = recs.iter().position(|r| r.first <= seq && seq < end(r)) else {
         return Ok(None);
     };
-    let Some(b) = read.get(&recs[i])? else {
-        return Ok(None);
-    };
+    let b = (read.get(&recs[i])?).context("the batch of the event went as it was read")?;
     let first = Batch::parse(b)?.events().find(|e| e.seq == seq);
     let Some(first) = first else { return Ok(None) };
     let base = codec::arena_start(&first)?.context("not the start of an event")?;
-    let Some(from) = recs.iter().position(|r| end(r) > base) else {
-        return Ok(None);
-    };
+    // (the batch of `seq` ends after `base`: the arena's start is in it or before it)
+    let from = recs.iter().position(|r| end(r) > base).unwrap_or(i);
     let damage = std::cell::RefCell::new(None);
     let events = recs[from..]
         .iter()
         .map_while(|r| read.get(r).transpose())
-        .map_while(|b| match b {
-            Ok(b) => Some(b),
-            Err(e) => {
-                *damage.borrow_mut() = Some(e);
-                None
-            }
-        })
+        .map_while(|b| b.map_err(|e| *damage.borrow_mut() = Some(e)).ok())
         .filter_map(|b| Batch::parse(b).ok())
         .flat_map(|b| b.events().collect::<Vec<_>>())
         .filter(|e| e.seq >= base);
     let rebuilt = codec::rebuild(events, base, seq);
-    if let Some(e) = damage.take() {
-        return Err(e);
-    }
+    damage.take().map_or(Ok(()), Err)?;
     let event = rebuilt?;
     ensure!(
         event
