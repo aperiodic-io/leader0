@@ -706,7 +706,7 @@ pub async fn cluster(
                 Some("batches") => "max_held_batches_per_feed",
                 _ => "compacted_stream_bytes_max",
             };
-            if old || field == "max_held_batches_per_feed" {
+            if old || field != "compacted_stream_bytes_max" {
                 v[field] = max.into();
             }
         }

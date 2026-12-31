@@ -33,9 +33,7 @@ pub const HELD_MAX: usize = 1024;
 /// The writer logs that a stream may have. (A position names 4,096 at most, and a reader of more waits for
 /// retention to take some. An owned stream has one a claim, and is not held to it.)
 pub const LOGS_MAX: usize = if cfg!(test) { 1000 } else { 10_000 };
-/// And with more than this, those that retention emptied go when one more is opened, looked for no more often
-/// than this.
-const CROWDED: usize = LOGS_MAX / 10;
+/// Emptied logs are looked for no more often than this.
 const LOOK_MS: u64 = if cfg!(test) { 5 } else { 10_000 };
 /// But not a log that was written so lately: a stream that keeps few bytes lets go of a batch as others are
 /// written, and its writer may still send it again, or the next.
@@ -195,13 +193,14 @@ impl Stream {
     }
 
     /// One more log is to be opened, and it has many: those that retention emptied go, whoever's they are. Else a
-    /// stream whose writers each have a name of their own comes to `LOGS_MAX`, and has room never again. A writer
-    /// that was only quiet is told that it is not known (`Refusal::Lost`), and goes on in a new epoch.
-    /// An older epoch of a writer whose logs all went is not fenced any more: its first batch is a new log's.
+    /// stream whose writers each have a name of their own comes to the cap (`Limits::logs`), and has
+    /// room never again. A writer that was only quiet is told that it is not known (`Refusal::Lost`), and goes
+    /// on in a new epoch. An older epoch of a writer whose logs all went is not fenced any more: its first batch
+    /// is a new log's. `crowded` is a tenth of the cap: past it the emptied logs are looked for.
     ///
     /// (Here, and not at a drop: a snapshot is made of the rows that entries name, `seg::seal`.)
-    fn crowded(&mut self, ms: u64, sees: impl Fn(&Stream) -> Sees) {
-        if self.logs.len() <= CROWDED || ms.abs_diff(self.looked) < LOOK_MS {
+    fn crowded(&mut self, ms: u64, cap: usize, sees: impl Fn(&Stream) -> Sees) {
+        if self.logs.len() <= cap / 10 || ms.abs_diff(self.looked) < LOOK_MS {
             return;
         }
         self.looked = ms;
@@ -264,7 +263,7 @@ pub enum Refusal {
     Fenced(u64),
     /// Past a gap that may be of what the cell lost (`Left::again`), from its number on.
     Lost(u64),
-    /// It would open one log too many in its stream (`LOGS_MAX`).
+    /// It would open one log too many in its stream (`Limits::logs`).
     Logs,
     /// Too many batches past a gap.
     Far,
@@ -307,6 +306,11 @@ pub struct Limits {
     /// drop says 0, and the table what was taken.
     #[serde(default, rename = "stored")]
     pub taken: Option<u64>,
+    /// The most writer logs that a stream may have for a client's append to open one more, if fewer than
+    /// `LOGS_MAX` (`max_writer_logs_per_stream`). The leader's config says it for the cell, as it does the rest: were
+    /// each node to go by its own, two that differ would take different batches of the same log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<u64>,
 }
 
 /// The newest batches of a stream: this many bytes of them, in the log and past it, and none
@@ -749,6 +753,12 @@ impl Table {
         self.gapped().filter(waits).count()
     }
 
+    /// The most writer logs that a stream may have for a client's append to open one more (`Limits::logs`).
+    pub fn most_logs(&self) -> usize {
+        let said = self.left.limits.last().and_then(|l| l.1.logs);
+        said.map_or(LOGS_MAX, |n| LOGS_MAX.min(n as usize))
+    }
+
     pub fn sees(&self, s: &Stream) -> Sees {
         let mut sees = self.left.sees(s, self.edition.floor(&s.name));
         // (its owner's checkpoint is said last, by its row: till then any may be before it)
@@ -1002,7 +1012,9 @@ impl Table {
                 };
                 let done = match op.kind {
                     Kind::Append => {
-                        let done = self.plain(h, rec, no, show);
+                        // (what the cell writes itself is owed: it would be written again for ever)
+                        let most = if cell { LOGS_MAX } else { self.most_logs() };
+                        let done = self.plain(h, rec, no, most, show);
                         match done {
                             Done::Stored(_) | Done::Waits | Done::Duplicate if cell => {
                                 self.edition.wrote(h.stream, h.first, &body[skip..]);
@@ -1116,6 +1128,7 @@ impl Table {
         h: Head,
         rec: Rec,
         no: Option<No>,
+        most: usize,
         show: &mut dyn FnMut(u32, &Rec),
     ) -> Done {
         let at = self.row(h.stream);
@@ -1130,7 +1143,7 @@ impl Table {
         match s.logs.newest(h.writer) {
             Some(e) if h.epoch < e => return refused(Refusal::Fenced(e)),
             Some(e) if h.epoch == e => {}
-            _ => s.crowded(self.left.ms, |s| {
+            _ => s.crowded(self.left.ms, most, |s| {
                 self.left.sees(s, self.edition.floor(&s.name))
             }),
         }
@@ -1151,7 +1164,7 @@ impl Table {
             }
         } else if h.first > 0 && s.forgot {
             return refused(Refusal::Lost(0));
-        } else if s.logs.len() >= LOGS_MAX {
+        } else if s.logs.len() >= most {
             return refused(Refusal::Logs);
         }
         if let Some(no) = no {

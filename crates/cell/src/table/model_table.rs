@@ -196,6 +196,7 @@ pub fn encode_at(
                     halved,
                     most,
                     taken: archive.then_some(0),
+                    logs: None,
                 },
             ))
             .unwrap();
@@ -593,6 +594,7 @@ fn a_position_goes_back_only_once_it_is_past_its_age() {
             halved: 0,
             most,
             taken: None,
+            logs: None,
         },
     );
     assert_eq!(at(&t), None);
@@ -606,6 +608,7 @@ fn a_position_goes_back_only_once_it_is_past_its_age() {
 fn limits_are_within_others_only_if_no_stream_keeps_more() {
     let of = |name: &str, halved, most, from_ms| Limits {
         taken: None,
+        logs: None,
         halved,
         most: [(name.to_string(), Some(Keep { most, from_ms }))].into(),
     };
@@ -963,6 +966,7 @@ proptest! {
                         halved: 0,
                         most: STREAMS.map(|s| (s.to_string(), keep)).into(),
                         taken: archive.then_some(0),
+                    logs: None,
                     };
                     op::put(&mut b, Kind::Drop, 0, 0, &[&serde_json::to_vec(&(0, l)).unwrap()]);
                     if archive && !r.archive {
@@ -1127,6 +1131,7 @@ proptest! {
                         halved: 0,
                         most: (0..3).map(|s| (OF[s].to_string(), keep(s))).collect(),
                         taken: archive.then_some(0),
+                    logs: None,
                     };
                     (Kind::Drop, serde_json::to_vec(&(0, l)).unwrap())
                 }
@@ -1419,6 +1424,7 @@ fn a_log_that_has_shown_nothing_has_nothing_under_a_limit() {
         halved: 0,
         most: [("a".to_string(), Some(room))].into(),
         taken: None,
+        logs: None,
     };
     t.left.drop(2, 0, l);
     let sees = t.sees(t.get("a").unwrap());
@@ -1456,6 +1462,7 @@ fn a_tenant_s_floor_costs_the_archive_nothing_of_another_stream() {
         )]
         .into(),
         taken: Some(0),
+        logs: None,
     };
     put(&mut t, Kind::Drop, &serde_json::to_vec(&(0, l)).unwrap());
     let seen = |t: &Table| t.sees(t.get("b/c").unwrap()).has(t.fill.recs[0].born());
@@ -1642,4 +1649,123 @@ fn an_edition_hears_of_each_batch_the_log_takes_once() {
     put(&mut t, 8, Kind::Append, (0, 0), &c);
     assert_eq!(of(&t, "c"), (0, 0));
     assert_eq!(counted(&t).1, [("c".to_string(), 0, c.len())]);
+}
+
+/// What a test sends: batch `first` of `writer`'s log, by a client or the cell, and the cap from now on.
+#[derive(Clone, Debug)]
+enum Opens {
+    Batch(usize, bool),
+    Again(usize),
+    Cap(Option<u64>),
+}
+
+fn opens() -> impl Strategy<Value = Opens> {
+    prop_oneof![
+        6 => (0..8usize, prop::bool::weighted(0.1)).prop_map(|(w, cell)| Opens::Batch(w, cell)),
+        2 => (0..8usize).prop_map(Opens::Again),
+        1 => prop::option::of(0..6u64).prop_map(Opens::Cap),
+    ]
+}
+
+/// Applies one op at entry `idx`, at `ms`.
+fn one(t: &mut Table, (idx, ms): (u64, u64), kind: Kind, tag: u64, body: &[u8]) -> Done {
+    let mut b = ms.to_le_bytes().to_vec();
+    op::put(&mut b, kind, 0, tag, &[body]);
+    let mut done = None;
+    crate::seg::apply(t, idx, &b.into(), &mut |_, _| {}, |_, _, _, d| {
+        done = Some(d)
+    })
+    .unwrap();
+    done.unwrap()
+}
+
+fn capped(logs: Option<u64>, keep: Option<Keep>) -> Vec<u8> {
+    let most = [("s".to_string(), keep)].into();
+    let l = Limits {
+        most,
+        logs,
+        ..Limits::default()
+    };
+    serde_json::to_vec(&(0, l)).unwrap()
+}
+
+proptest! {
+    /// Why: a stream is in RAM with all its writer logs (docs/MEMORY.md, finding 8), so an operator caps those that
+    /// clients open. A cap that is lowered under what a stream has may not refuse the writers that are there, nor
+    /// the retry of a batch whose acknowledgement was lost; and what the cell itself writes is owed.
+    #[test]
+    fn a_stream_opens_writer_logs_up_to_the_cap_of_then(steps in prop::collection::vec(opens(), 1..60)) {
+        let (mut t, mut next, mut cap) = (Table::new(1), BTreeMap::<usize, u64>::new(), LOGS_MAX);
+        for (i, step) in steps.into_iter().enumerate() {
+            let at = (i as u64 + 1, 1000);
+            let of = |w: usize, first| batch("s", &format!("w{w}"), 1, first, 1, 0);
+            match step {
+                Opens::Cap(to) => {
+                    cap = to.map_or(LOGS_MAX, |n| n as usize);
+                    prop_assert_eq!(one(&mut t, at, Kind::Drop, 0, &capped(to, None)), Done::Committed);
+                    prop_assert_eq!(t.most_logs(), cap);
+                }
+                Opens::Batch(w, cell) => {
+                    let first = next.get(&w).copied().unwrap_or(0);
+                    let takes = next.contains_key(&w) || cell || next.len() < cap;
+                    let want = if takes { Done::Stored(first) } else { Done::Refused(Refusal::Logs) };
+                    prop_assert_eq!(one(&mut t, at, Kind::Append, !cell as u64, &of(w, first)), want);
+                    if takes {
+                        next.insert(w, first + 1);
+                    }
+                }
+                Opens::Again(w) => {
+                    for first in 0..next.get(&w).copied().unwrap_or(0) {
+                        let want = if first + 1 == next[&w] { Done::Duplicate } else { Done::Taken };
+                        prop_assert_eq!(one(&mut t, at, Kind::Append, 1, &of(w, first)), want);
+                    }
+                }
+            }
+            let has: BTreeMap<_, _> = t.get("s").into_iter().flat_map(|s| &s.logs)
+                .map(|l| (l.writer[1..].parse().unwrap(), l.next)).collect();
+            prop_assert_eq!(&has, &next);
+        }
+    }
+}
+
+/// Why: a stream whose writers each have a name of their own comes to its cap, however small, and would take no new
+/// one ever again, though retention left nothing of the old.
+#[test]
+fn a_stream_at_a_small_cap_has_room_once_retention_emptied_a_log() {
+    let mut t = Table::new(1);
+    let of = |w: &str| batch("s", w, 1, 0, 1, 0);
+    let keep = |from_ms| {
+        Some(Keep {
+            most: u64::MAX,
+            from_ms,
+        })
+    };
+    let mut idx = 0;
+    let mut put = |t: &mut Table, ms, kind, b: &[u8]| {
+        idx += 1;
+        one(t, (idx, ms), kind, 1, b)
+    };
+    let cap = capped(Some(2), keep(0));
+    assert_eq!(put(&mut t, 1000, Kind::Drop, &cap), Done::Committed);
+    for w in ["a", "b"] {
+        assert_eq!(
+            put(&mut t, 1000, Kind::Append, &of(w)),
+            Done::Stored(0),
+            "{w}"
+        );
+    }
+    let full = Done::Refused(Refusal::Logs);
+    assert_eq!(put(&mut t, 1000, Kind::Append, &of("c")), full);
+    let cap = capped(Some(2), keep(1100));
+    assert_eq!(put(&mut t, 1200, Kind::Drop, &cap), Done::Committed);
+    assert_eq!(put(&mut t, 1200, Kind::Append, &of("c")), Done::Stored(0));
+}
+
+/// Why: a build that does not know the cap reads what this one logs with none, and this one what was logged before.
+#[test]
+fn a_drop_with_no_cap_reads_as_it_did() {
+    let was = r#"{"halved":0,"most":{},"stored":null}"#;
+    let l: Limits = serde_json::from_str(was).unwrap();
+    assert_eq!(l, Limits::default());
+    assert_eq!(serde_json::to_string(&l).unwrap(), was);
 }

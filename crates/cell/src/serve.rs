@@ -9,7 +9,7 @@ use crate::peer::{Peer, Rate};
 use crate::read::{self, Place, View, batches};
 use crate::scrub::Found;
 use crate::seg::Segs;
-use crate::table::{Done, LOGS_MAX, Log, MOST_HELD, Rec, Refusal, Stream};
+use crate::table::{Done, Log, MOST_HELD, Rec, Refusal, Stream};
 use crate::wal::Store;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -1079,7 +1079,12 @@ impl Node {
         }
         if let (Some(Done::Refused(Refusal::Logs)), Req::Append { batch, .. }) = (&a.done, &a.req) {
             let of = Head::of(batch).map_or("", |h| h.stream);
-            let why = format!("stream {of} has {LOGS_MAX} writer logs, and has no more");
+            let cap = self.core.table.most_logs();
+            let held = self.core.table.get(of).map_or(0, |s| s.logs.len());
+            let why = format!(
+                "append refused: stream {of:?} would open a writer log past max_writer_logs_per_stream \
+                 ({cap}); it holds {held}"
+            );
             // (no share's number)
             self.say_full(u64::MAX - 1, &why);
         }

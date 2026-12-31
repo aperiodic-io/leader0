@@ -922,6 +922,7 @@ fn core_cfg(cfg: &NodeConfig, shares: Shares) -> Result<Config> {
             each: cfg.dedup_max_entries,
             all: cfg.dedup_max_total_entries,
         }),
+        max_writer_logs_per_stream: cfg.max_writer_logs_per_stream,
     })
 }
 
