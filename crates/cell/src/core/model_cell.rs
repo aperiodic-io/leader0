@@ -3169,7 +3169,8 @@ fn a_new_cell_has_its_cap_before_its_first_write() {
         s.stop(n);
         s.start(n);
     }
-    for w in 0..6 {
+    // (more at each node than the cap, whichever leads)
+    for w in 0..4 * N {
         let (n, now) = (w % N, s.clock(w % N));
         let (stream, writer) = ("many".to_string(), format!("v{w}"));
         let log = LogId {
