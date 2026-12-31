@@ -9247,10 +9247,10 @@ fn the_budget_for_clients_is_an_eighth_of_the_memory_the_node_may_use() {
     assert_eq!(budget(Some(100 << 20)), 2 * MAX_FRAME_BYTES);
 }
 
-/// A node of 256 MiB (a bound of 32 MiB), and `k` clients that said hello to it, not yet answered.
+/// A node of 512 MiB (a bound of 64 MiB, and 32 MiB for one that pays), and `k` clients that said hello to it, not yet answered.
 fn clients_of_a_small_node(k: usize) -> (tempfile::TempDir, Node, To, Vec<To>) {
     let (dir, mut n, to, _t) = lone(|_| {});
-    n.size_to(Some(256 << 20));
+    n.size_to(Some(512 << 20));
     let at = to.sock.as_ref().unwrap().peer_addr().unwrap();
     let mut all = vec![];
     for i in 0..k {
@@ -9367,7 +9367,7 @@ fn a_frame_that_trickles_is_closed_at_its_time() {
     let mut closed_at = None;
     while now() < begun + FRAME_FLOOR * 5 && closed_at.is_none() {
         let _ = slow.s.write_all(&[0]);
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(10));
         n.turn().unwrap();
         if n.conns.len() == 2 {
             closed_at = Some(now() - begun);
@@ -9605,10 +9605,50 @@ fn a_frame_is_not_due_for_the_time_the_node_does_not_read() {
     });
     let due = |n: &Node| n.conns.values().find_map(|c| c.due).unwrap();
     let was = due(&n);
-    n.defer_frames(Duration::from_secs(3));
+    let tick = Duration::from_millis(500);
+    n.defer_frames(tick);
     assert_eq!(due(&n), was, "the node reads");
-    n.inflight = IN_HAND + 1;
+    // (the loop itself stopped for longer than its tick)
     n.defer_frames(Duration::from_secs(3));
     assert_eq!(due(&n), was + Duration::from_secs(3));
+    // (the node holds more than it takes)
+    n.inflight = IN_HAND + 1;
+    n.defer_frames(tick);
+    assert_eq!(due(&n), was + Duration::from_secs(3) + tick);
     n.inflight = 0;
+    // (a client that is not read for it asks for more than the node gets to)
+    n.conns.values_mut().for_each(|c| c.asks = CONN_OUT + 1);
+    n.defer_frames(tick);
+    assert_eq!(due(&n), was + Duration::from_secs(3) + tick * 2);
+}
+
+/// Why: a payer that claims frames and sends nothing held the whole bound, in the order it came: twelve
+/// connections of one token that each sent the 4 bytes of a 16 MiB claim left another's request of 100 KiB
+/// unread for as long as they held it, and a half-sent frame of each took 74 seconds.
+#[test]
+fn one_that_pays_has_no_more_than_half_the_bound_and_the_others_pass_it() {
+    let (_dir, mut n, _to, mut all) = clients_of_a_small_node(12);
+    for c in &mut all {
+        begin_frame(c, 16 << 20, 0);
+    }
+    until("what fits is let in and the rest wait", || {
+        n.turn().unwrap();
+        n.waiters.len() == 10
+    });
+    assert_eq!(n.reserved, 32 << 20, "a half of the bound of 64 MiB");
+    // (another that pays comes with a frame of 100 KiB: it is let in at once, past those that wait)
+    let other = n.waiters.pop_back().unwrap();
+    let c = n.conns.get_mut(&other).unwrap();
+    (c.end, c.waiting) = (End::Scoped(7), false);
+    c.wire.input.clear();
+    c.wire
+        .input
+        .extend_from_slice(&(100u32 << 10).to_le_bytes());
+    n.reserve(other);
+    assert_eq!(
+        n.conns[&other].reserved,
+        100 << 10,
+        "it passes those that wait"
+    );
+    assert_eq!(n.waiters.len(), 9);
 }

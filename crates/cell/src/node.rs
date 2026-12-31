@@ -560,6 +560,8 @@ pub struct Node {
     /// Of it, what the frames that clients have begun hold (`reserve`), and who waits for room, in order.
     reserved: usize,
     waiters: VecDeque<usize>,
+    /// When the frames' due times were last moved for what the node did not read (`defer_frames`).
+    deferred_at: Instant,
     /// More may have come than was accepted: to the listener, and to the metrics'.
     comes: [bool; 2],
     /// Appends applied, and not on all the disks their clients asked for.
@@ -1405,6 +1407,7 @@ impl Node {
             all_out: ALL_OUT,
             reserved: 0,
             waiters: VecDeque::new(),
+            deferred_at: Instant::now(),
             comes: [false; 2],
             pend: vec![],
             parked: BTreeMap::new(),
@@ -1648,9 +1651,10 @@ impl Node {
     /// While this node holds more than it takes, clients are not read: that is no fault of a client's, and
     /// the frame it began is due `by` later for each stretch of it.
     fn defer_frames(&mut self, by: Duration) {
-        if self.full() {
-            (self.conns.values_mut()).for_each(|c| c.due = c.due.map(|d| d + by));
-        }
+        // (the loop itself stopped for longer than its tick, or this node holds more than it takes)
+        let stalled = by > Duration::from_secs(1) || self.full();
+        (self.conns.values_mut().filter(|c| stalled || c.stopped()))
+            .for_each(|c| c.due = c.due.map(|d| d + by));
     }
 
     /// As much is in hand as is taken: clients wait.
@@ -2163,7 +2167,8 @@ impl Node {
             self.asks = true;
         }
         if every(500) {
-            self.defer_frames(Duration::from_millis(500));
+            let by = self.now - std::mem::replace(&mut self.deferred_at, self.now);
+            self.defer_frames(by);
             let dead = |c: &Conn| silent(&c.end, c.heard, c.due, self.now);
             let dead: Vec<_> = (self.conns.iter().filter(|c| dead(c.1)))
                 .map(|c| *c.0)
@@ -2638,15 +2643,29 @@ impl Node {
 
     /// Lets in those that wait, in order, while their frames fit.
     fn admit(&mut self) {
-        while let Some(&t) = self.waiters.front() {
+        if self.waiters.is_empty() {
+            return;
+        }
+        let mut held = FxHashMap::<Payer, usize>::default();
+        (self.conns.values().filter(|c| c.reserved > 0))
+            .for_each(|c| *held.entry(c.end.pays()).or_default() += c.reserved);
+        let cap = self.all_out / 2;
+        let mut i = 0;
+        while let Some(&t) = self.waiters.get(i) {
             // (`close` takes who goes out of the line)
             let c = (self.conns.get_mut(&t)).expect("one that waits is a connection");
-            let want = big_claim(c.wire.text()).unwrap_or(0);
+            let (want, payer) = (big_claim(c.wire.text()).unwrap_or(0), c.end.pays());
             if !fits(self.reserved, want, self.all_out) {
                 break;
             }
-            self.waiters.pop_front();
+            // (one that pays has no more than a half of the bound: the others pass it, in their order)
+            if !fits(held.get(&payer).copied().unwrap_or(0), want, cap) {
+                i += 1;
+                continue;
+            }
+            self.waiters.remove(i);
             self.reserved += want;
+            *held.entry(payer).or_default() += want;
             (c.waiting, c.reserved, c.due) = (false, want, Some(due_at(self.now, want)));
             c.wire.came(false);
             self.ready.push(t);
