@@ -568,6 +568,9 @@ pub struct Node {
     comes: [bool; 2],
     /// Appends applied, and not on all the disks their clients asked for.
     pub pend: Vec<Pend>,
+    /// Deletes applied here, and their answers, till every member that may show the stream applied them
+    /// too (`answer_deletes`).
+    pub deleting: Vec<crate::serve::Deleting>,
     pub parked: BTreeMap<u64, Parked>,
     /// The forks it runs, and those that wait for one.
     pub forks: crate::serve::Forks,
@@ -1253,6 +1256,7 @@ impl Node {
             + self.lists.len()
             + self.asked.len()
             + self.waits.len()
+            + self.deleting.len()
     }
 
     /// Has the node hold at most what `budget` says of the memory it may use.
@@ -1419,6 +1423,7 @@ impl Node {
             deferred_at: now(),
             comes: [false; 2],
             pend: vec![],
+            deleting: vec![],
             parked: BTreeMap::new(),
             forks: Default::default(),
             asks: false,
@@ -1566,6 +1571,7 @@ impl Node {
                 self.walks.push_back(w);
             }
             self.settle();
+            self.answer_deletes();
             self.catch_up();
             self.flush();
             self.lap(4);
