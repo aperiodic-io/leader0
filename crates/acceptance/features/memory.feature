@@ -173,8 +173,8 @@ Feature: A node stays within its memory, whatever is asked of it
     And 50000 of those streams, read in random order from node 0, each hold every batch acknowledged
     And no node was killed or exited, every node answers, and no node's memory passed 1024 MiB
 
-  # A cell takes 10,000 writer logs of a stream, not 300,000 (`max_writer_logs_per_stream`, not
-  # built: to port with its cap).
+  # A cell takes 10,000 writer logs of a stream at most (`max_writer_logs_per_stream`, capped at
+  # the table's LOGS_MAX), not 300,000.
   @stress @node
   Scenario: One stream of very many writer logs
     Expected (not a bound: docs/MEMORY.md, finding 8): a stream is in RAM whole, so this costs
@@ -248,15 +248,14 @@ Feature: A node stays within its memory, whatever is asked of it
     And 2000 connections each claim a frame of 16 MiB, send 15000 KiB of it and stay open
     Then no node was killed or exited, every node answers, and no node's memory passed 128 MiB
 
-  # On a cell the connections of 200 clients that claim 16 MiB and send 15000 KiB of it are
-  # refused part way (connection refused): to find out why before this runs on it.
-  @stress @node
+  @stress @core
   Scenario: Frames that a client that said hello claims and does not finish, from many connections
-    Expected: a frame's bytes wait for room in the node's budget of requests held in memory
-    (`inflight_bytes`) before they are read, so 200 connections each 15 MiB into a 16 MiB frame
-    hold no more than that budget between them. (Before: each connection read its frame into
-    its buffer first, 3 GiB.)
+    Expected: the frame that a client begins is held for whole, by what it claims, of a bound of an
+    eighth of the node's memory limit (and two frames at the least), before the rest of it is read: what
+    does not fit waits its turn unread, so 200 connections each 15 MiB into a 16 MiB frame do not take
+    the node's memory, and a frame that is not finished when it is due is closed. (Before: the bound
+    was 1 GiB whatever the limit, and a node of 256 MiB was killed by the kernel.)
     Given a 1-node cluster of nodes limited to 256 MiB of memory each, with 8 MiB segments and:
-      | tail_cache_bytes | 4194304  |
+      | tail_cache_bytes | 4194304 |
     When 200 connections that said hello each claim a frame of 16 MiB, send 15000 KiB of it and stay open
     Then no node was killed or exited, every node answers, and no node's memory passed 160 MiB

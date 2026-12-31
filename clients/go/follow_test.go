@@ -1742,13 +1742,14 @@ func TestModelADeadlineAfterAnOldNodeIsNotTheOldNodesError(t *testing.T) {
 
 // Why: whatever the order in which a batch's attempts end, and however each does, once one that may
 // have been sent ended without an outcome, or is out still, the batch is stored or its outcome is
-// unknown: told refused, its caller would store it twice. The test is the nodes, on connections it
-// answers by hand, and moves the home at any time.
+// unknown: told refused, its caller would store it twice. Nor does an attempt say then that nothing
+// was sent; and where nothing was, a dial that failed leaves no outcome unknown (R5). The test is the
+// nodes, on connections it answers by hand, and moves the home at any time.
 func TestPropsABatchThatMayBeStoredIsNeverToldRefused(t *testing.T) {
 	old := newFollowers(t, 1).nodes[0]
 	old.set(func(f *follower) { f.old = true })
 	const seeds = 400
-	var refused, unknown, stored atomic.Int64
+	var refused, unknown, stored, unsent atomic.Int64
 	t.Run("runs", func(t *testing.T) {
 		for seed := range uint64(seeds) {
 			t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -1804,23 +1805,41 @@ func TestPropsABatchThatMayBeStoredIsNeverToldRefused(t *testing.T) {
 				if err := p.Flush(context.Background()); err != nil {
 					t.Fatal(err)
 				}
-				may := false // an attempt that was sent ended otherwise than refused
+				may, closed := false, false // an attempt that was sent ended otherwise than refused
+				// the same since it was last sent again; and what was out then, of the sendings before
+				lately, before := false, map[[2]uint64]bool{}
+				ofBefore := func(i int, id uint64) bool { return before[[2]uint64{uint64(i), id}] }
 				var did []string
 				for step := 0; ; step++ {
 					select {
 					case err := <-p.Oldest():
 						for i := range nodes {
-							if err != nil && len(out(i)) > 0 {
-								may, did = true, append(did, fmt.Sprintf("%d is out", i))
+							for _, id := range out(i) {
+								if err != nil {
+									may, did = true, append(did, fmt.Sprintf("%d is out", i))
+									lately = lately || !ofBefore(i, id)
+									before[[2]uint64{uint64(i), id}] = true
+								}
+							}
+						}
+						if errors.As(err, new(NotSent)) {
+							if unsent.Add(1); lately {
+								t.Fatalf("told %v after %v", err, did)
 							}
 						}
 						if err = p.Reaped(err); errors.Is(err, ErrStillInFlight) {
-							did = append(did, "sent again")
+							lately = false
+							if did = append(did, "sent again"); errors.As(err, new(NotSent)) {
+								t.Fatalf("sent again, and told %v", err)
+							}
 							continue
 						}
 						not := errors.Is(err, ErrRefused) || errors.Is(err, ErrOldProtocol)
 						if not && may && !errors.Is(err, ErrOutcomeUnknown) {
 							t.Fatalf("told %v after %v", err, did)
+						}
+						if errors.Is(err, ErrOutcomeUnknown) && !may && !closed {
+							t.Fatalf("nothing sent is without an outcome, and told %v after %v", err, did)
 						}
 						switch {
 						case err == nil:
@@ -1837,7 +1856,7 @@ func TestPropsABatchThatMayBeStoredIsNeverToldRefused(t *testing.T) {
 					if step > 60 && what > 1 { // (to an end)
 						what = 2
 						if step > 300 {
-							did = append(did, "closed")
+							did, closed = append(did, "closed"), true
 							cl.Close()
 						}
 					}
@@ -1853,14 +1872,15 @@ func TestPropsABatchThatMayBeStoredIsNeverToldRefused(t *testing.T) {
 						p.gate.mu.Unlock()
 					case what == 1 && conns[i] != nil: // its connection closes
 						c := conns[i]
-						if conns[i] = nil; len(ids) > 0 {
-							may = true
+						conns[i] = nil
+						for _, id := range ids {
+							may, lately = true, lately || !ofBefore(i, id)
 						}
 						did = append(did, fmt.Sprintf("%d lost", i))
 						c.fail(io.EOF)
 					case len(ids) > 0:
 						id := ids[rnd.IntN(len(ids))]
-						body := []byte{4, 1}
+						body := []byte{ackByID | 4, 1}
 						switch {
 						case what < 7:
 						case what < 9:
@@ -1871,6 +1891,9 @@ func TestPropsABatchThatMayBeStoredIsNeverToldRefused(t *testing.T) {
 							body, may = []byte{ackByID, 1}, true
 						default:
 							continue
+						}
+						if body == nil || body[0] != ackByID|4 {
+							lately = lately || !ofBefore(i, id)
 						}
 						body = append(body, make([]byte, 6)[:min(6, 3*len(body))]...)
 						did = append(did, fmt.Sprintf("%d answers %v", i, body))
@@ -1888,8 +1911,8 @@ func TestPropsABatchThatMayBeStoredIsNeverToldRefused(t *testing.T) {
 			})
 		}
 	})
-	t.Logf("%d refused, %d unknown, %d stored", refused.Load(), unknown.Load(), stored.Load())
-	if min(refused.Load(), unknown.Load(), stored.Load()) < seeds/50 {
+	t.Logf("%d refused, %d unknown, %d stored; %d not sent", refused.Load(), unknown.Load(), stored.Load(), unsent.Load())
+	if min(refused.Load(), unknown.Load(), stored.Load(), unsent.Load()) < seeds/50 {
 		t.Fatal("the runs reach too little")
 	}
 }

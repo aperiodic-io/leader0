@@ -9,7 +9,7 @@ use crate::peer::{Peer, Rate};
 use crate::read::{self, Place, View, batches};
 use crate::scrub::Found;
 use crate::seg::Segs;
-use crate::table::{Done, LOGS_MAX, Log, MOST_HELD, Rec, Refusal, Stream};
+use crate::table::{Done, Log, MOST_HELD, Rec, Refusal, Stream};
 use crate::wal::Store;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -116,6 +116,10 @@ pub struct Frame1 {
     pub many: bool,
     pub left: usize,
     pub acks: Vec<Ack>,
+    /// Who paid, as the connection's token when the frame came: what the traffic counters count under.
+    pub payer: Payer,
+    /// Each append's batch bytes, counted when it is acknowledged.
+    pub sizes: Vec<u64>,
     /// When it came: each ack's time is `leader0_append_seconds`.
     pub since: Instant,
     /// How many of them wait at a gap. Once all the others have their ack the frame has its answer:
@@ -529,11 +533,14 @@ impl Node {
         self.count.frames[0] += 1;
         let frame = self.next_id;
         self.next_id += 1;
+        let payer = self.conns.get(&to.0).map_or(Payer::Cell, |c| c.end.pays());
         let f = Frame1 {
             to,
             many,
             left: bodies.len(),
             acks: vec![none(0); bodies.len()],
+            payer,
+            sizes: vec![0; bodies.len()],
             since: crate::node::now(),
             waits: 0,
         };
@@ -556,7 +563,13 @@ impl Node {
             let Some((at, b)) = rest.bodies.next() else {
                 return;
             };
-            let checked = decode_append(b).map(|(copies, batch)| {
+            let decoded = decode_append(b);
+            if let Ok((_, batch)) = &decoded
+                && let Some(f) = self.frames.get_mut(&frame)
+            {
+                f.sizes[at] = batch.len() as u64;
+            }
+            let checked = decoded.map(|(copies, batch)| {
                 if let Some(b) = cfg!(any(test, feature = "test-util"))
                     .then(|| Batch::parse(batch.clone()).ok())
                     .flatten()
@@ -922,6 +935,13 @@ impl Node {
             return;
         };
         self.count.ok[0] += ack.is_success() as u64;
+        // (an acknowledged append counts under who paid, by its token's prefixes at a scrape: never
+        // the token; one refused, whatever the leader says, is not acknowledged and counts nowhere here)
+        if ack.is_success() {
+            let taken = self.count.traffic.entry(f.payer).or_default();
+            taken[0] += 1;
+            taken[1] += f.sizes[at];
+        }
         let outcome = match ack.status {
             AckStatus::Ok => 0,
             AckStatus::Duplicate => 1,
@@ -1097,7 +1117,12 @@ impl Node {
         }
         if let (Some(Done::Refused(Refusal::Logs)), Req::Append { batch, .. }) = (&a.done, &a.req) {
             let of = Head::of(batch).map_or("", |h| h.stream);
-            let why = format!("stream {of} has {LOGS_MAX} writer logs, and has no more");
+            let cap = self.core.table.most_logs();
+            let held = self.core.table.get(of).map_or(0, |s| s.logs.len());
+            let why = format!(
+                "append refused: stream {of:?} would open a writer log past max_writer_logs_per_stream \
+                 ({cap}); it holds {held}"
+            );
             // (no share's number)
             self.say_full(u64::MAX - 1, &why);
         }

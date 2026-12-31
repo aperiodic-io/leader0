@@ -30,6 +30,8 @@ pub struct Kafka {
     /// A pipelined run's answers: the first time, and sent again.
     first: Vec<(i32, i16, i64)>,
     again: Vec<(i32, i16, i64)>,
+    /// The records answered as stored while a node was killed: their offsets and their values.
+    acked: Vec<(i64, Vec<u8>)>,
 }
 
 struct Listener {
@@ -343,6 +345,17 @@ async fn produce_result(
     records: &[u8],
 ) -> (i16, i64) {
     let mut sock = tenant_conn(w, tenant).await;
+    produce_on(&mut sock, topic, p, txn, records).await
+}
+
+/// `produce_result`, on a connection that is signed in.
+async fn produce_on(
+    sock: &mut tokio::net::TcpStream,
+    topic: &str,
+    p: i32,
+    txn: Option<&str>,
+    records: &[u8],
+) -> (i16, i64) {
     let mut pb = BytesMut::new();
     match txn {
         Some(t) => put_str(&mut pb, t),
@@ -356,7 +369,7 @@ async fn produce_result(
     pb.put_i32(p);
     pb.put_i32(records.len() as i32);
     pb.put_slice(records);
-    let mut r = rpc(&mut sock, 0, 3, 4, &pb).await;
+    let mut r = rpc(sock, 0, 3, 4, &pb).await;
     assert_eq!(r.get_i32(), 1);
     skip_str(&mut r);
     assert_eq!(r.get_i32(), 1);
@@ -408,6 +421,71 @@ async fn produce_sample(w: &mut Mesh, tenant: String, topic: String, p: i32, nam
 )]
 async fn read_sample(w: &mut Mesh, tenant: String, topic: String, p: i32) {
     assert_sample(read_all(w, &tenant, &topic, p).await);
+}
+
+/// One record a request, one request after another on one connection. That client waits for nothing
+/// but an answer, so the kill, which runs while it waits, lands with a Produce in flight.
+/// It ends once 20 records sent after the kill are acknowledged: another node leads.
+#[when(
+    regex = r#"^the node that leads is killed while the Kafka client for tenant "(\w+)" produces to "([^"]+)" partition (\d+)$"#
+)]
+async fn leader_killed_mid_produce(w: &mut Mesh, tenant: String, topic: String, p: i32) {
+    let led = drain::leader(w).await;
+    let mut sock = tenant_conn(w, &tenant).await;
+    let killed = AtomicBool::new(false);
+    let produce = async {
+        let (mut acked, mut before, mut after) = (vec![], 0, 0);
+        let until = Instant::now() + Duration::from_secs(60);
+        for i in 0.. {
+            let since = killed.load(Ordering::Relaxed);
+            let value = format!("v-{i}").into_bytes();
+            let rec = leader0_kafka::KafkaRecord {
+                offset: 0,
+                timestamp_ms: 1_700_000_000_000,
+                key: None,
+                value: Some(value.clone().into()),
+                headers: vec![],
+            };
+            let records = leader0_kafka::encode_record_batch(0, &[rec]).unwrap();
+            // (one refused is not sent again: it may be stored, and nothing was promised of it)
+            let (code, at) = produce_on(&mut sock, &topic, p, None, &records).await;
+            if code == 0 {
+                acked.push((at, value));
+                *(if since { &mut after } else { &mut before }) += 1;
+            }
+            if after == 20 {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "{after} acknowledged after the kill, the last answer {code}"
+            );
+        }
+        assert!(before > 0, "nothing acknowledged before the kill");
+        acked
+    };
+    let kill = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        w.kill(led);
+        killed.store(true, Ordering::Relaxed);
+    };
+    let (acked, ()) = tokio::join!(produce, kill);
+    kafka(w).acked = acked;
+}
+
+#[then(
+    regex = r#"^every record the Kafka client for tenant "(\w+)" was told is stored is in "([^"]+)" partition (\d+) at its offset$"#
+)]
+async fn acked_are_held(w: &mut Mesh, tenant: String, topic: String, p: i32) {
+    let held: HashMap<i64, Option<Vec<u8>>> = (read_all(w, &tenant, &topic, p).await)
+        .into_iter()
+        .map(|(at, r)| (at, r.value))
+        .collect();
+    let acked = std::mem::take(&mut kafka(w).acked);
+    assert!(!acked.is_empty());
+    for (at, value) in acked {
+        assert_eq!(held.get(&at), Some(&Some(value)), "offset {at}");
+    }
 }
 
 #[then(regex = r#"^"([^"]+)" partition (\d+) of tenant "(\w+)" ends at the sample records$"#)]

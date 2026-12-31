@@ -475,6 +475,7 @@ mod model {
                 halved: 0,
                 most,
                 taken: None,
+                logs: None,
             },
         ))
         .unwrap()

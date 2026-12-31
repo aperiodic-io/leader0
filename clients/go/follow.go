@@ -343,6 +343,8 @@ type outgoing struct {
 	flying    []attempt
 	room      [1]attempt
 	due, done bool
+	// one that went on alone was sent: what became of it is in that one's own tries till it ends
+	sent bool
 	// a refusal, told once no attempt is out that may have stored it
 	refused error
 	// of its attempts that go on by themselves (alone): how many began, and what ends them
@@ -551,7 +553,7 @@ func (g *gate) dial(cl *Client, at int, count uint64, rest time.Duration) {
 	}
 	g.mu.Unlock()
 	for _, o := range back {
-		o.take(answer{err: err}, count)
+		o.take(answer{err: NotSent{err}}, count)
 	}
 }
 
@@ -605,6 +607,22 @@ func (o *outgoing) refuse(err error) {
 	o.g.finish(o, o.told(err), false)
 }
 
+// sends has an attempt that goes on alone sent, its node reached: not once the append is told, which
+// may have been told that nothing was sent of it.
+func (o *outgoing) sends() bool {
+	o.g.mu.Lock()
+	defer o.g.mu.Unlock()
+	o.sent = o.sent || !o.done
+	return !o.done
+}
+
+// unsettled is the error of o past its deadline (its gate's mu held): that nothing was sent only if
+// no attempt was, those still out included.
+func (o *outgoing) unsettled(attempts int, last error) error {
+	home := func(a attempt) bool { return !a.alone }
+	return unsettled(attempts, last, o.unknown || o.sent || slices.ContainsFunc(o.flying, home))
+}
+
 // errGoneOn is the end of an attempt that went on alone, and is to go no further: a later one does,
 // or the append is settled.
 var errGoneOn = errors.New("leader0: the append went on")
@@ -620,7 +638,7 @@ func (o *outgoing) alone(first *answer) {
 	o.flies(attempt{me, true, at})
 	o.homeAt = o.g.homeOf(at)
 	go func() {
-		var t tries
+		t := tries{sends: o.sends}
 		err := o.cl.appendQueued(o.ctx, o.start, o.node, at, o.body[1:], o.body[0], first, func(node int) (bool, error) {
 			return o.free(me, node)
 		}, &t)
@@ -635,6 +653,9 @@ func (o *outgoing) alone(first *answer) {
 		case errors.Is(err, ErrRefused), errors.Is(err, ErrOldProtocol):
 			o.refuse(err)
 		default: // (stored; or its deadline, or the client's end)
+			if errors.As(err, new(NotSent)) { // (another attempt may have stored it)
+				err = o.unsettled(t.attempt, err)
+			}
 			o.g.finish(o, err, err == nil && t.node == o.homeAt.node && o.homeAt.home == o.g.count)
 		}
 	}()
@@ -780,10 +801,7 @@ func (g *gate) listed(first int) int {
 func (g *gate) late(cl *Client, now time.Time) time.Time {
 	for len(g.out) > 0 && !now.Before(g.out[g.head].start.Add(cl.appendDeadline())) {
 		o := g.out[g.head]
-		if o.last == nil {
-			o.last = errNoAnswer
-		}
-		g.finish(o, fmt.Errorf("leader0: append outcome unknown after %d attempts: %w", o.attempt, o.last), false)
+		g.finish(o, o.unsettled(o.attempt, o.last), false)
 	}
 	if len(g.out) == 0 {
 		return time.Time{}

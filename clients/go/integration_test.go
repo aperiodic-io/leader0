@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -877,6 +878,59 @@ func TestStreamsAreListedAndADeletedOneReadsNothing(t *testing.T) {
 	}
 }
 
+// Why (R5): a batch that reached no node by its deadline, the way to them down, is sent again; if it
+// is refused once the way is back (the stream is an owner's) it is refused: none of it is stored, and
+// its caller may send its events elsewhere. Told the outcome unknown, it would read for them first.
+func TestABatchThatReachedNoNodeAndIsRefusedOnceItDoesIsRefused(t *testing.T) {
+	c := startAny(t)
+	cl := connect(t, c)
+	formed(t, cl)
+	ctx := context.Background()
+	o, err := cl.Own(ctx, "owned")
+	if err == nil {
+		_, err = o.Append(ctx, []OwnedEvent{{1, []byte("a")}})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	way := fmt.Sprintf("127.0.0.1:%d", freeBase(t)) // (to node 0, once it is there)
+	if cl, err = Connect([]string{"tcp://" + way}, c.token); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cl.Close() })
+	cl.AppendDeadline = 300 * time.Millisecond
+	p := cl.Producer("owned", "w")
+	p.Send(1, nil, []byte("b"))
+	if err := p.Sync(ctx); !errors.Is(err, ErrStillInFlight) || errors.As(err, new(NotSent)) {
+		t.Fatalf("no way to a node: %v; want still in flight", err)
+	}
+	l, err := net.Listen("tcp", way)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			in, err := l.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", strings.TrimPrefix(c.addrs[0], "tcp://"))
+			if err != nil {
+				in.Close()
+				continue
+			}
+			go func() { io.Copy(out, in); out.Close() }()
+			go func() { io.Copy(in, out); in.Close() }()
+		}
+	}()
+	for err = p.Sync(ctx); errors.Is(err, ErrStillInFlight); err = p.Sync(ctx) {
+	}
+	if !errors.Is(err, ErrRefused) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("the way is back: %v; want refused", err)
+	}
+}
+
 // A token the nodes do not take is refused at once (the node closes the connection at the hello),
 // and nothing is stored; an event of 900 KiB is read back byte for byte.
 func TestATokenRefusedStoresNothingAndALargeEventReadsBack(t *testing.T) {
@@ -955,5 +1009,50 @@ func TestAProducerBehindAClockAheadIsRefusedOnceThenGoesOnPastIt(t *testing.T) {
 	}
 	if got := payloads(drain(t, ctx, r, 4096)); strings.Join(got, ",") != "ahead,after" {
 		t.Fatalf("read %v; want ahead, then after", got)
+	}
+}
+
+// Why (R8): with every node down an owner's append is sent nothing, so its outcome is known, and the
+// owner goes on: once the nodes are started again its next append is asked of them, and stored in the
+// place of the one not sent, or told to claim again by a node that holds its claim no more. An
+// owner stopped would say the outcome unknown for an event that is nowhere.
+func TestAnOwnersAppendWithEveryNodeDownIsNotSentAndTheOwnerGoesOn(t *testing.T) {
+	c := startAny(t)
+	cl := connect(t, c)
+	formed(t, cl)
+	ctx := context.Background()
+	o, err := cl.Own(ctx, "owned")
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := func(s string) []OwnedEvent { return []OwnedEvent{{1, []byte(s)}} }
+	if _, err := o.Append(ctx, event("a")); err != nil {
+		t.Fatal(err)
+	}
+	for i := range c.addrs {
+		c.kill(i)
+	}
+	for i := range c.addrs { // (its end seen: one written to a connection just killed may have reached it)
+		for cl.at(i).open() != nil {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if _, err := o.Append(ctx, event("b")); !errors.As(err, new(NotSent)) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("every node down: %v; want not sent", err)
+	}
+	for i := range c.addrs {
+		c.start(t, i, nil)
+	}
+	formed(t, cl)
+	var a *OwnerAnswer
+	seq, err := o.Append(ctx, event("b"))
+	if errors.As(err, &a) && a.Code == "reclaim" {
+		if o, err = cl.Own(ctx, "owned"); err != nil {
+			t.Fatal(err)
+		}
+		seq, err = o.Append(ctx, event("b"))
+	}
+	if err != nil || seq != 1 || o.Len() != 2 {
+		t.Fatalf("the nodes started again: stored at %d, %v; want 1", seq, err)
 	}
 }

@@ -108,6 +108,8 @@ struct Sim {
     /// Each writer's batches sent, and the first not acknowledged.
     writers: HashMap<(String, String), u64>,
     retains: Option<u64>,
+    /// Each node's `max_writer_logs_per_stream`.
+    caps: [u64; N as usize],
     /// The batches of a segment.
     fill: usize,
     wiped: Option<u32>,
@@ -270,6 +272,7 @@ impl Sim {
                 each: 1 << 20,
                 all: 1 << 20,
             }),
+            max_writer_logs_per_stream: self.caps[n as usize],
         }
     }
 
@@ -302,6 +305,7 @@ impl Sim {
             deletes: HashMap::new(),
             writers: HashMap::new(),
             retains: (seed % 2 == 1).then_some(40 << 10),
+            caps: [LOGS_MAX as u64; N as usize],
             fill: 12,
             wiped: None,
             rewinds: false,
@@ -3299,6 +3303,97 @@ fn the_state_of_an_edition_is_the_same_on_every_node() {
     }
     assert!(starts > 12 && copies > 0, "{starts} {copies}");
     assert!(noted > 250, "{noted}");
+}
+
+/// Why: an operator changes a cap one node at a time, and starts each again. What a node makes of an entry is
+/// then not to go by its own config: one would hold a writer's batch that is acknowledged, and another would
+/// have refused it, as it applied it or as it read its log again. The leader's cap is the cell's.
+#[test]
+fn a_cap_on_writer_logs_is_the_same_on_nodes_whose_configs_differ() {
+    let (mut starts, mut copies, mut refused) = (0, 0, 0);
+    for seed in 0..12 {
+        let mut s = Sim::new(seed);
+        for i in 0..6_000u32 {
+            // (each node's changes now and then, and it has it as it starts again)
+            if i % 500 == 0 {
+                s.caps[(i / 500 % N) as usize] = 2 + u64::from(i / 500 * 7 % 5);
+            }
+            s.step(true);
+            let n = i / 10 % N;
+            let now = s.clock(n);
+            if i % 10 == 0
+                && let Some(c) = &mut s.nodes[n as usize].core
+            {
+                let (stream, writer) = (format!("many{}", i / 600), format!("v{}", i / 20 % 12));
+                let log = LogId {
+                    stream,
+                    writer,
+                    epoch: 1,
+                };
+                let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+                c.submit(Kind::Append, vec![], b, Req::Delete, now);
+            }
+        }
+        let t = together_then(s, |s| {
+            let of = |n| {
+                let t = &s.core(n).table;
+                let logs = |i: u32| {
+                    let s = t.get(&format!("many{i}"))?;
+                    Some(
+                        s.logs
+                            .iter()
+                            .map(|l| l.writer.to_string())
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                (0..10).map(logs).collect::<Vec<_>>()
+            };
+            let all = [0, 1, 2].map(of);
+            assert_eq!(all[0], all[1], "seed {seed}");
+            assert_eq!(all[1], all[2], "seed {seed}");
+            refused += all[0].iter().flatten().filter(|l| l.len() < 12).count();
+        });
+        starts += t[5];
+        copies += t[2];
+    }
+    assert!(starts > 12 && copies > 0, "{starts} {copies}");
+    assert!(refused > 60, "{refused}");
+}
+
+/// Why: a new cell's clients may be there before its leader's first look at retention, and what a stream has by then
+/// it keeps: the leader says the cap before it takes anything.
+#[test]
+fn a_new_cell_has_its_cap_before_its_first_write() {
+    let mut s = Sim::new(0);
+    s.caps = [2; N as usize];
+    for n in 0..N {
+        s.stop(n);
+        s.start(n);
+    }
+    // (more at each node than the cap, whichever leads)
+    for w in 0..4 * N {
+        let (n, now) = (w % N, s.clock(w % N));
+        let (stream, writer) = ("many".to_string(), format!("v{w}"));
+        let log = LogId {
+            stream,
+            writer,
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        s.core(n)
+            .submit(Kind::Append, vec![], b, Req::Delete, now + 10_000);
+    }
+    for _ in 0..500 {
+        turn(&mut s);
+    }
+    for n in 0..N {
+        let t = &s.core(n).table;
+        assert_eq!(
+            (t.most_logs(), t.get("many").unwrap().logs.len()),
+            (2, 2),
+            "node {n}"
+        );
+    }
 }
 
 /// Why: an entry that rotted, with batches that a stream keeps past the drop to come, may be in no

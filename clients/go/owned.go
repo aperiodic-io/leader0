@@ -155,7 +155,7 @@ func (cl *Client) owner(ctx context.Context, node int, req any, tail []byte) (ow
 	f, err := cl.call(ctx, node, kindOwner, body)
 	// (its node down: the next that takes the dial holds no owner of the claim, and says
 	// whether a newer claim fenced it, or to claim again; nothing is stored)
-	for i := 1; i < len(cl.addrs) && errors.As(err, new(notSent)); i++ {
+	for i := 1; i < len(cl.addrs) && errors.As(err, new(NotSent)); i++ {
 		f, err = cl.call(ctx, (node+i)%len(cl.addrs), kindOwner, body)
 	}
 	if err != nil {
@@ -180,7 +180,7 @@ func (cl *Client) ownerOnce(ctx context.Context, stream string, req any) (int, o
 		node := (start + i) % n
 		var r ownerResp
 		r, _, err = cl.owner(ctx, node, req, nil)
-		if !errors.As(err, new(notSent)) {
+		if !errors.As(err, new(NotSent)) {
 			return node, r, err
 		}
 	}
@@ -198,8 +198,10 @@ func (cl *Client) ownerOnce(ctx context.Context, stream string, req any) (int, o
 func (cl *Client) Own(ctx context.Context, stream string) (*Owner, error) {
 	fenced := false
 	epoch := epochNow()
+	var err error
 	for tries := len(cl.addrs); ; {
-		o, err := cl.Takeover(ctx, stream, epoch)
+		o, e := cl.Takeover(ctx, stream, epoch)
+		err = lastOf(err, e)
 		var r *Refused
 		switch {
 		case err == nil || ctx.Err() != nil || errors.As(err, new(*OwnerAnswer)):
@@ -242,9 +244,10 @@ func (o *Owner) Len() uint64 { return o.len }
 
 // Append appends events at the next sequence numbers: the first of them, once a majority of
 // the stream's nodes hold the log through it. A refused append (a *Refused: a newer owner, a
-// delete) stores nothing a reader will read. Any other failure (the node lost, an outcome it
-// does not know) is an outcome not known (ErrOutcomeUnknown, as every append of the owner after
-// it), which leaves the owner to take over again (a new Owner), and read.
+// delete) stores nothing a reader will read. One no node could be dialled for was sent nothing,
+// and the owner takes another (rule R8). Any other failure (the node lost, an outcome it does not
+// know) is an outcome not known (ErrOutcomeUnknown, as every append of the owner after it), which
+// leaves the owner to take over again (a new Owner), and read.
 func (o *Owner) Append(ctx context.Context, events []OwnedEvent) (uint64, error) {
 	return o.append(ctx, events, false)
 }
@@ -380,8 +383,9 @@ func (o *Owner) append(ctx context.Context, events []OwnedEvent, ckpt bool) (uin
 	r, _, err := o.cl.owner(ctx, o.node, req, b)
 	var answer *OwnerAnswer
 	switch {
-	case errors.As(err, &answer) && answer.Code != "unknown", errors.As(err, new(*Refused)):
-		// (refused: nothing stored, and the claim is over)
+	case errors.As(err, &answer) && answer.Code != "unknown", errors.As(err, new(*Refused)),
+		errors.As(err, new(NotSent)): // (Client.owner's last: one that took the dial ends it there)
+		// (refused, the claim over, or no node dialled: nothing stored)
 		o.poisoned = false
 		return 0, err
 	case err != nil:

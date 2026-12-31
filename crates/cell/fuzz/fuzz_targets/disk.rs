@@ -25,6 +25,7 @@ fn open(b: &[u8]) {
         keeps: Default::default(),
         archive: None,
         shares: Default::default(),
+        max_writer_logs_per_stream: leader0_cell::table::LOGS_MAX as u64,
     };
     let _ = Core::<()>::open(cfg, 7);
 }

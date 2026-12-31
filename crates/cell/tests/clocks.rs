@@ -2,6 +2,7 @@
 //! crates/models/src/cell_log.rs): the engine and its clocks, with no network.
 use leader0_cell::clock::Clocks;
 use leader0_cell::core::{Config, Core, Out, form_alone};
+use leader0_cell::table::LOGS_MAX;
 use leader0_cell::{op::Kind, seg};
 use leader0_wire::proto::{Batch, LogId};
 use std::path::Path;
@@ -33,6 +34,7 @@ impl Leader<'_> {
             waits_ms: 1000,
             dedup: None,
             keeps: [("s".to_string(), Some((1 << 40, Some(HOUR))))].into(),
+            max_writer_logs_per_stream: LOGS_MAX as u64,
         };
         Leader(Core::open(cfg, 5 << 32).unwrap(), dir, 0)
     }
