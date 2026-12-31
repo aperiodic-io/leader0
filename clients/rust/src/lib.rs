@@ -110,7 +110,8 @@ impl Error {
 
     /// The node that runs an owner's claim holds it no more (it restarted: `reclaim`):
     /// nothing of the request was stored, and the caller claims again (`Client::own`), which
-    /// fences the old claim. A request no node could be dialled for is `not_sent`, not this.
+    /// fences the old claim. A request no node could be dialled for is `not_sent`, not this:
+    /// a caller that claims again when the claim's node is down asks for both.
     pub fn reclaim(&self) -> bool {
         let code = self.downcast_ref::<owned::OwnerAnswer>().map(|a| a.0);
         code == Some(proto::OwnerCode::Reclaim)
@@ -152,6 +153,19 @@ mod props_error_classes {
         )));
         assert!(!other.reclaim(), "seq_mismatch: not reclaim()");
         assert!(!other.not_sent(), "seq_mismatch: not not_sent()");
+    }
+
+    /// Why: an owner's append no node could be dialled for stored nothing (R8): it is
+    /// `not_sent`, not an outcome unknown, and the owner takes the next one.
+    #[tokio::test]
+    async fn an_owner_s_append_no_node_could_be_dialled_for_is_not_sent() {
+        let mc = MeshClient::new(vec!["tcp://127.0.0.1:1".parse().unwrap()], "t".into()).unwrap();
+        let mut o = owned::Owner::held(mc, 0, "s", 3, 1, None);
+        for _ in 0..2 {
+            let e = o.append(&[(0, b"x")]).await.unwrap_err();
+            assert!(e.not_sent() && !e.outcome_unknown(), "{e:#}");
+            assert!(!e.reclaim() && !o.is_poisoned(), "{e:#}");
+        }
     }
 }
 

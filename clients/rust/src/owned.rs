@@ -242,7 +242,8 @@ impl Owner {
 
     /// Appends `events` (time in µs, payload) at the next sequence numbers: the first of them
     /// once a majority of the stream's nodes hold the log through it. A refused append
-    /// (`Refused`: a newer owner, a delete) stores nothing a reader will read. Any other
+    /// (`Refused`: a newer owner, a delete) stores nothing a reader will read, nor does one
+    /// that reached no node (`Error::not_sent`), which the owner may send again. Any other
     /// failure (the node lost, an outcome it does not know) is an outcome not known
     /// (`Error::outcome_unknown`): the owner takes no other append and its caller takes over
     /// again (a new `Owner`), and reads.
@@ -316,7 +317,10 @@ impl Owner {
             Err(e) => {
                 let code = e.downcast_ref::<OwnerAnswer>().map(|a| a.0);
                 let unknown = code.is_none_or(|c| c == OwnerCode::Unknown);
-                self.poisoned = unknown && e.downcast_ref::<Refused>().is_none();
+                // (no node could be dialled: nothing was sent, clients/ARCHITECTURE.md R8)
+                let settled =
+                    e.downcast_ref::<Refused>().is_some() || e.downcast_ref::<NotSent>().is_some();
+                self.poisoned = unknown && !settled;
                 // (sent and not answered, or answered unknown: `Error::outcome_unknown`)
                 return Err(match self.poisoned {
                     true => crate::OutcomeUnknown::append(format!("{e:#}")).into(),

@@ -8,7 +8,7 @@ Python                      Go                          Rust
 :class:`Reclaim`            ``*OwnerAnswer`` reclaim    ``reclaim()``
 :class:`OutcomeUnknown`     ``ErrOutcomeUnknown``       ``outcome_unknown()``
 :class:`StillInFlight`      ``ErrStillInFlight``        (the batch kept)
-:class:`NotSent`            ``notSent``                 ``NotSent``
+:class:`NotSent`            ``notSent``                 ``not_sent()``
 :class:`OldProtocol`        ``ErrOldProtocol``          the hello's error
 :class:`Closed`             ``ErrClosed``
 ==========================  ==========================  ========================
