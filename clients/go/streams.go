@@ -121,8 +121,8 @@ func (cl *Client) controlRaw(ctx context.Context, start int, body []byte) ([]byt
 	n := len(cl.addrs)
 	var err error
 	for i := range n {
-		var f frame
-		if f, err = cl.call(ctx, (start+i)%n, kindControl, body); err == nil {
+		f, e := cl.call(ctx, (start+i)%n, kindControl, body)
+		if err = lastOf(err, e); err == nil {
 			if f.kind != kindControlResp {
 				err = fmt.Errorf("leader0: unexpected frame kind %d", f.kind)
 				continue

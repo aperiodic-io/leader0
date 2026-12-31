@@ -198,8 +198,10 @@ func (cl *Client) ownerOnce(ctx context.Context, stream string, req any) (int, o
 func (cl *Client) Own(ctx context.Context, stream string) (*Owner, error) {
 	fenced := false
 	epoch := epochNow()
+	var err error
 	for tries := len(cl.addrs); ; {
-		o, err := cl.Takeover(ctx, stream, epoch)
+		o, e := cl.Takeover(ctx, stream, epoch)
+		err = lastOf(err, e)
 		var r *Refused
 		switch {
 		case err == nil || ctx.Err() != nil || errors.As(err, new(*OwnerAnswer)):

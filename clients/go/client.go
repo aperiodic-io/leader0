@@ -782,9 +782,11 @@ func (c *conn) closed() bool {
 	}
 }
 
-// NotSent is a request's error when node i could not be dialled: it was sent nothing, unlike
-// one sent and not answered, which it may have applied (Rust's leader0_wire NotSent).
-// Use errors.As to test for it: a caller may send the request again, nothing was applied.
+// NotSent is a request's error when no node it was for could be dialled (or answered the hello): it
+// was sent nothing, so nothing was applied and its caller may send it again (rule R5, Rust's
+// leader0_wire NotSent). One sent and not answered may have been applied, and is not one:
+//
+//	if errors.As(err, new(leader0.NotSent)) { ... }
 type NotSent struct{ error }
 
 func (e NotSent) Unwrap() error { return e.error }
@@ -793,6 +795,15 @@ func (e NotSent) Unwrap() error { return e.error }
 func cause(err error) error {
 	for ns := (NotSent{}); errors.As(err, &ns); {
 		err = ns.error
+	}
+	return err
+}
+
+// lastOf is err, of the last attempt so far of a request sent to one node after another, `before` that
+// of those before it: NotSent only if none of them was sent.
+func lastOf(before, err error) error {
+	if before != nil && !errors.As(before, new(NotSent)) {
+		return cause(err)
 	}
 	return err
 }
@@ -1000,8 +1011,8 @@ func (cl *Client) control(ctx context.Context, start int, req control) (int, con
 	n := len(cl.addrs)
 	for i := range n {
 		node := (start + i) % n
-		var f frame
-		if f, err = cl.call(ctx, node, kindControl, body); err == nil {
+		f, e := cl.call(ctx, node, kindControl, body)
+		if err = lastOf(err, e); err == nil {
 			var r controlResp
 			if f.kind != kindControlResp {
 				err = fmt.Errorf("leader0: unexpected frame kind %d", f.kind)

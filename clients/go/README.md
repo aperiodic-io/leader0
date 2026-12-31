@@ -99,6 +99,12 @@ three:
   `Sync` again to wait for it. A node that could not be dialled was sent nothing: a batch refused
   after such attempts alone is refused, not of an outcome unknown.
 
+An owner's append, a delete, a commit or a read has one more: `NotSent`, no node could be dialled (or
+answered the hello). Nothing was sent, so nothing was applied, and it is yours to send again; an owner
+goes on (`errors.As(err, new(leader0.NotSent))`). One that a node took and did not answer is not
+`NotSent`: it may have been applied. A producer's batch is never told `NotSent`: the producer sends
+it again itself.
+
 Every attempt carries the batch's very bytes, so a retry is stored once. Each round of attempts
 over the nodes waits longer than the one before (25 ms, doubled to 1 s, with jitter), so a node
 that answers "not now" is not flooded.
