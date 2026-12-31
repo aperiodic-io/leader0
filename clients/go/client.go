@@ -841,7 +841,7 @@ func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, er
 		c, err = cl.link(ctx, i, d)
 	}
 	if err != nil {
-		return frame{}, err
+		return frame{}, notSent{err}
 	}
 	if cl.AppendWindow <= 0 {
 		return cl.call(ctx, i, kindAppend, body)
@@ -1114,7 +1114,8 @@ func (t *tries) settle(f frame, err error) (bool, error) {
 		// a deployment to fix, not a node to fail over from (it was sent nothing)
 		return true, err
 	case err != nil:
-		t.last, t.unknown = err, true
+		t.last = err
+		t.unknown = t.unknown || !errors.As(err, new(notSent))
 	case f.kind != kindAck || ackLen(f.body) != len(f.body):
 		t.unknown = true
 		t.last = fmt.Errorf("leader0: bad ack (kind %d, %d bytes)", f.kind, len(f.body))

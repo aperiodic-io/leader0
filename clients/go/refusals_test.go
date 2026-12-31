@@ -92,6 +92,43 @@ func TestARefusalAfterAnAttemptOfUnknownOutcomeIsTheOutcomeUnknown(t *testing.T)
 	}
 }
 
+// Why (R5): a request whose node could not be dialled was sent nothing, so it never makes an
+// append's outcome unknown. A refusal after it is a refusal of the batch (nothing may be
+// stored), not an outcome unknown; and a notSent error settles nothing itself.
+func TestANodeThatCannotBeDialledWasSentNothing(t *testing.T) {
+	// settle directly: a notSent error does not make the outcome unknown
+	for _, before := range []bool{false, true} {
+		tr := &tries{attempt: 1, unknown: before}
+		done, err := tr.settle(frame{}, notSent{errors.New("dial failed")})
+		if done || err != nil {
+			t.Fatalf("settled %v, %v; want not settled, no error yet", done, err)
+		}
+		if tr.unknown != before {
+			t.Fatalf("unknown %v (was %v); want unchanged by a notSent error", tr.unknown, before)
+		}
+	}
+
+	// end to end: a refusal after a node that could not be dialled is refused, not unknown
+	live, _ := frameServer(t, func(kind byte, _ []byte) (byte, []byte, bool) {
+		return kindAck, []byte{ackByID | 4, 0, 0, 0, 0, 0, 0, 0}, true // Rejected
+	})
+	dead := "tcp://127.0.0.1:1"
+	cl, err := Connect([]string{dead, live}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	// find a stream whose preferred node is the dead one (index 0)
+	s := "s0"
+	for i := 0; cl.preferred(s) != 0; i++ {
+		s = "s" + string(rune('a'+i))
+	}
+	err = cl.append(context.Background(), cl.preferred(s), []byte("batch"), 2)
+	if !errors.Is(err, ErrRefused) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("%v; want refused, not the outcome unknown: the dead node was sent nothing", err)
+	}
+}
+
 // Why (fails_younger): batches of the epoch younger than a refused one lie past its gap, stored
 // or not: told acked, they would never be read (MC_pipeline_refused). They are told refused.
 func TestPastARefusedBatchTheYoungerOfItsEpochAreToldRefused(t *testing.T) {
