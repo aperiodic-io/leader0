@@ -21,7 +21,7 @@ Feature: A reader follows a session live and resumes where it stopped
 
   # A reader waits on its tail rather than polling: it is sent nothing while the stream
   # is quiet, and an event as soon as one is stored.
-  @node
+  @core
   Scenario: A tail of a quiet stream waits, and gets an append as soon as it is stored
     Given a 1-node cluster with 1 MiB segments
     When a reader tails stream "acme/quiet" from its start through node 0
@@ -35,7 +35,7 @@ Feature: A reader follows a session live and resumes where it stopped
   # A feed with no position (of every stream on the node, or one stream from its start or
   # from now by the node's log, as an older client asks) has nothing to resume from, and of
   # every stream it is every tenant's: each node refuses it, saying what a feed needs.
-  @node
+  @core
   Scenario: A feed without a position is refused, and a tail from a cursor is not
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 10 batches of 500 bytes to stream "acme/session-1" with 1 copy

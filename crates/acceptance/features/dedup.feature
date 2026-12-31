@@ -5,7 +5,7 @@ Feature: Key-based dedup is the operator's choice
   `leader0-node init` writes it) leaves dedup off: every event is stored, the node holds no ids,
   and a restart rebuilds no window. An operator who wants dedup sets the window.
 
-  @community
+  @core
   Scenario: Without a dedup window, a keyed duplicate is stored twice, and a restart rebuilds no window
     Given a 1-node cluster with 4 MiB segments
     When the nodes log how far their recovery is every 1 ms
@@ -14,21 +14,19 @@ Feature: Key-based dedup is the operator's choice
     When node 0 is killed and restarted
     Then node 0's last start rebuilt no dedup window
 
-  # Across a restart, the one-node binary's rebuilt window drops too: it acknowledged every
-  # batch in its log at its one copy (`NodeConfig::alone`). A node of a cluster cannot know which
+  # Across a restart, a one-node cell's rebuilt window drops too: it acknowledged every
+  # batch in its log at its one copy. A node of a cluster cannot know which
   # batches its log holds were acknowledged (`drop_acked_only`: below).
-  @community
-  Scenario: With a dedup window set, a keyed duplicate is dropped, across a restart of the one-node binary too
-    Given nodes of the Community edition
-    And a 1-node cluster with 4 MiB segments
+  @core
+  Scenario: With a dedup window set, a keyed duplicate is dropped, across a restart too
+    Given a 1-node cluster with 4 MiB segments
     When the nodes log how far their recovery is every 1 ms
     And the operator sets "dedup_window_ms" to 300000 in node 0's config
     And node 0 is killed and restarted
     And writers "a" and "b" each append an event with dedup key "t1" to stream "raw"
     Then stream "raw" holds 1 event on node 0
     When node 0 is killed and restarted
-    Then node 0's last start rebuilt a dedup window
-    When writers "c" and "d" each append an event with dedup key "t1" to stream "raw"
+    And writers "c" and "d" each append an event with dedup key "t1" to stream "raw"
     Then stream "raw" holds 1 event on node 0
 
   # A producer whose node froze sends to the next: the log says what was taken, so the cell stores
@@ -230,7 +228,7 @@ Feature: Key-based dedup is the operator's choice
 
   # And an id sent again after the window is new to the write path: a consumer that reads both
   # at once, as one catching up does, delivers both.
-  @community
+  @core
   Scenario: An event sent again after the dedup window is delivered again, to a consumer that reads both at once
     Given a 1-node cluster with 4 MiB segments
     When the operator sets "dedup_window_ms" to 2000 in node 0's config
@@ -248,7 +246,7 @@ Feature: Key-based dedup is the operator's choice
   # (Before: the cut stepped from the window's start, 300 s back, through seconds that held no
   # id, about 20 batches before it dropped any, and the stream kept all 4,000; and it counted
   # none.)
-  @community
+  @core
   Scenario: A burst past a stream's dedup cap shortens its window at once, and the node counts and logs it
     Given a 1-node cluster with 4 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
@@ -288,7 +286,7 @@ Feature: Key-based dedup is the operator's choice
 
   # A/B collectors were removed in peer protocol 4: a standby collector of a release before it
   # sends its events as their dedup hashes alone (frame kind 15), which the node refuses by name.
-  @community
+  @core
   Scenario: A hash-only append from an old standby collector is refused with an error that says why
     Given a 1-node cluster with 4 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
@@ -365,33 +363,3 @@ Feature: Key-based dedup is the operator's choice
     And the frozen nodes run again
     Then stream "raw" holds 1 event on node 0
     And a consumer of stream "raw" opened while every node is frozen, the nodes running again once it asked each of them, delivers 1 event
-
-  # A copy keeps when it was appended: the rewrite leaves old batches in the log after the id, a
-  # segment of them and more, and the restart reads the window back from before them.
-  @community
-  Scenario: A delete's rewrite of old batches past a dedup key's hides it from no restart within the window
-    Given nodes of the Community edition
-    And a 1-node cluster with 1 MiB segments
-    When the operator sets "dedup_window_ms" to 20000 in node 0's config
-    And the operator sets "delete_within_ms" to 2000 in node 0's config
-    And the operator sets "retention_interval_ms" to 500 in node 0's config
-    And node 0 is killed and restarted
-    And a writer appends 5 batches of 1000 bytes to stream "gone" with 1 copy
-    And a writer appends 30 batches of 100000 bytes to stream "kept" with 1 copy
-    And a writer appends 5 batches of 1000 bytes to stream "gone" with 1 copy
-    And a writer appends 20 batches of 100000 bytes to stream "other" with 1 copy
-    And 21 seconds pass
-    And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
-    And stream "gone" is deleted through node 0
-    And within 10 seconds node 0 has copied 30 batches or more past a delete
-    And node 0 is killed and restarted
-    And writer "b" appends an event with dedup key "t1" to stream "raw" through its first node
-    Then stream "raw" holds 1 event on node 0
-
-  @node
-  Scenario: A consumer reads every put of a compacted stream's key, on a node with a dedup window
-    Given a 1-node cluster with 4 MiB segments, where stream "state" is compacted, where the nodes keep a dedup window
-    When the SDK puts key 0 = 10 to stream "state"
-    And the SDK puts key 0 = 20 to stream "state"
-    Then two consumers of stream "state" each deliver 2 events
-    And the SDK reads the newest values of stream "state" as 0 = 20

@@ -29,6 +29,18 @@
 //!     an answer for that already, and acknowledge it once its own disk is done.
 //!   - `lets_go`: but if that one says later that it has less, its own disk went back, and what was
 //!     acknowledged is with the third (off: a cell may wait for ever for what nobody has).
+//!   - `keeps_match`: a leader does not fill again a node whose log lacks what that leader counted
+//!     as its and committed (`Core::keeps_match`): its next heartbeat names that, and the node ends
+//!     (`Short`). `Loud`: no leader fills such a node, so a disk that lost what it synced says so
+//!     while the leader that heard it leads (off: Raft's leader, out of touch with it, fills it
+//!     from where its log ends, and it runs on).
+//!   - `ends_first`: only where that heartbeat ends it, its log shorter than that. One whose log is
+//!     other there instead (a copy put back, with an old term's entries) is filled as before.
+//!     `Stalls`: a node that a leader neither fills nor ends (off: it waits for another leader).
+//!     With both on, the model holds back exactly where the heartbeat ends the node, so `Loud`
+//!     and `Stalls` restate the switches; what is checked is that the other invariants hold
+//!     with the fills it skips. The model goes by the follower's real end, which the leader does
+//!     not know: the code's test of the answer's hint, and its 5 ticks, are not modelled.
 //!
 //! What this costs: with one node gone, another that starts waits for it (`MC_rewind_one_down`). With
 //! `goes_on`, it waits for a while alone, and then goes by those it hears. That is safe while the copy
@@ -147,6 +159,8 @@ struct Rewind {
     lazy: bool,
     says_all: bool,
     lets_go: bool,
+    keeps_match: bool,
+    ends_first: bool,
     goes_on: bool,
     counts_away: bool,
     with_another: bool,
@@ -172,6 +186,8 @@ const REWIND: Rewind = Rewind {
     lazy: false,
     says_all: true,
     lets_go: true,
+    keeps_match: true,
+    ends_first: true,
     goes_on: false,
     counts_away: true,
     with_another: true,
@@ -285,6 +301,17 @@ impl Rewind {
         };
         let follows = (0..NODES).filter(|&f| f != l && hears(f));
         for f in follows.clone() {
+            // (rule `keeps_match`: a node whose log lacks what this leader counted as its and
+            // committed lost it from its disk. It is not filled again: the heartbeat ends it)
+            if self.holds_back(me, &s.nodes[f], f) {
+                continue;
+            }
+            if self.beats_end(me, &s.nodes[f], f) && self.asks("Loud") {
+                out.push(State {
+                    broke: Some("Loud"),
+                    ..*s
+                });
+            }
             let mut ns = *s;
             let to = &mut ns.nodes[f];
             if to.disk.term < of.term {
@@ -365,6 +392,28 @@ impl Rewind {
             let broke = Some("ReadsAcked");
             out.push(State { broke, ..*s });
         }
+    }
+
+    /// Whether `to` lacks, of what leader `me` counts as `f`'s and committed, an entry.
+    fn lost(&self, me: &Node, to: &Node, f: usize) -> bool {
+        let c = me.matched[f].min(me.commit) as usize;
+        to.disk.log[..c] != me.disk.log[..c]
+    }
+
+    /// Whether `me`'s next heartbeat ends `to`, having lost what it was counted on for: its commit
+    /// is past the end of `to`'s log (`Short`).
+    fn beats_end(&self, me: &Node, to: &Node, f: usize) -> bool {
+        self.lost(me, to, f) && me.matched[f].min(me.commit) > to.disk.len
+    }
+
+    /// Whether `me` does not fill `to` again (rule `keeps_match`): only where its heartbeat ends it
+    /// (`ends_first`; off: wherever it lost what it was counted on for).
+    fn holds_back(&self, me: &Node, to: &Node, f: usize) -> bool {
+        let lost = match self.ends_first {
+            true => self.beats_end(me, to, f),
+            false => self.lost(me, to, f),
+        };
+        self.keeps_match && lost
     }
 
     fn asks(&self, what: &str) -> bool {
@@ -504,6 +553,23 @@ impl Model for Rewind {
         if self.asks("NoLostAck") && nodes.any(|n| n.role == Role::Leader && lacks(n)) {
             return Err("NoLostAck");
         }
+        // A node that lost what its leader counted on, which that leader neither fills again nor
+        // ends: its heartbeat's commit is within the node's log (rule `keeps_match`)
+        for (l, me) in s
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|n| n.1.role == Role::Leader)
+        {
+            for (f, to) in s.nodes.iter().enumerate().filter(|&(f, _)| f != l) {
+                let here = s.away() >> f & 1 == 0 && to.disk.term <= me.disk.term;
+                let here = here && (!self.quiet || self.ready(to));
+                let stuck = self.holds_back(me, to, f) && !self.beats_end(me, to, f);
+                if here && stuck && self.asks("Stalls") {
+                    return Err("Stalls");
+                }
+            }
+        }
         // Two that say so (a node that is gone could have, before)
         let shows = |n: &Node, i: usize, e: u8| i < n.commit as usize && n.disk.log[i] == e;
         let short = |a: &Node, b: &Node| {
@@ -586,5 +652,46 @@ pub fn cases() -> Vec<Case> {
         "MC_rewind_says_synced", Some("NoLostAck"), false, Rewind { lazy: true, says_all: false, of: Some("NoLostAck"), ..REWIND };
         "MC_rewind_one_down", Some("Serves"), false, Rewind { rewinds: false, starts: 1, downs: 1, serves: true, ..REWIND };
         "MC_rewind_two_faults", Some("NoLostAck"), false, Rewind { downs: 1, goes_on: true, of: Some("NoLostAck"), ..REWIND };
+        "MC_rewind_fills_lost", Some("Loud"), false, Rewind { keeps_match: false, of: Some("Loud"), ..REWIND };
+        "MC_rewind_holds_back_all", Some("Stalls"), false, Rewind { ends_first: false, of: Some("Stalls"), ..REWIND };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The verdicts of the configs of `keeps_match` and `ends_first`, and the states each went
+    /// through to it: a step or an invariant changed changes one of them (cargo-mutants runs
+    /// tests, not `pr`).
+    #[test]
+    fn a_lost_tail_is_held_back_only_where_a_heartbeat_ends_it() {
+        let names = [
+            "cell_rewind/MC_rewind",
+            "cell_rewind/MC_rewind_lazy",
+            "cell_rewind/MC_rewind_fills_lost",
+            "cell_rewind/MC_rewind_holds_back_all",
+        ];
+        let got: Vec<_> = cases()
+            .iter()
+            .filter(|c| names.contains(&c.name))
+            .map(|c| {
+                let r = (c.run)();
+                (c.name, r.violated, r.distinct)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("cell_rewind/MC_rewind", None, 151_047),
+                ("cell_rewind/MC_rewind_lazy", None, 276_024),
+                ("cell_rewind/MC_rewind_fills_lost", Some("Loud"), 36_518),
+                (
+                    "cell_rewind/MC_rewind_holds_back_all",
+                    Some("Stalls"),
+                    114_545
+                ),
+            ]
+        );
     }
 }

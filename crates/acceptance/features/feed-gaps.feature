@@ -5,7 +5,7 @@ Feature: A feed of several streams holds a bounded number of batches behind gaps
   (`max_held_batches_per_feed`). Past it the feed ends, saying why, and the node's log says so
   too; its client opens it again, and the feed holds afresh from none.
 
-  @node
+  @core
   Scenario: A feed that would hold past its cap behind a writer's gap ends, saying why
     Given a 1-node cluster with 1 MiB segments, where a feed holds at most 4 batches behind gaps
     When a client follows stream "s" with one feed

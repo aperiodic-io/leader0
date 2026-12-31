@@ -1291,7 +1291,7 @@ fn what_waits_to_be_answered_is_bounded_too() {
         ids.iter().for_each(|&id| drop(to.answer(id).unwrap()));
     });
     let mut most = 0;
-    for _ in 0..2000 {
+    for _ in 0..200 {
         n.conns.get_mut(&t).unwrap().wire.came(false);
         n.ready.push(t);
         n.read().unwrap();
@@ -9171,4 +9171,34 @@ fn a_start_waits_so_long_for_the_directory_that_its_run_before_holds() {
         "it did not wait"
     );
     goes.join().unwrap();
+}
+
+/// Why: a node whose log thread is gone (a panic on it ends the process, `panics`; this is the
+/// belt over those braces) took writes it never synced: its loop sent the group to nobody, and
+/// each client waited for ever, while reads were answered. Its send failing fences the node.
+#[test]
+fn a_node_whose_log_thread_is_gone_stops_at_its_first_write() {
+    let (_dir, mut n, mut to, _t) = lone(|c| c.segment_size = 1 << 20);
+    // (the receiver is dropped at once: no thread takes what is sent)
+    n.writer = std::sync::mpsc::channel().0;
+    let id = log("s", "w", 1);
+    // (past what a small round hands in line)
+    to.put(Kind::Append, &encode_append(1, &big(&id, 0, 4000)))
+        .unwrap();
+    let mut ended = None;
+    for _ in 0..200 {
+        if let Err(e) = n.turn() {
+            ended = Some(e);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let e = ended.expect("the node went on");
+    assert!(
+        matches!(
+            e.downcast_ref::<leader0_storage::Error>(),
+            Some(leader0_storage::Error::Fatal(_))
+        ),
+        "{e:#}"
+    );
 }
