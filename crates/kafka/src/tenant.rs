@@ -275,11 +275,11 @@ impl Tenant {
         // (a pooled socket may see the node's restart before the node can say to claim again:
         // the read is tried once more on the same claim)
         let result = match owner.read(from, limit).await {
-            Err(e) if !e.reclaim() => owner.read(from, limit).await,
+            Err(e) if !e.reclaim() && !e.not_sent() => owner.read(from, limit).await,
             result => result,
         };
         match result {
-            Err(e) if e.reclaim() => {
+            Err(e) if e.reclaim() || e.not_sent() => {
                 *owner = self.takeover(stream).await?;
                 Ok(owner.read(from, limit).await?)
             }

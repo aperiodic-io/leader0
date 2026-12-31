@@ -56,8 +56,8 @@ pub async fn epoch_above(w: &mut Mesh, owner: String, other: String) {
 }
 
 /// `op` on owner's owner of `stream`; once more after it claims the stream again if the node
-/// that ran its owner restarted or is down (`Error::reclaim`: nothing was stored), as an owner
-/// does.
+/// that ran its owner restarted (`Error::reclaim`) or is down (`Error::not_sent`), nothing stored
+/// either way, as an owner does.
 pub async fn reclaiming<T>(
     w: &mut Mesh,
     owner: &str,
@@ -66,7 +66,7 @@ pub async fn reclaiming<T>(
 ) -> leader0_client::Result<T> {
     let o = w.owned.owners.get_mut(owner).expect("an owner");
     match op(o).await {
-        Err(e) if e.reclaim() => {
+        Err(e) if e.reclaim() || e.not_sent() => {
             let o = sdk(w).own(stream).await?;
             let o = w
                 .owned
