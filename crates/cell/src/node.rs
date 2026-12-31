@@ -269,11 +269,6 @@ impl Conn {
         self.holds() - (!matches!(self.end, End::Http) as usize) * self.wire.text().len()
     }
 
-    /// It has none begun, or one that claims no more than a page's request.
-    fn small_frame(&self) -> bool {
-        small_claim(self.wire.text())
-    }
-
     fn of_client(&self) -> bool {
         !matches!(self.end, End::Peer(_) | End::Dialled(..))
     }
@@ -2517,7 +2512,12 @@ impl Node {
             // (past the bound: one frame, the most it may be, and no more, of the one that has most of it;
             // those that give no more of theirs are closed in time, `STALLED`, and each of them would take
             // another's turn to lead. And a little more for the small frames of those who wait behind them)
-            let most = kept_back(held, self.all_out, leader == Some(t), c.small_frame());
+            let most = kept_back(
+                held,
+                self.all_out,
+                leader == Some(t),
+                small_claim(c.wire.text()),
+            );
             // (who has yet to say that it is a peer has nothing decompressed)
             let full = full || (over || most) && client;
             let before = if client { c.holds() } else { 0 };
