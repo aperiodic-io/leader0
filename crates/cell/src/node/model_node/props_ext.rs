@@ -2,19 +2,15 @@
 //! a list column, its rows split, sorted, its events decoded where they say so, and each of
 //! its steps counted), against what Core alone does (`NoExt`).
 //!
-//! Ported from `crates/node/src/export_tests/props_ext.rs` to the cell's `Host`. The old
-//! file's third test (`a_build_s_kind_takes_part_in_each_step_of_a_pass`) drove export passes
-//! on demand through `LocalNode::export_pass_at`; a cell runs its passes on the export thread
-//! (`crate::export::Export::start`), so that test has no counterpart here yet. Its invariants
-//! (a kind's hooks take part in each step, its table is read back in its order) are covered
-//! by the first two tests and by `model_export.rs`'s table checks.
+//! `crates/node/src/export_tests/props_ext.rs` on the cell's `Host`: a pass is made on demand
+//! (`Exporter::pass`, as the export thread's `step` makes it), its asks run by the node's thread.
 
 use super::*;
 use anyhow::{Result, ensure};
 use leader0_export::config::NOT_IN_BUILD;
 use leader0_export::export::{
-    Column, ExportConfig, ExportKind, Exporter, Ext, Host, NoExt, Part, Row, Source, State, row,
-    text,
+    Column, ExportConfig, ExportKind, Exporter, Ext, Host, NoExt, Part, Row, Source, State, Val,
+    row, scan, text,
 };
 use leader0_export::export::{Kind as ExportColumnKind, Table as ExportTable};
 use object_store::path::Path;
@@ -180,7 +176,7 @@ async fn a_named_kind_is_refused_by_core_and_its_hooks_are_nothing() {
 }
 
 /// Why: a build's decoder that starts inside what it encoded sends the reader back to
-/// where it can start (`Ext::decode`'s `Err`), holding nothing of the batch; and an event
+/// where it can start (`Ext::decode`'s second), holding nothing of the batch; and an event
 /// with none of a column's fields holds that column null, not a row short of it.
 #[tokio::test]
 async fn a_kind_s_decoder_sends_its_reader_back_and_a_missing_field_is_null() {
@@ -204,4 +200,80 @@ async fn a_kind_s_decoder_sends_its_reader_back_and_a_missing_field_is_null() {
     let rows: Vec<_> = st.rows.values().flatten().collect();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].cols, [None, None]);
+}
+
+/// Why: a build's kind takes part in each step of a pass where its hooks say (its table
+/// where it puts it, its sources and list columns, its rows split and sorted, its steps
+/// before the table is read, around a commit and at the end), and its encoded events are
+/// decoded on any export: the table holds what it says, in Core's format.
+#[test]
+fn a_build_s_kind_takes_part_in_each_step_of_a_pass() {
+    let table = tempfile::tempdir().unwrap();
+    let class = StreamConfig {
+        export: true,
+        ..Default::default()
+    };
+    let (dir, mut n, mut to, _) = lone(|c| c.streams = [("s".into(), class.clone())].into());
+    let x = serde_json::json!({ "url": url(table.path()), "kind": "fake", "max_delay_ms": 0, "compact_files": 2, "compact_grace_ms": 0 });
+    let x = Exporter::<Fake>::open_as(&serde_json::from_value(x).unwrap()).unwrap();
+    let db = leader0_export::summary::Db::open(&dir.path().join("a.redb"), 1 << 20).unwrap();
+    // (a node is its loop's: the host's asks are run by this thread, the pass by another)
+    let (tx, asks) = std::sync::mpsc::channel::<crate::export::Ask>();
+    let tx = parking_lot::Mutex::new(tx);
+    let send = Box::new(move |f| tx.lock().send(f).is_ok());
+    let host = crate::export::host(n.cfg.clone(), db, send);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let pass = |n: &Node| {
+        std::thread::scope(|s| {
+            let made = s.spawn(|| rt.block_on(x.pass(&host, leader0_wire::cursor::now_ms())));
+            while !made.is_finished() {
+                if let Ok(f) = asks.recv_timeout(Duration::from_millis(10)) {
+                    f(n);
+                }
+            }
+            made.join().unwrap().unwrap();
+        })
+    };
+    // (no log is noted by hand: the host says which got something, `held` and `appended`)
+    for seq in 0..2u64 {
+        let p = format!("enc:{{\"n\":{seq},\"l\":[\"a\",{seq}]}}");
+        let events = [(1_796_428_800_000_000, p.as_bytes())];
+        let b = Batch::encode(&log("s", "w", 1), seq, &events).unwrap();
+        to.put(Kind::Append, &encode_append(1, &b)).unwrap();
+        until("it is applied", || {
+            n.turn().unwrap();
+            let s = n.core.table.get("s");
+            s.is_some_and(|s| s.logs.iter().any(|l| l.next == seq + 1))
+        });
+        pass(&n);
+    }
+    let steps = rt.block_on(x.state.lock())["_"].side.0.clone();
+    let want = [
+        ("commit", 2),
+        ("decode", 2),
+        ("open", 1),
+        ("put", 2),
+        ("tidy", 2),
+    ];
+    assert_eq!(steps, BTreeMap::from(want));
+    // (a pass with no rows and none of the kind's removes due commits nothing)
+    let commits = x.stats.commits.load(Relaxed);
+    pass(&n);
+    assert_eq!(x.stats.commits.load(Relaxed), commits);
+    // (merged into one file at the second pass, its rows sorted by the kind's order)
+    let got = rt.block_on(scan(&url(&table.path().join("t")))).unwrap();
+    let rows: Vec<_> = got.into_iter().map(|r| r.1).collect();
+    assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 0]);
+    assert_eq!(rows[1].payload, b"split");
+    let l = |seq: &str| Some(Val::List(vec!["a".into(), seq.into()]));
+    assert_eq!(rows[1].cols, [Some(Val::Long(0)), l("0")]);
+    assert_eq!(rows[0].cols, [Some(Val::Long(1)), l("1")]);
+    // (a table the kind did not make, refused by it before Core's own check)
+    let other = serde_json::json!({ "url": url(&dir.path().join("core")) });
+    let o: ExportConfig = serde_json::from_value(other).unwrap();
+    let t = Exporter::open(&o).unwrap();
+    let made = rt.block_on(t.replay(t.prefix(), o.schema_string(), o.layout()));
+    assert!(Fake::fits(x.cfg(), &made.unwrap()).is_err());
+    // (a kind's table is read far more than written: its files at zstd's 9, Core's at 1)
+    assert_eq!((x.level(), t.level()), (9, 1));
 }
