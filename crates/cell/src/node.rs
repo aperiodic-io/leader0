@@ -477,6 +477,8 @@ pub struct Count {
     pub fsyncs: u64,
     /// By token, as `cfg.tokens`: the us its appends waited for its rate, and those refused.
     pub rated: FxHashMap<Payer, [u64; 2]>,
+    /// By who paid, as `rated`: the appends acknowledged and their bytes (`serve`'s `ack`).
+    pub traffic: FxHashMap<Payer, [u64; 2]>,
 }
 
 pub struct Node {
@@ -3102,26 +3104,36 @@ impl Node {
             put(&of("failures_total"), n.unstored);
             put(&of("chunks_total"), n.chunks);
         }
-        // (by the token's prefixes, never the token)
-        let mut by = BTreeMap::from([("*".to_string(), [0; 2])]);
-        for (i, t) in self.cfg.tokens.iter().enumerate() {
-            let sum = by.entry(t.prefixes.join(",")).or_default();
-            let of = n.rated.get(&Payer::Token(i)).copied().unwrap_or_default();
-            (sum[0], sum[1]) = (sum[0] + of[0], sum[1] + of[1]);
-        }
-        // (a tenant whose keys had a rate counted, by the prefix that they all have)
-        for (p, of) in &n.rated {
-            let Some(p) = p.prefix() else { continue };
-            let sum = by.entry(p).or_default();
-            (sum[0], sum[1]) = (sum[0] + of[0], sum[1] + of[1]);
-        }
-        for (i, what) in ["rate_wait_microseconds", "over_rate"].iter().enumerate() {
-            for (name, n) in &by {
-                let name = label(name);
-                put(
-                    &format!("leader0_token_{what}_total{{token=\"{name}\"}}"),
-                    n[i],
-                );
+        // (by the token's prefixes, never the token: a secret; tokens with the same prefixes count
+        // together, and the unscoped token is `*`)
+        let by_prefix = |of: &FxHashMap<Payer, [u64; 2]>| {
+            let first = of.get(&Payer::Cell).copied().unwrap_or_default();
+            let mut by = BTreeMap::from([("*".to_string(), first)]);
+            for (i, t) in self.cfg.tokens.iter().enumerate() {
+                let sum = by.entry(t.prefixes.join(",")).or_default();
+                let of = of.get(&Payer::Token(i)).copied().unwrap_or_default();
+                (sum[0], sum[1]) = (sum[0] + of[0], sum[1] + of[1]);
+            }
+            // (a tenant whose keys were counted, by the prefix that they all have)
+            for (p, of) in of {
+                let Some(p) = p.prefix() else { continue };
+                let sum = by.entry(p).or_default();
+                (sum[0], sum[1]) = (sum[0] + of[0], sum[1] + of[1]);
+            }
+            by
+        };
+        for (of, names) in [
+            (&n.rated, ["rate_wait_microseconds", "over_rate"]),
+            (&n.traffic, ["appends", "append_bytes"]),
+        ] {
+            for (i, what) in names.iter().enumerate() {
+                for (name, n) in &by_prefix(of) {
+                    let name = label(name);
+                    put(
+                        &format!("leader0_token_{what}_total{{token=\"{name}\"}}"),
+                        n[i],
+                    );
+                }
             }
         }
         for (i, what) in ["lag_events", "commit_age_seconds"].iter().enumerate() {

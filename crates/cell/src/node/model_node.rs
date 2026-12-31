@@ -5451,6 +5451,8 @@ fn each_outcome_has_its_answer() {
                 nodes: vec![],
                 crc: 0,
             }],
+            payer: Payer::Cell,
+            sizes: vec![0],
         };
         n.frames.insert(frame, f);
     };
@@ -6116,6 +6118,8 @@ fn one_that_was_forgotten_as_it_came_again_is_not_refused() {
             many: false,
             left: 1,
             acks: vec![none.clone()],
+            payer: Payer::Cell,
+            sizes: vec![0],
             since,
             waits: 0,
         };
@@ -7974,6 +7978,55 @@ fn a_tenant_s_keys_write_at_its_rate_together() {
     let f = asked_of(&mut n, &mut to, t, Kind::Control, &moves_on("t/s", "g"));
     assert_eq!(f.kind, Kind::ControlResp);
     assert_eq!(n.rates.len(), 1);
+}
+
+/// Why: an operator sees which tenant sends the traffic, under its token's prefixes and never the
+/// token itself (a secret, and `/metrics` is behind no token): a scoped token's appends are counted
+/// under its prefixes, two tokens with the same prefixes together, and the unscoped token's under `*`.
+#[test]
+fn a_tenant_s_appends_are_counted_under_its_tokens_prefixes() {
+    let token = |secret: &str| leader0_wire::serve::TokenConfig {
+        token: secret.into(),
+        prefixes: vec!["a/".into()],
+        read: true,
+        write: true,
+        append_bytes_per_s: None,
+    };
+    let (_dir, mut n, mut to, t) = lone(|c| {
+        c.tokens = vec![token("secret-one"), token("secret-two")];
+    });
+    until("it leads", || {
+        n.turn().unwrap();
+        n.caught && n.core.leads()
+    });
+    let l = log("a/s", "w", 1);
+    let mut sent = 0u64;
+    let (mut star, mut prefix) = (0u64, 0u64);
+    // (the unscoped token first, under `*`; then each scoped token, with the same prefixes)
+    for (end, unscoped) in [
+        (End::Client, true),
+        (End::Scoped(0), false),
+        (End::Scoped(1), false),
+    ] {
+        n.conns.get_mut(&t).unwrap().end = end;
+        let b = batch(&l, sent, 5, 0);
+        if unscoped {
+            star += b.len() as u64;
+        } else {
+            prefix += b.len() as u64;
+        }
+        sent += 5;
+        let f = asked_of(&mut n, &mut to, t, Kind::Append, &encode_append(1, &b));
+        assert_eq!(Ack::decode(f.body).unwrap().status, AckStatus::Ok);
+    }
+    let page = n.scrape(&Lags::default());
+    for (name, appends, bytes) in [("*", 1, star), ("a/", 2, prefix)] {
+        for (what, n) in [("appends", appends), ("append_bytes", bytes)] {
+            let l = format!("leader0_token_{what}_total{{token=\"{name}\"}} {n}\n");
+            assert!(page.contains(&l), "{l}");
+        }
+    }
+    assert!(!page.contains("secret-one") && !page.contains("secret-two"));
 }
 
 /// Why: an owner's appends must be in the log as they were sent, and an operator may take a class's rate away
