@@ -1407,7 +1407,7 @@ impl Node {
             all_out: ALL_OUT,
             reserved: 0,
             waiters: VecDeque::new(),
-            deferred_at: Instant::now(),
+            deferred_at: now(),
             comes: [false; 2],
             pend: vec![],
             parked: BTreeMap::new(),
