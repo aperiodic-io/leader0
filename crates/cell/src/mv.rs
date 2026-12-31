@@ -217,6 +217,8 @@ pub struct Chunk<'a> {
     /// They are all that the source has of it: what was copied before is gone there (deleted, or
     /// retention's), and with it perhaps some that was not copied.
     pub anew: bool,
+    /// The stream is kept whole (`Stream::whole`).
+    pub whole: bool,
     pub recs: Vec<Copied<'a>>,
 }
 
@@ -245,14 +247,25 @@ pub fn import_head(token: u64, tenant: &str) -> Vec<u8> {
 
 pub fn put_chunk<'a>(
     o: &mut Vec<u8>,
+    chunk: (&str, Upto, Upto, bool),
+    recs: impl ExactSizeIterator<Item = (bool, u64, u64, &'a [u8])>,
+) {
+    put_chunk_as(o, chunk, false, recs)
+}
+
+/// As `put_chunk`; `whole`: the stream is kept whole (`Stream::whole`), which its batches come with, not
+/// after them: a target that gave up the copy in between would hold them as any other stream's.
+pub fn put_chunk_as<'a>(
+    o: &mut Vec<u8>,
     (stream, from, to, anew): (&str, Upto, Upto, bool),
+    whole: bool,
     recs: impl ExactSizeIterator<Item = (bool, u64, u64, &'a [u8])>,
 ) {
     put_name(o, stream);
     [from.0, from.1, to.0, to.1]
         .iter()
         .for_each(|x| o.extend(x.to_le_bytes()));
-    o.push(anew as u8);
+    o.push(anew as u8 | (whole as u8) << 1);
     o.extend((recs.len() as u32).to_le_bytes());
     for (held, ms, ident, b) in recs {
         o.push(held as u8);
@@ -277,7 +290,11 @@ pub fn chunks(b: &[u8], mut at: usize) -> Option<Vec<Chunk<'_>>> {
         let stream = std::str::from_utf8(&b[name(b, &mut at)?]).ok()?;
         let from = (u64_at(b, at)?, u64_at(b, at + 8)?);
         let to = (u64_at(b, at + 16)?, u64_at(b, at + 24)?);
-        let (anew, n) = (*b.get(at + 32)? != 0, u32_at(b, at + 33)?);
+        let (flags, n) = (*b.get(at + 32)?, u32_at(b, at + 33)?);
+        let (anew, whole) = (flags & 1 != 0, flags & 2 != 0);
+        if flags > 3 {
+            return None;
+        }
         at += 37;
         let mut recs = vec![];
         for _ in 0..n {
@@ -299,6 +316,7 @@ pub fn chunks(b: &[u8], mut at: usize) -> Option<Vec<Chunk<'_>>> {
             from,
             to,
             anew,
+            whole,
             recs,
         });
     }
@@ -313,6 +331,8 @@ pub struct Pull {
     view: View,
     /// Those that wait at a gap, as the log has them.
     held: Vec<Rec>,
+    /// `Stream::whole`.
+    whole: bool,
 }
 
 impl Pull {
@@ -345,6 +365,7 @@ impl Pull {
             to: newest(s),
             view,
             held,
+            whole: s.whole,
         }
     }
 }
@@ -405,7 +426,7 @@ pub fn pull(all: &[Pull], segs: &Segs, store: &Store, most: usize) -> Tried<Vec<
         let recs = got
             .iter()
             .map(|(waits, r, b)| (*waits, p.view.counted(r), r.ident, &b[..]));
-        put_chunk(&mut out, (&p.view.stream, p.from, to, anew), recs);
+        put_chunk_as(&mut out, (&p.view.stream, p.from, to, anew), p.whole, recs);
         if full {
             break;
         }
@@ -848,6 +869,8 @@ impl Table {
             if c.anew {
                 self.clear(at);
             }
+            // (with its first chunk, before any batch: rows come last)
+            self.streams[at as usize].whole |= c.whole;
             let newest = self.streams[at as usize].logs.iter().map(|l| l.newest);
             let mut last = newest.map(|b| self.counted(b.idx, b.accept_ms)).max();
             for r in &c.recs {

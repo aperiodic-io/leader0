@@ -1853,3 +1853,122 @@ proptest! {
         }
     }
 }
+
+fn whole_run(t: &mut Table, idx: u64, kind: Kind, whole: bool, body: &[u8]) -> Done {
+    let mut b = (100_000 + idx * 10).to_le_bytes().to_vec();
+    op::put_as(&mut b, kind, whole, 0, idx, &[body]);
+    let mut got = None;
+    crate::seg::apply(t, idx, &b.into(), &mut |_, _| {}, |_, _, _, d| {
+        got = Some(d)
+    })
+    .unwrap();
+    got.unwrap()
+}
+
+fn keyed_batch(stream: &str, writer: &str, first: u64, key: &[u8]) -> bytes::Bytes {
+    let log = LogId {
+        stream: stream.into(),
+        writer: writer.into(),
+        epoch: 1,
+    };
+    Batch::encode_keyed(&log, first, &[(1, key, &b"e"[..])]).unwrap()
+}
+
+/// Why: a stream that was deleted holds nothing, and is opened again by what is written to it next, whole or
+/// not: a deleted whole stream written plain is an ordinary one that retention trims, and a deleted plain one
+/// may be opened whole (rule `opened`).
+#[test]
+fn a_deleted_stream_is_opened_again_as_the_next_append_says() {
+    let del = |t: &mut Table, idx| {
+        let body = [&1u64.to_le_bytes()[..], b"x/s"].concat();
+        assert!(matches!(
+            whole_run(t, idx, Kind::Delete, false, &body),
+            Done::Deleted(_)
+        ));
+    };
+    let mut t = Table::new(1);
+    assert!(matches!(
+        whole_run(
+            &mut t,
+            1,
+            Kind::Append,
+            true,
+            &batch("x/s", "w", 1, 0, 1, 0)
+        ),
+        Done::Stored(_)
+    ));
+    assert!(t.get("x/s").unwrap().whole);
+    del(&mut t, 2);
+    let b = batch("x/s", "w", 2, 0, 1, 0);
+    assert!(matches!(
+        whole_run(&mut t, 3, Kind::Append, false, &b),
+        Done::Stored(_)
+    ));
+    assert!(!t.get("x/s").unwrap().whole);
+    del(&mut t, 4);
+    let b = batch("x/s", "w", 3, 0, 1, 0);
+    assert!(
+        matches!(
+            whole_run(&mut t, 5, Kind::Append, true, &b),
+            Done::Stored(_)
+        ),
+        "a deleted plain one is no stream that holds batches"
+    );
+    assert!(t.get("x/s").unwrap().whole);
+}
+
+/// Why: a node that lacks the class sends keyed batches too, and a rewrite that leaves an event out of a whole
+/// stream leaves a hole in a chain that later events name: the table refuses them, whoever sends them.
+#[test]
+fn a_whole_stream_takes_no_dedup_key_from_any_node() {
+    let mut t = Table::new(1);
+    assert!(matches!(
+        whole_run(
+            &mut t,
+            1,
+            Kind::Append,
+            true,
+            &batch("x/s", "w", 1, 0, 1, 0)
+        ),
+        Done::Stored(_)
+    ));
+    let keyed = keyed_batch("x/s", "k", 0, b"id");
+    assert!(matches!(
+        whole_run(&mut t, 2, Kind::Append, false, &keyed),
+        Done::Refused(Refusal::Whole)
+    ));
+    assert!(matches!(
+        whole_run(&mut t, 3, Kind::Append, true, &keyed),
+        Done::Refused(Refusal::Whole)
+    ));
+    // (a plain stream takes it, as ever)
+    let other = keyed_batch("y/s", "k", 0, b"id");
+    assert!(matches!(
+        whole_run(&mut t, 4, Kind::Append, false, &other),
+        Done::Stored(_)
+    ));
+    assert_eq!(t.get("x/s").unwrap().logs.len(), 1);
+}
+
+/// Why: a retry of a batch that the stream stored before its class was set is a retry, answered as one: the
+/// client that sent it was told it was stored, and is told so again, not that it is refused.
+#[test]
+fn a_retry_of_a_batch_stored_before_the_class_was_set_is_a_duplicate() {
+    let mut t = Table::new(1);
+    let b = batch("x/s", "w", 1, 0, 1, 0);
+    assert!(matches!(
+        whole_run(&mut t, 1, Kind::Append, false, &b),
+        Done::Stored(_)
+    ));
+    assert!(matches!(
+        whole_run(&mut t, 2, Kind::Append, true, &b),
+        Done::Duplicate
+    ));
+    assert!(!t.get("x/s").unwrap().whole);
+    // (but a new one that says whole is refused)
+    let next = batch("x/s", "w", 1, 1, 1, 0);
+    assert!(matches!(
+        whole_run(&mut t, 3, Kind::Append, true, &next),
+        Done::Refused(Refusal::Whole)
+    ));
+}

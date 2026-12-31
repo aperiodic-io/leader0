@@ -755,13 +755,28 @@ impl Table {
         })
     }
 
-    /// An append that says its stream is kept whole: it opens it so, or it is so. (A stream that holds batches
-    /// and is not, is refused: what retention took of it may be what the later events name.)
-    fn opens_whole(&mut self, name: &str) -> bool {
-        let at = self.row(name);
+    /// Whether the append of `batch` to its stream, which `says` opens it kept whole or not, may be taken, as
+    /// rule `whole` has it: a stream that holds batches and is not whole takes none that says it is (what
+    /// retention took of it may be what the events after it name), and a stream that is whole takes none with a
+    /// dedup key, whoever sends it (a rewrite that left an event out would leave a hole in a chain). A retry of
+    /// what the stream has is no more than that: what it says is not asked.
+    fn admits_whole(&mut self, h: Head, says: bool, batch: &[u8]) -> bool {
+        let at = self.row(h.stream);
         let s = &mut self.streams[at as usize];
-        s.whole |= s.logs.is_empty() && s.own.is_none() && s.bytes == 0;
-        s.whole
+        if s.log_of(h.writer, h.epoch)
+            .is_some_and(|l| h.first < l.next)
+        {
+            return true;
+        }
+        s.whole |= says && s.logs.is_empty() && s.own.is_none();
+        if says && !s.whole {
+            return false;
+        }
+        let keyed = || {
+            let b = leader0_wire::proto::Batch::parse(bytes::Bytes::copy_from_slice(batch));
+            b.is_ok_and(|b| !b.keys().all(|k| k.is_none_or(|k| k.is_empty())))
+        };
+        !s.whole || !keyed()
     }
 
     /// The logs that wait at a gap, each with its stream's row.
@@ -1035,7 +1050,9 @@ impl Table {
                     (events, bytes) = (events + r.count as u64, bytes + r.len as u64);
                     show(at, r)
                 };
-                if op.whole && !self.opens_whole(h.stream) {
+                let kept = op.whole || self.get(h.stream).is_some_and(|s| s.whole);
+                if op.kind == Kind::Append && kept && !self.admits_whole(h, op.whole, &body[skip..])
+                {
                     return Done::Refused(Refusal::Whole);
                 }
                 let done = match op.kind {
@@ -1354,6 +1371,8 @@ impl Table {
         }
         (s.logs, s.own, s.tail) = (Logs::default(), None, (0, 0));
         (s.forgot, s.looked) = (false, 0);
+        // (what is written to it next opens it again, whole or not)
+        s.whole = false;
     }
 
     fn claim(&mut self, name: &str, epoch: u64) -> Done {

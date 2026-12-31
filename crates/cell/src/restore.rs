@@ -515,7 +515,7 @@ fn send(
             }
             let mut body = mv::import_head(TOKEN, "");
             let recs = part.iter().map(|x| (x.0, x.1, x.2, &x.3[..]));
-            mv::put_chunk(&mut body, (name, from, to, false), recs);
+            mv::put_chunk_as(&mut body, (name, from, to, false), row.whole, recs);
             let said = cell.ask(&[&[BATCHES], &body])?;
             match serde_json::from_slice(said.get(1..).unwrap_or(&[]))
                 .context("not what was asked")?
