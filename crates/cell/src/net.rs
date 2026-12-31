@@ -351,7 +351,12 @@ mod model {
         let near = l.accept().unwrap().0;
         near.set_nonblocking(true).unwrap();
         let mut w = Wire::new(TcpStream::from_std(near), None);
-        for (len, small) in [(200 << 10, true), (1000, false)] {
+        for (len, small) in [
+            (200 << 10, true),
+            (UNPIN - 4, false),
+            (UNPIN - 3, true),
+            (1000, false),
+        ] {
             let mut b = BytesMut::with_capacity(1 << 20);
             b.extend_from_slice(&(len as u32).to_le_bytes());
             b.extend_from_slice(&[Kind::Control as u8]);
