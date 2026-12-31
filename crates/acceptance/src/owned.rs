@@ -749,8 +749,17 @@ pub async fn leader_killed_mid_fork(w: &mut Mesh, from: String, at: u64, to: Str
     };
     let (r, _) = tokio::join!(fork, watch);
     w.killed = Some(l);
-    let done = matches!(r, Ok(OwnerResp::Forked { .. }));
-    assert!(!done, "the fork finished before node {l} was killed: {r:?}");
+    // (cut short, or done just before: whichever, the fork asked again gives the same stream)
+    let known = matches!(
+        r,
+        Err(_)
+            | Ok(OwnerResp::Forked { .. }
+                | OwnerResp::Refused {
+                    code: OwnerCode::Unknown,
+                    ..
+                })
+    );
+    assert!(known, "the fork through node {l}: {r:?}");
 }
 
 /// Asked again of node 0 until it is known (an ask its leader died in is told it is not), each

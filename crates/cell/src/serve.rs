@@ -61,6 +61,9 @@ pub struct Rated {
 /// groups' positions, and the log is every tenant's.
 const READERS: u64 = 256 << 10;
 
+/// Who pays for a write: its payer and rate, and the key it is held to.
+pub type Pays = ((Payer, Option<u64>), Option<Presented>);
+
 /// A write that waits for its entry.
 pub enum Req {
     /// Append `at` of `frames[frame]`.
@@ -623,6 +626,21 @@ impl Node {
     /// in what is in hand, and in its token's rate, in the order that `t` sent them. (A mover's and an
     /// operator's commands do not come by here: they have the cell's own token.)
     fn put(&mut self, t: usize, kind: Op, head: Vec<u8>, body: Bytes, req: Req) {
+        let pays = self.pays(t);
+        self.put_as(t, pays, kind, head, body, req)
+    }
+
+    /// Who pays for what `t` writes: its rate, and the key it is held to.
+    fn pays(&self, t: usize) -> Pays {
+        let by = match self.conns.get(&t).map(|c| &c.end) {
+            Some(End::Key(k)) => Some(*k),
+            _ => None,
+        };
+        (self.rate(t), by)
+    }
+
+    /// `put`, paid for by `pays` (a fork's, as its connection had it: the connection may be gone).
+    fn put_as(&mut self, t: usize, pays: Pays, kind: Op, head: Vec<u8>, body: Bytes, req: Req) {
         self.inflight += req.len();
         // (stored nowhere: the leader would refuse it too)
         if let Some((n, why)) = self.short_of(t, kind, &head, &body) {
@@ -633,7 +651,7 @@ impl Node {
             self.say_full(n, &why);
             return self.undone(req, &why);
         }
-        let (payer, rate) = self.rate(t);
+        let ((payer, rate), by) = pays;
         let r = Rated {
             kind,
             head,
@@ -641,10 +659,7 @@ impl Node {
             req,
             payer,
             rate: rate.unwrap_or(0),
-            by: match self.conns.get(&t).map(|c| &c.end) {
-                Some(End::Key(k)) => Some(*k),
-                _ => None,
-            },
+            by,
             since: self.now,
         };
         match rate {
@@ -1366,6 +1381,20 @@ impl Node {
             let made =
                 ok || fresh && matches!(p.ask, Ask::Control(Control::Fetch { .. }) | Ask::Early(_));
             if made && !self.has_room(p) {
+                continue;
+            }
+            // (a fork of a stream that one runs into waits for it: the old engine's lock of `to`)
+            if let Ask::Owner(OwnerReq::Fork { to, .. }) = &p.ask
+                && ok
+                && self.forks.busy(to)
+            {
+                // (and once its time is up it is told so, as what waited too long for its barrier)
+                if p.until > self.now {
+                    continue;
+                }
+                let p = self.parked.remove(&id).context("just seen")?;
+                self.unpark(&p);
+                self.told(p.to, refused(OwnerCode::Unknown, 0, CUT));
                 continue;
             }
             let p = self.parked.remove(&id).context("just seen")?;

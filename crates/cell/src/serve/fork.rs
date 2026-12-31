@@ -6,7 +6,6 @@
 //! written with `Op::Own`, each answered as this node applies it (`said_of`).
 use super::*;
 use leader0_wire::fork::{ForkRefused, fork_event, resume_step};
-use std::collections::VecDeque;
 
 /// A's events' bytes an append of the copy takes at most (the old engine's `FORK_BATCH_BYTES`).
 const BATCH: usize = 256 << 10;
@@ -45,14 +44,13 @@ pub struct Fork {
     /// Of A's events copied.
     bytes: u64,
     step: Step,
+    /// Who pays for its writes, as its connection had it as it began (it may go meanwhile).
+    pays: Pays,
 }
 
 #[derive(Default)]
 pub struct Forks {
     on: HashMap<u64, Fork>,
-    /// Asked of a stream that a fork copies into: each waits for the one before (the old engine's
-    /// lock of `to`, `Copying`).
-    waits: VecDeque<(To, Asked)>,
 }
 
 /// A stream's owners' runs that hold an event (a claim that wrote nothing leaves none).
@@ -64,6 +62,12 @@ fn runs(s: Option<&Stream>) -> Vec<(u64, u64)> {
 }
 
 impl Forks {
+    /// Whether a fork into `into` runs: another waits for it, parked (the old engine's lock of
+    /// `to`, `Copying`).
+    pub fn busy(&self, into: &str) -> bool {
+        self.on.values().any(|f| f.into == into)
+    }
+
     /// How many forks run.
     #[cfg(test)]
     pub fn running(&self) -> usize {
@@ -153,9 +157,12 @@ impl Node {
         if from == into {
             return self.reply(to, no(ForkRefused::Exists));
         }
-        // (one at a time of a stream: one asked again waits for the one that copies)
-        if self.forks.on.values().any(|f| f.into == into) {
-            return self.forks.waits.push_back((to, (from, at, into, epoch)));
+        // (asked again once it waited: its client may read `from` no more, the log have no room)
+        if !self.may(to.0, Need::Read(&from)) {
+            return self.error(to, "forbidden");
+        }
+        if let Err(e) = self.room_for() {
+            return self.reply(to, refused(OwnerCode::Unknown, 0, e.to_string()));
         }
         for s in [&from, &into] {
             match self.hidden(s) {
@@ -195,6 +202,7 @@ impl Node {
             k: 0,
             bytes: 0,
             step: Step::Look,
+            pays: self.pays(to.0),
         };
         self.forks.on.insert(id, f);
         self.fork_look(id);
@@ -297,7 +305,8 @@ impl Node {
         let head = f.epoch.to_le_bytes().to_vec();
         let (t, body) = (f.to.0, Bytes::from(f.into.clone().into_bytes()));
         let req = Req::Fork(id, logged(&head, &body));
-        self.put(t, Op::Claim, head, body, req);
+        let pays = f.pays;
+        self.put_as(t, pays, Op::Claim, head, body, req);
     }
 
     /// An `Op::Own` of the fork's epoch at `first`, which `Table::own` refuses below B's owner's
@@ -320,7 +329,7 @@ impl Node {
         let mut head = first.to_le_bytes().to_vec();
         head.push(0);
         let (t, req) = (f.to.0, Req::Fork(id, logged(&head, &batch)));
-        self.put(t, Op::Own, head, batch, req);
+        self.put_as(t, f.pays, Op::Own, head, batch, req);
     }
 
     /// `Copy(c)` of A's next events from B's length (rule `resume_len`), up to `at` (rule
@@ -413,10 +422,6 @@ impl Node {
     fn fork_ended(&mut self, id: u64, g: Got) {
         let f = self.forks.on.remove(&id).expect("a fork");
         self.told(f.to, g);
-        let next = self.forks.waits.iter().position(|w| w.1.2 == f.into);
-        if let Some((to, r)) = next.and_then(|i| self.forks.waits.remove(i)) {
-            self.fork(to, r);
-        }
     }
 }
 

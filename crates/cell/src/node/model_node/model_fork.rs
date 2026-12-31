@@ -1462,3 +1462,284 @@ fn a_copy_appends_as_many_events_as_256_kib_take() {
     // (25 of 10 KiB in 256 KiB, the large one alone, the rest, the fork event)
     assert_eq!(counts, [25, 25, 25, 25, 1, 10, 1]);
 }
+
+/// A node on this test's thread with A (two events) and B (`fork/q`, A's first, at epoch 1), whose
+/// threads' reads are done when the test says.
+struct Held {
+    _dir: tempfile::TempDir,
+    n: Node,
+    to: To,
+    t: usize,
+    jobs: std::sync::mpsc::Receiver<(Job, crate::seg::Segs, crate::wal::Store)>,
+}
+
+const Q: &str = "fork/q";
+
+impl Held {
+    fn new(with: impl Fn(&mut NodeConfig)) -> Held {
+        let (_dir, mut n, mut to, t) = lone(with);
+        let mut id = 0;
+        let mut put = |n: &mut Node, r: OwnerReq, tail: Bytes| {
+            id += 1;
+            n.frame(t, Frame::new(Kind::Owner, id, encode_owner(&r, &tail)));
+            until("it is answered", || {
+                n.turn().unwrap();
+                n.inflight == 0 && n.parked.is_empty() && n.conns[&t].wire.queued == 0
+            });
+            assert_eq!(to.answer(id).unwrap().kind, Kind::Owner);
+        };
+        for (s, n_) in [(A, 2), (Q, 1)] {
+            let claim = OwnerReq::Claim {
+                stream: s.into(),
+                epoch: 1,
+            };
+            put(&mut n, claim, Bytes::new());
+            for k in 0..n_ {
+                let r = OwnerReq::Append {
+                    stream: s.into(),
+                    epoch: 1,
+                    expect: Some(k),
+                    ckpt: false,
+                    told: false,
+                };
+                let p = format!("a{k}");
+                let b = Batch::encode(&log(s, OWNER, 1), k, &[(k + 1, p.as_bytes())]).unwrap();
+                put(&mut n, r, b);
+            }
+        }
+        let (tx, jobs) = std::sync::mpsc::channel();
+        n.jobs[0] = Jobs::new();
+        let taker = n.jobs[0].taker();
+        std::thread::spawn(move || while taker.take(|j| drop(tx.send(j))) {});
+        Held {
+            _dir,
+            n,
+            to,
+            t,
+            jobs,
+        }
+    }
+
+    /// The next read a thread is given, not done.
+    fn job(&mut self) -> Job {
+        let mut job = None;
+        until("a thread has a read", || {
+            self.n.turn().unwrap();
+            job = self.jobs.try_recv().ok();
+            job.is_some()
+        });
+        self.n.away -= 1;
+        job.unwrap().0
+    }
+
+    fn done(&mut self, j: Job) {
+        let got = (j.run)(&self.n.core.segs.clone(), &self.n.core.wal.store.clone());
+        self.n.got(j.who, j.by, got);
+    }
+
+    /// A turn, every read it gave done.
+    fn turn(&mut self) {
+        self.n.turn().unwrap();
+        while let Ok((j, ..)) = self.jobs.try_recv() {
+            self.n.away -= 1;
+            self.done(j);
+        }
+    }
+
+    /// Fork `r` asked on connection `t` as request `id`, till it waits (behind a fork that runs).
+    fn queue(&mut self, t: usize, id: u64, r: OwnerReq) {
+        self.n
+            .frame(t, Frame::new(Kind::Owner, id, encode_owner(&r, &[])));
+        // (past its barrier)
+        for _ in 0..30 {
+            self.turn();
+        }
+    }
+
+    fn answer(&mut self, id: u64) -> Said {
+        let t = self.t;
+        until("it is answered", || {
+            self.turn();
+            let n = &self.n;
+            (n.forks.running() == 0 || n.parked.is_empty()) && n.conns[&t].wire.queued == 0
+        });
+        said(self.to.answer(id))
+    }
+
+    /// Another client's connection.
+    fn other(&mut self) -> (To, usize) {
+        let mut to = To::bare(self.n.cfg.listen_tcp.unwrap());
+        let h = serde_json::json!({ "token": "own", "protocol": PEER_PROTOCOL });
+        let id = to.put(Kind::Hello, h.to_string().as_bytes()).unwrap();
+        let had: Vec<usize> = self.n.conns.keys().copied().collect();
+        let new = |n: &Node| {
+            let mut c = n.conns.iter().filter(|(t, _)| !had.contains(t));
+            c.find(|(_, c)| matches!(c.end, End::Client))
+                .map(|(t, _)| *t)
+        };
+        until("it is greeted", || {
+            self.n.turn().unwrap();
+            new(&self.n).is_some()
+        });
+        to.answer(id).unwrap();
+        let t = new(&self.n).unwrap();
+        (to, t)
+    }
+}
+
+/// Why: forks of one stream wait for the one that runs, and then run: one that ends at once
+/// (past A's end) leaves the next to run, not to wait for a fork that never comes.
+#[test]
+fn a_fork_waiting_behind_one_that_ends_at_once_runs() {
+    let mut h = Held::new(|_| {});
+    h.n.fork((h.t, 50), (A.into(), 2, Q.into(), 5));
+    let j = h.job();
+    let t = h.t;
+    h.queue(t, 51, fork(A, 9, Q, 6));
+    h.queue(t, 52, fork(A, 2, Q, 7));
+    h.done(j);
+    assert!(matches!(
+        h.answer(50),
+        Said::Owner(OwnerResp::Forked { whole: false, .. })
+    ));
+    let r = h.answer(51);
+    assert!(
+        matches!(
+            r,
+            Said::Owner(OwnerResp::Refused {
+                code: OwnerCode::BeyondEnd,
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+    let r = h.answer(52);
+    assert!(
+        matches!(r, Said::Owner(OwnerResp::Forked { whole: true, .. })),
+        "{r:?}"
+    );
+}
+
+/// Why: a fork that waits behind another is a request that waits: its client's to answer for
+/// (counted as it holds the node), told it is not known once its time is up, and dropped with its
+/// connection, which does not claim the stream (fencing its owner) for a client that went.
+#[test]
+fn a_fork_waiting_behind_another_is_a_parked_request() {
+    let mut h = Held::new(|_| {});
+    let t = h.t;
+    h.n.fork((t, 50), (A.into(), 2, Q.into(), 5));
+    let j = h.job();
+    h.queue(t, 51, fork(A, 2, Q, 6));
+    assert_eq!(h.n.conns[&t].waits, 1, "its client's request");
+    let now = h.n.now;
+    h.n.parked.values_mut().for_each(|p| p.until = now);
+    let r = h.answer(51);
+    let cut = matches!(&r, Said::Owner(OwnerResp::Refused { code: OwnerCode::Unknown, why, .. }) if why == CUT);
+    assert!(cut, "{r:?}");
+    h.n.got(j.who, j.by, Err(anyhow::anyhow!("its index does not read")));
+    assert!(matches!(h.answer(50), Said::Error(_)));
+}
+
+/// Why: a fork that waits behind another goes with its connection: it does not claim the stream
+/// (fencing its owner) for a client that went.
+#[test]
+fn a_fork_waiting_for_a_client_that_went_never_runs() {
+    let mut h = Held::new(|_| {});
+    let t = h.t;
+    h.n.fork((t, 50), (A.into(), 2, Q.into(), 5));
+    let j = h.job();
+    // the fork before it fails, and B is left to its owner
+    let (other, t2) = h.other();
+    h.queue(t2, 61, fork(A, 2, Q, 8));
+    drop(other);
+    h.n.close(t2, "gone");
+    h.n.got(j.who, j.by, Err(anyhow::anyhow!("its index does not read")));
+    assert!(matches!(h.answer(50), Said::Error(_)));
+    for _ in 0..20 {
+        h.turn();
+    }
+    let own =
+        h.n.core
+            .table
+            .get(Q)
+            .and_then(|s| s.own.as_deref())
+            .map(|o| o.epoch);
+    assert_eq!(own, Some(1), "a fork of a client that went took B over");
+}
+
+/// Why: a fork that waited is checked again as it runs, as a request is: its key may read the
+/// stream forked from no more, or write the stream forked to no more (its writes are refused as
+/// any client's), and the log may have no room.
+#[test]
+fn a_fork_that_waited_is_checked_again_as_it_runs() {
+    let token = |read, write| TokenConfig {
+        token: "scoped".into(),
+        prefixes: vec!["fork".into()],
+        read,
+        write,
+        append_bytes_per_s: None,
+    };
+    let mut h = Held::new(|c| c.tokens = vec![token(true, true)]);
+    let t = h.t;
+    h.n.conns.get_mut(&t).unwrap().end = End::Scoped(0);
+    for (id, refused) in [
+        (51, "forbidden"),
+        (53, "forbidden"),
+        (52, "the log is full"),
+    ] {
+        h.n.fork((t, 50), (A.into(), 2, Q.into(), 5));
+        let j = h.job();
+        h.queue(t, id, fork(A, 2, Q, 6));
+        if id == 51 || id == 53 {
+            let mut c = (*h.n.cfg).clone();
+            c.tokens = vec![token(id == 53, id == 51)];
+            h.n.cfg = Arc::new(c);
+        }
+        h.n.got(j.who, j.by, Err(anyhow::anyhow!("its index does not read")));
+        // (the log full as it runs, in the same turn)
+        if id == 52 {
+            h.n.room(LIST);
+            h.n.wake_parked().unwrap();
+        }
+        assert!(matches!(h.answer(50), Said::Error(_)));
+        let r = h.answer(id);
+        let says = match &r {
+            Said::Error(e) => e.contains(refused),
+            Said::Owner(OwnerResp::Refused { why, .. }) => why.contains(refused),
+            _ => false,
+        };
+        assert!(says, "{id}: {r:?}");
+        let mut c = (*h.n.cfg).clone();
+        c.tokens = vec![token(true, true)];
+        h.n.cfg = Arc::new(c);
+        h.n.room(LIST + 1);
+    }
+}
+
+/// Why: a fork whose client went goes on (a request is served whole), and what it writes is still
+/// its client's, under its token's rate.
+#[test]
+fn a_fork_whose_client_went_writes_under_its_rate() {
+    let mut h = Held::new(|c| {
+        c.tokens = vec![TokenConfig {
+            token: "scoped".into(),
+            prefixes: vec!["fork".into()],
+            read: true,
+            write: true,
+            append_bytes_per_s: Some(1 << 10),
+        }]
+    });
+    let t = h.t;
+    h.n.conns.get_mut(&t).unwrap().end = End::Scoped(0);
+    h.n.fork((t, 50), (A.into(), 2, "fork/r".into(), 5));
+    h.n.close(t, "gone");
+    let waited = |n: &Node| n.count.rated.get(&Payer::Token(0)).map_or(0, |c| c[0]);
+    let before = waited(&h.n);
+    until(
+        "a copy of the fork waits its turn under the token's rate",
+        || {
+            h.turn();
+            waited(&h.n) > before
+        },
+    );
+}
