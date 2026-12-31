@@ -61,6 +61,22 @@ Feature: A node's config holds what the cell serves, and a setting it does not i
     And the operator writes "retention_bytes": 4194304 into node 0's config
     Then node 0 refuses to start, saying "retention_bytes: the node's cap would cut streams.acme/*"
 
+  Scenario: A node that exports its spans as otel_traces from a class that is not extents refuses to start
+    Given a 1-node cluster with 1 MiB segments
+    When node 0 is stopped
+    And the operator writes "export": {"url": "file:///nowhere", "kind": "otel_traces"} into node 0's config
+    And the operator writes "export": true into the class "acme/*" of node 0's config
+    Then node 0 refuses to start, saying "export.kind otel_traces reads the spans the gateway stores, encoded: the class needs extents: true"
+
+  Scenario: A node that exports its spans as otel_traces from an extents class starts and serves
+    Given a 1-node cluster with 1 MiB segments, where stream "acme/*" is extents
+    When node 0 is stopped
+    And the operator writes "export": {"url": "file:///tmp/leader0-otel-traces-config-scenario", "kind": "otel_traces"} into node 0's config
+    And the operator writes "export": true into the class "acme/*" of node 0's config
+    And node 0 is started
+    And a writer appends 5 batches of 1000 bytes to stream "plain" with 1 copy
+    Then a cursor reads every batch of stream "plain" from every node
+
   Scenario: A node told to back itself up to a file says the archive does it
     Given a 1-node cluster with 1 MiB segments
     Then the operator running "leader0-node backup" on node 0's config is told "no backup in a cell: dropped"
