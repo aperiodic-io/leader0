@@ -4861,6 +4861,48 @@ pub async fn deleted_at_once(w: &mut Mesh, k: usize, copies: u8, node: usize) {
     }
 }
 
+/// A node heard, its disk full: it takes no entry (rule `floor`), so applies less than the others.
+#[then(
+    regex = r"^node (\d+) is up, its write gate closed for its disk, and it applied less than node (\d+)$"
+)]
+pub async fn full_and_behind(w: &mut Mesh, i: usize, other: usize) {
+    let disk = |name: &str| format!("{name}{{resource=\"disk\"}}");
+    // (its metrics are served: it is up)
+    assert_eq!(metric(w, i, &disk("leader0_write_gate_closed")).await, 1);
+    let (full, at) = (
+        metric(w, i, "leader0_applied_entry").await,
+        metric(w, other, "leader0_applied_entry").await,
+    );
+    assert!(full < at, "node {i} applied {full}, node {other} {at}");
+}
+
+/// Each delete answered within `ms`, at its first ask (a client's timeout: an answer later than that
+/// is an outcome it does not know), while a node is heard and applies nothing (`CellDeleteQuiet`).
+#[then(
+    regex = r"^(\d+) streams, each written with (\d+) copies and deleted through node (\d+), are each answered within (\d+) ms$"
+)]
+pub async fn deleted_in_time(w: &mut Mesh, k: usize, copies: u8, node: usize, ms: u64) {
+    let mut mc =
+        Arc::into_inner(MeshClient::new(w.addrs.clone(), w.token.clone()).unwrap()).unwrap();
+    mc.rpc_timeout = Duration::from_millis(ms);
+    for n in 0..k {
+        let stream = format!("gone-in-time-{node}-{n}");
+        let i = new_writer(w, 200, copies);
+        w.writers[i].stream = stream.clone();
+        w.append(i, 3).await;
+        let c = Control::Delete {
+            stream: stream.clone(),
+        };
+        let at = Instant::now();
+        let r = mc.control(node, &c).await;
+        let took = at.elapsed();
+        assert!(
+            r.as_ref().is_ok_and(|r| r.deleted().is_some()),
+            "the delete of {stream} after {took:?}: {r:?}"
+        );
+    }
+}
+
 #[then(regex = r#"^within (\d+) seconds stream "([\w/-]+)" holds no batch on any node$"#)]
 pub async fn within_holds_nothing(w: &mut Mesh, secs: u64, stream: String) {
     let deadline = Instant::now() + Duration::from_secs(secs);

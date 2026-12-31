@@ -605,6 +605,40 @@ clock slower than a step a lease (the margin of `SILENT` is a tenth of a lease, 
 lease's own bound); and what a member applied is said at its next message to the leader, so a delete is
 answered a heartbeat or two later than before (a tick, 10 ms, each).
 
+### A member that is heard but applies nothing: `CellDeleteQuiet` (`crates/models/src/cell_delete_quiet.rs`)
+
+A member whose disk is full, or that catches up a long log, is heard and applies nothing, so the
+leader's `done_by_all` stood at what it had applied, and every delete waited the whole `SILENT`: longer
+than the Rust and Go clients wait for an answer (1.5 s), so deletes ended "outcome unknown". Now each
+member also says with each message what it may show a reader (`Shows` in `Peer::Raft`): the least
+entry it shows while it holds a lease, or will show once it applied what an answer named, none
+(`u64::MAX`) while it holds none and waits for none (`Core::shows`); and through which of its
+questions (its ReadIndex asks, by number, of its run) each is over, answered or asked a lease ago
+(`Core::seen`). The leader keeps each question it heard with what it had committed then
+(`Core::asked_of`), for Raft names that or more in the answer, until the member says it is over or it
+is a lease and more old; and counts a member as through the least of what it may show and of what
+those questions name (`Core::shows_of`), if it said so in this term. A member that takes no entry asks
+no lease of its own, and lets go of answers that name what its log lacks (`Core::pass`): it would pass
+none of them. And a ReadIndex's answer is no longer refused for want of room: its question is an entry
+of the message, on no disk, and a node with no room dropped every answer, so none of its questions
+ended.
+
+| Model | Invariant | Rules (each off fails it) | Bound |
+|---|---|---|---|
+| `CellDeleteQuiet` | `Unseen`: the member shows no reader the stream once the delete was answered; `Prompt`: once it said it may show nothing older than the delete, and no question that may begin an older lease is open, the leader may answer | `shows`, `pending`, `covers`, `by_seq` (`Unseen`); `quiet` (`Prompt`) | a leader that answers and one follower, a question at a time, what the follower says on its way while it asks again, each way losing all it carries from any step, a lease of three steps (eight nightly) |
+
+The code's check: `core::model_cell::a_member_that_applies_nothing_holds_up_what_all_applied_only_while_it_may_show_it`
+(a member at the end of its logs' list: it failed first, held for good, and with the leader's count
+alone, held by the answers it dropped), and `leased` (above) after every step of every seed. Not in it:
+a member that catches up a long log and holds answers it may yet pass holds a delete for as long as one
+of them may begin a lease, a lease from its question at most (no more than `SILENT` before); a
+change of leader (what a member says is counted in the term it said it in, and a ReadIndex, which is
+of no term, says nothing of it). A floor above 0 waits for the newest delete the node applied
+(`Core::deleted`), not for all it applied, so that writes after it do not hold it up. Not changed: an
+append refused for a floor, and an owner's floor, say that a stream was deleted before every node
+hides it; they show none of its events, and a reader that reads it then may still get them from a node
+behind for the rest of a lease.
+
 ## What an edition hears of the cell's log: `edition::State`
 
 An edition may keep a count of what the log takes, and write batches of its own under the cell's
