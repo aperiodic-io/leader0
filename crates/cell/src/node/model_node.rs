@@ -9252,16 +9252,26 @@ fn clients_claiming_large_frames_are_not_read_past_the_bound() {
     }
     let junk = vec![0u8; 256 << 10];
     let mut most = 0;
-    for _ in 0..200 {
-        for (c, _) in &mut greeted {
-            let _ = c.s.write(&junk);
+    // (each gives 15 MiB of its 16 and no more: whoever leads is stalled, and the next leads)
+    let mut sent = vec![0usize; greeted.len()];
+    for _ in 0..400 {
+        for (i, (c, _)) in greeted.iter_mut().enumerate() {
+            if sent[i] < 15 << 20
+                && let Ok(k) = c.s.write(&junk)
+            {
+                sent[i] += k;
+            }
         }
         std::thread::sleep(Duration::from_millis(2));
+        // (who has given all it has is not ready, till it gives more)
         let all: Vec<usize> = n.conns.keys().copied().collect();
-        for t in &all {
-            n.conns.get_mut(t).unwrap().wire.came(false);
+        for (t, k) in all.iter().zip(std::iter::once(&0).chain(&sent)) {
+            if *k < 15 << 20 {
+                n.conns.get_mut(t).unwrap().wire.came(false);
+            }
         }
-        n.ready.extend(all);
+        let still = |t: &usize| n.conns[t].wire.readable;
+        n.ready.extend(all.iter().copied().filter(still));
         n.read().unwrap();
         most = most.max(n.unsent());
     }
@@ -9289,9 +9299,13 @@ fn clients_sending_frames_that_do_not_fit_together_are_all_answered() {
     let mut one = serde_json::to_vec(&all_of("s")).unwrap();
     one.resize(12 << 20, b' ');
     // (six of 12 MiB: twice what it holds)
-    let sends: Vec<_> = (0..6)
-        .map(|_| {
-            let one = one.clone();
+    // (and a seventh, whose request is small: it does not wait for them)
+    let sends: Vec<_> = (0..7)
+        .map(|k| {
+            let mut one = one.clone();
+            if k == 6 {
+                one = serde_json::to_vec(&all_of("s")).unwrap();
+            }
             std::thread::spawn(move || {
                 let mut c = To::new(at, "own");
                 let id = c.put(Kind::Control, &one).unwrap();
@@ -9299,10 +9313,8 @@ fn clients_sending_frames_that_do_not_fit_together_are_all_answered() {
             })
         })
         .collect();
-    let mut closed = 0;
     until("all are answered", || {
         n.turn().unwrap();
-        closed = closed.max(6usize.saturating_sub(n.conns.len()));
         sends.iter().all(|s| s.is_finished())
     });
     for s in sends {
