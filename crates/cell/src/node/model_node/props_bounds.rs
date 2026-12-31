@@ -1,18 +1,17 @@
 //! Bounds checks of the export's Parquet and Avro readers, ported from
 //! `crates/node/src/export_tests/props_bounds.rs` to the cell.
 //!
-//! The pure tests (no node needed) are ported as they are: they drive
-//! `leader0_export::export::bounds` directly. The node-dependent tests
-//! (`a_shared_node_says_what_the_node_says`, `a_refused_file_is_named`,
+//! The 29 tests that need no node, as they are there: they call `leader0_export::export`'s
+//! `bounds`, writer and readers directly. The other ten drive a `LocalNode`'s passes and are
+//! not ported yet (#383); a pass on demand here is `Exporter::pass`, as `props_ext` makes it:
+//! `a_shared_node_says_what_the_node_says`, `a_refused_file_is_named`,
 //! `a_compaction_takes_no_more_than_a_file_may_hold`,
 //! `a_commit_writes_no_file_past_what_one_may_hold`,
 //! `a_file_a_compaction_cannot_read_is_set_aside`,
 //! `files_too_big_to_merge_leave_the_others_to`,
 //! `a_compaction_merges_up_to_its_bound_exactly`,
 //! `a_row_no_file_may_hold_is_left_out_and_counted`,
-//! `a_row_left_out_takes_no_partition_s_place`, `a_row_at_its_bound_is_written`)
-//! drove a `LocalNode`'s export passes on demand; a cell runs its passes on the export
-//! thread, so they are not yet ported.
+//! `a_row_left_out_takes_no_partition_s_place`, `a_row_at_its_bound_is_written`.
 
 use super::*;
 use apache_avro::{Codec, DeflateSettings, Schema, Writer};
