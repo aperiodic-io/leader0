@@ -1756,6 +1756,15 @@ fn lists_go_in_pieces_and_leave_none_out() {
     let none = n.asked_still();
     n.lists = lists;
     assert_eq!((none, n.asked_still()), (0, 3));
+    // (nor does it leave a delete's answer that waits till no member shows the stream)
+    n.deleting.push(crate::serve::Deleting {
+        to: (t, 2),
+        idx: u64::MAX,
+        answer: Got::Frame(Kind::Batches, vec![]),
+        until: n.now + Duration::from_secs(9),
+    });
+    assert_eq!(n.asked_still(), 4);
+    n.deleting.clear();
     // (nor another's list, that came after)
     let other = Box::new(|n: &mut Node, one| {
         n.walks

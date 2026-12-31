@@ -1175,6 +1175,7 @@ impl Node {
             + self.lists.len()
             + self.asked.len()
             + self.waits.len()
+            + self.deleting.len()
     }
 
     fn new(cfg: NodeConfig, shares: Shares, room_of: Room, archive: Archived) -> Result<Node> {
