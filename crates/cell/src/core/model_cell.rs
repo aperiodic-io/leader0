@@ -1813,7 +1813,7 @@ fn a_leader_does_not_fill_again_from_below_what_a_node_told_it_it_had() {
             ..Message::default()
         };
         m.set_msg_type(MessageType::MsgAppendResponse);
-        c.heard(f, Peer::Raft(Box::new(m), 0, 0), out).unwrap();
+        c.heard(f, Peer::Raft(Box::new(m), 0, 0, 0), out).unwrap();
         let pr = c.raft.as_ref().unwrap().raft.prs().get(id).unwrap();
         (pr.matched, pr.next_idx)
     };
