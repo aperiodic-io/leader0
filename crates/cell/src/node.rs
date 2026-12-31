@@ -668,6 +668,12 @@ fn big_claim(text: &[u8]) -> Option<usize> {
     claim.filter(|&n| n > MAX_HELLO)
 }
 
+/// Whether a frame of `want` bytes fits where `reserved` is held of `out`: one that is alone always does,
+/// for a frame the most it may be is no more than the bound.
+fn fits(reserved: usize, want: usize, out: usize) -> bool {
+    reserved == 0 || reserved + want <= out
+}
+
 /// When a frame of `claim` bytes, let in at `now`, is due.
 fn due_at(now: Instant, claim: usize) -> Instant {
     now + FRAME_FLOOR + Duration::from_secs((claim / FRAME_RATE) as u64)
@@ -2606,14 +2612,14 @@ impl Node {
     fn reserve(&mut self, t: usize) {
         // (it may be gone: what it sent was refused)
         if let Some(c) = self.conns.get_mut(&t) {
-            let counts = !matches!(c.end, End::New(_) | End::Http) && c.end.is_client();
-            let want = big_claim(c.wire.text()).filter(|_| counts).unwrap_or(0);
+            let want = big_claim(c.wire.text()).filter(|_| c.end.is_client());
+            let want = want.unwrap_or(0);
             if c.waiting || want == c.reserved {
                 return;
             }
             self.reserved -= c.reserved;
             (c.reserved, c.due) = (0, None);
-            if want > 0 && (self.reserved == 0 || self.reserved + want <= self.all_out) {
+            if want > 0 && fits(self.reserved, want, self.all_out) {
                 self.reserved += want;
                 (c.reserved, c.due) = (want, Some(due_at(self.now, want)));
             } else if want > 0 {
@@ -2630,7 +2636,7 @@ impl Node {
             // (`close` takes who goes out of the line)
             let c = (self.conns.get_mut(&t)).expect("one that waits is a connection");
             let want = big_claim(c.wire.text()).unwrap_or(0);
-            if self.reserved != 0 && self.reserved + want > self.all_out {
+            if !fits(self.reserved, want, self.all_out) {
                 break;
             }
             self.waiters.pop_front();

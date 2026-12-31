@@ -9287,22 +9287,32 @@ fn a_frame_that_does_not_fit_the_bound_waits_unread_and_is_let_in_in_order() {
     let (_dir, mut n, _to, mut all) = clients_of_a_small_node(5);
     // (15 MiB each: two fit in 32 MiB)
     for c in &mut all {
-        begin_frame(c, 15 << 20, 64 << 10);
+        begin_frame(c, 15 << 20, 1 << 20);
     }
     until("two are let in and three wait", || {
         n.turn().unwrap();
         n.waiters.len() == 3
     });
     assert_eq!(n.reserved, 30 << 20);
-    let waiting = |n: &Node| n.conns.values().filter(|c| c.waiting).count();
-    assert_eq!(waiting(&n), 3);
-    // (they are not asked for again: nothing spins)
-    n.ready.clear();
-    n.turn().unwrap();
+    // (a connection that has more to give, and waits, is not asked for again at once)
     assert!(
         n.ready.iter().all(|t| !n.conns[t].waiting),
         "a waiter is asked for"
     );
+    // (and one that has begun none holds none)
+    let idle = n.conns.values().filter(|c| c.reserved == 0 && !c.waiting);
+    assert!(idle.clone().all(|c| c.due.is_none()));
+    assert!(idle.count() >= 1);
+    let waiting = |n: &Node| n.conns.values().filter(|c| c.waiting).count();
+    assert_eq!(waiting(&n), 3);
+    // (they are not asked for again: nothing spins)
+    for _ in 0..20 {
+        n.turn().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    n.ready.clear();
+    n.turn().unwrap();
+    assert!(n.ready.is_empty(), "{:?} are asked for again", n.ready);
     // (the first that was let in goes: the next in order is let in, and no other)
     let first = n
         .conns
@@ -9419,6 +9429,16 @@ fn clients_sending_frames_that_do_not_fit_together_are_all_answered() {
         n.turn().unwrap();
         n.reserved == 0 && n.waiters.is_empty()
     });
+}
+
+/// Why: a frame fits if it is alone, or what is held and it are no more than the bound.
+#[test]
+fn a_frame_fits_if_it_is_alone_or_with_what_is_held_it_is_within_the_bound() {
+    assert!(fits(0, 100, 10), "alone, whatever it is");
+    assert!(fits(5, 5, 10));
+    assert!(!fits(5, 6, 10));
+    assert!(!fits(10, 1, 10));
+    assert!(fits(10, 0, 10));
 }
 
 /// Why: what a frame claims, and only more than a page's request is reserved.
