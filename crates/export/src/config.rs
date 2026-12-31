@@ -902,6 +902,18 @@ fn flush_bytes() -> u64 {
     8 << 20 // node-wide shared WAL (256 KiB per-partition caps a node WAL at ~128 MB/s)
 }
 
+// (test-sizes: a test shard's parallel tests must not fill the CI runner's tmpfs; a node's
+// log preallocates a spare segment beside its active one, so 1 GiB segments under four tests
+// at a time, some holding two nodes, filled an 11 GiB tmpfs: issue #341. A test that sizes its
+// segments sets `segment_size` itself. Two `#[cfg]`'d definitions, not a `cfg!` branch: the
+// formal-coverage gate gates every changed line a formal check runs, and the production value
+// no test build compiles would be an untaken branch.)
+#[cfg(any(test, feature = "test-sizes"))]
+fn segment_size() -> u64 {
+    1 << 20
+}
+
+#[cfg(not(any(test, feature = "test-sizes")))]
 fn segment_size() -> u64 {
     1 << 30
 }
