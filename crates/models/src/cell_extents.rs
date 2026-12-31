@@ -6,11 +6,15 @@
 //! `WholeArenas`, `HoldArena`, `CloseIdle`); this model is where the cell's version runs: the one
 //! leader's log of ops. Modelled before it is built (AGENTS.md, Formal verification 5).
 //!
-//! What retention does on a cell is a stream's floor in time: `Limits` says, by the stream's name,
-//! none accepted before `from_ms` is read (`table::Keep`), as the leader puts it in a `Drop`
-//! (`Core::retain`), which every node applies alike. For a class of extents the leader puts a
-//! floor that takes whole arenas (`Retain` is that choice), and the table refuses, as it applies a
-//! batch, one that continues an arena whose root it no longer shows (`Append`, rule `orphan`).
+//! What retention does on a cell is a stream's floor in time: none accepted before it is read. The
+//! leader puts a request for one in a `Drop` (`Core::retain`: the age's, or a byte cut's, which
+//! may be any time up to now), and every node applies the `Drop` alike, after the entries that
+//! were queued before it. The table makes the stream's floor of the request as it applies it
+//! (`Table::drop`, rule `at_apply`): the request lowered to where the arenas of what it shows
+//! start, and no lower than the stream's last. It cannot be made where the leader decides: a batch
+//! ordered between the two may continue an arena whose root the request would take, and passes
+//! `orphan` against the table as it was. A batch that continues an arena whose root the table no
+//! longer shows is refused as it is applied (`orphan`).
 //!
 //! The model has a stream of two writer logs, `E` events each, a clock and an age; a floor `f`,
 //! every event accepted at `f` or later is shown. Actions:
@@ -18,15 +22,29 @@
 //! - `Append(w, how)`: log `w` is written to at the clock's time: a root (a new arena), the next of
 //!   its arena, or one that carries a dedup id (`Keyed`), which the broker may take for one it has
 //!   dropped already and store nothing of, though the writer's chain goes on as if it did.
-//! - `Retain`: the leader puts a floor in the log: the age's, lowered to where the arena of each
-//!   log's first event that it keeps starts (`Core::arena_floor`), and never lower than the last.
+//! - `Decide(f0)`: the leader, with no `Drop` under way, puts one in its log, of a request `f0`:
+//!   the age's, or any later time, which is what a byte cut (`Limits::halved`, a class's
+//!   `retention_bytes`) asks for. (Without `at_apply`, of that request lowered by what it sees.)
+//! - `Apply`: the `Drop` is applied, with whatever was ordered before it.
+//! - `Lose`: a leader that put one in the log dies before it is committed: it is not applied. One
+//!   that the next leader inherits is `Apply`'s.
+//!
+//! Not modelled, for what holds: a retry of a batch (a duplicate of one that is shown is answered
+//! as one, and of one that is not it is refused, as one whose root is gone is: it stores nothing,
+//! so it can make no orphan); how the floor is carried (it is the stream's own, held by its row in
+//! the table: the `Drop` says one request for a class, whose streams the table lowers each, so a
+//! stream made between decide and apply has no floor but the request, which is no higher than the
+//! time of what it has); and a class with `retention_bytes`, which the config refuses beside `extents`
+//! (old engine: `kept_by_age`), the byte cuts being the cell's own, above.
 //!
 //! Invariant `Whole`: of every event shown, the events from its root to it are all stored and
 //! shown, so that it can be rebuilt.
 //!
 //! The rules:
 //! - `whole`: the floor is lowered to the roots of what it keeps: off, an event may stand without
-//!   its root.
+//!   its root (a byte cut's request included).
+//! - `at_apply`: the floor is made as the `Drop` is applied: off, as it is decided, and the batches
+//!   between the two are not seen.
 //! - `settles`: the floor is lowered again for the events that the lowered floor shows: off, one log's
 //!   root shows an event of another log whose root is below it.
 //! - `orphan`: a batch that continues an arena whose root is not shown is refused: off, a writer
@@ -59,6 +77,8 @@ struct State {
     logs: [[Ev; E]; W],
     /// Every event accepted before it is not shown.
     floor: u8,
+    /// A `Drop` that is in the log and not applied: its request.
+    pending: Option<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,6 +93,7 @@ struct Extents {
     orphan: bool,
     no_keys: bool,
     settles: bool,
+    at_apply: bool,
 }
 
 const RULES: Extents = Extents {
@@ -80,6 +101,7 @@ const RULES: Extents = Extents {
     orphan: true,
     no_keys: true,
     settles: true,
+    at_apply: true,
 };
 
 impl State {
@@ -103,11 +125,10 @@ impl State {
 }
 
 impl Extents {
-    /// `Core::arena_floor`: the floor that the leader puts at `now`. Lowering it to a log's root
+    /// `Table::drop`: the floor of a request `f` that the stream has `s`. Lowering it to a log's root
     /// shows what the other logs have from there on, and of those events the roots may be lower
     /// still (rule `settles`): it goes down till no event it shows lacks its root.
-    fn floor(&self, s: &State) -> u8 {
-        let mut f = s.now.saturating_sub(AGE);
+    fn settle(&self, s: &State, mut f: u8) -> u8 {
         if self.whole {
             loop {
                 let was = f;
@@ -141,6 +162,7 @@ impl Model for Extents {
             now: 0,
             logs: [[Ev::Free; E]; W],
             floor: 0,
+            pending: None,
         }]
     }
 
@@ -182,9 +204,38 @@ impl Model for Extents {
                 out.push(ns);
             }
         }
-        let f = self.floor(s);
-        if f != s.floor {
-            out.push(State { floor: f, ..*s });
+        match s.pending {
+            None => {
+                let cut = s.now.saturating_sub(AGE);
+                for f0 in cut..=s.now {
+                    let req = if self.at_apply {
+                        f0
+                    } else {
+                        self.settle(s, f0)
+                    };
+                    out.push(State {
+                        pending: Some(req),
+                        ..*s
+                    });
+                }
+            }
+            Some(req) => {
+                let f = if self.at_apply {
+                    self.settle(s, req)
+                } else {
+                    req
+                };
+                out.push(State {
+                    floor: f.max(s.floor),
+                    pending: None,
+                    ..*s
+                });
+                // (a leader that dies with it uncommitted)
+                out.push(State {
+                    pending: None,
+                    ..*s
+                });
+            }
         }
     }
 
@@ -225,6 +276,7 @@ pub fn cases() -> Vec<Case> {
     cases! {
         "MC_extents", None, false, RULES;
         "MC_extents_not_whole", Some("Whole"), false, Extents { whole: false, ..RULES };
+        "MC_extents_at_decide", Some("Whole"), false, Extents { at_apply: false, ..RULES };
         "MC_extents_once", Some("Whole"), false, Extents { settles: false, ..RULES };
         "MC_extents_orphan", Some("Whole"), false, Extents { orphan: false, ..RULES };
         "MC_extents_keyed", Some("Whole"), false, Extents { no_keys: false, ..RULES };
@@ -240,22 +292,27 @@ fn the_floor_is_lowered_to_the_root_of_what_the_age_keeps() {
         now: 5,
         logs: [[Ev::Free; E]; W],
         floor: 0,
+        pending: None,
     };
     // log 0: a root at 1, then events at 2 and 4; the age keeps from 3: event 2 (at 4) is the first
     s.logs[0][0] = Ev::Stored { t: 1, root: 0 };
     s.logs[0][1] = Ev::Stored { t: 2, root: 0 };
     s.logs[0][2] = Ev::Stored { t: 4, root: 0 };
-    assert_eq!(RULES.floor(&s), 1);
+    assert_eq!(RULES.settle(&s, s.now.saturating_sub(AGE)), 1);
     assert_eq!(
         Extents {
             whole: false,
             ..RULES
         }
-        .floor(&s),
+        .settle(&s, s.now.saturating_sub(AGE)),
         3
     );
     s.floor = 2;
-    assert_eq!(RULES.floor(&s), 2, "a floor never falls");
+    assert_eq!(
+        RULES.settle(&s, s.now.saturating_sub(AGE)),
+        2,
+        "a floor never falls"
+    );
 }
 
 /// Why: a floor lowered to one log's root shows what the other logs have from there on (the counterexample
@@ -266,18 +323,19 @@ fn the_floor_is_lowered_for_what_it_shows_of_other_logs() {
         now: 4,
         logs: [[Ev::Free; E]; W],
         floor: 0,
+        pending: None,
     };
     s.logs[0][0] = Ev::Stored { t: 0, root: 0 };
     s.logs[0][1] = Ev::Stored { t: 1, root: 0 };
     s.logs[1][0] = Ev::Stored { t: 1, root: 0 };
     s.logs[1][1] = Ev::Stored { t: 4, root: 0 };
-    assert_eq!(RULES.floor(&s), 0);
+    assert_eq!(RULES.settle(&s, s.now.saturating_sub(AGE)), 0);
     assert_eq!(
         Extents {
             settles: false,
             ..RULES
         }
-        .floor(&s),
+        .settle(&s, s.now.saturating_sub(AGE)),
         1
     );
 }
@@ -290,6 +348,7 @@ fn a_root_is_taken_where_its_arena_was_not() {
         now: 5,
         logs: [[Ev::Free; E]; W],
         floor: 3,
+        pending: None,
     };
     s.logs[0][0] = Ev::Stored { t: 1, root: 0 };
     let mut out = vec![];
