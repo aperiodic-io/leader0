@@ -13,8 +13,8 @@ use super::*;
 use anyhow::{Result, ensure};
 use leader0_export::config::NOT_IN_BUILD;
 use leader0_export::export::{
-    Column, ExportConfig, ExportKind, Exporter, Ext, Host, NoExt, Part, Row, Source, State,
-    row, text,
+    Column, ExportConfig, ExportKind, Exporter, Ext, Host, NoExt, Part, Row, Source, State, row,
+    text,
 };
 use leader0_export::export::{Kind as ExportColumnKind, Table as ExportTable};
 use object_store::path::Path;
