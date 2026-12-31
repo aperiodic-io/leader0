@@ -9318,7 +9318,7 @@ fn a_client_that_begun_a_frame_and_gives_no_more_of_it_is_closed() {
     use std::io::Write;
     let (_dir, mut n, mut to, t) = lone(|_| {});
     let at = to.sock.as_ref().unwrap().peer_addr().unwrap();
-    let mut greet = |n: &mut Node, of: usize| {
+    let greet = |n: &mut Node, of: usize| {
         let mut c = To::bare(at);
         let h = serde_json::json!({ "token": "own", "protocol": PEER_PROTOCOL });
         let id = c.put(Kind::Hello, h.to_string().as_bytes()).unwrap();
