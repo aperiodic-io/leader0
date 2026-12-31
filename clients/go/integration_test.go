@@ -1011,3 +1011,48 @@ func TestAProducerBehindAClockAheadIsRefusedOnceThenGoesOnPastIt(t *testing.T) {
 		t.Fatalf("read %v; want ahead, then after", got)
 	}
 }
+
+// Why (R8): with every node down an owner's append is sent nothing, so its outcome is known, and the
+// owner goes on: once the nodes are started again its next append is asked of them, and stored in the
+// place of the one not sent, or told to claim again by a node that holds its claim no more. An
+// owner stopped would say the outcome unknown for an event that is nowhere.
+func TestAnOwnersAppendWithEveryNodeDownIsNotSentAndTheOwnerGoesOn(t *testing.T) {
+	c := startAny(t)
+	cl := connect(t, c)
+	formed(t, cl)
+	ctx := context.Background()
+	o, err := cl.Own(ctx, "owned")
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := func(s string) []OwnedEvent { return []OwnedEvent{{1, []byte(s)}} }
+	if _, err := o.Append(ctx, event("a")); err != nil {
+		t.Fatal(err)
+	}
+	for i := range c.addrs {
+		c.kill(i)
+	}
+	for i := range c.addrs { // (its end seen: one written to a connection just killed may have reached it)
+		for cl.at(i).open() != nil {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if _, err := o.Append(ctx, event("b")); !errors.As(err, new(notSent)) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("every node down: %v; want not sent", err)
+	}
+	for i := range c.addrs {
+		c.start(t, i, nil)
+	}
+	formed(t, cl)
+	var a *OwnerAnswer
+	seq, err := o.Append(ctx, event("b"))
+	if errors.As(err, &a) && a.Code == "reclaim" {
+		if o, err = cl.Own(ctx, "owned"); err != nil {
+			t.Fatal(err)
+		}
+		seq, err = o.Append(ctx, event("b"))
+	}
+	if err != nil || seq != 1 || o.Len() != 2 {
+		t.Fatalf("the nodes started again: stored at %d, %v; want 1", seq, err)
+	}
+}

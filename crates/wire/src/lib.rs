@@ -38,6 +38,9 @@ mod clock;
 pub mod codec;
 pub mod control;
 pub mod cursor;
+/// Forks of owned streams: the fork event, a refusal, how a fork asked again goes on (a cell's
+/// `serve::fork`, and the agents' node's).
+pub mod fork;
 pub mod import;
 // (under test always: `cargo test -p leader0-wire` and a mutant's run have its tests)
 #[cfg(any(test, feature = "serve"))]
