@@ -348,30 +348,50 @@ func TestAnAppendItsNodeDidNotAnswerIsAnOutcomeUnknown(t *testing.T) {
 	}
 }
 
-// Why: an append no node could be dialled for was sent nothing: it is notSent, not
-// ErrOutcomeUnknown, and the owner takes another (R8; the TypeScript and Python clients do as
-// much). Here every node is a closed port, so no dial takes.
+// Why (R8): an append no node could be dialled for was sent nothing. Told ErrOutcomeUnknown, its
+// caller takes over again and reads for an event that is nowhere; and the owner, stopped, takes no
+// other. Once a node takes the dial, the same owner's next append goes at the same number.
 func TestAnAppendNoNodeCouldBeDialledForIsNotSentAndDoesNotStopTheOwner(t *testing.T) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	l.Close() // (nobody listens there now)
-	cl, err := Connect([]string{"tcp://" + addr, "tcp://" + addr}, "tok")
+	var expects []float64
+	live, _ := frameServer(t, func(_ byte, body []byte) (byte, []byte, bool) {
+		var req map[string]any
+		json.Unmarshal(body[4:4+binary.LittleEndian.Uint32(body)], &req)
+		expects = append(expects, req["expect"].(float64))
+		return kindOwner, encodeOwner(map[string]any{"is": "stored", "seq": req["expect"]}, nil), true
+	})
+	dead := "tcp://127.0.0.1:1"
+	cl, err := Connect([]string{dead, dead}, "tok")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cl.Close()
-	o := &Owner{cl: cl, node: 0, stream: "s", epoch: 1, len: 0}
+	o := &Owner{cl: cl, stream: "s", epoch: 1, len: 7}
 	ctx := context.Background()
-	for _, p := range []string{"x", "y"} {
-		_, err := o.Append(ctx, []OwnedEvent{{0, []byte(p)}})
-		if !errors.As(err, new(notSent)) {
-			t.Fatalf("append %s: %v; want notSent", p, err)
+	for range 2 {
+		if _, err := o.Append(ctx, []OwnedEvent{{0, []byte("x")}}); !errors.As(err, new(notSent)) || errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("%v; want not sent", err)
 		}
-		if errors.Is(err, ErrOutcomeUnknown) {
-			t.Fatalf("append %s: %v; should not be ErrOutcomeUnknown", p, err)
+	}
+	cl.links[1].addr = live
+	if seq, err := o.Append(ctx, []OwnedEvent{{0, []byte("x")}}); err != nil || seq != 7 || o.Len() != 8 || !slices.Equal(expects, []float64{7}) {
+		t.Fatalf("a node is back: %d %v, length %d, expected %v", seq, err, o.Len(), expects)
+	}
+}
+
+// Why (R7): an append that a node took is of an outcome unknown, though the owner's own node could
+// not be dialled before it: told not sent, its caller would append the event twice.
+func TestAnAppendTheNextNodeTookAndDidNotAnswerIsAnOutcomeUnknown(t *testing.T) {
+	next, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) { return 0, nil, false })
+	dead := "tcp://127.0.0.1:1"
+	cl, err := Connect([]string{dead, next, dead}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	o := &Owner{cl: cl, stream: "s", epoch: 1}
+	for range 2 {
+		if _, err := o.Append(context.Background(), []OwnedEvent{{0, []byte("x")}}); !errors.Is(err, ErrOutcomeUnknown) || errors.As(err, new(notSent)) {
+			t.Fatalf("%v; want the outcome unknown", err)
 		}
 	}
 }
