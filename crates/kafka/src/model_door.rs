@@ -6,6 +6,7 @@
 //! token) are reached as well as `Operator`'s grants.
 use super::*;
 use crate::admit::Operator;
+use crate::commit::Stored;
 use leader0_client::owned::Owner;
 use leader0_testkit::Node;
 use std::sync::atomic::AtomicBool;
@@ -15,12 +16,22 @@ use tokio::net::TcpStream;
 // A node, a listener, and a client that speaks raw frames
 
 async fn node() -> Node {
+    node_with(8 << 20).await
+}
+
+/// A node with `segment_size` bytes of segments. The cell refuses a stream with no age limit
+/// (`retention_ms`), caps a batch at about half a segment (`Core::batch_most`), and refuses the
+/// mesh's and its not-built settings by name (`memory_reserve_bytes`). `node`'s 8 MiB hold the
+/// 3 MiB records these tests send; a node of smaller segments refuses an oversized batch.
+async fn node_with(segment_size: usize) -> Node {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
         .with_env_filter("warn")
         .try_init();
     leader0_testkit::node()
-        .set("segment_size", 4 << 20)
+        .without("memory_reserve_bytes")
+        .set("segment_size", segment_size)
+        .set("retention_ms", 86_400_000u64)
         .start()
         .await
 }
@@ -2424,5 +2435,83 @@ async fn a_topic_s_claims_stop_at_the_first_that_fails() {
             !map.contains_key(&st.part_stream("t", p)),
             "{p} claimed past a failure"
         );
+    }
+}
+
+/// Why: the cell caps a batch at about half a segment (`Core::batch_most`), which with small
+/// segments is under the listener's own `MAX_RECORDS_BYTES`. The cell refuses the batch as
+/// `Malformed`, and the door answers that refusal as `MESSAGE_TOO_LARGE`, an honest refusal,
+/// not `REQUEST_TIMED_OUT`, which a client retries.
+#[tokio::test]
+async fn a_batch_over_the_cell_s_segment_limit_is_message_too_large() {
+    // (1 MiB segments: the cell's `batch_most` is about 512 KiB, under `MAX_RECORDS_BYTES`)
+    let n = node_with(1 << 20).await;
+    let (_d, at, _) = door(n.addr(), |_| {}).await;
+    let mut c = Plain::signed_in(at.kafka, "tenant").await;
+    assert_eq!(
+        create_code(&mut c, 0, &create(0, "t", 1, 1, false, false, false)).await,
+        0
+    );
+    // (1 MiB: over the cell's ~512 KiB limit, under the listener's 4 MiB `MAX_RECORDS_BYTES`)
+    let raw = big(0, 1 << 20);
+    assert!(
+        raw.len() < MAX_RECORDS_BYTES,
+        "under the listener's own limit: {}",
+        raw.len()
+    );
+    assert_eq!(
+        produce_one(&mut c, "t", 0, &raw).await,
+        (MESSAGE_TOO_LARGE, -1)
+    );
+}
+
+/// Why: batches that wait are appended as one (a group commit), and each may be within what the
+/// node takes while the round is not. The refusal is then the round's, not theirs: told
+/// `MESSAGE_TOO_LARGE`, which no client retries, a producer would drop records the node takes.
+/// Each is answered as if it had come alone: only one too large by itself is refused.
+#[tokio::test]
+async fn a_round_too_large_is_appended_a_batch_at_a_time() {
+    let n = node_with(1 << 20).await;
+    let (d, _, _) = door(n.addr(), |_| {}).await;
+    let st = d.tenant("acme/").await.unwrap();
+    let (fits, large) = (400 << 10, 1 << 20);
+    let id = |seq| crate::producer::Identity {
+        id: 7,
+        epoch: 0,
+        seq,
+        count: 1,
+        digest: [seq as u8; 32],
+    };
+    let all: [(&str, &[usize], bool, &[Stored]); 2] = [
+        (
+            "plain",
+            &[fits, large, fits, fits],
+            false,
+            &[
+                Ok((0, true)),
+                Err(MESSAGE_TOO_LARGE),
+                Ok((1, true)),
+                Ok((2, true)),
+            ],
+        ),
+        (
+            "idempotent",
+            &[fits, fits, fits],
+            true,
+            &[Ok((0, true)), Ok((1, true)), Ok((2, true))],
+        ),
+    ];
+    for (topic, sizes, idem, want) in all {
+        let stream = st.part_stream(topic, 0);
+        // (queued with no await between them: the drain takes them in one round)
+        let told: Vec<_> = (sizes.iter().enumerate())
+            .map(|(i, &len)| {
+                let e = vec![(1, Bytes::from(vec![9u8; len]))];
+                st.submit(&stream, e, idem.then(|| id(i as i32)))
+            })
+            .collect();
+        for (i, (rx, want)) in told.into_iter().zip(want).enumerate() {
+            assert_eq!(rx.await.unwrap(), *want, "{topic} {i}");
+        }
     }
 }

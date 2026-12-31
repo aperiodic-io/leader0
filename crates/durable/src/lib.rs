@@ -1228,7 +1228,7 @@ async fn store(
                     e.downcast_ref(),
                     Some(OwnerRefused::Fenced(_) | OwnerRefused::Deleted(_))
                 );
-                if !(over || e.reclaim()) || again {
+                if !(over || e.reclaim() || e.not_sent()) || again {
                     return Err(failed(&e));
                 }
                 again = true;
@@ -1918,8 +1918,8 @@ async fn proven(
     let said = match owns.await {
         Ok(owns) => Some(owns),
         Err(e) => {
-            // (its node holds no owner of the claim: it restarted. `Error::reclaim` is a node
-            // not reached too, which says nothing of who holds the stream)
+            // (its node holds no owner of the claim: it restarted. A node not reached,
+            // `Error::not_sent`, says nothing of who holds the stream)
             let said = e.downcast_ref::<leader0_client::owned::OwnerAnswer>();
             (said.is_some_and(|a| a.0 == OwnerCode::Reclaim)).then_some(false)
         }
@@ -2049,7 +2049,7 @@ async fn found(
 /// and this gateway's owner then reads on: once a restart of the node.
 fn reclaims(e: &anyhow::Error) -> bool {
     e.downcast_ref::<leader0_client::Error>()
-        .is_some_and(|e| e.reclaim() || e.refused().is_some())
+        .is_some_and(|e| e.reclaim() || e.not_sent() || e.refused().is_some())
 }
 
 /// `found`'s read, of a stream that holds `from`, which is where `at` is; `found` says whether
@@ -5173,8 +5173,11 @@ mod model {
         let gone = async { Err(anyhow::Error::new(gone).into()) };
         assert_eq!(proven(&held, (3, old), gone, t).await, Some(false));
         let mesh = leader0_client::Client::connect(&["tcp://127.0.0.1:1"], "t");
-        let unreached = mesh.unwrap().own("s").await.err().unwrap();
-        assert!(unreached.reclaim(), "{unreached:#}");
+        let mesh = mesh.unwrap();
+        let unreached = mesh.own("s").await.err().unwrap();
+        assert!(unreached.not_sent(), "{unreached:#}");
+        // (a read that reached no node claims the stream again: its owner's may be down for good)
+        assert!(reclaims(&mesh.own("s").await.err().unwrap().into()));
         assert_eq!(
             proven(&held, (4, old), async { Err(unreached) }, t).await,
             None
