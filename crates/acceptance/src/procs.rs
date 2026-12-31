@@ -171,4 +171,23 @@ mod tests {
         );
         assert!(!first_alive, "node {first} still runs");
     }
+
+    /// `terminate` on a process that ignores SIGTERM: it SIGKILLs and reaps the process before
+    /// panicking, so no zombie is left holding a PID slot.
+    #[test]
+    fn terminate_reaps_the_process_it_kills_on_timeout() {
+        let child = Command::new("sh")
+            .args(["-c", "trap '' TERM; sleep 60"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::terminate(child, 1);
+        }));
+        assert!(result.is_err(), "terminate did not panic on the timeout");
+        assert!(
+            !alive(pid),
+            "process {pid} is still present (zombie) after terminate"
+        );
+    }
 }
