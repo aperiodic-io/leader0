@@ -2441,6 +2441,26 @@ fn a_member_that_applies_nothing_holds_up_what_all_applied_only_while_it_may_sho
     assert_eq!(c.done_by_all(), c.applied, "the full one holds it up still");
 }
 
+/// Why: a node that takes no entry passes no answer that names what its log lacks: kept, it would
+/// say it may show that (`Core::shows`), and hold every delete up while it waits for it (rule
+/// `pending` of `CellDeleteQuiet`). What its log has it may still pass.
+#[test]
+fn a_node_that_takes_no_entry_lets_go_of_answers_beyond_its_log() {
+    let mut s = Sim::new(3);
+    let lead = s.settle();
+    let n = (lead + 1) % N;
+    let c = s.core(n);
+    let last = c.last();
+    c.named.push_back((c.mono, last + 5));
+    c.pass();
+    assert_eq!(c.named.len(), 1, "it takes entries: it may yet pass it");
+    c.has(None, 0, 0);
+    assert!(c.floor());
+    c.pass();
+    assert!(c.named.is_empty(), "{:?}", c.named);
+    assert_eq!(c.shows(), if c.fresh() { c.applied } else { u64::MAX });
+}
+
 /// Why: a floor says a delete took effect, and waits till no member shows the stream: for the newest
 /// delete a node applied, which no write after it holds up (`Core::deleted`). For all it applied, a
 /// cell that is written to answered it no sooner than a client gave up.
