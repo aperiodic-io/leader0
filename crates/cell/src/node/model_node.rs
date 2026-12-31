@@ -9372,3 +9372,84 @@ fn a_client_that_begun_a_frame_and_gives_no_more_of_it_is_closed() {
     assert!(n.conns.contains_key(&t));
     let _ = (&mut to, &mut idle);
 }
+
+/// Why: past the bound one frame leads, the most a frame may be, and a small one passes with a little more.
+#[test]
+fn what_is_kept_back_past_the_bound_is_all_but_a_leader_and_the_small() {
+    let (out, f) = (100, MAX_FRAME_BYTES);
+    for (held, leads, small, kept) in [
+        (out, false, false, false),
+        (out + 1, false, false, true),
+        (out + 1, true, false, false),
+        (out + f, true, false, false),
+        (out + f + 1, true, false, true),
+        (out + f, false, true, false),
+        (out + 2 * f, false, true, false),
+        (out + 2 * f + 1, false, true, true),
+        (out + 2 * f + 1, true, true, true),
+        (out + f + 1, true, true, false),
+        (0, false, false, false),
+    ] {
+        assert_eq!(
+            kept_back(held, out, leads, small),
+            kept,
+            "{held} {leads} {small}"
+        );
+    }
+}
+
+/// Why: a frame is small if none is begun or it claims a page's request at the most.
+#[test]
+fn a_frame_is_small_if_none_is_begun_or_it_claims_a_pages_request_at_the_most() {
+    let claim = |n: usize| (n as u32).to_le_bytes();
+    assert!(small_claim(&[]));
+    assert!(small_claim(&[1, 2, 3]));
+    assert!(small_claim(&claim(MAX_HELLO)));
+    assert!(!small_claim(&claim(MAX_HELLO + 1)));
+    assert!(!small_claim(&claim(16 << 20)));
+    assert!(small_claim(&[0, 1, 0, 0, 9, 9]), "256 bytes, little endian");
+    assert!(small_claim(&[0, 0, 1, 0]), "65536, a page's");
+    assert!(!small_claim(&[1, 0, 1, 0]), "65537");
+}
+
+/// Why: the time of a frame is that of its last byte, and is kept by a read that gave none.
+#[test]
+fn the_time_of_a_frame_is_that_of_its_last_byte() {
+    let (then, at) = (now() - Duration::from_secs(9), now());
+    assert_eq!(frame_clock(0, 5, Some(then), at), None);
+    assert_eq!(frame_clock(0, 0, None, at), None);
+    assert_eq!(
+        frame_clock(5, 5, Some(then), at),
+        Some(then),
+        "no byte came"
+    );
+    assert_eq!(frame_clock(6, 5, Some(then), at), Some(at), "a byte came");
+    assert_eq!(frame_clock(5, 5, None, at), Some(at), "a frame begun");
+    assert_eq!(frame_clock(2, 5, Some(then), at), Some(at), "another frame");
+}
+
+/// Why: who says nothing is closed past its time: a stranger and a page's 5 seconds, a peer's 3, a client's
+/// frame's `STALLED`, if the node does not hold it.
+#[test]
+fn who_says_nothing_is_closed_past_its_time() {
+    let n = now() + Duration::from_secs(100);
+    let ago = |s: u64| n - Duration::from_secs(s);
+    for (end, heard, closed) in [
+        (End::Http, ago(5), false),
+        (End::Http, ago(6), true),
+        (End::Peer(1), ago(3), false),
+        (End::Peer(1), ago(4), true),
+        (End::New(ago(5)), n, false),
+        (End::New(ago(6)), n, true),
+        (End::Dialled(1, ago(5)), n, false),
+        (End::Dialled(1, ago(6)), n, true),
+        (End::Client, ago(60), false),
+    ] {
+        assert_eq!(silent(&end, heard, false, None, n), closed, "{end:?}");
+    }
+    let held = |h, at| silent(&End::Client, n, h, at, n);
+    assert!(!held(false, Some(n - STALLED)));
+    assert!(held(false, Some(n - STALLED - Duration::from_millis(1))));
+    assert!(!held(true, Some(n - STALLED * 9)));
+    assert!(!held(false, None));
+}

@@ -271,11 +271,7 @@ impl Conn {
 
     /// It has none begun, or one that claims no more than a page's request.
     fn small_frame(&self) -> bool {
-        let text = self.wire.text();
-        let claim = text
-            .first_chunk::<4>()
-            .map(|b| u32::from_le_bytes(*b) as usize);
-        claim.is_none_or(|n| n <= MAX_HELLO)
+        small_claim(self.wire.text())
     }
 
     fn of_client(&self) -> bool {
@@ -661,6 +657,42 @@ pub struct Node {
     away: usize,
     /// It stops once it answered what it took.
     pub leaving: bool,
+}
+
+/// Whether `text`, what a connection has of its frame, is none or claims a page's request at the most.
+fn small_claim(text: &[u8]) -> bool {
+    let claim = (text.first_chunk::<4>()).map(|b| u32::from_le_bytes(*b) as usize);
+    claim.is_none_or(|n| n <= MAX_HELLO)
+}
+
+/// Whether a client's read is kept back (`Node::read`) with `held` bytes held of `out` for all: past it
+/// one frame, the most it may be, and no more, of the one that leads; and a little more for a small
+/// frame, of those who wait behind the stalled.
+fn kept_back(held: usize, out: usize, leads: bool, small: bool) -> bool {
+    held > out
+        && !(leads && held <= out + MAX_FRAME_BYTES)
+        && !(small && held <= out + 2 * MAX_FRAME_BYTES)
+}
+
+/// What the time of a frame begun is after a read: none when none is, as it was when no byte came, else now.
+fn frame_clock(len: usize, before: usize, at: Option<Instant>, now: Instant) -> Option<Instant> {
+    match (len, at) {
+        (0, _) => None,
+        (_, Some(at)) if len == before => Some(at),
+        _ => Some(now),
+    }
+}
+
+/// Whether a connection that is `end`, last heard at `heard`, is to be closed as silent.
+fn silent(end: &End, heard: Instant, held: bool, frame_at: Option<Instant>, now: Instant) -> bool {
+    match end {
+        End::New(at) | End::Asked(at, _) | End::Dialled(_, at) => {
+            now - *at > Duration::from_secs(5)
+        }
+        End::Http => now - heard > Duration::from_secs(5),
+        End::Peer(_) => now - heard > Duration::from_secs(3),
+        _ => !held && frame_at.is_some_and(|at| now - at > STALLED),
+    }
 }
 
 pub fn say(what: std::fmt::Arguments) {
@@ -2121,14 +2153,7 @@ impl Node {
             self.asks = true;
         }
         if every(500) {
-            let dead = |c: &Conn| match c.end {
-                End::New(at) | End::Asked(at, _) | End::Dialled(_, at) => {
-                    self.now - at > Duration::from_secs(5)
-                }
-                End::Http => self.now - c.heard > Duration::from_secs(5),
-                End::Peer(_) => self.now - c.heard > Duration::from_secs(3),
-                _ => !c.held && c.frame_at.is_some_and(|at| self.now - at > STALLED),
-            };
+            let dead = |c: &Conn| silent(&c.end, c.heard, c.held, c.frame_at, self.now);
             let dead: Vec<_> = (self.conns.iter().filter(|c| dead(c.1)))
                 .map(|c| *c.0)
                 .collect();
@@ -2492,9 +2517,7 @@ impl Node {
             // (past the bound: one frame, the most it may be, and no more, of the one that has most of it;
             // those that give no more of theirs are closed in time, `STALLED`, and each of them would take
             // another's turn to lead. And a little more for the small frames of those who wait behind them)
-            let most = held > self.all_out
-                && !(leader == Some(t) && held <= self.all_out + MAX_FRAME_BYTES)
-                && !(c.small_frame() && held <= self.all_out + 2 * MAX_FRAME_BYTES);
+            let most = kept_back(held, self.all_out, leader == Some(t), c.small_frame());
             // (who has yet to say that it is a peer has nothing decompressed)
             let full = full || (over || most) && client;
             let before = if client { c.holds() } else { 0 };
@@ -2573,11 +2596,7 @@ impl Node {
             if client && let Some(c) = self.conns.get_mut(&t) {
                 held = (held + c.holds()).saturating_sub(before);
                 let len = c.wire.text().len();
-                c.frame_at = match (len, c.frame_at) {
-                    (0, _) => None,
-                    (_, Some(at)) if len == text0 => Some(at),
-                    _ => Some(self.now),
-                };
+                c.frame_at = frame_clock(len, text0, c.frame_at, self.now);
             }
             match open {
                 Ok(true) => {}
