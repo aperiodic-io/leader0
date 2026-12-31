@@ -242,6 +242,13 @@ impl Node {
         };
         let seen = match got.and_then(fork) {
             Ok(_) if !self.still(to.0) => Err(Got::Frame(Kind::Error, vec!["forbidden".into()])),
+            // (a key that may write `into` no more, as a client's next append would be refused;
+            // a fork whose client went is served whole, as `still` has it)
+            Ok(_)
+                if self.conns.contains_key(&to.0) && !self.may(to.0, Need::Write(&streams[1])) =>
+            {
+                Err(Got::Frame(Kind::Error, vec!["forbidden".into()]))
+            }
             Ok(_) if let Some(why) = self.hides(&streams) => Err(match why {
                 MOVING => refused(OwnerCode::Unknown, 0, MOVING),
                 why => Got::Frame(Kind::Error, vec![why.into()]),

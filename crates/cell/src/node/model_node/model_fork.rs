@@ -1743,3 +1743,30 @@ fn a_fork_whose_client_went_writes_under_its_rate() {
         },
     );
 }
+
+/// Why: a running fork's key that may write the stream forked to no more stops it at its next
+/// read, as a client's append would be refused: it writes nothing more there.
+#[test]
+fn a_running_fork_whose_key_may_write_its_stream_no_more_is_stopped() {
+    let token = |write| TokenConfig {
+        token: "scoped".into(),
+        prefixes: vec!["fork".into()],
+        read: true,
+        write,
+        append_bytes_per_s: None,
+    };
+    let mut h = Held::new(|c| c.tokens = vec![token(true)]);
+    let t = h.t;
+    h.n.conns.get_mut(&t).unwrap().end = End::Scoped(0);
+    h.n.fork((t, 50), (A.into(), 2, Q.into(), 5));
+    let j = h.job();
+    let mut c = (*h.n.cfg).clone();
+    c.tokens = vec![token(false)];
+    h.n.cfg = Arc::new(c);
+    h.done(j);
+    let r = h.answer(50);
+    assert!(
+        matches!(&r, Said::Error(e) if e.contains("forbidden")),
+        "{r:?}"
+    );
+}
