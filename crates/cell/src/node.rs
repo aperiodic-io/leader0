@@ -2595,11 +2595,8 @@ impl Node {
                 Ok(false) => self.close(t, "it closed"),
                 Err(e) => self.close(t, &e.to_string()),
             }
-            if self
-                .conns
-                .get(&t)
-                .is_some_and(|c| c.wire.readable && !c.waiting)
-            {
+            // (one that waits is passed by when it comes up, and not asked for again)
+            if self.conns.get(&t).is_some_and(|c| c.wire.readable) {
                 self.ready.push(t);
             }
         }
@@ -2619,12 +2616,14 @@ impl Node {
             }
             self.reserved -= c.reserved;
             (c.reserved, c.due) = (0, None);
-            if want > 0 && fits(self.reserved, want, self.all_out) {
-                self.reserved += want;
-                (c.reserved, c.due) = (want, Some(due_at(self.now, want)));
-            } else if want > 0 {
-                c.waiting = true;
-                self.waiters.push_back(t);
+            if want > 0 {
+                if fits(self.reserved, want, self.all_out) {
+                    self.reserved += want;
+                    (c.reserved, c.due) = (want, Some(due_at(self.now, want)));
+                } else {
+                    c.waiting = true;
+                    self.waiters.push_back(t);
+                }
             }
             self.admit();
         }

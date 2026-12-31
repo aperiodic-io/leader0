@@ -9429,6 +9429,8 @@ fn clients_sending_frames_that_do_not_fit_together_are_all_answered() {
         n.turn().unwrap();
         n.reserved == 0 && n.waiters.is_empty()
     });
+    // (and who finished its frame has no time to finish a frame in)
+    assert!(n.conns.values().all(|c| c.due.is_none() && c.reserved == 0));
 }
 
 /// Why: a frame fits if it is alone, or what is held and it are no more than the bound.
