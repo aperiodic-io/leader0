@@ -2118,7 +2118,7 @@ impl Node {
                 }
                 End::Http => self.now - c.heard > Duration::from_secs(5),
                 End::Peer(_) => self.now - c.heard > Duration::from_secs(3),
-                _ => c.frame_at.is_some_and(|at| self.now - at > STALLED),
+                _ => !c.held && c.frame_at.is_some_and(|at| self.now - at > STALLED),
             };
             let dead: Vec<_> = (self.conns.iter().filter(|c| dead(c.1)))
                 .map(|c| *c.0)
@@ -2485,6 +2485,12 @@ impl Node {
             let full = full || (over || most) && client;
             let before = if client { c.holds() } else { 0 };
             let text0 = c.wire.text().len();
+            // (what is not read, for whatever the node's reason, is none of the client's fault: only
+            // a read that gives nothing keeps the time it was begun at)
+            let begun = c.frame_at;
+            if c.frame_at.is_some() {
+                c.frame_at = Some(self.now);
+            }
             let peer = matches!(c.end, End::Peer(_) | End::Dialled(..));
             if c.rest.is_some() {
                 if c.wire.ended {
@@ -2514,10 +2520,6 @@ impl Node {
                 continue; // (it is ready again once it reads, `write`)
             }
             if !peer && full {
-                // (kept from reading, which is none of its fault)
-                if most && c.frame_at.is_some() {
-                    c.frame_at = Some(self.now);
-                }
                 self.ready.push(t);
                 continue;
             }
@@ -2528,6 +2530,7 @@ impl Node {
             if client {
                 self.read_last.last = t;
             }
+            c.frame_at = begun;
             // (first what is in hand, or that grows by what is not decompressed yet)
             let open = match std::mem::take(&mut c.held) {
                 true => Ok(true),
