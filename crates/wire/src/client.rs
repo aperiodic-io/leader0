@@ -926,10 +926,14 @@ impl MeshClient {
     }
 
     /// One round of `append` for a caller that waits no longer for this client than this client
-    /// for a node, and sends the batch again itself (the gateway, for a tenant's SDK): every
-    /// node sent it once from `start`, hedged after a third of `rpc_timeout` at most, and the outcome unknown once none is left or an
-    /// `rpc_timeout` has passed. Asked one after another, a node that takes the request and
-    /// answers nothing (frozen) used up the caller's wait before the next was asked.
+    /// for a node, and sends the batch again itself (the gateway, for a tenant's SDK): where no
+    /// node names a leader, every node sent it once from `start`, hedged after a third of
+    /// `rpc_timeout` at most, and the outcome unknown once none is left or an `rpc_timeout` has
+    /// passed. Where the nodes name a leader, an append is not hedged (a twin that another node
+    /// takes reaches that leader too, and a slow one would log the batch twice); it moves off a
+    /// home that fails or is silent as the Follow model has it. Asked one after another, a node
+    /// that takes the request and answers nothing (frozen) used up the caller's wait before the
+    /// next was asked.
     /// With it, whether a node says `Ok`, of this answer and those still to come (`settled`).
     pub async fn append_round(
         &self,
@@ -952,7 +956,7 @@ impl MeshClient {
                 copies,
                 first,
                 deadline,
-                true,
+                !self.leads(),
                 &mut flying,
             )
             .await;

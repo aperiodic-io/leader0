@@ -1355,6 +1355,40 @@ mod model_follow {
         });
     }
 
+    /// Why: the gateway's door appends with `append_round`, which passed `once_each` and so
+    /// hedged even where the nodes name a leader: the hedged copy reached the same leader and
+    /// was logged again. Where they do, a round sends an append once while the node answers,
+    /// and moves off a silent one as the Follow model has it.
+    #[test]
+    fn a_round_against_a_cell_sends_a_slow_leader_s_batch_to_it_alone() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client_hedging(Duration::from_millis(25)).await;
+            k.nodes[0].slow.store(400, Ordering::Relaxed);
+            let b = batch(0, 0);
+            let (r, _stored) = c.append_round(0, &b, 1).await;
+            assert_eq!(r.unwrap().node, 0);
+            assert_eq!((k.sent(1), k.sent(2)), (vec![], vec![]), "hedged");
+        });
+    }
+
+    /// Why: stopping the hedge must not stop the move off a silent node: where the nodes name a
+    /// leader, a round whose first node is frozen is answered by another, as `append` is.
+    #[test]
+    fn a_round_against_a_cell_moves_off_a_silent_node() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            set(&k.nodes[0].frozen);
+            k.elect(&[1, 2], 1, 2);
+            let b = batch(0, 0);
+            let (r, _stored) = c.append_round(0, &b, 1).await;
+            let r = r.unwrap();
+            assert_ne!(r.node, 0, "answered by the silent node");
+            assert_eq!(k.sent(0), vec![], "the silent node was sent the batch");
+        });
+    }
+
     /// Why: producers that share a frozen home, each append hedged and taken by another node,
     /// stored nothing at the home: counted as stored there, none ever waited `LATE` with none
     /// stored, the home was never asked and never left, and every append waited out the frozen
