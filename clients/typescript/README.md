@@ -86,7 +86,7 @@ const client = Client.connect(["tls://10.0.0.1:7000"], token, { ca: readFileSync
   | `RefusedError` | `ErrRefused` | `Error::append_refused()` | `L0_REFUSED` |
   | `OutcomeUnknownError` | `ErrOutcomeUnknown` | `Error::outcome_unknown()` | `L0_OUTCOME_UNKNOWN` |
   | `StillInFlightError` (a producer's oldest batch, kept and sent again) | `ErrStillInFlight` | | `L0_OUTCOME_UNKNOWN`, or `L0_IO` if never sent |
-  | `NotSentError` (no node could be dialled: nothing was sent) | `notSent` | `Error::not_sent()` | `L0_IO` |
+  | `NotSentError` (no node could be dialled: nothing was sent) | `NotSent` | `Error::not_sent()` | `L0_IO` |
   | `OldProtocolError` | `ErrOldProtocol` | the hello's protocol error | `L0_OLD_PROTOCOL` |
   | `ClosedError` | `ErrClosed` | | `L0_CLOSED` |
   | `RefusedError.reason`: `conflict`, `rejected` (an append's ack), `fenced`, `deleted` (an owner, with `epoch`), `malformed` | `*Refused` for an owner's | `Error::refused()` for an owner's | `L0_REFUSED` |

@@ -5,7 +5,7 @@
 //   ReclaimError         Go *OwnerAnswer{reclaim}, Rust Error::reclaim()
 //   OutcomeUnknownError  Go ErrOutcomeUnknown, Rust Error::outcome_unknown()
 //   StillInFlightError   Go ErrStillInFlight (a producer's oldest batch, kept and sent again)
-//   NotSentError         Rust Error::not_sent(), Go's notSent: the request reached no node
+//   NotSentError         Rust Error::not_sent(), Go's NotSent: the request reached no node
 //   OldProtocolError     Go ErrOldProtocol
 //   ClosedError          Go ErrClosed
 

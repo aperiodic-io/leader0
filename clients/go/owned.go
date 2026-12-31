@@ -155,7 +155,7 @@ func (cl *Client) owner(ctx context.Context, node int, req any, tail []byte) (ow
 	f, err := cl.call(ctx, node, kindOwner, body)
 	// (its node down: the next that takes the dial holds no owner of the claim, and says
 	// whether a newer claim fenced it, or to claim again; nothing is stored)
-	for i := 1; i < len(cl.addrs) && errors.As(err, new(notSent)); i++ {
+	for i := 1; i < len(cl.addrs) && errors.As(err, new(NotSent)); i++ {
 		f, err = cl.call(ctx, (node+i)%len(cl.addrs), kindOwner, body)
 	}
 	if err != nil {
@@ -180,7 +180,7 @@ func (cl *Client) ownerOnce(ctx context.Context, stream string, req any) (int, o
 		node := (start + i) % n
 		var r ownerResp
 		r, _, err = cl.owner(ctx, node, req, nil)
-		if !errors.As(err, new(notSent)) {
+		if !errors.As(err, new(NotSent)) {
 			return node, r, err
 		}
 	}
@@ -198,8 +198,10 @@ func (cl *Client) ownerOnce(ctx context.Context, stream string, req any) (int, o
 func (cl *Client) Own(ctx context.Context, stream string) (*Owner, error) {
 	fenced := false
 	epoch := epochNow()
+	var err error
 	for tries := len(cl.addrs); ; {
-		o, err := cl.Takeover(ctx, stream, epoch)
+		o, e := cl.Takeover(ctx, stream, epoch)
+		err = lastOf(err, e)
 		var r *Refused
 		switch {
 		case err == nil || ctx.Err() != nil || errors.As(err, new(*OwnerAnswer)):
@@ -382,7 +384,7 @@ func (o *Owner) append(ctx context.Context, events []OwnedEvent, ckpt bool) (uin
 	var answer *OwnerAnswer
 	switch {
 	case errors.As(err, &answer) && answer.Code != "unknown", errors.As(err, new(*Refused)),
-		errors.As(err, new(notSent)): // (Client.owner's last: one that took the dial ends it there)
+		errors.As(err, new(NotSent)): // (Client.owner's last: one that took the dial ends it there)
 		// (refused, the claim over, or no node dialled: nothing stored)
 		o.poisoned = false
 		return 0, err
