@@ -22,7 +22,7 @@ use crate::tls::{self, Tls};
 use crate::wal::{Store, Writer};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use leader0_export::config::{NodeConfig, StreamConfig};
+use leader0_export::config::{NodeConfig, StreamConfig, cgroup_limit};
 use leader0_export::metrics::{Histogram, SECONDS};
 use leader0_export::recovery::Recovering;
 use leader0_export::recovery::Recovery;
@@ -63,18 +63,15 @@ const CONN_WAITS: usize = 1024;
 // ponytail: the same on every machine; the memory's share once the node has a bound of its own
 const ALL_OUT: usize = if cfg!(test) { 128 << 20 } else { 1 << 30 };
 
-/// What the node holds for all clients at the most (`ALL_OUT`, or an eighth of the memory its cgroup
-/// allows when that is less): the frames that clients have begun and not finished are held too, and
-/// each of many connections may claim one the size of a frame.
-fn all_out() -> usize {
-    static OUT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    // (a test's node has no limit of its own: the bound its scenarios know)
-    *OUT.get_or_init(|| budget(leader0_export::config::cgroup_limit().filter(|_| !cfg!(test))))
-}
-
+/// What the node holds for all clients at the most, given the memory its cgroup allows (`None`: no
+/// limit): an eighth of it, and no less than two frames of the most that a client may send, or one
+/// such frame would be shed; and `ALL_OUT` at the most. The frames that clients have begun and not
+/// finished are held too, and each of many connections may claim one the size of a frame.
 fn budget(limit: Option<u64>) -> usize {
     match limit {
-        Some(l) => ALL_OUT.min((l / 8).try_into().unwrap_or(ALL_OUT)),
+        Some(l) => (usize::try_from(l / 8).unwrap_or(ALL_OUT))
+            .max(2 * MAX_FRAME_BYTES)
+            .min(ALL_OUT),
         None => ALL_OUT,
     }
 }
@@ -539,6 +536,8 @@ pub struct Node {
     pub inflated: usize,
     /// Those with no hello yet, and where they are from, the oldest first.
     strangers: Strangers,
+    /// What it holds for all clients at the most (`budget`).
+    all_out: usize,
     /// More may have come than was accepted: to the listener, and to the metrics'.
     comes: [bool; 2],
     /// Appends applied, and not on all the disks their clients asked for.
@@ -1006,6 +1005,8 @@ pub fn run(
 ) -> Result<Option<anyhow::Error>> {
     check(&cfg)?;
     let mut n = Node::new(cfg, shares, room, archive)?;
+    // (a test's node has no limit of its own: the bound its scenarios know)
+    n.size_to(cgroup_limit().filter(|_| !cfg!(test)));
     let failed = loop {
         match stop() {
             Stop::No => {}
@@ -1188,6 +1189,11 @@ impl Node {
             + self.waits.len()
     }
 
+    /// Has the node hold at most what `budget` says of the memory it may use.
+    fn size_to(&mut self, limit: Option<u64>) {
+        self.all_out = budget(limit);
+    }
+
     fn new(cfg: NodeConfig, shares: Shares, room_of: Room, archive: Archived) -> Result<Node> {
         let tls = cfg.tls.as_ref().map(Tls::open).transpose()?.map(Arc::new);
         let local = crate::edition::open(&cfg)?;
@@ -1341,6 +1347,7 @@ impl Node {
             frames: FxHashMap::default(),
             inflated: 0,
             strangers: Strangers::default(),
+            all_out: ALL_OUT,
             comes: [false; 2],
             pend: vec![],
             parked: BTreeMap::new(),
@@ -2446,13 +2453,18 @@ impl Node {
         // (in turn: once as much is in hand as is taken, or decompressed or made as is in a turn, the first alone would
         // be read, and always)
         self.read_last.next(&mut ready);
+        // (what the clients hold, as far as this round has read: past `all_out` none is read more, and `shed`
+        // closes the most, so the bound holds before memory is taken, not after)
+        let mut held = self.unsent();
         for t in ready {
             let (full, over) = (self.full(), self.over());
+            let most = held > self.all_out;
             let c = self.conns.get_mut(&t);
             let Some(c) = c else { continue };
             let client = c.end.is_client();
             // (who has yet to say that it is a peer has nothing decompressed)
-            let full = full || over && client;
+            let full = full || (over || most) && client;
+            let before = client.then(|| c.holds()).unwrap_or(0);
             let peer = matches!(c.end, End::Peer(_) | End::Dialled(..));
             if c.rest.is_some() {
                 if c.wire.ended {
@@ -2516,6 +2528,10 @@ impl Node {
             }
             if owes {
                 self.dirt(t);
+            }
+            if client {
+                let now = self.conns.get(&t).map_or(0, Conn::holds);
+                held = (held + now).saturating_sub(before);
             }
             match open {
                 Ok(true) => {}
@@ -2758,7 +2774,7 @@ impl Node {
     /// connections of one that read nothing would have another closed for one large answer.
     fn shed(&mut self) {
         let mut sum = self.unsent();
-        let most = all_out();
+        let most = self.all_out;
         if sum <= most {
             return;
         }

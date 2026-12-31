@@ -9203,11 +9203,74 @@ fn a_node_whose_log_thread_is_gone_stops_at_its_first_write() {
 }
 
 /// Why: a node in a 256 MiB cgroup that held what `ALL_OUT` allows, 1 GiB, was killed by the kernel
-/// under connections that each claimed a frame; what it holds for clients is an eighth of what it may use.
+/// under connections that each claimed a frame; what it holds for clients is an eighth of what it may use,
+/// and never less than two frames, which one client may send.
 #[test]
 fn the_budget_for_clients_is_an_eighth_of_the_memory_the_node_may_use() {
+    assert_eq!(budget(Some(512 << 20)), 64 << 20);
     assert_eq!(budget(Some(256 << 20)), 32 << 20);
     assert_eq!(budget(Some(1 << 40)), ALL_OUT, "never more than ALL_OUT");
     assert_eq!(budget(None), ALL_OUT, "no limit: ALL_OUT");
-    assert_eq!(budget(Some(0)), 0);
+    assert_eq!(
+        budget(Some(0)),
+        2 * MAX_FRAME_BYTES,
+        "a frame of the most is not shed"
+    );
+    assert_eq!(budget(Some(100 << 20)), 2 * MAX_FRAME_BYTES);
+}
+
+/// Why: the bound was kept by closing clients after a round of reads, and a round reads of every
+/// connection that is ready: of many that claim a large frame each, it took memory by what a round
+/// reads of each before any was closed. Past the bound no more is read of a client's frame.
+#[test]
+fn clients_claiming_large_frames_are_not_read_past_the_bound() {
+    use std::io::Write;
+    let (_dir, mut n, mut to, _t) = lone(|_| {});
+    n.size_to(Some(256 << 20));
+    let at = to.sock.as_ref().unwrap().peer_addr().unwrap();
+    let mut greeted = vec![];
+    for _ in 0..120 {
+        let mut c = To::bare(at);
+        let h = serde_json::json!({ "token": "own", "protocol": PEER_PROTOCOL });
+        let id = c.put(Kind::Hello, h.to_string().as_bytes()).unwrap();
+        greeted.push((c, id));
+        until("it is greeted", || {
+            n.turn().unwrap();
+            n.conns
+                .values()
+                .filter(|c| matches!(c.end, End::Client))
+                .count()
+                > greeted.len()
+        });
+    }
+    for (c, id) in &mut greeted {
+        c.answer(*id).unwrap();
+        c.sock.as_ref().unwrap().set_nonblocking(true).unwrap();
+        let _ = c.s.write_all(&(16u32 << 20).to_le_bytes());
+    }
+    let junk = vec![0u8; 256 << 10];
+    let mut most = 0;
+    for _ in 0..200 {
+        for (c, _) in &mut greeted {
+            let _ = c.s.write(&junk);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        let all: Vec<usize> = n.conns.keys().copied().collect();
+        for t in &all {
+            n.conns.get_mut(t).unwrap().wire.came(false);
+        }
+        n.ready.extend(all);
+        n.read().unwrap();
+        most = most.max(n.unsent());
+    }
+    // (what was in hand when it passed the bound, a fill of one connection)
+    assert!(
+        most <= n.all_out + (2 << 20),
+        "{most} bytes held, the bound {}",
+        n.all_out
+    );
+    assert!(
+        most > n.all_out / 2,
+        "{most} bytes: the clients did not send"
+    );
 }
