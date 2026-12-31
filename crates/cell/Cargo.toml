@@ -48,6 +48,8 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 leader0-client = { path = "../../clients/rust" }
+# (the export's items its ported tests read: `node::model_node::props_ext`)
+leader0-export = { path = "../export", features = ["test-util"] }
 tokio = { version = "1", features = ["full"] }
 proptest = "1"
 tempfile = "3"
