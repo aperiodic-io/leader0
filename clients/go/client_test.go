@@ -701,3 +701,31 @@ func TestAJoinKeepsAFoldedLogReadAndAnUnreadOneNamed(t *testing.T) {
 		}
 	}
 }
+
+// Why (R5): an append no node could be dialled for was sent nothing, so its error is NotSent
+// (not ErrOutcomeUnknown): a caller may send it again, nothing was applied. The TypeScript and
+// Python clients name the same class NotSentError and NotSent; Rust exposes mesh::NotSent.
+func TestAnAppendNoNodeCouldBeDialledForIsNotSent(t *testing.T) {
+	// (an address nothing listens on: a listener bound and closed, its port likely still free)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := "tcp://" + l.Addr().String()
+	l.Close()
+	cl, err := Connect([]string{addr}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	cl.RPCTimeout = 50 * time.Millisecond
+	cl.AppendDeadline = 200 * time.Millisecond
+	err = cl.append(context.Background(), 0, []byte("batch"), 1)
+	var ns NotSent
+	if !errors.As(err, &ns) {
+		t.Fatalf("an append to an undialable node: %v (want NotSent)", err)
+	}
+	if errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("an append sent nothing is not outcome unknown: %v", err)
+	}
+}

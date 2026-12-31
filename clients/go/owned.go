@@ -155,7 +155,7 @@ func (cl *Client) owner(ctx context.Context, node int, req any, tail []byte) (ow
 	f, err := cl.call(ctx, node, kindOwner, body)
 	// (its node down: the next that takes the dial holds no owner of the claim, and says
 	// whether a newer claim fenced it, or to claim again; nothing is stored)
-	for i := 1; i < len(cl.addrs) && errors.As(err, new(notSent)); i++ {
+	for i := 1; i < len(cl.addrs) && errors.As(err, new(NotSent)); i++ {
 		f, err = cl.call(ctx, (node+i)%len(cl.addrs), kindOwner, body)
 	}
 	if err != nil {
@@ -180,7 +180,7 @@ func (cl *Client) ownerOnce(ctx context.Context, stream string, req any) (int, o
 		node := (start + i) % n
 		var r ownerResp
 		r, _, err = cl.owner(ctx, node, req, nil)
-		if !errors.As(err, new(notSent)) {
+		if !errors.As(err, new(NotSent)) {
 			return node, r, err
 		}
 	}

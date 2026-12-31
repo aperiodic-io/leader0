@@ -746,7 +746,7 @@ func (cl *Client) call(ctx context.Context, i int, kind byte, body []byte) (fram
 	}
 	c, err := cl.link(ctx, i, d)
 	if err != nil {
-		return frame{}, notSent{err}
+		return frame{}, NotSent{err}
 	}
 	heard := c.heard.Load()
 	// (ctx ends its own wait; the frame's write is not bound by it: one cut short closes c)
@@ -782,11 +782,12 @@ func (c *conn) closed() bool {
 	}
 }
 
-// notSent is a request's error when node i could not be dialled: it was sent nothing, unlike
+// NotSent is a request's error when node i could not be dialled: it was sent nothing, unlike
 // one sent and not answered, which it may have applied (Rust's leader0_wire NotSent).
-type notSent struct{ error }
+// Use errors.As to test for it: a caller may send the request again, nothing was applied.
+type NotSent struct{ error }
 
-func (e notSent) Unwrap() error { return e.error }
+func (e NotSent) Unwrap() error { return e.error }
 
 // drop takes c off link i, if it is still there, and fails it.
 func (cl *Client) drop(i int, c *conn, err error) {
@@ -841,7 +842,7 @@ func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, er
 		c, err = cl.link(ctx, i, d)
 	}
 	if err != nil {
-		return frame{}, err
+		return frame{}, NotSent{err}
 	}
 	if cl.AppendWindow <= 0 {
 		return cl.call(ctx, i, kindAppend, body)
@@ -1113,6 +1114,10 @@ func (t *tries) settle(f frame, err error) (bool, error) {
 	case errors.Is(err, ErrOldProtocol):
 		// a deployment to fix, not a node to fail over from (it was sent nothing)
 		return true, err
+	case errors.As(err, new(NotSent)):
+		// the node could not be dialled: it was sent nothing, so the attempt settles nothing
+		// and the outcome is not unknown (rule R5)
+		t.last = err
 	case err != nil:
 		t.last, t.unknown = err, true
 	case f.kind != kindAck || ackLen(f.body) != len(f.body):
@@ -1181,6 +1186,9 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 		}
 		for next := false; !next; {
 			if ctx.Err() != nil {
+				if !t.unknown {
+					return t.last
+				}
 				return fmt.Errorf("leader0: append outcome unknown after %d attempts: %w", t.attempt, t.last)
 			}
 			if turn++; turn == 1 && !leads {

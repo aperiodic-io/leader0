@@ -68,13 +68,13 @@ func (cl *Client) Delete(ctx context.Context, stream string) (uint64, error) {
 	var f frame
 	var err error
 	for i := range len(cl.addrs) {
-		var ns notSent
+		var ns NotSent
 		if f, err = cl.call(ctx, (node+i)%len(cl.addrs), kindControl, body); !errors.As(err, &ns) {
 			break
 		}
 	}
 	if err != nil {
-		var ns notSent
+		var ns NotSent
 		if berr == nil {
 			if now, err := cl.floorAt(ctx, node+1, stream); err == nil && now > before {
 				return now, nil
