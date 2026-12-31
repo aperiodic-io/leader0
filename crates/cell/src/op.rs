@@ -68,7 +68,12 @@ pub struct Op {
     pub tag: u64,
     pub at: usize,
     pub len: usize,
+    /// An append that opens its stream as one kept whole (`Stream::whole`): the high bit of its kind.
+    pub whole: bool,
 }
+
+/// The bit of an op's kind that says it is `Op::whole`.
+const WHOLE: u8 = 0x80;
 
 impl Op {
     /// The cell wrote it itself (`Core::note`), for no node's client: those have tags from 1 on.
@@ -78,9 +83,21 @@ impl Op {
 }
 
 pub fn put(out: &mut Vec<u8>, kind: Kind, origin: u32, tag: u64, body: &[&[u8]]) {
+    put_as(out, kind, false, origin, tag, body)
+}
+
+/// As `put`; `whole`: an append of a stream that is kept whole, whoever's config or snapshot comes after.
+pub fn put_as(out: &mut Vec<u8>, kind: Kind, whole: bool, origin: u32, tag: u64, body: &[&[u8]]) {
     let len: usize = body.iter().map(|b| b.len()).sum();
     debug_assert!(len <= MAX_BODY);
-    out.push(kind as u8);
+    out.push(
+        kind as u8
+            | if whole && kind == Kind::Append {
+                WHOLE
+            } else {
+                0
+            },
+    );
     out.extend(origin.to_le_bytes());
     out.extend(tag.to_le_bytes());
     out.extend((len as u32).to_le_bytes());
@@ -101,7 +118,12 @@ pub fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 
 /// The op at `at`, or None if the bytes are not one.
 pub fn op_at(b: &[u8], at: usize) -> Option<Op> {
-    let kind = Kind::of(*b.get(at)?)?;
+    let byte = *b.get(at)?;
+    let kind = Kind::of(byte & !WHOLE)?;
+    let whole = byte & WHOLE != 0;
+    if whole && kind != Kind::Append {
+        return None;
+    }
     let (origin, tag) = (u32_at(b, at + 1)?, u64_at(b, at + 5)?);
     let len = u32_at(b, at + 13)? as usize;
     let at = at + OP_HEAD;
@@ -111,6 +133,7 @@ pub fn op_at(b: &[u8], at: usize) -> Option<Op> {
         tag,
         at,
         len,
+        whole,
     })
 }
 
@@ -123,6 +146,7 @@ pub fn recorded(b: &[u8], o: &Op) -> Option<(std::ops::Range<usize>, Op)> {
         kind: Kind::Delete,
         at,
         len: end - at,
+        whole: false,
         ..*o
     };
     Some((from..at, delete))
@@ -236,6 +260,22 @@ mod props {
         assert_eq!(op_at(&b, 0), None);
     }
 
+    /// Why: that a stream is kept whole is said by the op that opens it, and read the same by every node: the
+    /// high bit of an append's kind. No other kind has one: such bytes are damage, not an op.
+    #[test]
+    fn an_append_says_whether_it_opens_a_stream_kept_whole() {
+        for kind in KINDS {
+            for whole in [false, true] {
+                let mut b = vec![];
+                put_as(&mut b, kind, whole, 3, 4, &[b"body"]);
+                let o = op_at(&b, 0).unwrap();
+                assert_eq!((o.kind, o.whole), (kind, whole && kind == Kind::Append));
+                b[0] |= WHOLE;
+                assert_eq!(op_at(&b, 0).is_some(), kind == Kind::Append);
+            }
+        }
+    }
+
     proptest! {
         /// Why: every node decides from these bytes, so all must read the same ops of them, and
         /// a group cut short must be refused whole and not half applied.
@@ -284,7 +324,7 @@ mod props {
             }
             // (nor is a delete with its record more than its op)
             for at in 0..=b.len() {
-                let o = Op { kind: Kind::Recorded, origin: 1, tag: 2, at, len: b.len() - at };
+                let o = Op { kind: Kind::Recorded, origin: 1, tag: 2, at, len: b.len() - at, whole: false };
                 if let Some((r, d)) = recorded(&b, &o) {
                     prop_assert!(r.start == at + 4 && r.end == d.at && d.at + d.len == b.len());
                 }

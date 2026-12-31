@@ -824,10 +824,15 @@ fn label(s: &str) -> String {
 }
 
 /// What each stream, or class of them, keeps: its newest bytes, and none past its age or the
-/// node's. One that says neither has what the log has, whatever its class does.
+/// node's. One that says neither has what the log has, whatever its class does. An extents class
+/// keeps all of it, for ever: its events are each stored as what it adds to those before it, so
+/// no part of a stream is of use without the rest (docs/SIMPLIFICATION.md, E3).
 fn keeps(cfg: &NodeConfig) -> BTreeMap<String, Option<(u64, Option<u64>)>> {
     let cap = cfg.retention_bytes.unwrap_or(u64::MAX);
     let keep = |s: &StreamConfig| {
+        if s.extents {
+            return Some((u64::MAX, None));
+        }
         let ages = [s.retention_ms, cfg.retention_ms];
         let says = s.retention_bytes.is_some() || s.retention_ms.is_some();
         let most = s.retention_bytes.unwrap_or(cap);
@@ -883,6 +888,26 @@ fn check(cfg: &NodeConfig) -> Result<()> {
     if let Some((k, _)) = (cfg.streams.iter()).find(|(_, s)| s.retention_ms == Some(0)) {
         bail!(
             "streams.{k}.retention_ms is 0, which keeps nothing: leave it out for the node's age"
+        );
+    }
+    for (k, s) in cfg.streams.iter().filter(|(_, s)| s.extents) {
+        let kept = "an extents class is kept whole, till it is deleted";
+        ensure!(
+            s.retention_ms.is_none(),
+            "streams.{k}.retention_ms: {kept}, never trimmed: leave it out"
+        );
+        ensure!(
+            s.retention_bytes.is_none(),
+            "streams.{k}.retention_bytes: {kept}, never trimmed: leave it out"
+        );
+        ensure!(
+            !s.owned,
+            "streams.{k}.owned: an extents class takes no owner"
+        );
+        ensure!(
+            cfg.retention_bytes.is_none(),
+            "retention_bytes: the node's cap would cut streams.{k}, an extents class, which is \
+             kept whole; leave it out"
         );
     }
     say!(

@@ -413,6 +413,8 @@ pub(crate) struct Wait<R> {
     given: bool,
     /// The bytes that the leader there is was given for it.
     with: u64,
+    /// An append that opens its stream as one kept whole (`op::Op::whole`).
+    whole: bool,
 }
 
 /// A request's outcome: applied at entry `idx`.
@@ -1261,8 +1263,18 @@ impl<R> Core<R> {
             at,
             given: false,
             with: 0,
+            whole: false,
         };
         self.waiting.insert(tag, wait);
+    }
+
+    /// As `submit`, for an append that opens its stream as one kept whole (`Stream::whole`).
+    pub fn submit_whole(&mut self, head: Vec<u8>, body: Bytes, req: R, at: u64) {
+        let tag = self.next_tag;
+        self.submit(Kind::Append, head, body, req, at);
+        if let Some(w) = self.waiting.get_mut(&tag) {
+            w.whole = true;
+        }
     }
 
     /// What is waited for as the node starts over: whom to tell that nobody knows, and the deletes and
@@ -1318,12 +1330,13 @@ impl<R> Core<R> {
                 continue;
             };
             let (kind, head, body, at) = (w.kind, w.head.clone(), w.body.clone(), w.at);
+            let whole = w.whole;
             let len = op::OP_HEAD + head.len() + body.len();
             w.with = len as u64;
             self.with += len as u64;
             self.sent = self.sent.max(tag + 1);
             let g = self.group(len);
-            op::put(g, kind, node, tag, &[&head, &body]);
+            op::put_as(g, kind, whole, node, tag, &[&head, &body]);
             if timed(kind) {
                 // (an eighth of the time is for clocks that do not run alike, rule `margin` of
                 // `CellLate`: the leader reads a follower's time by its own clock)

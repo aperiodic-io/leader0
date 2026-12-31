@@ -599,7 +599,7 @@ pub fn patch(path: &Path, offset: u64, bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 
 #[given(
-    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|the nodes give lists through the control plane's log|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a ((?:node|voter) unreachable for \d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
+    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned|extents)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|the nodes give lists through the control plane's log|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a ((?:node|voter) unreachable for \d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 pub async fn cluster(
@@ -764,7 +764,7 @@ pub async fn cluster(
             v["streams"] = serde_json::json!({ stream.clone(): { "copies": n } });
         }
         if !compacted.is_empty() {
-            // ("is compacted" or "is owned": the class's flag of that name)
+            // ("is compacted", "is owned" or "is extents": the class's flag of that name)
             v["streams"] = serde_json::json!({ stream.clone(): { compacted.clone(): true } });
         }
         if !tenant.is_empty() {
@@ -1606,6 +1606,37 @@ pub async fn keyed_twice(w: &mut Mesh, a: String, b: String, key: String, stream
         let batch = Batch::encode_keyed(&log, 0, &ev).unwrap();
         w.client().append(0, &batch, 1).await.unwrap();
     }
+}
+
+/// As `keyed_twice`, of a stream that takes no key: each append is refused, none stored.
+#[when(
+    regex = r#"^writers "(\w+)" and "(\w+)" each append an event with dedup key "(\w+)" to stream "([\w/-]+)", and each is refused$"#
+)]
+pub async fn keyed_twice_refused(w: &mut Mesh, a: String, b: String, key: String, stream: String) {
+    for writer in [a, b] {
+        let log = LogId {
+            stream: stream.clone(),
+            writer: writer.clone(),
+            epoch: 1,
+        };
+        let ev = [(0, key.as_bytes(), writer.as_bytes())];
+        let batch = Batch::encode_keyed(&log, 0, &ev).unwrap();
+        let e = w.client().append(0, &batch, 1).await.unwrap_err();
+        assert!(e.to_string().contains("Rejected"), "{e}");
+    }
+}
+
+/// An event appended to a stream that is refused, none stored.
+#[when(regex = r#"^a writer appends an event to stream "([\w/-]+)" and is refused$"#)]
+pub async fn append_refused(w: &mut Mesh, stream: String) {
+    let log = LogId {
+        stream,
+        writer: "late".into(),
+        epoch: 1,
+    };
+    let batch = Batch::encode(&log, 0, &[(0, &b"e"[..])]).unwrap();
+    let e = w.client().append(0, &batch, 1).await.unwrap_err();
+    assert!(e.to_string().contains("Rejected"), "{e}");
 }
 
 /// The stream's first, second or third node, as the cluster says where the stream is; while

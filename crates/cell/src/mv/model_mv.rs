@@ -1798,3 +1798,53 @@ proptest! {
         }
     }
 }
+
+/// Why: a stream that is kept whole is so in the cell it is moved to, whatever that cell's config says: its
+/// class is not looked up there, and its batches would be trimmed in the middle (rule `whole` of the table).
+#[test]
+fn a_stream_kept_whole_is_so_where_it_is_moved_to() {
+    let mut a = Cell::new();
+    append(&mut a, STREAMS[0], 0);
+    let at = a.t.row(STREAMS[0]);
+    a.t.streams[at as usize].whole = true;
+    let mut row = Row::of(&a.t, a.t.get(STREAMS[0]).unwrap()).unwrap();
+    assert!(row.whole);
+    let row_back = serde_json::from_value::<Row>(serde_json::to_value(&row).unwrap()).unwrap();
+    assert!(row_back.whole);
+    row.newest = (0, 0);
+    let mut b = Cell::new();
+    b.step(1, HOLD).unwrap();
+    let page = Page {
+        rows: vec![row],
+        ..Page::default()
+    };
+    b.step(1, Step::Rows(page)).unwrap();
+    assert!(b.t.get(STREAMS[0]).unwrap().whole);
+}
+
+/// Why: the batches of a stream that is kept whole come with the word that it is, not after them: rows come
+/// last, and a target that gave up the copy between had them as any stream's, which retention trims. (Rule
+/// `whole` of the table.)
+#[test]
+fn a_stream_kept_whole_is_so_from_its_first_chunk() {
+    let (s, mut c) = (STREAMS[0], Cell::new());
+    c.step(1, HOLD).unwrap();
+    let l = LogId {
+        stream: s.into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    let b = [0, 1].map(|n| Batch::encode(&l, n, &[(0, b"x")]).unwrap());
+    let mut o = import_head(1, "t");
+    let recs = b.iter().map(|b| (false, 4, op::ident(b), &b[..]));
+    put_chunk_as(&mut o, (s, (0, 0), (9, 0), false), true, recs);
+    assert!(import(&o).unwrap().2.iter().all(|c| c.whole && !c.anew));
+    // (a cell that does not know the mark reads the name as it was, a string, and refuses the import:
+    // it would take the stream for any other and trim it)
+    let name_at = import_head(1, "t").len() + 2;
+    assert!(std::str::from_utf8(&o[name_at..name_at + s.len() + 1]).is_err());
+    c.put(Kind::Import, &o).unwrap();
+    assert!(c.t.get(s).unwrap().whole, "no row came yet");
+    let sees = c.t.sees(c.t.get(s).unwrap());
+    assert!(c.t.fill.recs.iter().all(|r| sees.has(r.born())));
+}

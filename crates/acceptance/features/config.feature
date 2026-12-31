@@ -43,6 +43,24 @@ Feature: A node's config holds what the cell serves, and a setting it does not i
       | tier                | true  | not built yet |
       | remote_retention_ms | 60000 | not built yet |
 
+  Scenario Outline: A node whose extents class sets <field> refuses to start, saying the class is kept whole
+    Given a 1-node cluster with 1 MiB segments, where stream "acme/*" is extents
+    When node 0 is stopped
+    And the operator writes "<field>": <value> into the class "acme/*" of node 0's config
+    Then node 0 refuses to start, saying "streams.acme/*.<field>: <said>"
+
+    Examples:
+      | field           | value | said                                                    |
+      | retention_ms    | 60000 | an extents class is kept whole, till it is deleted      |
+      | retention_bytes | 4096  | an extents class is kept whole, till it is deleted      |
+      | owned           | true  | an extents class takes no owner                         |
+
+  Scenario: A node whose extents class meets the node's own byte cap refuses to start, saying the cap would cut it
+    Given a 1-node cluster with 1 MiB segments, where stream "acme/*" is extents
+    When node 0 is stopped
+    And the operator writes "retention_bytes": 4194304 into node 0's config
+    Then node 0 refuses to start, saying "retention_bytes: the node's cap would cut streams.acme/*"
+
   Scenario: A node told to back itself up to a file says the archive does it
     Given a 1-node cluster with 1 MiB segments
     Then the operator running "leader0-node backup" on node 0's config is told "no backup in a cell: dropped"

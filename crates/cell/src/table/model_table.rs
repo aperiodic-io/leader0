@@ -1481,6 +1481,7 @@ fn a_tenant_s_floor_costs_the_archive_nothing_of_another_stream() {
 #[test]
 fn a_batch_at_the_last_entry_the_limits_took_from_is_held_to_them() {
     let sees = Sees {
+        whole: false,
         oldest: 0,
         limited_to: 5,
         bytes: 10,
@@ -1768,4 +1769,236 @@ fn a_drop_with_no_cap_reads_as_it_did() {
     let l: Limits = serde_json::from_str(was).unwrap();
     assert_eq!(l, Limits::default());
     assert_eq!(serde_json::to_string(&l).unwrap(), was);
+}
+
+/// Why: an extents stream is kept whole, and that is a fact of the stream, said by the append that opens
+/// it and taken from no config: once it is so, every batch of it is read for ever, whatever limits and ages
+/// any drop says, and whatever kind of append (a node that lacks the class writes plain ones) comes after.
+/// A stream that was opened plain is never made whole by a later append that says so: it is refused, for
+/// what retention took of it may be what the events after it name (rules `whole`, `opened`).
+#[derive(Clone, Debug)]
+enum Whole {
+    Append {
+        whole: bool,
+    },
+    /// A drop with the node-wide limit `*`: so little, and by this age.
+    Drop {
+        most: u64,
+        age: u64,
+        archive: bool,
+    },
+}
+
+fn whole_step() -> impl Strategy<Value = Whole> {
+    prop_oneof![
+        4 => any::<bool>().prop_map(|whole| Whole::Append { whole }),
+        3 => (0u64..50, 0u64..30, any::<bool>()).prop_map(|(most, age, archive)| Whole::Drop { most, age, archive }),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn a_stream_opened_whole_loses_no_batch_and_one_opened_plain_is_never_made_so(
+        steps in prop::collection::vec(whole_step(), 1..30),
+    ) {
+        let mut t = Table::new(1);
+        let (mut first, mut whole) = (0u64, None::<bool>);
+        for (i, step) in steps.into_iter().enumerate() {
+            let idx = i as u64 + 1;
+            let ms = 100_000 + idx * 10;
+            let mut b = ms.to_le_bytes().to_vec();
+            let mut said = None;
+            match step {
+                Whole::Append { whole: says } => {
+                    let a = batch("x/s", "w", 1, first, 1, 0);
+                    op::put_as(&mut b, Kind::Append, says, 0, idx, &[&a]);
+                    first += 1;
+                    said = Some(says);
+                }
+                Whole::Drop { most, age, archive } => {
+                    let from_ms = (ms + 5).saturating_sub(age * 10);
+                    let l = Limits {
+                        halved: 0,
+                        logs: Default::default(),
+                        most: [("*".to_string(), Some(Keep { most, from_ms }))].into(),
+                        taken: archive.then_some(0),
+                    };
+                    op::put(&mut b, Kind::Drop, 0, idx, &[&serde_json::to_vec(&(0, l)).unwrap()]);
+                }
+            }
+            let mut got = None;
+            crate::seg::apply(&mut t, idx, &b.into(), &mut |_, _| {}, |_, _, _, d| got = Some(d)).unwrap();
+            if let Some(says) = said {
+                let refused = matches!(got, Some(Done::Refused(Refusal::Whole)));
+                // (the first append says what the stream is; one that says whole to a plain stream is refused)
+                match whole {
+                    None => whole = Some(says),
+                    Some(false) if says => {
+                        prop_assert!(refused, "{got:?}");
+                        first -= 1;
+                    }
+                    _ => prop_assert!(!refused, "{got:?}"),
+                }
+            }
+            if let (Some(true), Some(s)) = (whole, t.get("x/s")) {
+                prop_assert!(s.whole);
+                let sees = t.sees(s);
+                for r in t.fill.recs.iter().map(|r| r.born()) {
+                    prop_assert!(sees.has(r), "entry {} of a whole stream is gone after entry {idx}", r.idx);
+                }
+            }
+            if whole == Some(false) {
+                prop_assert!(!t.get("x/s").is_some_and(|s| s.whole));
+            }
+        }
+    }
+}
+
+fn whole_run(t: &mut Table, idx: u64, kind: Kind, whole: bool, body: &[u8]) -> Done {
+    let mut b = (100_000 + idx * 10).to_le_bytes().to_vec();
+    op::put_as(&mut b, kind, whole, 0, idx, &[body]);
+    let mut got = None;
+    crate::seg::apply(t, idx, &b.into(), &mut |_, _| {}, |_, _, _, d| {
+        got = Some(d)
+    })
+    .unwrap();
+    got.unwrap()
+}
+
+fn keyed_batch(stream: &str, writer: &str, first: u64, key: &[u8]) -> bytes::Bytes {
+    let log = LogId {
+        stream: stream.into(),
+        writer: writer.into(),
+        epoch: 1,
+    };
+    Batch::encode_keyed(&log, first, &[(1, key, &b"e"[..])]).unwrap()
+}
+
+/// Why: a stream that was deleted holds nothing, and is opened again by what is written to it next, whole or
+/// not: a deleted whole stream written plain is an ordinary one that retention trims, and a deleted plain one
+/// may be opened whole (rule `opened`).
+#[test]
+fn a_deleted_stream_is_opened_again_as_the_next_append_says() {
+    let del = |t: &mut Table, idx| {
+        let body = [&1u64.to_le_bytes()[..], b"x/s"].concat();
+        assert!(matches!(
+            whole_run(t, idx, Kind::Delete, false, &body),
+            Done::Deleted(_)
+        ));
+    };
+    let mut t = Table::new(1);
+    assert!(matches!(
+        whole_run(
+            &mut t,
+            1,
+            Kind::Append,
+            true,
+            &batch("x/s", "w", 1, 0, 1, 0)
+        ),
+        Done::Stored(_)
+    ));
+    assert!(t.get("x/s").unwrap().whole);
+    del(&mut t, 2);
+    let b = batch("x/s", "w", 2, 0, 1, 0);
+    assert!(matches!(
+        whole_run(&mut t, 3, Kind::Append, false, &b),
+        Done::Stored(_)
+    ));
+    assert!(!t.get("x/s").unwrap().whole);
+    del(&mut t, 4);
+    let b = batch("x/s", "w", 3, 0, 1, 0);
+    assert!(
+        matches!(
+            whole_run(&mut t, 5, Kind::Append, true, &b),
+            Done::Stored(_)
+        ),
+        "a deleted plain one is no stream that holds batches"
+    );
+    assert!(t.get("x/s").unwrap().whole);
+}
+
+/// Why: a node that lacks the class sends keyed batches too, and a rewrite that leaves an event out of a whole
+/// stream leaves a hole in a chain that later events name: the table refuses them, whoever sends them.
+#[test]
+fn a_whole_stream_takes_no_dedup_key_from_any_node() {
+    let mut t = Table::new(1);
+    assert!(matches!(
+        whole_run(
+            &mut t,
+            1,
+            Kind::Append,
+            true,
+            &batch("x/s", "w", 1, 0, 1, 0)
+        ),
+        Done::Stored(_)
+    ));
+    let keyed = keyed_batch("x/s", "k", 0, b"id");
+    assert!(matches!(
+        whole_run(&mut t, 2, Kind::Append, false, &keyed),
+        Done::Refused(Refusal::Whole)
+    ));
+    assert!(matches!(
+        whole_run(&mut t, 3, Kind::Append, true, &keyed),
+        Done::Refused(Refusal::Whole)
+    ));
+    // (a plain stream takes it, as ever)
+    let other = keyed_batch("y/s", "k", 0, b"id");
+    assert!(matches!(
+        whole_run(&mut t, 4, Kind::Append, false, &other),
+        Done::Stored(_)
+    ));
+    assert_eq!(t.get("x/s").unwrap().logs.len(), 1);
+}
+
+/// Why: a retry of a batch that the stream stored before its class was set is a retry, answered as one: the
+/// client that sent it was told it was stored, and is told so again, not that it is refused.
+#[test]
+fn a_retry_of_a_batch_stored_before_the_class_was_set_is_a_duplicate() {
+    let mut t = Table::new(1);
+    let b = batch("x/s", "w", 1, 0, 1, 0);
+    assert!(matches!(
+        whole_run(&mut t, 1, Kind::Append, false, &b),
+        Done::Stored(_)
+    ));
+    assert!(matches!(
+        whole_run(&mut t, 2, Kind::Append, true, &b),
+        Done::Duplicate
+    ));
+    assert!(!t.get("x/s").unwrap().whole);
+    // (but a new one that says whole is refused)
+    let next = batch("x/s", "w", 1, 1, 1, 0);
+    assert!(matches!(
+        whole_run(&mut t, 3, Kind::Append, true, &next),
+        Done::Refused(Refusal::Whole)
+    ));
+}
+
+/// Why: a batch that opens a stream whole and is refused for another reason (the stream was deleted at a later
+/// epoch) opens nothing: the stream is whole once what opens it is taken.
+#[test]
+fn a_refused_append_that_says_whole_does_not_make_its_stream_so() {
+    let mut t = Table::new(1);
+    assert!(matches!(
+        whole_run(
+            &mut t,
+            1,
+            Kind::Append,
+            false,
+            &batch("x/s", "w", 1, 0, 1, 0)
+        ),
+        Done::Stored(_)
+    ));
+    let body = [&5u64.to_le_bytes()[..], b"x/s"].concat();
+    assert!(matches!(
+        whole_run(&mut t, 2, Kind::Delete, false, &body),
+        Done::Deleted(_)
+    ));
+    // (a late one, of the epoch before the delete)
+    let late = batch("x/s", "w", 1, 1, 1, 0);
+    let done = whole_run(&mut t, 3, Kind::Append, true, &late);
+    assert!(
+        matches!(done, Done::Refused(Refusal::Deleted(_))),
+        "{done:?}"
+    );
+    assert!(!t.get("x/s").is_some_and(|s| s.whole));
 }

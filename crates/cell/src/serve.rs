@@ -39,6 +39,9 @@ pub const FEEDS_PER_CONN: usize = 1024;
 /// 50 MiB of them.
 pub const NAMES_PER_CONN: usize = 64 << 10;
 /// What a client is told of a stream whose tenant is on its way to another cell, or there.
+/// Why an append to an extents class that was a class of another kind when its stream was first written, is refused.
+pub const WHOLE: &str =
+    "holds batches that were not kept whole: an extents class is to be set before its first write";
 pub const MOVING: &str = "the stream is being moved to another cell, or was: try again";
 
 /// A connection and the request on it.
@@ -428,6 +431,7 @@ fn refusal(r: Refusal) -> (OwnerCode, u64) {
         | Refusal::Lost(_)
         | Refusal::Edition(_)
         | Refusal::Groups { .. }
+        | Refusal::Whole
         | Refusal::Positions => (OwnerCode::Malformed, 0),
     }
 }
@@ -756,7 +760,14 @@ impl Node {
         // (its client counts from when it asked: `Core::expire`, and by when a delete is in the log)
         let ago = self.now.saturating_duration_since(r.since).as_millis() as u64;
         let at = self.mono.saturating_sub(ago);
-        (self.core).submit(r.kind, r.head, r.body, r.req, at);
+        // (kept whole is said by the node whose client wrote, by its class: the log has it from there)
+        let whole = r.kind == Op::Append
+            && Head::of(&r.body)
+                .is_some_and(|h| self.cfg.stream(h.stream).is_some_and(|c| c.1.extents));
+        match whole {
+            true => (self.core).submit_whole(r.head, r.body, r.req, at),
+            false => (self.core).submit(r.kind, r.head, r.body, r.req, at),
+        }
     }
 
     /// The rate that `t` writes by, and who else is under it.
@@ -910,6 +921,11 @@ impl Node {
         ensure!(!s.starts_with("__"), "a stream of the node's");
         let class = self.cfg.stream(s);
         ensure!(class.is_none_or(|c| !c.1.owned), "of an owned class");
+        // (an event the broker took for one it had dropped would leave a hole in a chain)
+        ensure!(
+            class.is_none_or(|c| !c.1.extents) || b.keys().all(|k| k.is_none_or(|k| k.is_empty())),
+            "a dedup id on an extents stream"
+        );
         ensure!(
             batch.len() <= self.core.batch_most(),
             "larger than a segment"
@@ -1125,6 +1141,15 @@ impl Node {
             );
             // (no share's number)
             self.say_full(u64::MAX - 1, &why);
+        }
+        if let (Some(Done::Refused(Refusal::Whole)), Req::Append { batch, .. }) = (&a.done, &a.req)
+        {
+            let of = Head::of(batch).map_or("", |h| h.stream);
+            // (no share's number)
+            self.say_full(
+                u64::MAX - 1,
+                &format!("append refused: stream {of:?} {WHOLE}"),
+            );
         }
         self.said_of(a, "no majority answered in time: it may be done or not");
     }
@@ -3109,6 +3134,7 @@ mod props {
                 last: (0, 0, 0), newest: Default::default(), held: BTreeMap::new(),
             };
             let s = Stream {
+                whole: false,
                 name: "s".into(), floor, tail: (0, 0), next_lid: 0,
                 logs: logs.iter().map(log).collect::<Vec<_>>().into(), forgot: false, looked: 0, own: None, bytes: 0, from: (0, 0),
             };

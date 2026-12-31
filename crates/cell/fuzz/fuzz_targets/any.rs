@@ -44,6 +44,7 @@ pub struct Stream {
     newest: (Num, Num),
     aged: (Num, Num),
     forgot: bool,
+    whole: bool,
     logs: Vec<Log>,
     own: Option<(Num, Vec<(Num, Num)>, Num, Option<Num>)>,
 }
@@ -67,6 +68,8 @@ pub enum Do {
 #[derive(Debug, Arbitrary)]
 pub enum One {
     Append(u8, u8, Num, Num, u8),
+    /// An append that opens its stream kept whole (`op::Op::whole`).
+    Whole(u8, u8, Num, Num, u8),
     Own(u8, Num, Num, Num, bool, u8),
     Delete(u8, Num),
     Claim(u8, Num),
@@ -75,7 +78,7 @@ pub enum One {
     Stored(Num, Num),
     Again(Num),
     Move(u8, Num, Do),
-    Import(u8, Num, u8, ([Num; 4], bool), Vec<(bool, u8, Num, Num, u8)>),
+    Import(u8, Num, u8, ([Num; 4], bool, bool), Vec<(bool, u8, Num, Num, u8)>),
     Say(Say),
     Cut,
 }
@@ -184,6 +187,7 @@ pub fn step(d: Do) -> Step {
                     sure: s.aged.1.n(),
                 },
                 forgot: s.forgot,
+                whole: s.whole,
                 logs: (s.logs.into_iter())
                     .map(|l| RowLog {
                         writer: if l.writer % 4 == 0 {
@@ -231,10 +235,19 @@ pub fn step(d: Do) -> Step {
     }
 }
 
+/// Whether `one` says that its stream is kept whole.
+pub fn is_whole(one: &One) -> bool {
+    matches!(one, One::Whole(..))
+}
+
 pub fn body(one: One) -> Option<(Kind, Vec<u8>)> {
     let head = |n: Num, s: u8| [&n.n().to_le_bytes()[..], name(s).as_bytes()].concat();
     Some(match one {
         One::Append(s, w, e, first, n) => (
+            Kind::Append,
+            batch(s, &format!("w{}", w % 3), e, first, n)?.to_vec(),
+        ),
+        One::Whole(s, w, e, first, n) => (
             Kind::Append,
             batch(s, &format!("w{}", w % 3), e, first, n)?.to_vec(),
         ),
@@ -293,16 +306,17 @@ pub fn body(one: One) -> Option<(Kind, Vec<u8>)> {
             };
             (Kind::Move, serde_json::to_vec(&m).ok()?)
         }
-        One::Import(t, token, s, (at, anew), recs) => {
+        One::Import(t, token, s, (at, anew, whole), recs) => {
             let mut b = mv::import_head(token.n(), ["a", "b"][t as usize % 2]);
             let recs: Vec<_> = (recs.iter())
                 .filter_map(|r| Some((r.0, batch(s, &format!("w{}", r.1 % 3), r.2, r.3, r.4)?)))
                 .collect();
             let recs = recs.iter().map(|(held, b)| (*held, 1, 1, &b[..]));
             let at = at.map(Num::n);
-            mv::put_chunk(
+            mv::put_chunk_as(
                 &mut b,
                 (&name(s), (at[0], at[1]), (at[2], at[3]), anew),
+                whole,
                 recs,
             );
             (Kind::Import, b)
