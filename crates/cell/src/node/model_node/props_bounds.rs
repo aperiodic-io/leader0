@@ -17,6 +17,7 @@
 use super::*;
 use apache_avro::{Codec, DeflateSettings, Schema, Writer};
 use bytes::Bytes;
+use leader0_export::export::Kind as ExportColumnKind;
 use leader0_export::export::bounds::*;
 use leader0_export::export::iceberg::{
     MANIFEST_LIST_SCHEMA, ManifestFileAvro, read_manifest_list_bytes,
@@ -24,7 +25,6 @@ use leader0_export::export::iceberg::{
 use leader0_export::export::{
     Column, Limits, Row, Source, Val, parquet_rows_within, rows_of, write_rows,
 };
-use leader0_export::export::Kind as ExportColumnKind;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use proptest::prelude::*;
 
