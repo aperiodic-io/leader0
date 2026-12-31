@@ -1643,3 +1643,42 @@ fn an_edition_hears_of_each_batch_the_log_takes_once() {
     assert_eq!(of(&t, "c"), (0, 0));
     assert_eq!(counted(&t).1, [("c".to_string(), 0, c.len())]);
 }
+
+/// Why: one stream of many writer logs is in RAM whole (docs/MEMORY.md finding 8). A client may
+/// open logs up to `max_writer_logs_per_stream` (`Table::max_writer_logs`), and past it its
+/// append is refused before any side effect; a log the stream holds takes more, and a retry of
+/// what is stored is a duplicate, so the cap never drops an acknowledged batch.
+#[test]
+fn a_stream_opens_writer_logs_up_to_its_cap_and_refuses_no_retry() {
+    const CAP: u64 = 2;
+    let mut t = Table::new(1);
+    t.max_writer_logs = CAP;
+    let mut idx = 0;
+    let mut take = |t: &mut Table, writer: &str, first: u64| {
+        idx += 1;
+        let b = batch("s", writer, 1, first, 1, 0);
+        let mut e = 5u64.to_le_bytes().to_vec();
+        op::put(&mut e, Kind::Append, 1, 1, &[&b]);
+        let o = op::op_at(&e, GROUP_HEAD).unwrap();
+        let ident = op::ident(&b);
+        (t.apply((idx, 5), &e, &o, ident, &mut |_, _| {}), b)
+    };
+    // two writers open the stream's two logs
+    assert_eq!(take(&mut t, "w0", 0).0, Done::Stored(0));
+    assert_eq!(take(&mut t, "w1", 0).0, Done::Stored(0));
+    // a third writer is refused: one log too many
+    assert_eq!(take(&mut t, "w2", 0).0, Done::Refused(Refusal::Logs));
+    // the writers the stream holds go on
+    assert_eq!(take(&mut t, "w0", 1).0, Done::Stored(1));
+    assert_eq!(take(&mut t, "w1", 1).0, Done::Stored(1));
+    // a retry of the last stored batch is a duplicate, at the cap
+    let (done, _) = take(&mut t, "w0", 1);
+    assert_eq!(done, Done::Duplicate);
+    // a retry of an earlier stored batch is taken (its range is stored), at the cap
+    let (done, _) = take(&mut t, "w0", 0);
+    assert_eq!(done, Done::Taken);
+    // the refused writer's batch left nothing stored
+    let s = t.get("s").unwrap();
+    assert_eq!(s.logs.len(), CAP as usize);
+    assert!(s.log_of("w2", 1).is_none());
+}

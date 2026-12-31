@@ -173,8 +173,8 @@ Feature: A node stays within its memory, whatever is asked of it
     And 50000 of those streams, read in random order from node 0, each hold every batch acknowledged
     And no node was killed or exited, every node answers, and no node's memory passed 1024 MiB
 
-  # A cell takes 10,000 writer logs of a stream, not 300,000 (`max_writer_logs_per_stream`, not
-  # built: to port with its cap).
+  # A cell takes 10,000 writer logs of a stream at most (`max_writer_logs_per_stream`, capped at
+  # the table's LOGS_MAX), not 300,000.
   @stress @node
   Scenario: One stream of very many writer logs
     Expected (not a bound: docs/MEMORY.md, finding 8): a stream is in RAM whole, so this costs

@@ -270,6 +270,7 @@ impl Sim {
                 each: 1 << 20,
                 all: 1 << 20,
             }),
+            max_writer_logs_per_stream: LOGS_MAX as u64,
         }
     }
 

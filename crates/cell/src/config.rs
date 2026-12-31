@@ -65,6 +65,12 @@ pub struct CellConfig {
     pub dedup_max_entries: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedup_max_total_entries: Option<usize>,
+    /// The most writer logs one stream may hold that a client's append opens
+    /// (`max_writer_logs_per_stream`, docs/MEMORY.md finding 8): an append that would open one
+    /// more is refused, before any side effect. A log the stream holds, a retry of a batch
+    /// stored, a peer's copy and repair are never refused, so nothing acknowledged is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_writer_logs_per_stream: Option<u64>,
     #[serde(default)]
     pub streams: BTreeMap<String, CellClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,7 +134,7 @@ const DROPPED: [(&str, &str); 4] = [
 ];
 
 /// Not built in a cell yet (docs/ARCHITECTURE.md, "Not built yet"), whatever the value.
-const NOT_BUILT: [(&str, &str); 8] = [
+const NOT_BUILT: [(&str, &str); 7] = [
     (
         "flush_delay_ms",
         "write caching: every append waits for its sync",
@@ -144,10 +150,6 @@ const NOT_BUILT: [(&str, &str); 8] = [
     (
         "require_node_keys",
         "a key for each node: nodes are told apart by the peers' token",
-    ),
-    (
-        "max_writer_logs_per_stream",
-        "a cap on a stream's writer logs",
     ),
     ("memory_reserve_bytes", "a write gate on the memory"),
     ("dormant_after_ms", "idle streams leaving memory"),
@@ -382,10 +384,6 @@ mod props {
             ("delete_within_ms", json!({ "delete_within_ms": 60_000 })),
             ("node_key", json!({ "node_key": "k" })),
             ("require_node_keys", json!({ "require_node_keys": false })),
-            (
-                "max_writer_logs_per_stream",
-                json!({ "max_writer_logs_per_stream": 9 }),
-            ),
             ("memory_reserve_bytes", json!({ "memory_reserve_bytes": 0 })),
             ("dormant_after_ms", json!({ "dormant_after_ms": 1 })),
             ("hot_streams_bytes", json!({ "hot_streams_bytes": 1 })),
@@ -412,6 +410,15 @@ mod props {
                 "{name}: {said:?}"
             );
         }
+    }
+
+    /// Why: `max_writer_logs_per_stream` caps what one client can grow a stream's memory by
+    /// (docs/MEMORY.md finding 8); the cell serves it, and reads it as the node does.
+    #[test]
+    fn a_cap_on_writer_logs_is_accepted() {
+        assert_eq!(refused(json!({ "max_writer_logs_per_stream": 9 })), "");
+        let (got, _) = read(&with(json!({ "max_writer_logs_per_stream": 9 }))).unwrap();
+        assert_eq!(got.max_writer_logs_per_stream, 9);
     }
 
     /// Why: the leaderless mesh's settings tune what a cell does not have: one that is set is

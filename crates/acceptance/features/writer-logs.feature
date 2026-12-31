@@ -6,7 +6,7 @@ Feature: A stream holds a bounded number of writer logs
   stored, and the node's log says why. The writers the stream holds go on, and their retries
   are taken, so nothing acknowledged is lost.
 
-  @node
+  @core
   Scenario: A stream at its cap refuses a new writer and takes its writers' retries, across a restart
     Given a 1-node cluster with 1 MiB segments, where a stream holds at most 2 writer logs
     When a writer of stream "s" sends its batch 0 with 1 copy

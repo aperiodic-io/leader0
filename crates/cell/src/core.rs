@@ -16,7 +16,7 @@ use crate::peer::{Peer, SPEAKS, Said};
 use crate::read::Damaged;
 use crate::seg::{self, Index, Segs, SnapHead};
 use crate::share::{Count, Shares, Tail};
-use crate::table::{Done, Keep, Limits, Rec, Table};
+use crate::table::{Done, Keep, LOGS_MAX, Limits, Rec, Table};
 use crate::wal::{READ, Store, Wal};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -117,6 +117,9 @@ pub struct Config {
     pub dedup: Option<dedup::Window>,
     /// What each tenant may have in the log.
     pub shares: Arc<Shares>,
+    /// The most writer logs one stream may hold that a client's append opens
+    /// (`max_writer_logs_per_stream`, docs/MEMORY.md finding 8). Capped at `table::LOGS_MAX`.
+    pub max_writer_logs_per_stream: u64,
 }
 
 /// The directory of a cell's log, in the node's: not where leader0 up to 0.10 looks for one.
@@ -666,7 +669,7 @@ impl<R> Core<R> {
             Err(e) => return Err(e.into()),
         };
         rec.phase("snapshot", "entries", 0);
-        let (head, table) = match seg::list(dir, "snap")?.last() {
+        let (head, mut table) = match seg::list(dir, "snap")?.last() {
             Some(&n) => seg::load(&seg::name(dir, "snap", n))?,
             None => {
                 let conf = ConfState {
@@ -680,6 +683,7 @@ impl<R> Core<R> {
                 (h, Table::new(1))
             }
         };
+        table.max_writer_logs = cfg.max_writer_logs_per_stream.min(LOGS_MAX as u64);
         let segs = Segs::open(dir, &head, table.left.oldest)?;
         let snap = std::fs::metadata(seg::name(dir, "snap", head.seg)).map_or(0, |m| m.len());
         rec.steps.total.store(head.upto, Relaxed);
