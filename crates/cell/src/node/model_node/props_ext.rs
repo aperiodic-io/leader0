@@ -12,7 +12,11 @@
 use super::*;
 use anyhow::{Result, ensure};
 use leader0_export::config::NOT_IN_BUILD;
-use leader0_export::export::*;
+use leader0_export::export::{
+    Column, ExportConfig, ExportKind, Exporter, Ext, Host, NoExt, Part, Row, Source, State,
+    row, text,
+};
+use leader0_export::export::{Kind as ExportColumnKind, Table as ExportTable};
 use object_store::path::Path;
 use std::collections::BTreeMap;
 
@@ -37,17 +41,17 @@ impl Ext for Fake {
             Column {
                 name: "n".into(),
                 from: Source::Named("n".into()),
-                kind: Kind::Long,
+                kind: ExportColumnKind::Long,
             },
             Column {
                 name: "l".into(),
                 from: Source::Named("l".into()),
-                kind: Kind::List,
+                kind: ExportColumnKind::List,
             },
         ];
         Ok(())
     }
-    fn fits(_: &ExportConfig, table: &Table) -> Result<()> {
+    fn fits(_: &ExportConfig, table: &ExportTable) -> Result<()> {
         ensure!(table.schema.as_deref().is_some_and(|s| s.contains("array")));
         Ok(())
     }
@@ -145,8 +149,8 @@ async fn a_named_kind_is_refused_by_core_and_its_hooks_are_nothing() {
     assert_eq!(env.kind, ExportKind::Envelope);
     let doc = serde_json::json!({ "a": [1] });
     assert_eq!(Source::Named("a".into()).take(b"", Some(&doc)), None);
-    assert_eq!(Kind::List.of(&doc["a"]), None);
-    assert!(NoExt::fits(&env, &Table::default()).is_ok());
+    assert_eq!(ExportColumnKind::List.of(&doc["a"]), None);
+    assert!(NoExt::fits(&env, &ExportTable::default()).is_ok());
     assert_eq!((NoExt::take("a", &doc), NoExt::list(&doc)), (None, vec![]));
     let log = LogId {
         stream: "s".into(),
