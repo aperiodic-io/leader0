@@ -1393,6 +1393,7 @@ pub fn terminate(mut c: Child, secs: u64) -> std::process::ExitStatus {
         }
         if Instant::now() > deadline {
             let _ = c.kill();
+            let _ = c.wait();
             panic!("still running {secs} seconds after SIGTERM");
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -2830,6 +2831,7 @@ pub async fn second_on_one_directory(w: &mut Mesh, i: usize, secs: u64, msg: Str
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
+            let _ = child.wait();
             panic!("the second node still runs after {secs} s");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
