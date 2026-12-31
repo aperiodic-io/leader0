@@ -26,12 +26,15 @@ SKIP = "not @nightly and not @stress and not @memory and not @disk"
 SUITES = {
     "node": (CORE, "leader0-acceptance", [("leader0-node-single", f"(@community or @node) and not @community_build and {SKIP}")]),
     "cluster": (CORE, "leader0-acceptance", [("leader0-node", f"(@core or @cluster) and not @node and {SKIP}")]),
-    "agents": (AGENTS, "leader0-acceptance-agents", [("leader0-node-single-agents", "not @nightly")]),
+    "agents": (AGENTS, "leader0-acceptance-agents", [
+        ("leader0-node-single-agents", "not @nightly and not @cluster"),
+        ("leader0-node", "@cluster and not @nightly"),
+    ]),
 }
 BUILDS = {
     "node": ["-p", "leader0-node", "--features", "enterprise,export,test-util", "--bin", "leader0-node-single", "--bin", "leader0-export-compactor"],
     "cluster": ["-p", "leader0-cell", "--bin", "leader0-node", "-p", "leader0-node", "--features", "leader0-node/export,leader0-cell/test-util", "--bin", "leader0-export-compactor"],
-    "agents": ["-p", "leader0-node-agents", "--bin", "leader0-node-single-agents", "-p", "leader0-node", "--features", "leader0-node/enterprise,leader0-node/export,leader0-node/test-util", "--bin", "leader0-node-single"],
+    "agents": ["-p", "leader0-node-agents", "--bin", "leader0-node-single-agents", "-p", "leader0-node", "--features", "leader0-node/enterprise,leader0-node/export,leader0-node/test-util", "--bin", "leader0-node-single", "-p", "leader0-cell", "--bin", "leader0-node"],
 }
 SMOKE = [CORE + "single-node.feature", CORE + "core-cluster.feature"]
 NODES = ("crates/cell/", "crates/storage/", "crates/node/", "crates/export/", "crates/wire/", "crates/object/", "crates/acceptance/")

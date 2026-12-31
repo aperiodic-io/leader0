@@ -21,7 +21,7 @@
 //!   (`plan`). A round whose append fails drops the index, which the log rebuilds.
 use crate::codec::*;
 use crate::producer::{Decision, Identity, ProducerIndex};
-use crate::tenant::{Tenant, fenced};
+use crate::tenant::{Tenant, fenced, malformed};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -292,7 +292,15 @@ impl Tenant {
                         **ix = ProducerIndex::default();
                     }
                     self.evict(stream).await;
-                    return Err((timed_out, fenced(&e)));
+                    // (the cell's refusal of a batch over its size limit is `Malformed`: the
+                    // door answers it `MESSAGE_TOO_LARGE`, an honest refusal, not a timeout
+                    // a client retries)
+                    let code: fn(&Submit) -> i16 = if malformed(&e) {
+                        |_| MESSAGE_TOO_LARGE
+                    } else {
+                        timed_out
+                    };
+                    return Err((code, fenced(&e)));
                 }
             },
         };
