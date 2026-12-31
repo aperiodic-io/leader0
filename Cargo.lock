@@ -1703,6 +1703,7 @@ name = "leader0-cell"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "apache-avro",
  "bytes",
  "clap",
  "crc32c",
@@ -1715,8 +1716,10 @@ dependencies = [
  "leader0-wire",
  "libc",
  "mimalloc",
+ "miniz_oxide",
  "mio",
  "parking_lot",
+ "parquet",
  "proptest",
  "protobuf",
  "raft",
