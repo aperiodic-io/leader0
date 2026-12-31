@@ -69,9 +69,9 @@ const ALL_OUT: usize = if cfg!(test) { 128 << 20 } else { 1 << 30 };
 /// finished are held too, and each of many connections may claim one the size of a frame.
 fn budget(limit: Option<u64>) -> usize {
     match limit {
-        Some(l) => (usize::try_from(l / 8).unwrap_or(ALL_OUT))
-            .max(2 * MAX_FRAME_BYTES)
-            .min(ALL_OUT),
+        Some(l) => usize::try_from(l / 8)
+            .unwrap_or(ALL_OUT)
+            .clamp(2 * MAX_FRAME_BYTES, ALL_OUT),
         None => ALL_OUT,
     }
 }
@@ -2464,7 +2464,7 @@ impl Node {
             let client = c.end.is_client();
             // (who has yet to say that it is a peer has nothing decompressed)
             let full = full || (over || most) && client;
-            let before = client.then(|| c.holds()).unwrap_or(0);
+            let before = if client { c.holds() } else { 0 };
             let peer = matches!(c.end, End::Peer(_) | End::Dialled(..));
             if c.rest.is_some() {
                 if c.wire.ended {

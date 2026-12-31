@@ -9225,7 +9225,7 @@ fn the_budget_for_clients_is_an_eighth_of_the_memory_the_node_may_use() {
 #[test]
 fn clients_claiming_large_frames_are_not_read_past_the_bound() {
     use std::io::Write;
-    let (_dir, mut n, mut to, _t) = lone(|_| {});
+    let (_dir, mut n, to, _t) = lone(|_| {});
     n.size_to(Some(256 << 20));
     let at = to.sock.as_ref().unwrap().peer_addr().unwrap();
     let mut greeted = vec![];
