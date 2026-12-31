@@ -5,6 +5,8 @@
 mod model_export;
 #[cfg(test)]
 mod model_power;
+#[cfg(test)]
+mod props_ext;
 
 use super::*;
 use crate::serve::{FEED_OUT, FEED_READ, FEEDS_PER_CONN, INFLATE, JSON, LOOKS, NAMES_PER_CONN};
@@ -2002,9 +2004,16 @@ fn what_many_logs_take_is_counted_as_it_is_made() {
     let (_dir, mut n, mut to, t) = lone(|_| {});
     let of = |i: u64| log("s", &format!("{i:0>250}"), 1);
     let writes = std::thread::spawn(move || {
-        for i in 0..500 {
-            assert_eq!(to.store(1, &batch(&of(i), 0, 1, 0)), AckStatus::Ok);
-        }
+        // (one frame: 500 appends of their own, each waiting for its fsync, outlast `until` on a busy runner)
+        let many: Vec<_> = (0..500)
+            .map(|i| encode_append(1, &batch(&of(i), 0, 1, 0)))
+            .collect();
+        let f = to
+            .ask(Kind::AppendMany, &encode_append_many(&many))
+            .unwrap();
+        assert_eq!(f.kind, Kind::Ack, "{}", String::from_utf8_lossy(&f.body));
+        let acks = decode_acks(f.body, 500).unwrap();
+        assert!(acks.iter().all(|a| a.status == AckStatus::Ok));
         to
     });
     until("they are written", || {

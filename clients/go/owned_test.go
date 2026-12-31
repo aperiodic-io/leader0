@@ -368,7 +368,7 @@ func TestAnAppendNoNodeCouldBeDialledForIsNotSentAndDoesNotStopTheOwner(t *testi
 	o := &Owner{cl: cl, stream: "s", epoch: 1, len: 7}
 	ctx := context.Background()
 	for range 2 {
-		if _, err := o.Append(ctx, []OwnedEvent{{0, []byte("x")}}); !errors.As(err, new(notSent)) || errors.Is(err, ErrOutcomeUnknown) {
+		if _, err := o.Append(ctx, []OwnedEvent{{0, []byte("x")}}); !errors.As(err, new(NotSent)) || errors.Is(err, ErrOutcomeUnknown) {
 			t.Fatalf("%v; want not sent", err)
 		}
 	}
@@ -390,7 +390,7 @@ func TestAnAppendTheNextNodeTookAndDidNotAnswerIsAnOutcomeUnknown(t *testing.T) 
 	defer cl.Close()
 	o := &Owner{cl: cl, stream: "s", epoch: 1}
 	for range 2 {
-		if _, err := o.Append(context.Background(), []OwnedEvent{{0, []byte("x")}}); !errors.Is(err, ErrOutcomeUnknown) || errors.As(err, new(notSent)) {
+		if _, err := o.Append(context.Background(), []OwnedEvent{{0, []byte("x")}}); !errors.Is(err, ErrOutcomeUnknown) || errors.As(err, new(NotSent)) {
 			t.Fatalf("%v; want the outcome unknown", err)
 		}
 	}

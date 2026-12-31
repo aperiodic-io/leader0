@@ -116,7 +116,7 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
   | `Reclaim` (an `OwnerAnswer`) | `*OwnerAnswer` "reclaim" | the owner's node holds the claim no more: own again |
   | `OutcomeUnknown` | `ErrOutcomeUnknown` | it may be stored; not sent again |
   | `StillInFlight` (`sent`) | `ErrStillInFlight` | the oldest batch is unsettled at its deadline; kept and sent again by the next `flush` / `sync` |
-  | `NotSent` | `notSent` | no node could be dialled: the request did nothing |
+  | `NotSent` | `NotSent` | no node could be dialled: the request did nothing |
   | `OldProtocol` | `ErrOldProtocol` | the node is older than this client takes |
   | `Closed` | `ErrClosed` | the client or feed is closed |
 

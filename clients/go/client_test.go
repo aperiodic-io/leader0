@@ -701,3 +701,40 @@ func TestAJoinKeepsAFoldedLogReadAndAnUnreadOneNamed(t *testing.T) {
 		}
 	}
 }
+
+// Why (R5): NotSent says that no node has the request, so that its caller may send it again. A commit,
+// or an owner's claim, that a node took and did not answer may be applied, though the attempts after
+// it reached none: the last one's error alone would say that it was not sent.
+func TestARequestIsNotSentOnlyIfNoNodeTookIt(t *testing.T) {
+	ctx, dead := context.Background(), "tcp://127.0.0.1:1"
+	for what, ask := range map[string]func(*Client) error{
+		"commit":  func(cl *Client) error { return cl.commit(ctx, 0, "s", "g", Cursor{}, nil, 1) },
+		"claim":   func(cl *Client) error { _, err := cl.Own(ctx, "s"); return err },
+		"streams": func(cl *Client) error { _, err := cl.Streams(ctx, ""); return err },
+	} {
+		for _, took := range []bool{false, true} {
+			addrs := []string{dead, dead}
+			if took { // (a node that takes one request, and is gone)
+				l, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				addrs[0] = "tcp://" + l.Addr().String()
+				go func() {
+					c, err := l.Accept()
+					if l.Close(); err == nil {
+						serveFrames(c, func(byte, []byte) (byte, []byte, bool) { c.Close(); return 0, nil, false })
+					}
+				}()
+			}
+			cl, err := Connect(addrs, "tok")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ask(cl); err == nil || errors.As(err, new(NotSent)) == took {
+				t.Errorf("%s, a node took it %v: %v", what, took, err)
+			}
+			cl.Close()
+		}
+	}
+}
