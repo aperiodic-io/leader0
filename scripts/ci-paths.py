@@ -346,7 +346,7 @@ def main():
         # a script that pr.yml alone runs, by its own check, needs no other workflow; one with no
         # check there, and one that ci.yml's jobs run, do
         assert not runs(ci, "scripts/train-check.sh") and "scripts/train-check.sh" not in unchecked(ci, models, files)
-        assert unchecked(ci + ["!scripts/tmpdir.sh"], models, files) == ["scripts/tmpdir.sh"]
+        assert not runs(ci, "scripts/tmpdir.sh") and "scripts/tmpdir.sh" not in unchecked(ci, models, files)
         assert runs(ci, "scripts/acceptance.py") and runs(ci, "scripts/formal-gate.py")
         # a change is tested by its crate and what is built from it, not by what is not
         assert {"leader0-storage", "leader0-node", "leader0-cell"} <= set(packages(["crates/storage/src/log.rs"]))
