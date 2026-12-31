@@ -25,6 +25,9 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+pub(crate) mod fork;
+pub use fork::Forks;
+
 /// Queued to a client's socket: past it its feeds read from the log what they have not sent.
 pub(crate) const FEED_OUT: usize = 8 << 20;
 /// Read for a feed at once.
@@ -58,6 +61,9 @@ pub struct Rated {
 /// groups' positions, and the log is every tenant's.
 const READERS: u64 = 256 << 10;
 
+/// Who pays for a write: its payer and rate, and the key it is held to.
+pub type Pays = ((Payer, Option<u64>), Option<Presented>);
+
 /// A write that waits for its entry.
 pub enum Req {
     /// Append `at` of `frames[frame]`.
@@ -79,6 +85,8 @@ pub enum Req {
     Command(To),
     /// As `Command`, one that suspends: answered as that is asked.
     Suspend(To),
+    /// An op of fork `.0`'s (`fork::Fork`), of so many bytes.
+    Fork(u64, usize),
 }
 
 impl Req {
@@ -90,7 +98,8 @@ impl Req {
             | Req::Commit(_, n)
             | Req::Claim(_, _, n)
             | Req::Own(_, n, _)
-            | Req::Move(_, n) => *n,
+            | Req::Move(_, n)
+            | Req::Fork(_, n) => *n,
             Req::Command(_) | Req::Suspend(_) => 0,
         }
     }
@@ -243,6 +252,8 @@ pub enum Who {
         idx: u64,
         crc: u32,
     },
+    /// A fork's (`fork::Fork`), for the request on its connection.
+    Fork(u64, usize),
 }
 
 pub enum Got {
@@ -252,6 +263,7 @@ pub enum Got {
     Again(Control),
     /// Batches, and whether they are all that was wanted.
     Feed(Vec<Bytes>, bool, Vec<(String, u64, u64)>),
+    Fork(fork::Seen),
 }
 
 /// Each log's next number, and whether a thread reads from there.
@@ -620,6 +632,21 @@ impl Node {
     /// in what is in hand, and in its token's rate, in the order that `t` sent them. (A mover's and an
     /// operator's commands do not come by here: they have the cell's own token.)
     fn put(&mut self, t: usize, kind: Op, head: Vec<u8>, body: Bytes, req: Req) {
+        let pays = self.pays(t);
+        self.put_as(t, pays, kind, head, body, req)
+    }
+
+    /// Who pays for what `t` writes: its rate, and the key it is held to.
+    fn pays(&self, t: usize) -> Pays {
+        let by = match self.conns.get(&t).map(|c| &c.end) {
+            Some(End::Key(k)) => Some(*k),
+            _ => None,
+        };
+        (self.rate(t), by)
+    }
+
+    /// `put`, paid for by `pays` (a fork's, as its connection had it: the connection may be gone).
+    fn put_as(&mut self, t: usize, pays: Pays, kind: Op, head: Vec<u8>, body: Bytes, req: Req) {
         self.inflight += req.len();
         // (stored nowhere: the leader would refuse it too)
         if let Some((n, why)) = self.short_of(t, kind, &head, &body) {
@@ -630,7 +657,7 @@ impl Node {
             self.say_full(n, &why);
             return self.undone(req, &why);
         }
-        let (payer, rate) = self.rate(t);
+        let ((payer, rate), by) = pays;
         let r = Rated {
             kind,
             head,
@@ -638,10 +665,7 @@ impl Node {
             req,
             payer,
             rate: rate.unwrap_or(0),
-            by: match self.conns.get(&t).map(|c| &c.end) {
-                Some(End::Key(k)) => Some(*k),
-                _ => None,
-            },
+            by,
             since: self.now,
         };
         match rate {
@@ -1157,6 +1181,7 @@ impl Node {
                 }
                 _ => self.error(to, unknown),
             },
+            Req::Fork(id, _) => self.fork_done(id, a.done, unknown),
         }
     }
 
@@ -1299,6 +1324,7 @@ impl Node {
                 self.ack(frame, at, ack);
             }
             (Who::Feed(f), got) => self.fed(f, got),
+            (Who::Fork(id, _), got) => self.fork_read(id, late, got),
         }
     }
 
@@ -1368,6 +1394,20 @@ impl Node {
             if made && !self.has_room(p) {
                 continue;
             }
+            // (a fork of a stream that one runs into waits for it: the old engine's lock of `to`)
+            if let Ask::Owner(OwnerReq::Fork { to, .. }) = &p.ask
+                && ok
+                && self.forks.busy(to)
+            {
+                // (and once its time is up it is told so, as what waited too long for its barrier)
+                if p.until > self.now {
+                    continue;
+                }
+                let p = self.parked.remove(&id).context("just seen")?;
+                self.unpark(&p);
+                self.told(p.to, refused(OwnerCode::Unknown, 0, CUT));
+                continue;
+            }
             let p = self.parked.remove(&id).context("just seen")?;
             self.unpark(&p);
             let late = CUT;
@@ -1397,6 +1437,12 @@ impl Node {
                         self.error(p.to, format!("{e:#}"));
                     }
                 }
+                Ask::Owner(OwnerReq::Fork {
+                    from,
+                    at,
+                    to: into,
+                    epoch,
+                }) if ok => self.fork(p.to, (from, at, into, epoch)),
                 Ask::Owner(r) if ok => self.owner_read(p.to, r),
                 Ask::Mover(r) if ok => self.mover_read(p.to, r),
                 Ask::Key(k) => self.keyed(p.to, k, ok),
@@ -2181,8 +2227,17 @@ impl Node {
                 let req = Req::Own(to, logged(&head, &tail), tail.clone());
                 self.put(to.0, Op::Own, head, tail, req);
             }
-            // (refused by name, as the one-node build without the agents' addon does)
-            OwnerReq::Fork { .. } => anyhow::bail!("a fork is {NOT_IN_BUILD}"),
+            // (crates/node/src/node/rpc.rs: read on the stream forked from, as write on the one
+            // forked to above; then the write gate, before anything is read: `serve::fork`)
+            OwnerReq::Fork { ref from, .. } => {
+                ensure!(self.may(to.0, Need::Read(from)), "forbidden");
+                names("stream", from)?;
+                if let Err(e) = self.room_for() {
+                    self.told(to, refused(OwnerCode::Unknown, 0, e.to_string()));
+                    return Ok(());
+                }
+                self.park(None, Ask::Owner(r), to);
+            }
             r => self.park(None, Ask::Owner(r), to),
         }
         Ok(())
