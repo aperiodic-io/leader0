@@ -6,50 +6,51 @@
 //! `WholeArenas`, `HoldArena`, `CloseIdle`); this model is where the cell's version runs: the one
 //! leader's log of ops. Modelled before it is built (AGENTS.md, Formal verification 5).
 //!
-//! What retention does on a cell is a stream's floor in time: none accepted before it is read. The
-//! leader puts a request for one in a `Drop` (`Core::retain`: the age's, or a byte cut's, which
-//! may be any time up to now), and every node applies the `Drop` alike, after the entries that
-//! were queued before it. The table makes the stream's floor of the request as it applies it
-//! (`Table::drop`, rule `at_apply`): the request lowered to where the arenas of what it shows
-//! start, and no lower than the stream's last. It cannot be made where the leader decides: a batch
-//! ordered between the two may continue an arena whose root the request would take, and passes
-//! `orphan` against the table as it was. A batch that continues an arena whose root the table no
-//! longer shows is refused as it is applied (`orphan`).
+//! The design is the simplest that keeps arenas whole, and its floors are each writer log's own:
+//! - What a `Drop` carries is one request `req`, a time (`Limits`' `from_ms` of the class, which a
+//!   snapshot has already): the age's, or any later time that a byte cut asks for. It never falls.
+//! - A log holds what only its own appends change (`Log::roots`, the accept times of its arenas'
+//!   roots, those it may still need; `Log::floor`), so no row is set by a `Drop`, a snapshot of the
+//!   rows that entries touch holds all of it, and nodes that applied the same entries hold the same.
+//! - What a log shows is its floor `floor(w)`, derived whenever it is asked: its own `floor` or,
+//!   if higher, the time of its last root before `req` (the arena that holds its first event
+//!   at or after `req` starts there, or later); and all of it, `req`, if its newest event is before `req`
+//!   (rule `idle`: nothing of the log is wanted). A log's floor is its own, so one log's arena never holds
+//!   back another's: nothing chains, and the cost of a floor is one look at a log's roots.
+//! - A batch that continues an arena whose root the log no longer shows is refused (`orphan`), as it
+//!   is applied, after the answers of a batch that was taken already (`Table::plain`: Duplicate,
+//!   Taken): a retry of one that was stored is answered, whether it is shown or not, and stores nothing.
+//! - A log that was idle (its newest event before `req`) and is written again takes `req` for its
+//!   own `floor` (rule `sticky`): what it hid does not come back with its new root.
 //!
-//! The model has a stream of two writer logs, `E` events each, a clock and an age; a floor `f`,
-//! every event accepted at `f` or later is shown. Actions:
+//! The model has a stream of two writer logs, `E` events each, a clock and an age. Actions:
 //! - `Tick`: the clock moves on.
 //! - `Append(w, how)`: log `w` is written to at the clock's time: a root (a new arena), the next of
 //!   its arena, or one that carries a dedup id (`Keyed`), which the broker may take for one it has
 //!   dropped already and store nothing of, though the writer's chain goes on as if it did.
-//! - `Decide(f0)`: the leader, with no `Drop` under way, puts one in its log, of a request `f0`:
-//!   the age's, or any later time, which is what a byte cut (`Limits::halved`, a class's
-//!   `retention_bytes`) asks for. (Without `at_apply`, of that request lowered by what it sees.)
-//! - `Apply`: the `Drop` is applied, with whatever was ordered before it.
-//! - `Lose`: a leader that put one in the log dies before it is committed: it is not applied. One
-//!   that the next leader inherits is `Apply`'s.
+//! - `Decide(f0)`: the leader, with no `Drop` under way, puts one in its log, of a request `f0`: the age's,
+//!   or any later time up to now.
+//! - `Apply`: the `Drop` is applied, after whatever was ordered before it: `req` is the higher.
+//! - `Lose`: a leader that put one in the log dies before it is committed: it is not applied.
 //!
-//! Not modelled, for what holds: a retry of a batch (a duplicate of one that is shown is answered
-//! as one, and of one that is not it is refused, as one whose root is gone is: it stores nothing,
-//! so it can make no orphan); how the floor is carried (it is the stream's own, held by its row in
-//! the table: the `Drop` says one request for a class, whose streams the table lowers each, so a
-//! stream made between decide and apply has no floor but the request, which is no higher than the
-//! time of what it has); and a class with `retention_bytes`, which the config refuses beside `extents`
-//! (old engine: `kept_by_age`), the byte cuts being the cell's own, above.
+//! Invariants: `Whole` (of every event shown, the events from its root to it are all stored and
+//! shown, so that it can be rebuilt), `Rises` (a log's floor never falls: what is hidden is not
+//! shown again), `Takes` (a log whose newest event is before `req` shows nothing).
 //!
-//! Invariant `Whole`: of every event shown, the events from its root to it are all stored and
-//! shown, so that it can be rebuilt.
-//!
-//! The rules:
-//! - `whole`: the floor is lowered to the roots of what it keeps: off, an event may stand without
-//!   its root (a byte cut's request included).
-//! - `at_apply`: the floor is made as the `Drop` is applied: off, as it is decided, and the batches
-//!   between the two are not seen.
-//! - `settles`: the floor is lowered again for the events that the lowered floor shows: off, one log's
-//!   root shows an event of another log whose root is below it.
-//! - `orphan`: a batch that continues an arena whose root is not shown is refused: off, a writer
+//! The rules, each off failing:
+//! - `lowers`: a log's floor is lowered to its last root before `req`: off, an event may stand without
+//!   its root.
+//! - `idle`: a log with nothing at or after `req` shows nothing: off, its last arena stays for ever.
+//! - `sticky`: see above: off, a log written again after it was idle shows what it hid.
+//! - `orphan`: a batch that continues an arena whose root is not shown is refused: off (it fails `Rises`, as
+//!   the root comes back to be shown with a later one, and `Whole` besides), a writer
 //!   that was away for longer than the age goes on with an event that cannot be rebuilt.
 //! - `no_keys`: a batch with a dedup id is refused: off, one the broker drops leaves a hole in a chain.
+//!
+//! Not modelled: a batch ordered before a `Drop` and one after are both ruled by the floor as it is
+//! derived when they are applied, so the order is not a state; `Limits::halved` and a class's
+//! `retention_bytes` take what a byte cut's request says, never more (the config refuses
+//! `retention_bytes` beside `extents`, as the old engine's `kept_by_age` does).
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -75,10 +76,14 @@ enum Ev {
 struct State {
     now: u8,
     logs: [[Ev; E]; W],
-    /// Every event accepted before it is not shown.
-    floor: u8,
+    /// Each log's own floor: what its appends set.
+    own: [u8; W],
+    /// What the `Drop`s applied ask for.
+    req: u8,
     /// A `Drop` that is in the log and not applied: its request.
     pending: Option<u8>,
+    /// The highest floor each log had: it never falls.
+    high: [u8; W],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,35 +94,40 @@ enum How {
 }
 
 struct Extents {
-    whole: bool,
+    lowers: bool,
+    idle: bool,
+    sticky: bool,
     orphan: bool,
     no_keys: bool,
-    settles: bool,
-    at_apply: bool,
 }
 
 const RULES: Extents = Extents {
-    whole: true,
+    lowers: true,
+    idle: true,
+    sticky: true,
     orphan: true,
     no_keys: true,
-    settles: true,
-    at_apply: true,
 };
 
 impl State {
-    fn shown(&self, e: Ev) -> bool {
-        matches!(e, Ev::Stored { t, .. } if t >= self.floor)
+    fn newest(&self, w: usize) -> Option<u8> {
+        self.logs[w]
+            .iter()
+            .filter_map(|e| match e {
+                Ev::Stored { t, .. } => Some(*t),
+                _ => None,
+            })
+            .max()
     }
 
-    /// The events a log has written, in order, with the root that the next of its chain names.
+    /// The events a log has written.
     fn len(&self, w: usize) -> usize {
         self.logs[w].iter().take_while(|e| **e != Ev::Free).count()
     }
 
-    /// The root of the chain that log `w` is writing: its last root, whether stored or not.
+    /// The root of the chain that log `w` is writing: its last root.
     fn chain(&self, w: usize) -> Option<u8> {
-        let l = self.len(w);
-        (0..l).rev().find_map(|i| match self.logs[w][i] {
+        (0..self.len(w)).rev().find_map(|i| match self.logs[w][i] {
             Ev::Stored { root, .. } if root as usize == i => Some(root),
             _ => None,
         })
@@ -125,32 +135,30 @@ impl State {
 }
 
 impl Extents {
-    /// `Table::drop`: the floor of a request `f` that the stream has `s`. Lowering it to a log's root
-    /// shows what the other logs have from there on, and of those events the roots may be lower
-    /// still (rule `settles`): it goes down till no event it shows lacks its root.
-    fn settle(&self, s: &State, mut f: u8) -> u8 {
-        if self.whole {
-            loop {
-                let was = f;
-                for l in &s.logs {
-                    let first = l
-                        .iter()
-                        .find(|e| matches!(e, Ev::Stored { t, .. } if *t >= f));
-                    let root = match first {
-                        Some(Ev::Stored { root, .. }) => l[*root as usize],
-                        _ => continue,
-                    };
-                    if let Ev::Stored { t, .. } = root {
-                        f = f.min(t);
-                    }
-                }
-                if !self.settles || f == was {
-                    break;
-                }
-            }
+    /// `Log::floor` (`Sees`): what log `w` shows, from what its appends set and the request.
+    fn floor(&self, s: &State, w: usize) -> u8 {
+        let mut f = s.req;
+        if let Some(newest) = s.newest(w)
+            && self.lowers
+            && !(self.idle && newest < s.req)
+        {
+            // (its last root before the request: the arena that has its first event at or
+            // after it starts there, or at a later root)
+            let root = s.logs[w]
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, e)| match e {
+                    Ev::Stored { t, root } if *root as usize == i && *t < s.req => Some(*t),
+                    _ => None,
+                });
+            f = root.unwrap_or(f);
         }
-        // (a floor never falls: what it took is gone)
-        f.max(s.floor)
+        f.max(s.own[w])
+    }
+
+    fn shown(&self, s: &State, w: usize, e: Ev) -> bool {
+        matches!(e, Ev::Stored { t, .. } if t >= self.floor(s, w))
     }
 }
 
@@ -161,12 +169,15 @@ impl Model for Extents {
         vec![State {
             now: 0,
             logs: [[Ev::Free; E]; W],
-            floor: 0,
+            own: [0; W],
+            req: 0,
             pending: None,
+            high: [0; W],
         }]
     }
 
     fn next(&self, s: &State, out: &mut Vec<State>) {
+        let from = out.len();
         if s.now < NOW {
             out.push(State {
                 now: s.now + 1,
@@ -181,17 +192,12 @@ impl Model for Extents {
             for how in [How::Root, How::Next, How::Keyed] {
                 let mut ns = *s;
                 let root = match (how, s.chain(w)) {
-                    (How::Root, _) => at as u8,
-                    // (the first event of a log is a root)
-                    (_, None) => at as u8,
+                    (How::Root, _) | (_, None) => at as u8,
                     (_, Some(r)) => r,
                 };
                 let continues = root as usize != at;
-                if continues && self.orphan {
-                    // (`Table::apply`: the root of an arena that is shown is, or the batch is refused)
-                    if !s.shown(s.logs[w][root as usize]) {
-                        continue;
-                    }
+                if continues && self.orphan && !self.shown(s, w, s.logs[w][root as usize]) {
+                    continue;
                 }
                 if how == How::Keyed {
                     if self.no_keys {
@@ -200,33 +206,27 @@ impl Model for Extents {
                     ns.logs[w][at] = Ev::Dropped;
                 } else {
                     ns.logs[w][at] = Ev::Stored { t: s.now, root };
+                    // (a log that was idle: its new root does not bring back what it hid)
+                    let idle = s.newest(w).is_some_and(|n| n < s.req);
+                    if self.sticky && idle && !continues {
+                        ns.own[w] = ns.own[w].max(s.req);
+                    }
                 }
                 out.push(ns);
             }
         }
         match s.pending {
             None => {
-                let cut = s.now.saturating_sub(AGE);
-                for f0 in cut..=s.now {
-                    let req = if self.at_apply {
-                        f0
-                    } else {
-                        self.settle(s, f0)
-                    };
+                for f0 in s.now.saturating_sub(AGE)..=s.now {
                     out.push(State {
-                        pending: Some(req),
+                        pending: Some(f0),
                         ..*s
                     });
                 }
             }
-            Some(req) => {
-                let f = if self.at_apply {
-                    self.settle(s, req)
-                } else {
-                    req
-                };
+            Some(p) => {
                 out.push(State {
-                    floor: f.max(s.floor),
+                    req: s.req.max(p),
                     pending: None,
                     ..*s
                 });
@@ -237,19 +237,26 @@ impl Model for Extents {
                 });
             }
         }
+        let mut high = s.high;
+        for (w, h) in high.iter_mut().enumerate() {
+            *h = (*h).max(self.floor(s, w));
+        }
+        out[from..].iter_mut().for_each(|n| n.high = high);
     }
 
     fn check_inv(&self, s: &State, _: bool) -> Result<(), &'static str> {
-        for l in &s.logs {
+        for (w, l) in s.logs.iter().enumerate() {
+            if self.floor(s, w) < s.high[w] {
+                return Err("Rises");
+            }
+            if s.newest(w).is_some_and(|n| n < s.req) && l.iter().any(|e| self.shown(s, w, *e)) {
+                return Err("Takes");
+            }
             for (i, e) in l.iter().enumerate() {
                 let Ev::Stored { root, .. } = *e else {
                     continue;
                 };
-                if !s.shown(*e) {
-                    continue;
-                }
-                // (a root's first event is itself; one that names a root after it is not an event of the codec)
-                if !(root as usize..=i).all(|j| s.shown(l[j])) {
+                if self.shown(s, w, *e) && !(root as usize..=i).all(|j| self.shown(s, w, l[j])) {
                     return Err("Whole");
                 }
             }
@@ -275,80 +282,57 @@ macro_rules! cases {
 pub fn cases() -> Vec<Case> {
     cases! {
         "MC_extents", None, false, RULES;
-        "MC_extents_not_whole", Some("Whole"), false, Extents { whole: false, ..RULES };
-        "MC_extents_at_decide", Some("Whole"), false, Extents { at_apply: false, ..RULES };
-        "MC_extents_once", Some("Whole"), false, Extents { settles: false, ..RULES };
-        "MC_extents_orphan", Some("Whole"), false, Extents { orphan: false, ..RULES };
+        "MC_extents_not_lowered", Some("Whole"), false, Extents { lowers: false, ..RULES };
+        "MC_extents_idle_kept", Some("Takes"), false, Extents { idle: false, ..RULES };
+        "MC_extents_not_sticky", Some("Rises"), false, Extents { sticky: false, ..RULES };
+        "MC_extents_orphan", Some("Rises"), false, Extents { orphan: false, ..RULES };
         "MC_extents_keyed", Some("Whole"), false, Extents { no_keys: false, ..RULES };
     }
 }
 
-/// Why: the model's floor is a rule of the code (`Core::arena_floor`), so what it does at a given
-/// state is worth being said: a log whose first event the age keeps is read from its root, which
-/// lowers the stream's floor, and a floor that was higher stays.
+/// Why: a log's floor is a rule of the code (`Log::floor`), so what it does at a given state is worth
+/// being said: from the last root before the request, whatever the other log has; all of the log,
+/// if nothing of it is at or after the request; and never below what the log took for its own.
 #[test]
-fn the_floor_is_lowered_to_the_root_of_what_the_age_keeps() {
+fn a_log_s_floor_is_its_last_root_before_the_request() {
     let mut s = State {
         now: 5,
         logs: [[Ev::Free; E]; W],
-        floor: 0,
+        own: [0; W],
+        req: 3,
         pending: None,
+        high: [0; W],
     };
-    // log 0: a root at 1, then events at 2 and 4; the age keeps from 3: event 2 (at 4) is the first
+    // log 0: a root at 1, then events at 2 and 4; the request keeps from 3: event 2 (at 4) is the first
     s.logs[0][0] = Ev::Stored { t: 1, root: 0 };
     s.logs[0][1] = Ev::Stored { t: 2, root: 0 };
     s.logs[0][2] = Ev::Stored { t: 4, root: 0 };
-    assert_eq!(RULES.settle(&s, s.now.saturating_sub(AGE)), 1);
+    // log 1: an arena at 0, all before the request: nothing of it is shown
+    s.logs[1][0] = Ev::Stored { t: 0, root: 0 };
+    assert_eq!((RULES.floor(&s, 0), RULES.floor(&s, 1)), (1, 3));
     assert_eq!(
         Extents {
-            whole: false,
+            lowers: false,
             ..RULES
         }
-        .settle(&s, s.now.saturating_sub(AGE)),
+        .floor(&s, 0),
         3
     );
-    s.floor = 2;
-    assert_eq!(
-        RULES.settle(&s, s.now.saturating_sub(AGE)),
-        2,
-        "a floor never falls"
-    );
+    s.own[0] = 2;
+    assert_eq!(RULES.floor(&s, 0), 2);
 }
 
-/// Why: a floor lowered to one log's root shows what the other logs have from there on (the counterexample
-/// of `MC_extents_once`): log 0's event at 1 has its root at 0, below the floor that log 1's root at 1 made.
-#[test]
-fn the_floor_is_lowered_for_what_it_shows_of_other_logs() {
-    let mut s = State {
-        now: 4,
-        logs: [[Ev::Free; E]; W],
-        floor: 0,
-        pending: None,
-    };
-    s.logs[0][0] = Ev::Stored { t: 0, root: 0 };
-    s.logs[0][1] = Ev::Stored { t: 1, root: 0 };
-    s.logs[1][0] = Ev::Stored { t: 1, root: 0 };
-    s.logs[1][1] = Ev::Stored { t: 4, root: 0 };
-    assert_eq!(RULES.settle(&s, s.now.saturating_sub(AGE)), 0);
-    assert_eq!(
-        Extents {
-            settles: false,
-            ..RULES
-        }
-        .settle(&s, s.now.saturating_sub(AGE)),
-        1
-    );
-}
-
-/// Why: a log that wrote after its arena was taken is refused, and a root is not: the model's
-/// `orphan` rule is about the first alone.
+/// Why: a log that was idle and writes again is refused for what continues its arena, and takes a root:
+/// the model's `orphan` and `sticky` are about the first alone.
 #[test]
 fn a_root_is_taken_where_its_arena_was_not() {
     let mut s = State {
         now: 5,
         logs: [[Ev::Free; E]; W],
-        floor: 3,
+        own: [0; W],
+        req: 3,
         pending: None,
+        high: [0; W],
     };
     s.logs[0][0] = Ev::Stored { t: 1, root: 0 };
     let mut out = vec![];
@@ -356,4 +340,5 @@ fn a_root_is_taken_where_its_arena_was_not() {
     let w0: Vec<_> = out.iter().filter(|n| n.logs[0][1] != Ev::Free).collect();
     assert_eq!(w0.len(), 1, "{w0:?}");
     assert_eq!(w0[0].logs[0][1], Ev::Stored { t: 5, root: 1 });
+    assert_eq!(w0[0].own[0], 3, "what it hid stays hidden");
 }
