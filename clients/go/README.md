@@ -96,7 +96,8 @@ three:
   gap): sending them again may store them twice. Which matters more is yours to decide.
 - **Still in flight** (`ErrStillInFlight`): the oldest batch's outcome is unknown at its append deadline (no
   node settled it: every node down, or full). The producer sends it again in its place; call
-  `Sync` again to wait for it.
+  `Sync` again to wait for it. A node that could not be dialled was sent nothing: a batch refused
+  after such attempts alone is refused, not of an outcome unknown.
 
 Every attempt carries the batch's very bytes, so a retry is stored once. Each round of attempts
 over the nodes waits longer than the one before (25 ms, doubled to 1 s, with jitter), so a node

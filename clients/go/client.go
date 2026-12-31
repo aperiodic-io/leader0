@@ -788,6 +788,14 @@ type notSent struct{ error }
 
 func (e notSent) Unwrap() error { return e.error }
 
+// cause is why err's request was not sent, without saying that it was not; err, if it was sent.
+func cause(err error) error {
+	for ns := (notSent{}); errors.As(err, &ns); {
+		err = ns.error
+	}
+	return err
+}
+
 // drop takes c off link i, if it is still there, and fails it.
 func (cl *Client) drop(i int, c *conn, err error) {
 	if cl.at(i).c.CompareAndSwap(c, nil) {
@@ -828,8 +836,8 @@ func (c *conn) closeLeft() {
 // appendOnce sends one attempt of an append to node i, and its answer: in the next AppendMany
 // frame to it, with every append waiting when that frame goes, at most AppendWindow frames
 // unanswered (leader0's crates/models/src/append_many.rs); alone, as an Append, with a window
-// of 0.
-func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, error) {
+// of 0. Its node reached, it is sent only if `sends` (nil: any) lets it.
+func (cl *Client) appendOnce(ctx context.Context, i int, body []byte, sends func() bool) (frame, error) {
 	ctx, cancel := context.WithTimeout(ctx, cl.rpcTimeout())
 	defer cancel()
 	d, _ := ctx.Deadline()
@@ -842,6 +850,9 @@ func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, er
 	}
 	if err != nil {
 		return frame{}, notSent{err}
+	}
+	if sends != nil && !sends() {
+		return frame{}, notSent{errGoneOn}
 	}
 	if cl.AppendWindow <= 0 {
 		return cl.call(ctx, i, kindAppend, body)
@@ -1064,7 +1075,8 @@ var ErrStillInFlight = errors.New("leader0: append outcome unknown so far, sent 
 // append sends batch bytes, starting at `preferred` and failing over round-robin on transport
 // errors, timeouts or Unknown outcomes until AppendDeadline. Retrying the same bytes is safe.
 // Refused after an attempt whose outcome was unknown, its error is ErrOutcomeUnknown: that
-// attempt may have stored it (the Pipeline model's `unsure`).
+// attempt may have stored it (the Pipeline model's `unsure`). At the deadline it is notSent if no
+// node could be dialled (unsettled).
 func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copies byte) error {
 	var t tries
 	return t.told(cl.appendQueued(ctx, time.Now(), preferred, cl.from(preferred%len(cl.addrs)), batch, copies, nil, nil, &t))
@@ -1079,6 +1091,8 @@ type tries struct {
 	node    int
 	unknown bool
 	last    error
+	// asked as an attempt is about to be sent, its node reached (nil: it is)
+	sends func() bool
 }
 
 // told is what is told of an append that `err` settles: a refusal, or an old node's answer, says
@@ -1113,7 +1127,7 @@ func (t *tries) settle(f frame, err error) (bool, error) {
 	case errors.Is(err, ErrOldProtocol):
 		// a deployment to fix, not a node to fail over from (it was sent nothing)
 		return true, err
-	case err != nil:
+	case err != nil: // (a node that could not be dialled was sent nothing: rule R5)
 		t.last = err
 		t.unknown = t.unknown || !errors.As(err, new(notSent))
 	case f.kind != kindAck || ackLen(f.body) != len(f.body):
@@ -1128,6 +1142,18 @@ func (t *tries) settle(f frame, err error) (bool, error) {
 		t.last = fmt.Errorf("leader0: append outcome unknown (status %d, %d copies)", status, f.body[1])
 	}
 	return false, nil
+}
+
+// unsettled is the error of an append that none of its attempts settled by its deadline, `last` the
+// last one's: a notSent only if none of them may have stored it (`may`), whatever the last one was.
+func unsettled(attempts int, last error, may bool) error {
+	if last == nil {
+		last = errNoAnswer
+	}
+	if may {
+		return fmt.Errorf("leader0: append outcome unknown after %d attempts: %w", attempts, cause(last))
+	}
+	return notSent{fmt.Errorf("leader0: append reached no node after %d attempts: %w", attempts, cause(last))}
 }
 
 // after is where the retries of a batch sent to `sentTo` begin: the node that has since taken one
@@ -1161,7 +1187,7 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 		if t.node = node; t.attempt == 1 && first != nil {
 			f, err = first.f, first.err
 		} else {
-			f, err = cl.appendOnce(ctx, node, body)
+			f, err = cl.appendOnce(ctx, node, body, t.sends)
 		}
 		if old++; !errors.Is(err, ErrOldProtocol) {
 			old = 0
@@ -1182,7 +1208,7 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 		}
 		for next := false; !next; {
 			if ctx.Err() != nil {
-				return fmt.Errorf("leader0: append outcome unknown after %d attempts: %w", t.attempt, t.last)
+				return unsettled(t.attempt, t.last, t.unknown)
 			}
 			if turn++; turn == 1 && !leads {
 				node = cl.after(preferred%n, node)
@@ -1974,8 +2000,8 @@ func (g *gate) launch(cl *Client) {
 	g.send(cl, h.node, h.copies, b, h.ack)
 }
 
-// flight is a batch sent: its outcome, the dedup ids it carried, its epoch, and whether an
-// attempt of it had its outcome unknown at its deadline (it is sent again).
+// flight is a batch sent: its outcome, the dedup ids it carried, its epoch, and whether its
+// outcome was unknown at a deadline it was sent again after (not if no node could be dialled).
 type flight struct {
 	ack     chan error
 	ids     []uint64
@@ -2278,8 +2304,9 @@ func (p *Producer) finish(err error) (bool, error) {
 		p.gate.send(p.cl, p.home, p.copies, f.batch, ch)
 		p.gate.oldest()
 		p.gate.mu.Unlock()
-		f.ack, f.retried = ch, true
-		return false, fmt.Errorf("%w: %w", ErrStillInFlight, err)
+		f.ack, f.retried = ch, f.retried || !errors.As(err, new(notSent))
+		// (its cause alone: it is sent again now, so it is not one that was not sent)
+		return false, fmt.Errorf("%w: %w", ErrStillInFlight, cause(err))
 	}
 	// (its ids are in flight no longer, whatever became of it)
 	for _, id := range f.ids {
