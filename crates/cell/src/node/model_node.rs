@@ -322,6 +322,27 @@ impl To {
         self.s.write_all(&b)?;
         Ok(self.id)
     }
+    /// The head of a frame, and `n` bytes of it.
+    fn put_part(&mut self, kind: Kind, body: &[u8], n: usize) -> Result<()> {
+        let mut b = (body.len() as u32 + 9).to_le_bytes().to_vec();
+        b.push(kind as u8);
+        b.extend((self.id + 1).to_le_bytes());
+        b.extend(&body[..n.min(body.len())]);
+        Ok(self.s.write_all(&b)?)
+    }
+    /// A frame in pieces of `chunk` bytes, with `pause` between.
+    fn put_paced(&mut self, kind: Kind, body: &[u8], chunk: usize, pause: Duration) -> u64 {
+        self.id += 1;
+        let mut b = (body.len() as u32 + 9).to_le_bytes().to_vec();
+        b.push(kind as u8);
+        b.extend(self.id.to_le_bytes());
+        b.extend(body);
+        for piece in b.chunks(chunk) {
+            self.s.write_all(piece).unwrap();
+            std::thread::sleep(pause);
+        }
+        self.id
+    }
     pub fn frame(&mut self) -> Result<Frame> {
         let mut h = [0; 13];
         self.s.read_exact(&mut h)?;
@@ -7128,7 +7149,9 @@ fn a_leader_says_that_it_leads_for_so_long_and_between_frames() {
         rest: None,
         held: false,
         heard: now(),
-        frame_at: None,
+        reserved: 0,
+        due: None,
+        waiting: false,
         stuck: None,
         dirty: false,
         scraped: false,
@@ -7189,7 +7212,9 @@ fn a_client_is_stopped_past_its_bounds_not_at_them() {
         rest: None,
         held: false,
         heard: now(),
-        frame_at: None,
+        reserved: 0,
+        due: None,
+        waiting: false,
         stuck: None,
         dirty: false,
         scraped: false,
@@ -9221,95 +9246,165 @@ fn the_budget_for_clients_is_an_eighth_of_the_memory_the_node_may_use() {
     assert_eq!(budget(Some(100 << 20)), 2 * MAX_FRAME_BYTES);
 }
 
-/// Why: the bound was kept by closing clients after a round of reads, and a round reads of every
-/// connection that is ready: of many that claim a large frame each, it took memory by what a round
-/// reads of each before any was closed. Past the bound no more is read of a client's frame.
-#[test]
-fn clients_claiming_large_frames_are_not_read_past_the_bound() {
-    use std::io::Write;
-    let (_dir, mut n, to, _t) = lone(|_| {});
+/// A node of 256 MiB (a bound of 32 MiB), and `k` clients that said hello to it, not yet answered.
+fn clients_of_a_small_node(k: usize) -> (tempfile::TempDir, Node, To, Vec<To>) {
+    let (dir, mut n, to, _t) = lone(|_| {});
     n.size_to(Some(256 << 20));
     let at = to.sock.as_ref().unwrap().peer_addr().unwrap();
-    let mut greeted = vec![];
-    for _ in 0..120 {
+    let mut all = vec![];
+    for i in 0..k {
         let mut c = To::bare(at);
         let h = serde_json::json!({ "token": "own", "protocol": PEER_PROTOCOL });
         let id = c.put(Kind::Hello, h.to_string().as_bytes()).unwrap();
-        greeted.push((c, id));
         until("it is greeted", || {
             n.turn().unwrap();
             n.conns
                 .values()
                 .filter(|c| matches!(c.end, End::Client))
                 .count()
-                > greeted.len()
+                > i + 1
         });
-    }
-    for (c, id) in &mut greeted {
-        c.answer(*id).unwrap();
+        c.answer(id).unwrap();
         c.sock.as_ref().unwrap().set_nonblocking(true).unwrap();
-        let _ = c.s.write_all(&(16u32 << 20).to_le_bytes());
+        all.push(c);
     }
-    let junk = vec![0u8; 256 << 10];
-    let mut most = 0;
-    // (each gives 15 MiB of its 16 and no more: whoever leads is stalled, and the next leads)
-    let mut sent = vec![0usize; greeted.len()];
-    for _ in 0..400 {
-        for (i, (c, _)) in greeted.iter_mut().enumerate() {
-            if sent[i] < 15 << 20
-                && let Ok(k) = c.s.write(&junk)
-            {
-                sent[i] += k;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(2));
-        // (who has given all it has is not ready, till it gives more)
-        let all: Vec<usize> = n.conns.keys().copied().collect();
-        for (t, k) in all.iter().zip(std::iter::once(&0).chain(&sent)) {
-            if *k < 15 << 20 {
-                n.conns.get_mut(t).unwrap().wire.came(false);
-            }
-        }
-        let still = |t: &usize| n.conns[t].wire.readable;
-        n.ready.extend(all.iter().copied().filter(still));
-        n.read().unwrap();
-        most = most.max(n.unsent());
-    }
-    assert_eq!(n.all_out, 32 << 20, "the bound of 256 MiB");
-    // (what was in hand when it passed the bound: one frame goes on, and is finished)
-    assert!(
-        most <= n.all_out + MAX_FRAME_BYTES + (2 << 20),
-        "{most} bytes held, the bound {}",
-        n.all_out
-    );
-    assert!(
-        most > n.all_out / 2,
-        "{most} bytes: the clients did not send"
-    );
+    (dir, n, to, all)
 }
 
-/// Why: a node over its bound closed the client that held the most, the frame nearest done, so clients that
-/// send again took it in turns to be closed: of six, one finished a frame and 1,918 were closed in 20 s.
-/// The one with most of its frame goes on, and every one of them is answered, none closed.
+/// Gives `c` the head of a frame of `claim` bytes, and `body` bytes of it.
+fn begin_frame(c: &mut To, claim: usize, body: usize) {
+    use std::io::Write;
+    c.s.write_all(&(claim as u32).to_le_bytes()).unwrap();
+    c.s.write_all(&vec![0u8; body]).unwrap();
+}
+
+/// Why: the bound was kept by closing the client that held the most after reads were made, and a round
+/// reads every connection that is ready: many that claim a large frame each took memory by a read of each
+/// before any was closed, and the nearest to done were closed in turn, so that none finished. A frame
+/// is reserved whole when its head is read; what does not fit waits in order and is not read.
+#[test]
+fn a_frame_that_does_not_fit_the_bound_waits_unread_and_is_let_in_in_order() {
+    let (_dir, mut n, _to, mut all) = clients_of_a_small_node(5);
+    // (15 MiB each: two fit in 32 MiB)
+    for c in &mut all {
+        begin_frame(c, 15 << 20, 64 << 10);
+    }
+    until("two are let in and three wait", || {
+        n.turn().unwrap();
+        n.waiters.len() == 3
+    });
+    assert_eq!(n.reserved, 30 << 20);
+    let waiting = |n: &Node| n.conns.values().filter(|c| c.waiting).count();
+    assert_eq!(waiting(&n), 3);
+    // (they are not asked for again: nothing spins)
+    n.ready.clear();
+    n.turn().unwrap();
+    assert!(
+        n.ready.iter().all(|t| !n.conns[t].waiting),
+        "a waiter is asked for"
+    );
+    // (the first that was let in goes: the next in order is let in, and no other)
+    let first = n
+        .conns
+        .iter()
+        .find(|(_, c)| c.reserved > 0)
+        .map(|(t, _)| *t)
+        .unwrap();
+    let next = n.waiters[0];
+    n.close(first, "a test");
+    assert_eq!(n.reserved, 30 << 20, "one went, the next came");
+    assert!(n.conns[&next].reserved > 0 && !n.conns[&next].waiting);
+    assert_eq!(n.waiters.len(), 2);
+    // (one that waits and goes is none that waits)
+    let last = *n.waiters.back().unwrap();
+    n.close(last, "a test");
+    assert_eq!(n.waiters.len(), 1);
+    assert_eq!(n.reserved, 30 << 20);
+}
+
+/// Why: who waits and has gone was never found out, for it was not read: its bytes stayed held for good.
+/// A waiter that hangs up is let go, and who is behind it comes in.
+#[test]
+fn a_client_that_waits_for_room_and_hangs_up_is_let_go() {
+    let (_dir, mut n, _to, mut all) = clients_of_a_small_node(3);
+    for c in &mut all {
+        begin_frame(c, 15 << 20, 64 << 10);
+    }
+    until("two are let in", || {
+        n.turn().unwrap();
+        n.waiters.len() == 1
+    });
+    // (the first two go, and then the one that waits)
+    let waiter = all.pop().unwrap();
+    drop(waiter);
+    until("it is let go", || {
+        n.turn().unwrap();
+        n.waiters.is_empty()
+    });
+    assert_eq!(n.reserved, 30 << 20);
+    drop(all);
+    until("all are let go and nothing is held", || {
+        n.turn().unwrap();
+        n.reserved == 0 && n.conns.len() == 1
+    });
+}
+
+/// Why: a frame that was let in and trickles is due at once and not a byte later: a byte every few
+/// seconds had the clock begin again, and a few such connections held the node's room from all.
+#[test]
+fn a_frame_that_trickles_is_closed_at_its_time() {
+    use std::io::Write;
+    let (_dir, mut n, _to, mut all) = clients_of_a_small_node(2);
+    let mut slow = all.remove(0);
+    begin_frame(&mut slow, 200 << 10, 0);
+    let begun = now();
+    let mut closed_at = None;
+    while now() < begun + FRAME_FLOOR * 5 && closed_at.is_none() {
+        let _ = slow.s.write_all(&[0]);
+        std::thread::sleep(Duration::from_millis(100));
+        n.turn().unwrap();
+        if n.conns.len() == 2 {
+            closed_at = Some(now() - begun);
+        }
+    }
+    let at = closed_at.expect("it was not closed");
+    assert!(at >= FRAME_FLOOR && at < FRAME_FLOOR * 3, "{at:?}");
+    assert_eq!(n.reserved, 0);
+}
+
+/// Why: of six clients that send frames that do not fit together, one by one or in pieces, every one is
+/// answered, and the one that goes on the way frees its room: the leader of the ready was a deadlock, for
+/// the frames that were let in were left unfinished, and what was held was held for good.
 #[test]
 fn clients_sending_frames_that_do_not_fit_together_are_all_answered() {
-    let (_dir, mut n, to, _t) = lone(|_| {});
-    n.size_to(Some(256 << 20));
+    let (_dir, mut n, to, _) = clients_of_a_small_node(0);
     let at = to.sock.as_ref().unwrap().peer_addr().unwrap();
     let mut one = serde_json::to_vec(&all_of("s")).unwrap();
     one.resize(12 << 20, b' ');
-    // (six of 12 MiB: twice what it holds)
-    // (and a seventh, whose request is small: it does not wait for them)
-    let sends: Vec<_> = (0..7)
+    let small = serde_json::to_vec(&all_of("s")).unwrap();
+    let sends: Vec<_> = (0..8)
         .map(|k| {
-            let mut one = one.clone();
-            if k == 6 {
-                one = serde_json::to_vec(&all_of("s")).unwrap();
-            }
+            let (body, small) = (one.clone(), small.clone());
             std::thread::spawn(move || {
                 let mut c = To::new(at, "own");
-                let id = c.put(Kind::Control, &one).unwrap();
-                c.answer(id).map(|_| ())
+                if k == 6 {
+                    // (a seventh, whose request is small, does not wait for them)
+                    let id = c.put(Kind::Control, &small).unwrap();
+                    return c.answer(id).map(|_| ());
+                }
+                if k == 7 {
+                    // (an eighth begins a frame and hangs up)
+                    let _ = c.put_part(Kind::Control, &body, 1 << 20);
+                    return Ok(());
+                }
+                if k % 2 == 0 {
+                    let id = c.put(Kind::Control, &body).unwrap();
+                    c.answer(id).map(|_| ())
+                } else {
+                    // (paced, in pieces of a MiB)
+                    let id = c.put_paced(Kind::Control, &body, 1 << 20, Duration::from_millis(5));
+                    c.answer(id).map(|_| ())
+                }
             })
         })
         .collect();
@@ -9320,119 +9415,38 @@ fn clients_sending_frames_that_do_not_fit_together_are_all_answered() {
     for s in sends {
         s.join().unwrap().unwrap();
     }
+    until("nothing is held", || {
+        n.turn().unwrap();
+        n.reserved == 0 && n.waiters.is_empty()
+    });
 }
 
-/// Why: a frame begun and not finished was held for ever, and many of them, small, filled the bound of a payer
-/// and had every large frame wait for them. One that gives no byte for `STALLED` is closed; one that does not
-/// wait for the rest of its frame, or has none begun, is not.
+/// Why: what a frame claims, and only more than a page's request is reserved.
 #[test]
-fn a_client_that_begun_a_frame_and_gives_no_more_of_it_is_closed() {
-    use std::io::Write;
-    let (_dir, mut n, mut to, t) = lone(|_| {});
-    let at = to.sock.as_ref().unwrap().peer_addr().unwrap();
-    let greet = |n: &mut Node, of: usize| {
-        let mut c = To::bare(at);
-        let h = serde_json::json!({ "token": "own", "protocol": PEER_PROTOCOL });
-        let id = c.put(Kind::Hello, h.to_string().as_bytes()).unwrap();
-        until("it is greeted", || {
-            n.turn().unwrap();
-            n.conns
-                .values()
-                .filter(|c| matches!(c.end, End::Client))
-                .count()
-                > of
-        });
-        c.answer(id).unwrap();
-        c
-    };
-    let mut idle = greet(&mut n, 1);
-    let mut slow = greet(&mut n, 2);
-    idle.s.write_all(&(1u32 << 20).to_le_bytes()).unwrap();
-    idle.s.write_all(&[Kind::Control as u8; 100]).unwrap();
-    slow.s.write_all(&(1u32 << 20).to_le_bytes()).unwrap();
-    let end = now() + STALLED * 3;
-    let mut sent = 0;
-    while now() < end && n.conns.len() == 3 {
-        // (a byte a little before the time is up)
-        slow.s.write_all(&[Kind::Control as u8; 1]).unwrap();
-        sent += 1;
-        until("it came", || {
-            n.turn().unwrap();
-            std::thread::sleep(Duration::from_millis(10));
-            true
-        });
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(sent > 5);
-    assert_eq!(
-        n.conns.len(),
-        2,
-        "who gave nothing is closed, who gave on is not"
-    );
-    assert!(n.conns.contains_key(&t));
-    let _ = (&mut to, &mut idle);
-}
-
-/// Why: past the bound one frame leads, the most a frame may be, and a small one passes with a little more.
-#[test]
-fn what_is_kept_back_past_the_bound_is_all_but_a_leader_and_the_small() {
-    let (out, f) = (100, MAX_FRAME_BYTES);
-    for (held, leads, small, kept) in [
-        (out, false, false, false),
-        (out + 1, false, false, true),
-        (out + 1, true, false, false),
-        (out + f, true, false, false),
-        (out + f + 1, true, false, true),
-        (out + f, false, true, false),
-        (out + 2 * f, false, true, false),
-        (out + 2 * f + 1, false, true, true),
-        (out + 2 * f + 1, true, true, true),
-        (out + f + 1, true, true, false),
-        (0, false, false, false),
-    ] {
-        assert_eq!(
-            kept_back(held, out, leads, small),
-            kept,
-            "{held} {leads} {small}"
-        );
-    }
-}
-
-/// Why: a frame is small if none is begun or it claims a page's request at the most.
-#[test]
-fn a_frame_is_small_if_none_is_begun_or_it_claims_a_pages_request_at_the_most() {
+fn a_frame_reserves_what_it_claims_if_it_claims_more_than_a_pages_request() {
     let claim = |n: usize| (n as u32).to_le_bytes();
-    assert!(small_claim(&[]));
-    assert!(small_claim(&[1, 2, 3]));
-    assert!(small_claim(&claim(MAX_HELLO)));
-    assert!(!small_claim(&claim(MAX_HELLO + 1)));
-    assert!(!small_claim(&claim(16 << 20)));
-    assert!(small_claim(&[0, 1, 0, 0, 9, 9]), "256 bytes, little endian");
-    assert!(small_claim(&[0, 0, 1, 0]), "65536, a page's");
-    assert!(!small_claim(&[1, 0, 1, 0]), "65537");
-}
-
-/// Why: the time of a frame is that of its last byte, and is kept by a read that gave none.
-#[test]
-fn the_time_of_a_frame_is_that_of_its_last_byte() {
-    let (then, at) = (now() - Duration::from_secs(9), now());
-    assert_eq!(frame_clock(0, 5, Some(then), at), None);
-    assert_eq!(frame_clock(0, 0, None, at), None);
+    assert_eq!(big_claim(&[]), None);
+    assert_eq!(big_claim(&[1, 2, 3]), None);
+    assert_eq!(big_claim(&claim(MAX_HELLO)), None);
+    assert_eq!(big_claim(&claim(MAX_HELLO + 1)), Some(MAX_HELLO + 1));
+    assert_eq!(big_claim(&claim(16 << 20)), Some(16 << 20));
     assert_eq!(
-        frame_clock(5, 5, Some(then), at),
-        Some(then),
-        "no byte came"
+        big_claim(&[0, 1, 0, 0, 9, 9]),
+        None,
+        "256 bytes, little endian"
     );
-    assert_eq!(frame_clock(6, 5, Some(then), at), Some(at), "a byte came");
-    assert_eq!(frame_clock(5, 5, None, at), Some(at), "a frame begun");
-    assert_eq!(frame_clock(2, 5, Some(then), at), Some(at), "another frame");
 }
 
-/// Why: who says nothing is closed past its time: a stranger and a page's 5 seconds, a peer's 3, a client's
-/// frame's `STALLED`, if the node does not hold it.
+/// Why: a frame is due at a floor and a minimum rate from when it was let in, and who says nothing is
+/// closed past its time: a stranger and a page's 5 seconds, a peer's 3, a client's frame by its due.
 #[test]
-fn who_says_nothing_is_closed_past_its_time() {
+fn a_frame_is_due_at_a_floor_and_a_rate_and_who_says_nothing_is_closed_past_its_time() {
     let n = now() + Duration::from_secs(100);
+    assert_eq!(due_at(n, 1 << 20), n + FRAME_FLOOR + Duration::from_secs(1));
+    assert_eq!(
+        due_at(n, (16 << 20) + 5),
+        n + FRAME_FLOOR + Duration::from_secs(16)
+    );
     let ago = |s: u64| n - Duration::from_secs(s);
     for (end, heard, closed) in [
         (End::Http, ago(5), false),
@@ -9445,11 +9459,19 @@ fn who_says_nothing_is_closed_past_its_time() {
         (End::Dialled(1, ago(6)), n, true),
         (End::Client, ago(60), false),
     ] {
-        assert_eq!(silent(&end, heard, false, None, n), closed, "{end:?}");
+        assert_eq!(silent(&end, heard, None, n), closed, "{end:?}");
     }
-    let held = |h, at| silent(&End::Client, n, h, at, n);
-    assert!(!held(false, Some(n - STALLED)));
-    assert!(held(false, Some(n - STALLED - Duration::from_millis(1))));
-    assert!(!held(true, Some(n - STALLED * 9)));
-    assert!(!held(false, None));
+    assert!(!silent(&End::Client, n, Some(n), n));
+    assert!(silent(
+        &End::Client,
+        n,
+        Some(n - Duration::from_millis(1)),
+        n
+    ));
+    assert!(!silent(
+        &End::Client,
+        n,
+        Some(n + Duration::from_secs(1)),
+        n
+    ));
 }

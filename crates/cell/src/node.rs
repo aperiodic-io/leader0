@@ -76,12 +76,14 @@ fn budget(limit: Option<u64>) -> usize {
     }
 }
 const MAX_HELLO: usize = 64 << 10;
-/// A client that was let read, and gave no byte of a frame it began for this long, is closed.
-const STALLED: Duration = if cfg!(test) {
+/// A frame that a client begun is due this long after it is let in, and `FRAME_RATE` more bytes a
+/// second: one that takes longer is closed, however it trickles.
+const FRAME_FLOOR: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
     Duration::from_secs(10)
 };
+const FRAME_RATE: usize = 1 << 20;
 /// Connections that have yet to say who they are, apart from the clients' `max_conns` and the peers': as many
 /// again, and no fewer than this.
 const STRANGERS: usize = 256;
@@ -198,9 +200,11 @@ pub struct Conn {
     /// It may have whole frames in hand: they wait for it to read its answers, or for its turn.
     held: bool,
     heard: Instant,
-    /// Of a frame it has begun and not finished: when it last gave a byte of it, or was kept from
-    /// giving one (`Node::read`).
-    frame_at: Option<Instant>,
+    /// What of the node's bound a frame of it that is begun holds (`Node::reserve`), and when that
+    /// frame is due; or that it waits for its turn, and is not read till then.
+    reserved: usize,
+    due: Option<Instant>,
+    waiting: bool,
     /// Since when its socket took nothing of what is queued.
     stuck: Option<Instant>,
     dirty: bool,
@@ -553,6 +557,9 @@ pub struct Node {
     strangers: Strangers,
     /// What it holds for all clients at the most (`budget`).
     all_out: usize,
+    /// Of it, what the frames that clients have begun hold (`reserve`), and who waits for room, in order.
+    reserved: usize,
+    waiters: VecDeque<usize>,
     /// More may have come than was accepted: to the listener, and to the metrics'.
     comes: [bool; 2],
     /// Appends applied, and not on all the disks their clients asked for.
@@ -654,39 +661,27 @@ pub struct Node {
     pub leaving: bool,
 }
 
-/// Whether `text`, what a connection has of its frame, is none or claims a page's request at the most.
-fn small_claim(text: &[u8]) -> bool {
+/// What a frame claims, of the bytes `text` it has begun with, if it is more than a page's request:
+/// what is reserved of the node's bound, whole, before the rest of it is read.
+fn big_claim(text: &[u8]) -> Option<usize> {
     let claim = (text.first_chunk::<4>()).map(|b| u32::from_le_bytes(*b) as usize);
-    claim.is_none_or(|n| n <= MAX_HELLO)
+    claim.filter(|&n| n > MAX_HELLO)
 }
 
-/// Whether a client's read is kept back (`Node::read`) with `held` bytes held of `out` for all: past it
-/// one frame, the most it may be, and no more, of the one that leads; and a little more for a small
-/// frame, of those who wait behind the stalled.
-fn kept_back(held: usize, out: usize, leads: bool, small: bool) -> bool {
-    held > out
-        && !(leads && held <= out + MAX_FRAME_BYTES)
-        && !(small && held <= out + 2 * MAX_FRAME_BYTES)
+/// When a frame of `claim` bytes, let in at `now`, is due.
+fn due_at(now: Instant, claim: usize) -> Instant {
+    now + FRAME_FLOOR + Duration::from_secs((claim / FRAME_RATE) as u64)
 }
 
-/// What the time of a frame begun is after a read: none when none is, as it was when no byte came, else now.
-fn frame_clock(len: usize, before: usize, at: Option<Instant>, now: Instant) -> Option<Instant> {
-    match (len, at) {
-        (0, _) => None,
-        (_, Some(at)) if len == before => Some(at),
-        _ => Some(now),
-    }
-}
-
-/// Whether a connection that is `end`, last heard at `heard`, is to be closed as silent.
-fn silent(end: &End, heard: Instant, held: bool, frame_at: Option<Instant>, now: Instant) -> bool {
+/// Whether a connection that is `end`, last heard at `heard`, whose frame is `due`, is to be closed.
+fn silent(end: &End, heard: Instant, due: Option<Instant>, now: Instant) -> bool {
     match end {
         End::New(at) | End::Asked(at, _) | End::Dialled(_, at) => {
             now - *at > Duration::from_secs(5)
         }
         End::Http => now - heard > Duration::from_secs(5),
         End::Peer(_) => now - heard > Duration::from_secs(3),
-        _ => !held && frame_at.is_some_and(|at| now - at > STALLED),
+        _ => due.is_some_and(|at| now > at),
     }
 }
 
@@ -1399,6 +1394,8 @@ impl Node {
             inflated: 0,
             strangers: Strangers::default(),
             all_out: ALL_OUT,
+            reserved: 0,
+            waiters: VecDeque::new(),
             comes: [false; 2],
             pend: vec![],
             parked: BTreeMap::new(),
@@ -2148,7 +2145,7 @@ impl Node {
             self.asks = true;
         }
         if every(500) {
-            let dead = |c: &Conn| silent(&c.end, c.heard, c.held, c.frame_at, self.now);
+            let dead = |c: &Conn| silent(&c.end, c.heard, c.due, self.now);
             let dead: Vec<_> = (self.conns.iter().filter(|c| dead(c.1)))
                 .map(|c| *c.0)
                 .collect();
@@ -2247,7 +2244,9 @@ impl Node {
             own: 0,
             held: false,
             heard: self.now,
-            frame_at: None,
+            reserved: 0,
+            due: None,
+            waiting: false,
             stuck: None,
             dirty: false,
             shown: None,
@@ -2264,6 +2263,11 @@ impl Node {
         let Some(mut c) = self.conns.remove(&t) else {
             return;
         };
+        self.reserved -= c.reserved;
+        if c.waiting {
+            self.waiters.retain(|&w| w != t);
+        }
+        self.admit();
         let _ = self.poll.registry().deregister(&mut c.wire.sock);
         // (what is asked for it still is not read for, and goes)
         c.room.queued.store(usize::MAX, Relaxed);
@@ -2498,36 +2502,20 @@ impl Node {
         // (in turn: once as much is in hand as is taken, or decompressed or made as is in a turn, the first alone would
         // be read, and always)
         self.read_last.next(&mut ready);
-        // (what the clients hold, as far as this round has read: past `all_out` none is read more, and `shed`
-        // closes the most, so the bound holds before memory is taken, not after)
-        let mut held = self.unsent();
-        // (the one that has most of its frame goes on, so that one is finished and let go: closing the
-        // nearest to done would have clients that send again take it in turns to be closed)
-        let leader = self.leader(&ready);
         for t in ready {
             let (full, over) = (self.full(), self.over());
             let c = self.conns.get_mut(&t);
             let Some(c) = c else { continue };
             let client = c.end.is_client();
-            // (past the bound: one frame, the most it may be, and no more, of the one that has most of it;
-            // those that give no more of theirs are closed in time, `STALLED`, and each of them would take
-            // another's turn to lead. And a little more for the small frames of those who wait behind them)
-            let most = kept_back(
-                held,
-                self.all_out,
-                leader == Some(t),
-                small_claim(c.wire.text()),
-            );
-            // (who has yet to say that it is a peer has nothing decompressed)
-            let full = full || (over || most) && client;
-            let before = if client { c.holds() } else { 0 };
-            let text0 = c.wire.text().len();
-            // (what is not read, for whatever the node's reason, is none of the client's fault: only
-            // a read that gives nothing keeps the time it was begun at)
-            let begun = c.frame_at;
-            if c.frame_at.is_some() {
-                c.frame_at = Some(self.now);
+            if c.waiting {
+                // (not read, nor asked for again, till its turn: and who has gone is let go)
+                if c.wire.ended {
+                    self.close(t, "it closed");
+                }
+                continue;
             }
+            // (who has yet to say that it is a peer has nothing decompressed)
+            let full = full || over && client;
             let peer = matches!(c.end, End::Peer(_) | End::Dialled(..));
             if c.rest.is_some() {
                 if c.wire.ended {
@@ -2567,7 +2555,6 @@ impl Node {
             if client {
                 self.read_last.last = t;
             }
-            c.frame_at = begun;
             // (first what is in hand, or that grows by what is not decompressed yet)
             let open = match std::mem::take(&mut c.held) {
                 true => Ok(true),
@@ -2593,10 +2580,8 @@ impl Node {
             if owes {
                 self.dirt(t);
             }
-            if client && let Some(c) = self.conns.get_mut(&t) {
-                held = (held + c.holds()).saturating_sub(before);
-                let len = c.wire.text().len();
-                c.frame_at = frame_clock(len, text0, c.frame_at, self.now);
+            if client {
+                self.reserve(t);
             }
             match open {
                 Ok(true) => {}
@@ -2604,20 +2589,58 @@ impl Node {
                 Ok(false) => self.close(t, "it closed"),
                 Err(e) => self.close(t, &e.to_string()),
             }
-            if self.conns.get(&t).is_some_and(|c| c.wire.readable) {
+            if self
+                .conns
+                .get(&t)
+                .is_some_and(|c| c.wire.readable && !c.waiting)
+            {
                 self.ready.push(t);
             }
         }
         Ok(())
     }
 
-    /// Of the clients that are ready, the one with most of a frame in hand.
-    fn leader(&self, ready: &[usize]) -> Option<usize> {
-        let frame = |t: &usize| {
-            let c = self.conns.get(t).filter(|c| c.of_client())?;
-            Some((c.wire.text().len(), std::cmp::Reverse(*t)))
+    /// Holds of the node's bound, for client `t`, what the frame it has begun claims, whole, before the
+    /// rest of it is read: one that does not fit waits its turn (first come, first served) and is not
+    /// read, so that what is let in can always be finished and let go. A page's request is none.
+    fn reserve(&mut self, t: usize) {
+        let Some(c) = self.conns.get_mut(&t) else {
+            return;
         };
-        ready.iter().filter_map(frame).max().map(|(_, t)| t.0)
+        let counts = !matches!(c.end, End::New(_) | End::Http) && c.end.is_client();
+        let want = big_claim(c.wire.text()).filter(|_| counts).unwrap_or(0);
+        if c.waiting || want == c.reserved {
+            return;
+        }
+        self.reserved -= c.reserved;
+        (c.reserved, c.due) = (0, None);
+        if want > 0 && (self.reserved == 0 || self.reserved + want <= self.all_out) {
+            self.reserved += want;
+            (c.reserved, c.due) = (want, Some(due_at(self.now, want)));
+        } else if want > 0 {
+            c.waiting = true;
+            self.waiters.push_back(t);
+        }
+        self.admit();
+    }
+
+    /// Lets in those that wait, in order, while their frames fit.
+    fn admit(&mut self) {
+        while let Some(&t) = self.waiters.front() {
+            let Some(c) = self.conns.get_mut(&t) else {
+                self.waiters.pop_front();
+                continue;
+            };
+            let want = big_claim(c.wire.text()).unwrap_or(0);
+            if self.reserved != 0 && self.reserved + want > self.all_out {
+                break;
+            }
+            self.waiters.pop_front();
+            self.reserved += want;
+            (c.waiting, c.reserved, c.due) = (false, want, Some(due_at(self.now, want)));
+            c.wire.came(false);
+            self.ready.push(t);
+        }
     }
 
     /// The frames that `t` has whole.
