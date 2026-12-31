@@ -127,15 +127,12 @@ which is the old engine too.
 
 ## 2. In flight (not planned here)
 
-- #310: the cell's fuzz targets run in CI.
-- #311: delete the storage holes, the middle-of-log drop.
-- #312: skip share accounting when shares are off.
-- The gateway hedging against a cell.
 - Cutting the cell's dependency on `leader0-node` down to the export. The table in section 1 is
   what that work has to move.
 - `testkit` and `dev` running on the old engine.
-- The dead `Kind` / `Control` / `ControlResp` variants (`HashOnly`, `ReplicateMany`, …).
 - The unwired `object/http.rs`.
+
+(#310, #311 and #312 are done. The gateway's hedging and the dead protocol variants are in section 8.)
 
 ## 3. Ranked deletions
 
@@ -248,7 +245,7 @@ is deleted. Here is what blocks it, item by item, in order:
 | **E6** | `release.yml` ships `leader0-node` alone, and the Community install docs say `init --nodes 1`. | E7 | 1 |
 | **E7** | Delete `crates/node` (less E1's crate) and `crates/node-agents`, the old engine's models (item 2) and, once T has its own, `tiered`, its CI jobs (shuttle, Kani, the `node` suite against `leader0-node-single`, the perf-gate rows of `leader0-node-single`), and the old engine's sections of AGENTS.md, `spec/README.md` and `docs/`. **Not before** the export's model and property tests that drive a `LocalNode` (`crates/node/src/export_tests/`, moved there in E1) are ported to the cell's `Host`, beside `crates/cell/src/node/model_node/model_export.rs`: deleting them with `LocalNode` would leave the export's code run by no formal check. | — | 2 |
 
-**Not verified after E7 until ported:** the export (`crates/export/src/export*`: Parquet, Delta, Iceberg, the ids and the compactor) loses the model and property tests that drive a `LocalNode` (`crates/node/src/export_tests/`) once `crates/node` goes. They are ported to the cell's `Host` first, or E7 waits; until then the formal-coverage gate would not see the export's lines run, and `spec/README.md` says so.
+**Not verified after E7 until ported:** the export (`crates/export/src/export*`: Parquet, Delta, Iceberg, the ids and the compactor) loses the model and property tests that drive a `LocalNode` (`crates/node/src/export_tests/`) once `crates/node` goes. They are ported to the cell's `Host` first, or E7 waits; until then the formal-coverage gate would not see the export's lines run, and `spec/README.md` says so. The porting has begun beside `crates/cell/src/node/model_node/model_export.rs`, one test file at a time (`props_ext.rs` first, #383).
 
 **The Kafka listener on a cell (K), measured on `31eef78`.** `crates/kafka` reaches the nodes only
 through `leader0-client` (`Client` and `Owner`), and the cell serves every owner request except
@@ -433,7 +430,28 @@ separate type (at wire v2), and the reader's record of what it missed. Every rem
 4. **Wire v2** (section 5), then the owner-layer cut in every SDK.
 5. **Write caching** (W).
 6. **Low priority** (L): fair group filling, `delete_within_ms`, per-node keys.
+7. **Any time** (section 8): S1 to S6 one PR each; G1 to G3 as their dependencies land.
 
 Every PR in this plan says which test failed first, or, for a deletion, which scenarios and
 formal checks still hold the promise. Every PR runs `scripts/ci-local.sh` and the formal gate
 before it leaves draft.
+
+## 8. Small fixes and slimming (no format or wire change)
+
+None of these has a pull request. They are independent of E1 to E7 unless the table says so. None
+adds a feature. Each is checked against `main` again before it is started.
+
+| Item | What | Size | Depends on | Risk |
+|---|---|---|---|---|
+| **S1** | The gateway's frames door appends with `MeshClient::append_round`, which passes `once_each`, so it hedges an append even against a cell: the hedged copy is forwarded to the leader and logged again. Stop it, keeping the move off a silent node. Measure the extra log bytes first. | S | — | medium: a silent node |
+| **S2** | The frames door splits `AppendMany` into one append per stream (a known limit, noted in the code). Forward it whole. | S | S1 | medium: partial failures answer per stream |
+| **S3** | Delete the protocol variants no one sends: `Kind::{Replicate, ReplicateMany, HashOnly, ReplicateTimed, Import}`, and the `Control` and `ControlResp` variants of the mesh (`Admit`, `Place`, `Voters`, `Lacks`, `Inventory`, `Fences`, `Promise`, `Own`, `Placement`, `Fetch`, `FetchLog`, `Repair`). Those the old engine or the gateway still match wait for E7; `Placement` needs `suspend` moved off it first. | M | partly E7 | low |
+| **S4** | The error text "this node is of a mesh" (`wire/src/proto.rs`) is wrong on a cell. | S | — | low |
+| **S5** | `Node::again` opens a throwaway core in `dir/none` to drop the old one. Hold the core as an `Option`. | S | — | medium: recovery path |
+| **S6** | `log_shares` is cut from the JSON and the config serialized again, and `object_store` is taken out before the node runs (`cell/src/main.rs`): make both fields of the cell's config. | S | E2's config (done) | low |
+| **G1** | `Http::has_owner` asks several nodes and counts majorities; on a cell one node answers. | S | E4 | medium: OTLP's ambiguous appends |
+| **G2** | `durable` polls up to 10 × 50 ms (`UNREAD_WAIT`) and the agents' tasks await `Owner::told()` for a plain reader to see an owned write. On a cell a committed write is visible once applied: remove the waits where a read through any node is shown to see it. | S | E4 | medium: read your writes through a follower |
+| **G3** | The Kafka listener claims every partition when a topic is created, for the mesh's fencing rule. Claim at first use. | S | K | low |
+
+The multi-node reads of `Latest`, `Position`, `CursorAt` and an empty `ReadCursor` are the SDK's,
+which the gateway calls: they go with item 5.
