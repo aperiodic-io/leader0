@@ -5,7 +5,8 @@
 //! `leader0-node-single` in the target directory.
 //!
 //! cargo build && cargo build -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
-//! cargo test -p leader0-acceptance-agents --test acceptance -- --tags 'not @nightly'
+//! cargo test -p leader0-acceptance-agents --test acceptance -- --tags 'not @nightly and not @cluster'
+//! (`@cluster`: against `leader0-node`, as `scripts/acceptance.py agents` runs them)
 // (it runs on the real clock)
 #![allow(clippy::disallowed_methods)]
 

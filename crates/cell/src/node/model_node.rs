@@ -1293,7 +1293,7 @@ fn what_waits_to_be_answered_is_bounded_too() {
         ids.iter().for_each(|&id| drop(to.answer(id).unwrap()));
     });
     let mut most = 0;
-    for _ in 0..200 {
+    for _ in 0..2000 {
         n.conns.get_mut(&t).unwrap().wire.came(false);
         n.ready.push(t);
         n.read().unwrap();
@@ -1983,9 +1983,16 @@ fn what_many_logs_take_is_counted_as_it_is_made() {
     let (_dir, mut n, mut to, t) = lone(|_| {});
     let of = |i: u64| log("s", &format!("{i:0>250}"), 1);
     let writes = std::thread::spawn(move || {
-        for i in 0..500 {
-            assert_eq!(to.store(1, &batch(&of(i), 0, 1, 0)), AckStatus::Ok);
-        }
+        // (one frame: 500 appends of their own, each waiting for its fsync, outlast `until` on a busy runner)
+        let many: Vec<_> = (0..500)
+            .map(|i| encode_append(1, &batch(&of(i), 0, 1, 0)))
+            .collect();
+        let f = to
+            .ask(Kind::AppendMany, &encode_append_many(&many))
+            .unwrap();
+        assert_eq!(f.kind, Kind::Ack, "{}", String::from_utf8_lossy(&f.body));
+        let acks = decode_acks(f.body, 500).unwrap();
+        assert!(acks.iter().all(|a| a.status == AckStatus::Ok));
         to
     });
     until("they are written", || {
@@ -5459,6 +5466,8 @@ fn each_outcome_has_its_answer() {
                 nodes: vec![],
                 crc: 0,
             }],
+            payer: Payer::Cell,
+            sizes: vec![0],
         };
         n.frames.insert(frame, f);
     };
@@ -6119,6 +6128,8 @@ fn one_that_was_forgotten_as_it_came_again_is_not_refused() {
             many: false,
             left: 1,
             acks: vec![none.clone()],
+            payer: Payer::Cell,
+            sizes: vec![0],
             since,
             waits: 0,
         };
@@ -7979,6 +7990,75 @@ fn a_tenant_s_keys_write_at_its_rate_together() {
     assert_eq!(n.rates.len(), 1);
 }
 
+/// Why: an operator sees which tenant sends the traffic, under its token's prefixes and never the
+/// token itself (a secret, and `/metrics` is behind no token): a scoped token's appends are counted
+/// under its prefixes, two tokens with the same prefixes together, and the unscoped token's under `*`.
+#[test]
+fn a_tenant_s_appends_are_counted_under_its_tokens_prefixes() {
+    let token = |secret: &str| leader0_wire::serve::TokenConfig {
+        token: secret.into(),
+        prefixes: vec!["a/".into()],
+        read: true,
+        write: true,
+        append_bytes_per_s: None,
+    };
+    let (_dir, mut n, mut to, t) = lone(|c| {
+        c.tokens = vec![token("secret-one"), token("secret-two")];
+    });
+    until("it leads", || {
+        n.turn().unwrap();
+        n.caught && n.core.leads()
+    });
+    let l = log("a/s", "w", 1);
+    let mut sent = 0u64;
+    let (mut star, mut prefix) = (0u64, 0u64);
+    // (the unscoped token first, under `*`; then each scoped token, with the same prefixes)
+    for (end, unscoped) in [
+        (End::Client, true),
+        (End::Scoped(0), false),
+        (End::Scoped(1), false),
+    ] {
+        n.conns.get_mut(&t).unwrap().end = end;
+        let b = batch(&l, sent, 5, 0);
+        if unscoped {
+            star += b.len() as u64;
+        } else {
+            prefix += b.len() as u64;
+        }
+        sent += 5;
+        let f = asked_of(&mut n, &mut to, t, Kind::Append, &encode_append(1, &b));
+        assert_eq!(Ack::decode(f.body).unwrap().status, AckStatus::Ok);
+    }
+    let counts = |n: &mut Node, appends: u64, bytes: u64| {
+        let page = n.scrape(&Lags::default());
+        for (name, appends, bytes) in [("*", 1, star), ("a/", appends, bytes)] {
+            for (what, n) in [("appends", appends), ("append_bytes", bytes)] {
+                let l = format!("leader0_token_{what}_total{{token=\"{name}\"}} {n}\n");
+                assert!(page.contains(&l), "{l}");
+            }
+        }
+        assert!(!page.contains("secret"), "a part of a token");
+    };
+    counts(&mut n, 2, prefix);
+    // (one frame: what is refused as it came, and as it is applied, is no traffic, whatever is beside it. One sent
+    // again, whose answer was lost, is acknowledged once more, and counts as that)
+    n.conns.get_mut(&t).unwrap().end = End::Scoped(0);
+    let again = batch(&l, sent - 5, 5, 0);
+    let many = [
+        batch(&log("b/s", "w", 1), 0, 5, 0),
+        batch(&log("a/s", "w", 0), 0, 5, 0),
+        again.clone(),
+    ];
+    let many: Vec<_> = many.iter().map(|b| encode_append(1, b)).collect();
+    let many = encode_append_many(&many);
+    let f = asked_of(&mut n, &mut to, t, Kind::AppendMany, &many);
+    let acks = decode_acks(f.body, 3).unwrap();
+    let said: Vec<_> = acks.iter().map(|a| a.status).collect();
+    use AckStatus::{Duplicate, Rejected};
+    assert_eq!(said, [Rejected, Rejected, Duplicate]);
+    counts(&mut n, 3, prefix + again.len() as u64);
+}
+
 /// Why: an owner's appends must be in the log as they were sent, and an operator may take a class's rate away
 /// while some of them wait for their turn. The next went by those that waited.
 #[test]
@@ -9203,4 +9283,18 @@ fn a_node_whose_log_thread_is_gone_stops_at_its_first_write() {
         ),
         "{e:#}"
     );
+}
+
+/// Why: a lookup of a peer's name that panicked sent nothing, and the loop, which skips a peer it
+/// waits for (`dial`), never dialled it again before a restart. It is an answer that failed.
+#[test]
+fn a_name_lookup_that_panics_answers_as_one_that_failed() {
+    let Back::Found(n, got) = looked_up(7, || panic!("the resolver")) else {
+        panic!("not an answer of a lookup");
+    };
+    assert_eq!((n, got.is_err()), (7, true));
+    let Back::Found(n, got) = looked_up(8, || Ok("127.0.0.1:1".parse().unwrap())) else {
+        panic!("not an answer of a lookup");
+    };
+    assert_eq!((n, got.unwrap().port()), (8, 1));
 }

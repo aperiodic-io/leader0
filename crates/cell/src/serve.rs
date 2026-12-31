@@ -116,6 +116,10 @@ pub struct Frame1 {
     pub many: bool,
     pub left: usize,
     pub acks: Vec<Ack>,
+    /// Who paid, as the connection's token when the frame came: what the traffic counters count under.
+    pub payer: Payer,
+    /// Each append's batch bytes, counted when it is acknowledged.
+    pub sizes: Vec<u64>,
     /// When it came: each ack's time is `leader0_append_seconds`.
     pub since: Instant,
     /// How many of them wait at a gap. Once all the others have their ack the frame has its answer:
@@ -521,11 +525,14 @@ impl Node {
         self.count.frames[0] += 1;
         let frame = self.next_id;
         self.next_id += 1;
+        let payer = self.conns.get(&to.0).map_or(Payer::Cell, |c| c.end.pays());
         let f = Frame1 {
             to,
             many,
             left: bodies.len(),
             acks: vec![none(0); bodies.len()],
+            payer,
+            sizes: vec![0; bodies.len()],
             since: crate::node::now(),
             waits: 0,
         };
@@ -548,7 +555,13 @@ impl Node {
             let Some((at, b)) = rest.bodies.next() else {
                 return;
             };
-            let checked = decode_append(b).map(|(copies, batch)| {
+            let decoded = decode_append(b);
+            if let Ok((_, batch)) = &decoded
+                && let Some(f) = self.frames.get_mut(&frame)
+            {
+                f.sizes[at] = batch.len() as u64;
+            }
+            let checked = decoded.map(|(copies, batch)| {
                 if let Some(b) = cfg!(any(test, feature = "test-util"))
                     .then(|| Batch::parse(batch.clone()).ok())
                     .flatten()
@@ -914,6 +927,13 @@ impl Node {
             return;
         };
         self.count.ok[0] += ack.is_success() as u64;
+        // (an acknowledged append counts under who paid, by its token's prefixes at a scrape: never
+        // the token; one refused, whatever the leader says, is not acknowledged and counts nowhere here)
+        if ack.is_success() {
+            let taken = self.count.traffic.entry(f.payer).or_default();
+            taken[0] += 1;
+            taken[1] += f.sizes[at];
+        }
         let outcome = match ack.status {
             AckStatus::Ok => 0,
             AckStatus::Duplicate => 1,

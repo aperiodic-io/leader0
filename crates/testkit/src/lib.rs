@@ -59,6 +59,15 @@ impl Builder {
         self
     }
 
+    /// Removes a field of the node's config: a binary that refuses it by name (the cell refuses
+    /// the mesh's and its not-built settings) is given a config without it.
+    pub fn without(mut self, field: &str) -> Builder {
+        if let Value::Object(ref mut map) = self.0 {
+            map.remove(field);
+        }
+        self
+    }
+
     /// Adds a class of streams: `streams.<pattern>` of the config.
     pub fn stream(mut self, pattern: &str, class: Value) -> Builder {
         self.0["streams"][pattern] = class;
@@ -497,6 +506,22 @@ pub async fn frame_held(held: &mut tokio::sync::watch::Receiver<u64>, before: u6
 #[cfg(test)]
 mod props {
     use super::*;
+
+    /// Why: a binary that refuses a setting by name (the cell refuses the mesh's and its
+    /// not-built ones) is given a config without it: `without` removes the field, and leaves
+    /// the others.
+    #[test]
+    fn without_removes_a_field_and_leaves_the_others() {
+        let b = node().without("memory_reserve_bytes");
+        assert!(b.0.get("memory_reserve_bytes").is_none(), "removed");
+        assert!(b.0.get("disk_reserve_bytes").is_some(), "the others stay");
+        assert!(b.0.get("segment_size").is_some(), "the others stay");
+        let b = b.without("a field not there");
+        assert!(
+            b.0.get("disk_reserve_bytes").is_some(),
+            "no field is a no-op"
+        );
+    }
 
     /// Why: a test with no node binary says what to run, and one is taken from where the test was
     /// built (a coverage run and a mutant's have target directories of their own), unless named.

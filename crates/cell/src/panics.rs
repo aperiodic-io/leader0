@@ -11,11 +11,13 @@
 //! - `scrub` runs in `caught`: a scrub that panicked says it failed, and the next may start;
 //! - `send-copy` serves one peer's copy of the files: the peer sees the connection cut and asks
 //!   again;
-//! - `still` says a lent connection is still held, and `name` looks up a peer (a name that does
-//!   not resolve is no answer, and a thread that died says nothing): each is asked again by the
-//!   loop, and neither holds anything the node's promises rest on;
-//! - `export` makes the passes of the exports: a panic ends its passes, the node's own promises
-//!   do not rest on them, and the log says where;
+//! - `still` says a lent connection is still held: it is asked again by the loop, and holds
+//!   nothing the node's promises rest on;
+//! - `name` looks up a peer, and the loop waits for what it finds (`node::Node::dial` skips a peer
+//!   it waits for): a panic in the lookup is answered as a lookup that failed (`node::looked_up`),
+//!   and the peer is dialled again;
+//! - `export` makes the passes of the exports: a pass that panicked is said in the log and is
+//!   begun again (`guarded`); a lock it poisoned ends the process as any does;
 //! - the unnamed `report` thread only tells; its panic loses a report.
 
 /// The threads whose panic ends the process (`std::thread::Builder::name`).
@@ -44,6 +46,17 @@ pub fn abort_on_core_panic() {
 pub fn abort(why: &str) -> ! {
     eprintln!("{why}: aborting, to recover at the next start");
     std::process::abort()
+}
+
+/// Runs `f`, a pass of a thread that goes on after it: a panic is said (`say!`) and is `false`.
+pub fn guarded(what: &str, f: impl FnOnce()) -> bool {
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_ok();
+    if !ok {
+        crate::node::say(format_args!(
+            "{what} panicked: it is begun again, the log says where"
+        ));
+    }
+    ok
 }
 
 /// A test's fault (`test-util`): a panic at `at` when the environment's `LEADER0_PANIC_AT`
@@ -96,6 +109,23 @@ mod props {
     /// or at a poisoned lock aborts the process (SIGABRT), and a job thread's panic does not; the
     /// `test-util` fault panics where it is named and nowhere else. (Each case is this test run
     /// again as a child, the hook installed there.)
+    /// Why: a pass of the export thread that panicked ended the thread, and the node stayed
+    /// healthy while its tables stopped being exported.
+    #[test]
+    fn a_pass_that_panics_is_begun_again() {
+        let mut runs = 0;
+        for _ in 0..3 {
+            let ok = super::guarded("a pass", || {
+                runs += 1;
+                if runs == 2 {
+                    panic!("the pass");
+                }
+            });
+            assert_eq!(ok, runs != 2);
+        }
+        assert_eq!(runs, 3);
+    }
+
     #[test]
     fn a_core_panic_aborts_the_process_and_a_job_panic_does_not() {
         use std::os::unix::process::ExitStatusExt;

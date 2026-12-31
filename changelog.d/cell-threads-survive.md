@@ -1,0 +1,1 @@
+- A cell whose export pass panics says so in its log and begins the pass again, where the export thread ended for good; a panic in a peer-name lookup is a lookup that failed, so the peer is dialled again, where it was never dialled before a restart.
