@@ -13,7 +13,8 @@
 //! - **An answer is its own append's.** A batch is answered stored once the append that carries
 //!   it is acknowledged by a majority (the owner's `append` returns), never before; a batch of
 //!   a round whose append failed is answered the failure. The outcome of a failed append is not
-//!   known, so each batch of the round is answered as one append's would be (a timeout).
+//!   known, so each batch of the round is answered as one append's would be (a timeout). One
+//!   refused as too large stored nothing, and its batches are appended one at a time.
 //! - **Identity as for one.** Each idempotent batch is decided (`ProducerIndex::decide`) in
 //!   queue order against what the log holds and the batches before it in the round: a retry
 //!   of one stored is answered where it was stored and stores nothing, a gap or a conflict is
@@ -217,6 +218,14 @@ impl Tenant {
                         retried = true;
                         continue;
                     }
+                    // (the round is too large, which each batch of it need not be: as it stored
+                    // nothing, each is appended as if it had come alone)
+                    if round.len() > 1 && code(&round[0]) == MESSAGE_TOO_LARGE {
+                        for s in round {
+                            Box::pin(self.commit_round(stream, vec![s])).await;
+                        }
+                        return;
+                    }
                     for s in round {
                         let answer = code(&s);
                         let _ = s.tx.send(Err(answer));
@@ -292,9 +301,8 @@ impl Tenant {
                         **ix = ProducerIndex::default();
                     }
                     self.evict(stream).await;
-                    // (the cell's refusal of a batch over its size limit is `Malformed`: the
-                    // door answers it `MESSAGE_TOO_LARGE`, an honest refusal, not a timeout
-                    // a client retries)
+                    // (over what the node's segments take: a refusal, not a timeout, which a
+                    // client retries)
                     let code: fn(&Submit) -> i16 = if malformed(&e) {
                         |_| MESSAGE_TOO_LARGE
                     } else {

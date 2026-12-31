@@ -116,9 +116,8 @@ pub(crate) fn fenced(e: &leader0_client::Error) -> Option<u64> {
     }
 }
 
-/// Whether the node refused the append as `Malformed`: a batch the cell will not take, which
-/// for a batch the listener itself decoded is one over the cell's size limit (the door answers
-/// it `MESSAGE_TOO_LARGE`, not a timeout a client retries).
+/// Whether the node refused the append as `Malformed`: of a batch the listener's own client
+/// encoded, that it is larger than the node's segments take.
 pub(crate) fn malformed(e: &leader0_client::Error) -> bool {
     matches!(
         e.downcast_ref::<OwnerRefused>(),
