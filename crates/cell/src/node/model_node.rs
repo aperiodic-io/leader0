@@ -9617,7 +9617,9 @@ fn a_frame_is_not_due_for_the_time_the_node_does_not_read() {
     let tick = Duration::from_millis(500);
     n.defer_frames(tick);
     assert_eq!(due(&n), was, "the node reads");
-    // (the loop itself stopped for longer than its tick)
+    // (the loop itself stopped for longer than its tick: not for as long as it)
+    n.defer_frames(Duration::from_secs(1));
+    assert_eq!(due(&n), was, "a second is its tick's");
     n.defer_frames(Duration::from_secs(3));
     assert_eq!(due(&n), was + Duration::from_secs(3));
     // (the node holds more than it takes)
@@ -9684,4 +9686,24 @@ fn a_frame_that_does_not_fit_the_room_that_is_left_is_not_passed() {
         n.turn().unwrap();
         n.reserved == 60 << 20 && n.waiters.len() == 1
     });
+}
+
+/// Why: those that waited and fit together are let in by one call, and what one that pays has been let in
+/// for in it counts for the next of its own.
+#[test]
+fn what_one_that_pays_is_let_in_for_counts_in_the_call_that_lets_it_in() {
+    let (_dir, mut n, _to, mut all) = clients_of_a_small_node(3);
+    // (the bound is taken, so all three wait)
+    n.reserved = 64 << 20;
+    for c in &mut all {
+        begin_frame(c, 15 << 20, 1 << 10);
+    }
+    until("all wait", || {
+        n.turn().unwrap();
+        n.waiters.len() == 3
+    });
+    n.reserved = 0;
+    n.admit();
+    // (two of 15 MiB are half the bound of 64 MiB, a third is more)
+    assert_eq!((n.reserved, n.waiters.len()), (30 << 20, 1));
 }
