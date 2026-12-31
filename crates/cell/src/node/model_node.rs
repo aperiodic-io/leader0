@@ -6,6 +6,8 @@ mod model_export;
 #[cfg(test)]
 mod model_power;
 #[cfg(test)]
+mod props_bounds;
+#[cfg(test)]
 mod props_ext;
 
 use super::*;
