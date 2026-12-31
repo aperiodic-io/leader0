@@ -760,23 +760,25 @@ impl Table {
     /// retention took of it may be what the events after it name), and a stream that is whole takes none with a
     /// dedup key, whoever sends it (a rewrite that left an event out would leave a hole in a chain). A retry of
     /// what the stream has is no more than that: what it says is not asked.
-    fn admits_whole(&mut self, h: Head, says: bool, batch: &[u8]) -> bool {
-        let at = self.row(h.stream);
-        let s = &mut self.streams[at as usize];
-        if s.log_of(h.writer, h.epoch)
+    fn admits_whole(&self, h: Head, says: bool, batch: &[u8]) -> Option<bool> {
+        let s = self.get(h.stream);
+        let (whole, empty) = s.map_or((false, true), |s| {
+            (s.whole, s.logs.is_empty() && s.own.is_none())
+        });
+        if s.and_then(|s| s.log_of(h.writer, h.epoch))
             .is_some_and(|l| h.first < l.next)
         {
-            return true;
+            return Some(false);
         }
-        s.whole |= says && s.logs.is_empty() && s.own.is_none();
-        if says && !s.whole {
-            return false;
+        let opens = says && !whole && empty;
+        if says && !whole && !opens {
+            return None;
         }
         let keyed = || {
             let b = leader0_wire::proto::Batch::parse(bytes::Bytes::copy_from_slice(batch));
             b.is_ok_and(|b| !b.keys().all(|k| k.is_none_or(|k| k.is_empty())))
         };
-        !s.whole || !keyed()
+        (!(whole || opens) || !keyed()).then_some(opens)
     }
 
     /// The logs that wait at a gap, each with its stream's row.
@@ -1050,16 +1052,25 @@ impl Table {
                     (events, bytes) = (events + r.count as u64, bytes + r.len as u64);
                     show(at, r)
                 };
-                let kept = op.whole || self.get(h.stream).is_some_and(|s| s.whole);
-                if op.kind == Kind::Append && kept && !self.admits_whole(h, op.whole, &body[skip..])
+                // (it is whole once the batch that opens it is taken, not when it is refused for another reason)
+                let mut opens = false;
+                if op.kind == Kind::Append
+                    && (op.whole || self.get(h.stream).is_some_and(|s| s.whole))
                 {
-                    return Done::Refused(Refusal::Whole);
+                    match self.admits_whole(h, op.whole, &body[skip..]) {
+                        Some(o) => opens = o,
+                        None => return Done::Refused(Refusal::Whole),
+                    }
                 }
                 let done = match op.kind {
                     Kind::Append => {
                         // (what the cell writes itself is owed: it would be written again for ever)
                         let most = if cell { LOGS_MAX } else { self.most_logs() };
                         let done = self.plain(h, rec, no, most, show);
+                        if opens && matches!(done, Done::Stored(_) | Done::Waits) {
+                            let at = self.row(h.stream);
+                            self.streams[at as usize].whole = true;
+                        }
                         match done {
                             Done::Stored(_) | Done::Waits | Done::Duplicate if cell => {
                                 self.edition.wrote(h.stream, h.first, &body[skip..]);

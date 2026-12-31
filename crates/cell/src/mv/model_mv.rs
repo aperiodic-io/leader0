@@ -1839,6 +1839,10 @@ fn a_stream_kept_whole_is_so_from_its_first_chunk() {
     let recs = b.iter().map(|b| (false, 4, op::ident(b), &b[..]));
     put_chunk_as(&mut o, (s, (0, 0), (9, 0), false), true, recs);
     assert!(import(&o).unwrap().2.iter().all(|c| c.whole && !c.anew));
+    // (a cell that does not know the mark reads the name as it was, a string, and refuses the import:
+    // it would take the stream for any other and trim it)
+    let name_at = import_head(1, "t").len() + 2;
+    assert!(std::str::from_utf8(&o[name_at..name_at + s.len() + 1]).is_err());
     c.put(Kind::Import, &o).unwrap();
     assert!(c.t.get(s).unwrap().whole, "no row came yet");
     let sees = c.t.sees(c.t.get(s).unwrap());

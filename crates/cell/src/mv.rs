@@ -261,11 +261,19 @@ pub fn put_chunk_as<'a>(
     whole: bool,
     recs: impl ExactSizeIterator<Item = (bool, u64, u64, &'a [u8])>,
 ) {
-    put_name(o, stream);
+    // (a whole stream's name leads with 0xFF, which no name does: a cell that does not know the mark refuses
+    // the import as damaged, where it would take it for any stream's and trim it)
+    if whole {
+        o.extend((stream.len() as u16 + 1).to_le_bytes());
+        o.push(WHOLE_NAME);
+        o.extend_from_slice(stream.as_bytes());
+    } else {
+        put_name(o, stream);
+    }
     [from.0, from.1, to.0, to.1]
         .iter()
         .for_each(|x| o.extend(x.to_le_bytes()));
-    o.push(anew as u8 | (whole as u8) << 1);
+    o.push(anew as u8);
     o.extend((recs.len() as u32).to_le_bytes());
     for (held, ms, ident, b) in recs {
         o.push(held as u8);
@@ -274,6 +282,9 @@ pub fn put_chunk_as<'a>(
         o.extend_from_slice(b);
     }
 }
+
+/// What leads the name of a stream kept whole in a chunk, which is no byte of a name.
+const WHOLE_NAME: u8 = 0xff;
 
 fn name(b: &[u8], at: &mut usize) -> Option<std::ops::Range<usize>> {
     let n = b.get(*at..at.checked_add(2)?)?;
@@ -287,14 +298,19 @@ fn name(b: &[u8], at: &mut usize) -> Option<std::ops::Range<usize>> {
 pub fn chunks(b: &[u8], mut at: usize) -> Option<Vec<Chunk<'_>>> {
     let mut out = vec![];
     while at < b.len() {
-        let stream = std::str::from_utf8(&b[name(b, &mut at)?]).ok()?;
+        let whole = b.get(at + 2) == Some(&WHOLE_NAME);
+        let stream = if whole {
+            let n = u16::from_le_bytes([b[at], b[at + 1]]) as usize;
+            let from = at + 3;
+            at = at + 2 + n;
+            std::str::from_utf8(b.get(from..at)?).ok()?
+        } else {
+            std::str::from_utf8(&b[name(b, &mut at)?]).ok()?
+        };
         let from = (u64_at(b, at)?, u64_at(b, at + 8)?);
         let to = (u64_at(b, at + 16)?, u64_at(b, at + 24)?);
         let (flags, n) = (*b.get(at + 32)?, u32_at(b, at + 33)?);
-        let (anew, whole) = (flags & 1 != 0, flags & 2 != 0);
-        if flags > 3 {
-            return None;
-        }
+        let anew = flags != 0;
         at += 37;
         let mut recs = vec![];
         for _ in 0..n {

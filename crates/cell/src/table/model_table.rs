@@ -1972,3 +1972,33 @@ fn a_retry_of_a_batch_stored_before_the_class_was_set_is_a_duplicate() {
         Done::Refused(Refusal::Whole)
     ));
 }
+
+/// Why: a batch that opens a stream whole and is refused for another reason (the stream was deleted at a later
+/// epoch) opens nothing: the stream is whole once what opens it is taken.
+#[test]
+fn a_refused_append_that_says_whole_does_not_make_its_stream_so() {
+    let mut t = Table::new(1);
+    assert!(matches!(
+        whole_run(
+            &mut t,
+            1,
+            Kind::Append,
+            false,
+            &batch("x/s", "w", 1, 0, 1, 0)
+        ),
+        Done::Stored(_)
+    ));
+    let body = [&5u64.to_le_bytes()[..], b"x/s"].concat();
+    assert!(matches!(
+        whole_run(&mut t, 2, Kind::Delete, false, &body),
+        Done::Deleted(_)
+    ));
+    // (a late one, of the epoch before the delete)
+    let late = batch("x/s", "w", 1, 1, 1, 0);
+    let done = whole_run(&mut t, 3, Kind::Append, true, &late);
+    assert!(
+        matches!(done, Done::Refused(Refusal::Deleted(_))),
+        "{done:?}"
+    );
+    assert!(!t.get("x/s").is_some_and(|s| s.whole));
+}
