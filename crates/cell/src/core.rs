@@ -12,7 +12,7 @@ use crate::archive::Sealed;
 use crate::dedup::{self, Keys};
 use crate::old::Old;
 use crate::op::{self, Kind, u64_at};
-use crate::peer::{Peer, SPEAKS, Said};
+use crate::peer::{Peer, SPEAKS, Said, Shows};
 use crate::read::Damaged;
 use crate::seg::{self, Index, Segs, SnapHead};
 use crate::share::{Count, Shares, Tail};
@@ -61,6 +61,45 @@ pub const LEASE: u64 = 3000;
 /// A member that the leader heard nothing of for longer than this (ms) shows no reader what it has: its
 /// lease is over, by a clock a little slower than the leader's too (rule `lease_over` of `CellDeleteAck`).
 pub const SILENT: u64 = LEASE + LEASE / 10;
+
+/// What a leader heard a member say it may show (`Shows`), when (`mono`), and in which term.
+#[derive(Clone, Copy, Debug, Default)]
+struct Heard {
+    done: u64,
+    at: u64,
+    from: u64,
+    seen: u64,
+    run: u64,
+    term: u64,
+}
+
+impl From<Shows> for Heard {
+    fn from(s: Shows) -> Heard {
+        let Shows {
+            done,
+            from,
+            seen,
+            run,
+        } = s;
+        Heard {
+            done,
+            from,
+            seen,
+            run,
+            ..Heard::default()
+        }
+    }
+}
+
+/// A member's question that a leader heard: of which run, its number, what the leader had committed
+/// then, and when (`mono`).
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    run: u64,
+    seq: u64,
+    commit: u64,
+    at: u64,
+}
 /// What streams keep is written again for a checkpoint or a delete (`Core::frees`) no more often than this,
 /// and for no more than so many bytes a second.
 const FREED_MS: u64 = if cfg!(test) { 100 } else { 60_000 };
@@ -529,10 +568,17 @@ pub struct Core<R> {
     /// As the leader said it: through which entry every member that may show what it has applied the log
     /// (`done_by_all`, rule `every` of `CellDeleteAck`).
     said_done: u64,
-    /// As a leader: how far each member, by its Raft id, said it applied the log, and when it was last heard
-    /// (by `mono`); and the term it leads in, and since when.
-    heard_done: BTreeMap<u64, (u64, u64)>,
+    /// As a leader: what each member, by its Raft id, said it may show (`Shows`), and when it was last
+    /// heard (by `mono`) and in which term; and the term it leads in, and since when.
+    heard_done: BTreeMap<u64, Heard>,
     leads_since: (u64, u64),
+    /// Its questions to the leader that are not over (`Core::barrier`), by number, with when it asked;
+    /// and as a leader, each member's that it heard, with what it had committed then (`asks`).
+    asking: VecDeque<(u64, u64)>,
+    asked_of: BTreeMap<u64, VecDeque<Asked>>,
+    /// The entry of the newest delete it applied, or of a move, which may bring a floor; at the start,
+    /// all it had applied (a floor's answer waits for it, `Control::Floor`).
+    pub deleted: u64,
     /// Whom this node handed the lead to last.
     handed: Option<u64>,
     /// The last tick at which a majority was known to have room (`open`), or it did not lead.
@@ -790,6 +836,9 @@ impl<R> Core<R> {
             said_done: 0,
             heard_done: BTreeMap::new(),
             leads_since: (0, 0),
+            asking: VecDeque::new(),
+            asked_of: BTreeMap::new(),
+            deleted: head.upto,
             handed: None,
             changed: false,
             sure: 0,
@@ -1129,17 +1178,68 @@ impl<R> Core<R> {
             return self.said_done.min(self.applied);
         }
         // (what one said in an earlier term it still applied; but it was not heard in this one)
-        let now = Some(self.leads_since).filter(|l| l.0 == r.raft.term);
+        let term = r.raft.term;
+        let now = Some(self.leads_since).filter(|l| l.0 == term);
         let since = now.map_or(self.mono, |l| l.1);
         let ids = r.raft.prs().iter().map(|(&id, _)| id);
         let mut all = self.applied;
         for id in ids.filter(|&id| id != self.me) {
-            let (done, at) = self.heard_done.get(&id).copied().unwrap_or((0, since));
-            if self.mono.saturating_sub(at.max(since)) <= SILENT {
-                all = all.min(done);
+            let h = self.heard_done.get(&id).copied();
+            let h = h.unwrap_or(Heard {
+                at: since,
+                ..Heard::default()
+            });
+            if self.mono.saturating_sub(h.at.max(since)) <= SILENT {
+                all = all.min(h.done.max(self.shows_of(id, &h, term)));
             }
         }
         all
+    }
+
+    /// The least entry that member `id` may show a reader by what it said in `h` (rules `quiet`,
+    /// `shows`, `pending` of `CellDeleteQuiet`), and by the questions of its that this node answered with
+    /// what it had committed then, and that it did not say are over (rules `covers`, `by_seq`); 0 if it
+    /// said nothing in this term.
+    fn shows_of(&self, id: u64, h: &Heard, term: u64) -> u64 {
+        if h.term != term {
+            return 0;
+        }
+        let asked = self.asked_of.get(&id).into_iter().flatten();
+        // (one asked a lease and more ago begins no lease, by a clock that is slow within the bound)
+        let open = |a: &&Asked| a.at + SILENT > self.mono && (a.run != h.run || a.seq > h.seen);
+        let named = asked.filter(open).map(|a| a.commit).min();
+        named.map_or(h.from, |n| n.min(h.from))
+    }
+
+    /// The least entry this node may show a reader now, or once it applied what an answer named: none
+    /// while it holds no lease and waits for none (`Shows::from`, rules `shows`, `pending` of
+    /// `CellDeleteQuiet`).
+    fn shows(&self) -> u64 {
+        let named = self.named.iter().filter(|n| n.0 + LEASE > self.mono);
+        let named = named.map(|n| n.1).min().unwrap_or(u64::MAX);
+        match self.fresh() {
+            true => named.min(self.applied),
+            false => named,
+        }
+    }
+
+    /// Through which of its questions each is over (`Shows::seen`): answered, or asked a lease ago.
+    fn seen(&mut self) -> u64 {
+        while (self.asking.front()).is_some_and(|a| a.1 + LEASE <= self.mono) {
+            self.asking.pop_front();
+        }
+        self.asking.front().map_or(self.barriers, |a| a.0 - 1)
+    }
+
+    /// What this node says with each of Raft's messages (`Peer::Raft`).
+    fn says_shows(&mut self, done: u64) -> Shows {
+        self.pass();
+        Shows {
+            done,
+            from: self.shows(),
+            seen: self.seen(),
+            run: self.run ^ self.me,
+        }
     }
 
     /// Asks the cell for `kind` of `head` and `body`: answered in a later round's `done`.
@@ -1272,6 +1372,7 @@ impl<R> Core<R> {
             // the second. Nor may a question that is asked again: what a peer said of the first
             // would count for the second, and Raft answers all before that in its queue with it)
             self.barriers += 1;
+            self.asking.push_back((self.barriers, self.mono));
             let name = [id, self.run ^ self.me, self.barriers, self.mono].map(u64::to_le_bytes);
             r.read_index(name.concat());
         }
@@ -1288,6 +1389,12 @@ impl<R> Core<R> {
 
     /// Lets go of the answers that this node passed, and of those that are too old to give a lease.
     fn pass(&mut self) {
+        // (one that takes no entry passes none of what its log lacks: it lets go of them, and shows a
+        // reader nothing by them, rule `pending` of `CellDeleteQuiet`)
+        if self.floor() {
+            let last = self.last();
+            self.named.retain(|n| n.1 <= last);
+        }
         self.lease = self.passed();
         while (self.named.front()).is_some_and(|n| self.may_end(n.1) || n.0 + LEASE <= self.mono) {
             self.named.pop_front();
@@ -1650,7 +1757,8 @@ impl<R> Core<R> {
         // (a third of it: one that is lost, in an election say, is asked again in time. Clients wait
         // for a node that has none)
         let every = if self.fresh() { LEASE / 3 } else { LEASE / 15 };
-        if self.renewed.is_none_or(|at| at + every <= self.mono) {
+        // (nor does one that takes no entry ask: what it is answered it would not pass)
+        if self.renewed.is_none_or(|at| at + every <= self.mono) && !self.floor() {
             self.renewed = Some(self.mono);
             self.barrier(u64::MAX); // (nobody waits for it by that name)
         }
@@ -2076,7 +2184,7 @@ impl<R> Core<R> {
                 self.look(out)?;
                 self.learn();
             }
-            Peer::Raft(mut m, synced, full, done) => {
+            Peer::Raft(mut m, synced, full, shows) => {
                 // (rules `quiet`, `hears`: it answers nobody, one that leads in an old term neither)
                 let asks = matches!(
                     m.get_msg_type(),
@@ -2138,8 +2246,11 @@ impl<R> Core<R> {
                 if self.keeps_match(&m) {
                     return Ok(());
                 }
+                // (what goes in the log: a ReadIndex's answer has its question as an entry, on no disk. One
+                // that it drops would hold a delete's answer up, `CellDeleteQuiet`)
                 let bytes = m.entries.iter().map(|e| e.data.len()).sum();
-                if !m.entries.is_empty()
+                if m.get_msg_type() == MessageType::MsgAppend
+                    && !m.entries.is_empty()
                     && let Err(cost) = self.fits(m.entries.len(), bytes)
                 {
                     // (it falls behind, and is sent them again. Too much for all there is: the
@@ -2159,6 +2270,20 @@ impl<R> Core<R> {
                 let log = &r.raft.raft_log;
                 let older = m.get_msg_type() == MessageType::MsgRequestPreVote
                     && (m.log_term, m.index) < (log.last_term(), log.last_index());
+                // (rule `covers`: a member's question that a leader answers names what it has committed now
+                // or more, Raft's ReadIndex)
+                let term = m.term;
+                let asked = (m.get_msg_type() == MessageType::MsgReadIndex)
+                    .then(|| m.entries.first())
+                    .flatten()
+                    .filter(|_| r.raft.state == StateRole::Leader)
+                    .and_then(|e| Some((u64_at(&e.data, 8)?, u64_at(&e.data, 16)?)))
+                    .map(|(run, seq)| Asked {
+                        run,
+                        seq,
+                        commit: r.raft.raft_log.committed,
+                        at: self.mono,
+                    });
                 let stepped = r.step(*m);
                 self.wal.store.hold.store(false, Relaxed);
                 if deaf && let Some(p) = r.raft.mut_prs().get_mut(from) {
@@ -2170,13 +2295,31 @@ impl<R> Core<R> {
                 }
                 if r.raft.leader_id == from {
                     self.said = (synced, full);
-                    self.said_done = done;
+                    self.said_done = shows.done;
                 }
                 // (rule `after_apply`: what a member says it applied. One that leads says what all did, never
-                // more than it applied)
+                // more than it applied. What it may show is of the term it said it in, `CellDeleteQuiet`)
                 if r.raft.state == StateRole::Leader {
-                    let was = self.heard_done.get(&from).map_or(0, |h| h.0);
-                    self.heard_done.insert(from, (was.max(done), self.mono));
+                    let was = self.heard_done.get(&from).copied().unwrap_or_default();
+                    // (a ReadIndex is of no term: what it says it may show is kept from before)
+                    let of = match term {
+                        0 => was,
+                        _ => Heard {
+                            term,
+                            ..shows.into()
+                        },
+                    };
+                    let h = Heard {
+                        done: was.done.max(shows.done),
+                        at: self.mono,
+                        ..of
+                    };
+                    self.heard_done.insert(from, h);
+                    let mono = self.mono;
+                    let of = self.asked_of.entry(from).or_default();
+                    of.extend(asked);
+                    // (rule `by_seq`: those it said are over, of the run it said it of)
+                    of.retain(|a| a.at + SILENT > mono && (a.run != h.run || a.seq > h.seen));
                 }
                 let free = r.raft.leader_id == 0 && r.raft.state != StateRole::Candidate;
                 if older && free && self.dead.is_some() {
@@ -2377,6 +2520,9 @@ impl<R> Core<R> {
                 if let Some(asked) = u64_at(&s.request_ctx, 24) {
                     self.named(asked, s.index);
                 }
+                // (it waits no more for that answer: what it may begin is in what this node shows)
+                let seq = u64_at(&s.request_ctx, 16);
+                self.asking.retain(|a| Some(a.0) != seq);
             }
         }
         for e in rd.take_committed_entries() {
@@ -2462,7 +2608,12 @@ impl<R> Core<R> {
         let Some(r) = self.raft.as_ref().filter(|_| self.leads()) else {
             return vec![];
         };
-        let done = self.done_by_all();
+        let done = Shows {
+            done: self.done_by_all(),
+            from: self.shows(),
+            seen: self.asking.front().map_or(self.barriers, |a| a.0 - 1),
+            run: self.run ^ self.me,
+        };
         let of = |&to: &u64| {
             let mut m = Message {
                 from: self.me,
@@ -2637,6 +2788,7 @@ impl<R> Core<R> {
             true => self.done_by_all(),
             false => self.applied,
         };
+        let done = self.says_shows(done);
         let Some(r) = &self.raft else { return };
         let (synced, full) = match r.raft.state == StateRole::Leader {
             true => {
@@ -2729,7 +2881,14 @@ impl<R> Core<R> {
         }
         let (noted, noting) = (&mut self.noted, self.noting.out.as_ref().map(|o| o.0));
         let freed = &mut self.freed.0;
+        let deleted = &mut self.deleted;
         let each = |_: &Table, o: &op::Op, ident, d| {
+            if matches!(
+                (o.kind, &d),
+                (Kind::Delete | Kind::Recorded, Done::Deleted(1..)) | (Kind::Move, _)
+            ) {
+                *deleted = idx;
+            }
             let own = o.origin == 0 && noting == Some(ident);
             *noted += (own && matches!(d, Done::Stored(_) | Done::Waits)) as u64;
             *freed |= match (o.kind, &d) {

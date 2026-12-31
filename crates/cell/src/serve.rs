@@ -2045,10 +2045,10 @@ impl Node {
             Control::Floor { stream } => {
                 let epoch = t.get(&stream).map_or(0, |s| s.floor);
                 // (a floor says that a delete took effect: as its answer, once no node shows the stream,
-                // rule `every` of `CellDeleteAck`)
+                // rule `every` of `CellDeleteAck`. By the newest delete it applied: no write after holds it up)
                 if epoch > 0 {
                     let answer = self.encoded(&ControlResp::Deleted { epoch });
-                    self.wait_unseen(to, self.core.applied, answer);
+                    self.wait_unseen(to, self.core.deleted, answer);
                     return Ok(());
                 }
                 ControlResp::Deleted { epoch }

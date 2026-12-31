@@ -6808,7 +6808,10 @@ fn the_loop_goes_on_past_a_connection_that_does_not() {
     let (_far, p) = joined(&mut n, End::Peer(5));
     n.links.insert(5, p);
     n.conns.get_mut(&p).unwrap().wire.queued = PEER_OUT + 1;
-    n.tell(5, &Peer::Raft(Box::default(), 0, 0, 0));
+    n.tell(
+        5,
+        &Peer::Raft(Box::default(), 0, 0, crate::peer::Shows::default()),
+    );
     assert_eq!(n.conns[&p].wire.queued, PEER_OUT + 1);
     n.tell(5, &Peer::Said(n.core.say()));
     assert!(n.conns[&p].wire.queued > PEER_OUT + 1);

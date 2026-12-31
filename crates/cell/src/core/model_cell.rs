@@ -1735,7 +1735,7 @@ fn a_log_that_ends_before_what_the_leader_counts_on_is_said_to() {
             ..Message::default()
         };
         m.set_msg_type(MessageType::MsgHeartbeat);
-        c.heard(lead, Peer::Raft(Box::new(m), 0, 0, 0), out)
+        c.heard(lead, Peer::Raft(Box::new(m), 0, 0, Shows::default()), out)
     };
     says(term + 1, ends).unwrap();
     // (one that led before is not heard)
@@ -1753,7 +1753,7 @@ fn a_log_that_ends_before_what_the_leader_counts_on_is_said_to() {
     };
     m.set_msg_type(MessageType::MsgHup);
     let e = c
-        .heard(lead, Peer::Raft(Box::new(m), 0, 0, 0), out)
+        .heard(lead, Peer::Raft(Box::new(m), 0, 0, Shows::default()), out)
         .unwrap_err();
     assert!(
         !e.is::<Short>() && !e.is::<leader0_storage::Error>(),
@@ -1813,7 +1813,8 @@ fn a_leader_does_not_fill_again_from_below_what_a_node_told_it_it_had() {
             ..Message::default()
         };
         m.set_msg_type(MessageType::MsgAppendResponse);
-        c.heard(f, Peer::Raft(Box::new(m), 0, 0, 0), out).unwrap();
+        c.heard(f, Peer::Raft(Box::new(m), 0, 0, Shows::default()), out)
+            .unwrap();
         let pr = c.raft.as_ref().unwrap().raft.prs().get(id).unwrap();
         (pr.matched, pr.next_idx)
     };
@@ -2394,6 +2395,89 @@ fn a_member_that_is_gone_holds_up_what_all_applied_for_a_lease_and_no_longer() {
     );
 }
 
+/// Why: a member that is heard but applies nothing (its disk is full) holds a delete's answer up only
+/// while it may show a reader what it has (`CellDeleteQuiet`): once its lease is over, and every question
+/// whose answer could begin one is over, it shows nothing. Without the rule each delete waited `SILENT`
+/// while one disk was full, and a client's own timeout is shorter.
+#[test]
+fn a_member_that_applies_nothing_holds_up_what_all_applied_only_while_it_may_show_it() {
+    let mut s = Sim::new(3);
+    let lead = s.settle();
+    let full = (lead + 1) % N;
+    // (at the end of its logs' list: rule `listed`)
+    let fill = |s: &mut Sim| {
+        let c = s.core(full);
+        c.has(None, 0, 0);
+        let p = Peer::Said(c.say());
+        (0..N)
+            .filter(|&m| m != full)
+            .for_each(|m| s.put(full, m, &p));
+    };
+    let since = s.now;
+    let mut held = false;
+    while s.now < since + LEASE {
+        fill(&mut s);
+        s.append(lead);
+        s.turn(&[]);
+        clocks(&mut s);
+        let c = s.core(lead);
+        held |= c.done_by_all() < c.applied;
+    }
+    assert!(
+        held,
+        "what the full one did not apply was said to be applied by all"
+    );
+    while s.now < since + LEASE + 500 {
+        fill(&mut s);
+        s.turn(&[]);
+        clocks(&mut s);
+    }
+    let (applied, fresh) = (s.core(full).applied, s.core(full).fresh());
+    let c = s.core(lead);
+    assert!(
+        c.leads() && !fresh && applied < c.applied,
+        "{applied} {fresh}"
+    );
+    assert_eq!(c.done_by_all(), c.applied, "the full one holds it up still");
+}
+
+/// Why: a floor says a delete took effect, and waits till no member shows the stream: for the newest
+/// delete a node applied, which no write after it holds up (`Core::deleted`). For all it applied, a
+/// cell that is written to answered it no sooner than a client gave up.
+#[test]
+fn a_node_knows_the_newest_delete_it_applied() {
+    let mut s = Sim::new(4);
+    let lead = s.settle();
+    let at_start = s.core(lead).deleted;
+    assert_eq!(at_start, s.core(lead).applied.min(at_start));
+    for _ in 0..20 {
+        s.append(lead);
+        s.turn(&[]);
+    }
+    let now = s.clock(lead);
+    let body = [&7u64.to_le_bytes()[..], b"s0"].concat();
+    let c = s.core(lead);
+    c.submit(Kind::Delete, vec![], body.into(), Req::Delete, now);
+    let before = c.applied;
+    for _ in 0..20 {
+        s.turn(&[]);
+    }
+    let c = s.core(lead);
+    let at = c.deleted;
+    assert!(at > before && at <= c.applied, "{before} {at}");
+    for n in (0..N).filter(|&n| n != lead) {
+        assert_eq!(s.core(n).deleted, at, "node {n}");
+    }
+    // (and not by one that deletes nothing, nor by what is written after: no append to that stream is
+    // taken now)
+    for _ in 0..20 {
+        s.delete(lead);
+        s.turn(&[]);
+    }
+    assert_eq!(s.core(lead).deleted, at);
+    assert!(s.core(lead).applied > at);
+}
+
 /// Why: a new leader counts each member as heard when it began to lead, and no sooner (`post`): it
 /// did not hear in its term what a member said before, and the member may hold a lease that an
 /// earlier leader gave it meanwhile. A node that only asked for votes leads nothing yet.
@@ -2498,7 +2582,7 @@ fn a_node_that_lacks_what_it_had_takes_no_commit_from_a_heartbeat() {
     let committed = |c: &Core<Req>| c.raft.as_ref().unwrap().raft.raft_log.committed;
     c.heard(
         lead,
-        Peer::Raft(Box::new(beat.clone()), 0, 0, 0),
+        Peer::Raft(Box::new(beat.clone()), 0, 0, Shows::default()),
         &mut Out::default(),
     )
     .unwrap();
@@ -2509,7 +2593,7 @@ fn a_node_that_lacks_what_it_had_takes_no_commit_from_a_heartbeat() {
     (append.log_term, append.index) = end;
     c.heard(
         lead,
-        Peer::Raft(Box::new(append), 0, 0, 0),
+        Peer::Raft(Box::new(append), 0, 0, Shows::default()),
         &mut Out::default(),
     )
     .unwrap();
@@ -2565,8 +2649,12 @@ fn a_node_that_starts_goes_by_what_the_others_say() {
             (m.log_term, m.index) = (log_term, index);
             // (or it would hold on to its leader)
             m.context = raft::CAMPAIGN_TRANSFER.to_vec().into();
-            c.heard(x, Peer::Raft(Box::new(m), 0, 0, 0), &mut Out::default())
-                .unwrap();
+            c.heard(
+                x,
+                Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+                &mut Out::default(),
+            )
+            .unwrap();
             c.raft.as_ref().unwrap().raft.vote
         };
         let own = if more > 0 { c.me } else { was.vote };
@@ -2811,7 +2899,7 @@ fn a_node_takes_no_copy_of_less_than_its_log_has() {
         let of = m.mut_snapshot().mut_metadata();
         (of.index, of.term) = (index, term);
         let mut out = Out::default();
-        c.heard(l, Peer::Raft(Box::new(m), 0, 0, 0), &mut out)
+        c.heard(l, Peer::Raft(Box::new(m), 0, 0, Shows::default()), &mut out)
             .unwrap();
         out.copy
     };
@@ -4950,8 +5038,12 @@ fn a_lead_offered_to_a_node_with_an_entry_that_does_not_read_ends_no_node() {
         let mut m = Message::default();
         m.set_msg_type(MessageType::MsgTimeoutNow);
         (m.from, m.to, m.term) = (from, c.me, c.term());
-        c.heard(l, Peer::Raft(Box::new(m), 0, 0, 0), &mut Out::default())
-            .unwrap();
+        c.heard(
+            l,
+            Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+            &mut Out::default(),
+        )
+        .unwrap();
         assert_eq!(c.raft.as_ref().unwrap().raft.state, state);
     }
 }
@@ -4973,16 +5065,24 @@ fn an_answer_that_commits_an_entry_that_does_not_read_ends_no_node() {
         // (a number that no log has is not looked for: it would take for ever)
         let mut far = m.clone();
         far.commit = u64::MAX;
-        c.heard(l, Peer::Raft(Box::new(far), 0, 0, 0), &mut Out::default())
-            .unwrap();
+        c.heard(
+            l,
+            Peer::Raft(Box::new(far), 0, 0, Shows::default()),
+            &mut Out::default(),
+        )
+        .unwrap();
         let at = |s: &mut Sim| s.core(n).raft.as_ref().unwrap().raft.raft_log.committed;
         assert_eq!(at(&mut s), committed);
         if rots {
             rot(&s, n, committed + 1);
         }
         let c = s.core(n);
-        c.heard(l, Peer::Raft(Box::new(m), 0, 0, 0), &mut Out::default())
-            .unwrap();
+        c.heard(
+            l,
+            Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+            &mut Out::default(),
+        )
+        .unwrap();
         assert_eq!(at(&mut s), if rots { committed } else { last });
     }
 }
@@ -5799,7 +5899,7 @@ fn a_node_alone_with_an_entry_that_does_not_read_waits() {
     let heard = |c: &mut Core<Req>, m: &Message| {
         c.heard(
             0,
-            Peer::Raft(Box::new(m.clone()), 0, 0, 0),
+            Peer::Raft(Box::new(m.clone()), 0, 0, Shows::default()),
             &mut Out::default(),
         )
         .unwrap();
@@ -5904,7 +6004,9 @@ fn no_message_of_a_peer_reaches_protobuf() {
                     ..Message::default()
                 };
                 m.set_msg_type(<MessageType as protobuf::ProtobufEnum>::from_i32(kind).unwrap());
-                let b = Peer::Raft(Box::new(m), 0, 0, 0).encode().concat();
+                let b = Peer::Raft(Box::new(m), 0, 0, Shows::default())
+                    .encode()
+                    .concat();
                 let Ok(p) = Peer::decode(&b.into()) else {
                     refused += 1;
                     continue;
@@ -6008,7 +6110,9 @@ fn no_numbers_of_a_peer_s_end_a_node() {
                     .into();
                 let kind = rng.random_range(0..19);
                 m.set_msg_type(<MessageType as protobuf::ProtobufEnum>::from_i32(kind).unwrap());
-                let b = Peer::Raft(Box::new(m), 0, 0, 0).encode().concat();
+                let b = Peer::Raft(Box::new(m), 0, 0, Shows::default())
+                    .encode()
+                    .concat();
                 let Ok(p) = Peer::decode(&b.into()) else {
                     continue;
                 };
@@ -6039,7 +6143,11 @@ fn a_term_that_a_peer_says_leaves_room_for_others() {
             ..Message::default()
         };
         m.set_msg_type(MessageType::MsgHeartbeat);
-        c.heard(l, Peer::Raft(Box::new(m), 0, 0, 0), &mut Out::default())
+        c.heard(
+            l,
+            Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+            &mut Out::default(),
+        )
     };
     for far in [term + TERMS + 1, u64::MAX / 2 - 1, u64::MAX] {
         assert!(beat(far).is_err(), "{far}");
@@ -6058,7 +6166,7 @@ fn a_term_that_a_peer_says_leaves_room_for_others() {
     // (the first is answered with where the log is; the same offer again is taken)
     for _ in 0..2 {
         let mut out = Out::default();
-        let offer = Peer::Raft(Box::new(offer.clone()), 0, 0, 0);
+        let offer = Peer::Raft(Box::new(offer.clone()), 0, 0, Shows::default());
         assert!(c.heard(l, offer, &mut out).is_err());
         assert_eq!(out.copy, None);
     }
@@ -6146,8 +6254,12 @@ fn one_that_votes_alone_leads_with_what_is_written() {
             ..Message::default()
         };
         m.set_msg_type(kind);
-        c.heard(1, Peer::Raft(Box::new(m), 0, 0, 0), &mut Out::default())
-            .unwrap();
+        c.heard(
+            1,
+            Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+            &mut Out::default(),
+        )
+        .unwrap();
         let r = &c.raft.as_ref().unwrap().raft;
         (r.raft_log.last_index(), c.leads())
     };
@@ -6168,8 +6280,12 @@ fn one_that_votes_alone_leads_with_what_is_written() {
         ..Message::default()
     };
     m.set_msg_type(MessageType::MsgTimeoutNow);
-    c.heard(1, Peer::Raft(Box::new(m), 0, 0, 0), &mut Out::default())
-        .unwrap();
+    c.heard(
+        1,
+        Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+        &mut Out::default(),
+    )
+    .unwrap();
     assert!(c.leads());
 }
 
@@ -6191,7 +6307,7 @@ fn a_copy_is_not_asked_for_in_an_answer() {
     let mut say = |m: &Message| {
         c.heard(
             rest[0],
-            Peer::Raft(Box::new(m.clone()), 0, 0, 0),
+            Peer::Raft(Box::new(m.clone()), 0, 0, Shows::default()),
             &mut Out::default(),
         )
     };
@@ -6220,7 +6336,7 @@ fn no_node_leads_before_its_log_is_written() {
             ..Message::default()
         };
         m.set_msg_type(kind);
-        let p = Peer::Raft(Box::new(m), 0, 0, 0);
+        let p = Peer::Raft(Box::new(m), 0, 0, Shows::default());
         c.heard(l, p, &mut out).unwrap();
     };
     let e = Entry {
@@ -6254,7 +6370,7 @@ fn a_core_without_a_cell_answers() {
     assert!(c.copies(1).is_empty() && !c.hand_over());
     c.has(Some(0), u64::MAX, 0);
     assert!(!c.yields());
-    let m = Peer::Raft(Box::default(), 0, 0, 0);
+    let m = Peer::Raft(Box::default(), 0, 0, Shows::default());
     c.heard(1, m, &mut Out::default()).unwrap();
     // its `cell.json` cannot be put in place: the storage's failure, which ends the node
     std::fs::create_dir(cfg.dir.join("cell.tmp")).unwrap();
@@ -6269,9 +6385,11 @@ fn a_core_without_a_cell_answers() {
     let mut m = Message::default();
     m.set_msg_type(MessageType::MsgHup);
     (m.from, m.to) = (s.core(0).me, s.core(1).me);
-    let e = s
-        .core(1)
-        .heard(0, Peer::Raft(Box::new(m), 0, 0, 0), &mut Out::default());
+    let e = s.core(1).heard(
+        0,
+        Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+        &mut Out::default(),
+    );
     assert!(e.is_err());
 }
 
@@ -7434,7 +7552,7 @@ fn a_node_not_yet_formed_drops_a_raft_message() {
         ..Message::default()
     };
     m.set_msg_type(MessageType::MsgHeartbeat);
-    c.heard(from, Peer::Raft(Box::new(m), 0, 0, 0), out)
+    c.heard(from, Peer::Raft(Box::new(m), 0, 0, Shows::default()), out)
         .unwrap();
     assert!(c.raft.is_none() && !c.formed());
 }
