@@ -451,3 +451,86 @@ fn a_new_leader_takes_a_deleted_stream_out_of_its_scope_s_table() {
         files(&rt, &at("acme")) == Some(0)
     });
 }
+
+/// Why: the spans a gateway stores, each event encoded as what it adds to those before it, are
+/// exported as a table of spans of an `otel_traces` export, on a cell as on the old engine: a cell
+/// that exports the kind (it refused it: "not in this build") holds each span once, by its service,
+/// with its fields as columns; and a class of spans that is not of `extents` is refused at start,
+/// as the old engine refused it, where its table would have been every column null.
+#[test]
+fn a_cell_exports_spans_as_an_otel_traces_table() {
+    use leader0_export::export::{Val, scan};
+    use leader0_wire_agents::extents::{Encoder, Extents};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", out.path().display());
+    let export: ExportConfig = serde_json::from_value(serde_json::json!({
+        "url": url, "kind": "otel_traces", "interval_ms": 20, "max_delay_ms": 0,
+    }))
+    .unwrap();
+    let class = |extents| StreamConfig {
+        export: true,
+        extents,
+        ..Default::default()
+    };
+    // (the class says how the spans are stored, or the table would hold their bytes)
+    let mut c = leader0_export::config::NodeConfig::single(0, "d", "/nowhere".into(), "own".into());
+    (c.target_copies, c.retention_ms) = (1, Some(1 << 40));
+    c.export = Some(export.clone());
+    c.streams = [("acme/*".to_string(), class(false))].into();
+    let e = crate::export::check(&c).unwrap_err().to_string();
+    assert!(e.contains("extents: true"), "{e}");
+    c.streams = [("acme/*".to_string(), class(true))].into();
+    crate::export::check(&c).unwrap();
+    let cell = Cell::new(1, |c| {
+        c.export = Some(export.clone());
+        c.streams = [("acme/*".to_string(), class(true))].into();
+    });
+    let span = |id: u8, start: u64| {
+        serde_json::json!({
+            "version": 2, "traceId": format!("{id:032x}"), "spanId": format!("{id:016x}"),
+            "parentSpanId": "", "name": format!("op{id}"), "kind": 2,
+            "startTimeUnixNano": start.to_string(), "endTimeUnixNano": (start + 5).to_string(),
+            "status": { "code": 1, "message": "" }, "attributes": { "gen_ai.system": "x" },
+            "resource": { "service.name": "api" },
+        })
+    };
+    let mut enc = Encoder::new(Extents::default());
+    let stored: Vec<(u64, Vec<u8>)> = (1..=3u8)
+        .map(|i| {
+            let s = span(i, 1_000_000_000 * i as u64);
+            let e = enc.encode(i as u64 - 1, s.to_string().as_bytes()).unwrap();
+            let first = leader0_node::chunks::chunks(&e, leader0_node::chunks::CHUNK_BYTES)
+                .next()
+                .unwrap();
+            (i as u64 * 1_000_000, first.to_vec())
+        })
+        .collect();
+    let events: Vec<(u64, &[u8])> = stored.iter().map(|e| (e.0, &e.1[..])).collect();
+    let b = Batch::encode(&log("acme/traces/t", "w", 1), 0, &events).unwrap();
+    assert_eq!(cell.to(leader(&cell, &[0])).store(1, &b), AckStatus::Ok);
+    let x =
+        leader0_export::export::Exporter::<leader0_node_agents::export::Traces>::open_as(&export)
+            .unwrap();
+    let col = |name: &str| x.cfg().columns.iter().position(|c| c.name == name).unwrap();
+    let mut ids = vec![];
+    let end = now() + Duration::from_secs(30);
+    while ids.len() < 3 {
+        assert!(now() < end, "the table has {ids:?}");
+        std::thread::sleep(Duration::from_millis(50));
+        let rows = rt
+            .block_on(scan(&format!("{url}/spans")))
+            .unwrap_or_default();
+        ids = (rows.iter())
+            .filter_map(|(_, r)| match &r.cols[col("span_id")] {
+                Some(Val::Str(id)) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        ids.sort();
+    }
+    assert_eq!(
+        ids,
+        (1..=3u8).map(|i| format!("{i:016x}")).collect::<Vec<_>>()
+    );
+}

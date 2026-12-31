@@ -399,10 +399,10 @@ def main():
         lock = {"package": [{"name": "a", "version": "1", "dependencies": ["b 2", "c"]}, {"name": "b", "version": "1"}, {"name": "b", "version": "2"},
                             {"name": "c", "version": "1", "dependencies": ["a"]}, {"name": "d", "version": "1"}]}
         assert [(p["name"], p["version"]) for p in locked("a", lock)] == [("a", "1"), ("b", "2"), ("c", "1")]
-        # perf-gate.yml runs for what its binaries are built from, not for the agents' crates,
-        # which no default feature builds into them, nor for a crate's own tests
-        assert all(runs(perf, f) for f in ("crates/cell/src/lib.rs", "crates/bench/src/main.rs", "bench/perf-gate/gate.py"))
-        assert not any(runs(perf, f) for f in ("crates/node-agents/src/lib.rs", "crates/wire-agents/src/lib.rs", "crates/otlp/src/lib.rs", "crates/cell/tests/node.rs", "clients/codec/src/lib.rs"))
+        # perf-gate.yml runs for what its binaries are built from, not for a crate's own tests (the
+        # cell takes the Traces type from node-agents till E7, so those two are built in)
+        assert all(runs(perf, f) for f in ("crates/cell/src/lib.rs", "crates/node-agents/src/lib.rs", "crates/wire-agents/src/lib.rs", "crates/bench/src/main.rs", "bench/perf-gate/gate.py"))
+        assert not any(runs(perf, f) for f in ("crates/otlp/src/lib.rs", "crates/cell/tests/node.rs", "clients/codec/src/lib.rs"))
         # a job that does not ask whether the pull request is a draft is found, one that needs a
         # job that asks is not
         assert undrafted(text["ci"]) == ["lint"] and "gates" in text["ci"]

@@ -61,14 +61,14 @@ pub struct Rate {
 
 /// Raised with each change of what nodes say to each other, or make of an entry: two that differ in
 /// it have no link.
-pub const SPEAKS: u32 = 34;
+pub const SPEAKS: u32 = 41;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Peer {
     Said(Said),
     /// Raft's, with how far the sender's disk has the log and how far every member's has, as
-    /// it knows (a leader).
-    Raft(Box<Message>, u64, u64),
+    /// it knows (a leader); and what it may show a reader (`Shows`).
+    Raft(Box<Message>, u64, u64, Shows),
     /// Ops of a follower's clients, for the leader to put in the log: a delete and a command only
     /// before its `mono` is this, and all of them only while it leads in this term.
     Ops(u64, u64, Bytes),
@@ -86,10 +86,28 @@ pub enum Peer {
     Kept(u64, Vec<String>, Vec<(u32, Bytes)>),
 }
 
+/// What a node says with each of Raft's messages of what it may show a reader (`Core::done_by_all`,
+/// crates/models/src/cell_delete_quiet.rs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shows {
+    /// How far it applied the log; and as a leader, in the term of the message, how far every member
+    /// that may show what it has did (0 from one that does not lead: rule `leader_word` of
+    /// `CellDeleteTerms`).
+    pub done: u64,
+    pub all: u64,
+    /// The least entry of what it may show, now or once it applied what an answer named
+    /// (`Core::shows`): none (`u64::MAX`) while it holds no lease and waits for none.
+    pub from: u64,
+    /// Through which of its questions (`Core::barrier`) each is over: answered, or asked a lease
+    /// ago; and of which run (`Core::asks`).
+    pub seen: u64,
+    pub run: u64,
+}
+
 /// A frame's body in pieces, so that an entry's bytes are not copied.
 pub type Parts = Vec<Bytes>;
 
-const MSG: usize = 1 + 4 + 1 + 13 * 8 + 1;
+const MSG: usize = 1 + 4 + 1 + 18 * 8 + 1;
 
 fn put_entry(head: &mut Vec<u8>, e: &Entry) {
     head.push(e.get_entry_type() as u8);
@@ -108,7 +126,7 @@ impl Peer {
                 h.push(0);
                 h.extend(serde_json::to_vec(s).expect("JSON"));
             }
-            Peer::Raft(m, synced, full) => {
+            Peer::Raft(m, synced, full, done) => {
                 h.reserve(MSG + 4 + m.context.len() + m.entries.len() * 21);
                 h.extend([1, 0, 0, 0, 0, m.get_msg_type() as u8]);
                 let s = m.get_snapshot().get_metadata();
@@ -126,6 +144,11 @@ impl Peer {
                     m.reject_hint,
                     *synced,
                     *full,
+                    done.done,
+                    done.all,
+                    done.from,
+                    done.seen,
+                    done.run,
                 ]
                 .iter()
                 .for_each(|x| h.extend(x.to_le_bytes()));
@@ -202,7 +225,7 @@ impl Peer {
                 let mut m = Message::default();
                 let t = g.u8()? as i32;
                 m.set_msg_type(kind_of(t).context("a message of an unknown kind")?);
-                let mut x = [0; 13];
+                let mut x = [0; 18];
                 for x in &mut x {
                     *x = g.u64()?;
                 }
@@ -229,7 +252,19 @@ impl Peer {
                 }
                 ensure!(at == b.len(), "more than a peer's message");
                 m.entries = es.into();
-                Peer::Raft(Box::new(m), x[11], x[12])
+                let (done, all, from, seen, run) = (x[13], x[14], x[15], x[16], x[17]);
+                Peer::Raft(
+                    Box::new(m),
+                    x[11],
+                    x[12],
+                    Shows {
+                        done,
+                        all,
+                        from,
+                        seen,
+                        run,
+                    },
+                )
             }
             2 => {
                 checked(5)?;
@@ -407,7 +442,7 @@ mod props {
             }).collect();
             m.entries = es.clone().into();
             let p = match which {
-                0 => Peer::Raft(Box::new(m), x[0], x[1]),
+                0 => Peer::Raft(Box::new(m), x[0], x[1], Shows { done: x[2], all: x[6], from: x[3], seen: x[4], run: x[5] }),
                 1 => Peer::Have(es.into_iter().next().unwrap_or_default()),
                 // (a part of no bytes is a frame's piece of none)
                 2 => Peer::Kept(x[0], streams, es.into_iter().map(|e| (e.index as u32, e.data)).collect()),

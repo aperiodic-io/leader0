@@ -33,9 +33,7 @@ pub const HELD_MAX: usize = 1024;
 /// The writer logs that a stream may have. (A position names 4,096 at most, and a reader of more waits for
 /// retention to take some. An owned stream has one a claim, and is not held to it.)
 pub const LOGS_MAX: usize = if cfg!(test) { 1000 } else { 10_000 };
-/// And with more than this, those that retention emptied go when one more is opened, looked for no more often
-/// than this.
-const CROWDED: usize = LOGS_MAX / 10;
+/// Emptied logs are looked for no more often than this.
 const LOOK_MS: u64 = if cfg!(test) { 5 } else { 10_000 };
 /// But not a log that was written so lately: a stream that keeps few bytes lets go of a batch as others are
 /// written, and its writer may still send it again, or the next.
@@ -157,6 +155,11 @@ pub struct Stream {
     pub bytes: u64,
     /// How far its batches are copied from another cell (`mv`).
     pub from: crate::mv::Upto,
+    /// Kept whole: no age, limit or floor takes a batch of it, for each is stored as what it adds to those
+    /// before it, and no part of the stream is of use without the rest (an extents class). Set once, by the
+    /// append that opens the stream (`Op::whole`, which the node that took it says by its class), on every
+    /// node alike, and a snapshot and the stream's deletion are all that end it: no node's config does.
+    pub whole: bool,
 }
 
 impl Stream {
@@ -168,6 +171,7 @@ impl Stream {
             && self.tail == (0, 0)
             && self.logs.is_empty()
             && self.own.is_none()
+            && !self.whole
     }
 
     pub fn log(&self, lid: u32) -> Option<&Log> {
@@ -195,13 +199,14 @@ impl Stream {
     }
 
     /// One more log is to be opened, and it has many: those that retention emptied go, whoever's they are. Else a
-    /// stream whose writers each have a name of their own comes to `LOGS_MAX`, and has room never again. A writer
-    /// that was only quiet is told that it is not known (`Refusal::Lost`), and goes on in a new epoch.
-    /// An older epoch of a writer whose logs all went is not fenced any more: its first batch is a new log's.
+    /// stream whose writers each have a name of their own comes to the cap (`Limits::logs`), and has
+    /// room never again. A writer that was only quiet is told that it is not known (`Refusal::Lost`), and goes
+    /// on in a new epoch. An older epoch of a writer whose logs all went is not fenced any more: its first batch
+    /// is a new log's. `crowded` is a tenth of the cap: past it the emptied logs are looked for.
     ///
     /// (Here, and not at a drop: a snapshot is made of the rows that entries name, `seg::seal`.)
-    fn crowded(&mut self, ms: u64, sees: impl Fn(&Stream) -> Sees) {
-        if self.logs.len() <= CROWDED || ms.abs_diff(self.looked) < LOOK_MS {
+    fn crowded(&mut self, ms: u64, cap: usize, sees: impl Fn(&Stream) -> Sees) {
+        if self.logs.len() <= cap / 10 || ms.abs_diff(self.looked) < LOOK_MS {
             return;
         }
         self.looked = ms;
@@ -264,7 +269,7 @@ pub enum Refusal {
     Fenced(u64),
     /// Past a gap that may be of what the cell lost (`Left::again`), from its number on.
     Lost(u64),
-    /// It would open one log too many in its stream (`LOGS_MAX`).
+    /// It would open one log too many in its stream (`Limits::logs`).
     Logs,
     /// Too many batches past a gap.
     Far,
@@ -284,6 +289,8 @@ pub enum Refusal {
     Groups { held: usize, max: u64 },
     /// Of a reader group, where those of the streams of one name hold as many bytes as they may (`Table::room`).
     Positions,
+    /// An append that says its stream is kept whole, to a stream that holds batches and is not.
+    Whole,
 }
 
 /// The records of the segment being filled, or of the one before it while its index is written.
@@ -307,6 +314,11 @@ pub struct Limits {
     /// drop says 0, and the table what was taken.
     #[serde(default, rename = "stored")]
     pub taken: Option<u64>,
+    /// The most writer logs that a stream may have for a client's append to open one more, if fewer than
+    /// `LOGS_MAX` (`max_writer_logs_per_stream`). The leader's config says it for the cell, as it does the rest: were
+    /// each node to go by its own, two that differ would take different batches of the same log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<u64>,
 }
 
 /// The newest batches of a stream: this many bytes of them, in the log and past it, and none
@@ -455,6 +467,7 @@ impl Left {
             };
         }
         Sees {
+            whole: s.whole,
             oldest: self.oldest,
             limited_to: self.limited_to(),
             bytes: s.bytes,
@@ -492,6 +505,8 @@ struct Most {
 /// first that it does not see: no batch is younger than one after it (`Left::ms`).
 #[derive(Clone, Debug)]
 pub struct Sees {
+    /// `Stream::whole`.
+    whole: bool,
     oldest: u64,
     /// `Left::limited_to`.
     limited_to: u64,
@@ -512,6 +527,10 @@ impl Sees {
     }
 
     pub fn has(&self, m: Born) -> bool {
+        // (no age, no limit, no floor of an edition: a part of such a stream is of no use without the rest)
+        if self.whole {
+            return m.idx > 0;
+        }
         let pinned = self.ckpt.is_some_and(|c| m.first >= c);
         if !pinned && self.counted(m.idx, m.accept_ms) < past(self.floor, m.idx, self.aged_to) {
             return false;
@@ -731,8 +750,35 @@ impl Table {
                 own: None,
                 bytes: 0,
                 from: (0, 0),
+                whole: false,
             })
         })
+    }
+
+    /// Whether the append of `batch` to its stream, which `says` opens it kept whole or not, may be taken, as
+    /// rule `whole` has it: a stream that holds batches and is not whole takes none that says it is (what
+    /// retention took of it may be what the events after it name), and a stream that is whole takes none with a
+    /// dedup key, whoever sends it (a rewrite that left an event out would leave a hole in a chain). A retry of
+    /// what the stream has is no more than that: what it says is not asked.
+    fn admits_whole(&self, h: Head, says: bool, batch: &[u8]) -> Option<bool> {
+        let s = self.get(h.stream);
+        let (whole, empty) = s.map_or((false, true), |s| {
+            (s.whole, s.logs.is_empty() && s.own.is_none())
+        });
+        if s.and_then(|s| s.log_of(h.writer, h.epoch))
+            .is_some_and(|l| h.first < l.next)
+        {
+            return Some(false);
+        }
+        let opens = says && !whole && empty;
+        if says && !whole && !opens {
+            return None;
+        }
+        let keyed = || {
+            let b = leader0_wire::proto::Batch::parse(bytes::Bytes::copy_from_slice(batch));
+            b.is_ok_and(|b| !b.keys().all(|k| k.is_none_or(|k| k.is_empty())))
+        };
+        (!(whole || opens) || !keyed()).then_some(opens)
     }
 
     /// The logs that wait at a gap, each with its stream's row.
@@ -747,6 +793,12 @@ impl Table {
             (l.held.values()).any(|r| time(&self.left.back, r.idx, r.accept_ms) < ms)
         };
         self.gapped().filter(waits).count()
+    }
+
+    /// The most writer logs that a stream may have for a client's append to open one more (`Limits::logs`).
+    pub fn most_logs(&self) -> usize {
+        let said = self.left.limits.last().and_then(|l| l.1.logs);
+        said.map_or(LOGS_MAX, |n| LOGS_MAX.min(n as usize))
     }
 
     pub fn sees(&self, s: &Stream) -> Sees {
@@ -1000,9 +1052,25 @@ impl Table {
                     (events, bytes) = (events + r.count as u64, bytes + r.len as u64);
                     show(at, r)
                 };
+                // (it is whole once the batch that opens it is taken, not when it is refused for another reason)
+                let mut opens = false;
+                if op.kind == Kind::Append
+                    && (op.whole || self.get(h.stream).is_some_and(|s| s.whole))
+                {
+                    match self.admits_whole(h, op.whole, &body[skip..]) {
+                        Some(o) => opens = o,
+                        None => return Done::Refused(Refusal::Whole),
+                    }
+                }
                 let done = match op.kind {
                     Kind::Append => {
-                        let done = self.plain(h, rec, no, show);
+                        // (what the cell writes itself is owed: it would be written again for ever)
+                        let most = if cell { LOGS_MAX } else { self.most_logs() };
+                        let done = self.plain(h, rec, no, most, show);
+                        if opens && matches!(done, Done::Stored(_) | Done::Waits) {
+                            let at = self.row(h.stream);
+                            self.streams[at as usize].whole = true;
+                        }
                         match done {
                             Done::Stored(_) | Done::Waits | Done::Duplicate if cell => {
                                 self.edition.wrote(h.stream, h.first, &body[skip..]);
@@ -1116,6 +1184,7 @@ impl Table {
         h: Head,
         rec: Rec,
         no: Option<No>,
+        most: usize,
         show: &mut dyn FnMut(u32, &Rec),
     ) -> Done {
         let at = self.row(h.stream);
@@ -1130,7 +1199,7 @@ impl Table {
         match s.logs.newest(h.writer) {
             Some(e) if h.epoch < e => return refused(Refusal::Fenced(e)),
             Some(e) if h.epoch == e => {}
-            _ => s.crowded(self.left.ms, |s| {
+            _ => s.crowded(self.left.ms, most, |s| {
                 self.left.sees(s, self.edition.floor(&s.name))
             }),
         }
@@ -1151,7 +1220,7 @@ impl Table {
             }
         } else if h.first > 0 && s.forgot {
             return refused(Refusal::Lost(0));
-        } else if s.logs.len() >= LOGS_MAX {
+        } else if s.logs.len() >= most {
             return refused(Refusal::Logs);
         }
         if let Some(no) = no {
@@ -1313,6 +1382,8 @@ impl Table {
         }
         (s.logs, s.own, s.tail) = (Logs::default(), None, (0, 0));
         (s.forgot, s.looked) = (false, 0);
+        // (what is written to it next opens it again, whole or not)
+        s.whole = false;
     }
 
     fn claim(&mut self, name: &str, epoch: u64) -> Done {

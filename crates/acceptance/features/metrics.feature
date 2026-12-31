@@ -12,9 +12,7 @@ Feature: A node's metrics and its readers' positions do not grow with the number
     Given a 1-node cluster with 1 MiB segments
     Then 50 clients that connect to node 0's metrics port and send nothing are let go within 10 seconds, and a scrape is answered meanwhile
 
-  # Not built on a cell yet: the prefix counter is one of the metrics section 4 of
-  # docs/SIMPLIFICATION.md ports.
-  @node
+  @core
   Scenario: A tenant's traffic is counted under its prefix, and no token is in the metrics
     Given a 1-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
     When the tenant "acme" appends 10 batches of 500 bytes to stream "acme/session-1" with 1 copies

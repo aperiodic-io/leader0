@@ -672,6 +672,7 @@ fn moved_in_one_group(
     };
     let row = crate::mv::Row {
         forgot: false,
+        whole: false,
         name: s.clone(),
         floor: 0,
         newest: (5, 0),

@@ -44,6 +44,7 @@ export, the SDK's agent features, the gateway and its products) are in
 | A compacted stream has no dedup window: each put of a key is an event | deterministic tests, cluster test, Go test, acceptance | Each failed first. `node::props_alone::a_node_alone_names_itself_for_every_stream_and_takes_no_key`: `Nodes` says the window of a stream, none of a compacted one. `model_archive::the_archive_holds_every_put_of_a_compacted_stream_s_key`, `model_export::every_put_of_a_compacted_stream_s_key_is_a_row`: the archive and the table hold every put, and `model_ids::a_wiped_node_waits_for_no_log_of_a_compacted_stream`: the export waits for no ids of it. `sdk_model.rs` and `clients/go/integration_test.go`: a Rust and a Go consumer deliver every put. `features/dedup.feature`: consumers of a node with a window, and a restore from the archive that gives back a key's newest value. No protocol model: which streams have a window is each node's config; `DedupRead` is of those that have one. Not verified: nodes whose configs differ on whether a stream is compacted. | `crates/node/src/node/listen.rs` (`dedup_window`), `crates/cluster/src/archive.rs` (`prepare`), `crates/export/src/export.rs` |
 | A feed's batches held behind gaps capped at `max_held_batches_per_feed` | property test, acceptance | `node::props_many_feed::a_feed_ends_past_its_held_batches_and_sends_none_out_of_order`: a writer leaves a gap and writes on while another's batches wake the feed; it holds up to the cap, sends nothing of the gapped log, and past the cap ends with an error naming it (failed first: it held on); opened again while the gap stays, it holds afresh from none and goes on until the cap's worth more, so no loop of opens. `features/feed-gaps.feature`: a cap of 4, the feed ends saying why, and the node logs it. A feed of one stream reads each log in sequence from the store and holds none. No protocol model: one feed's own bound, an end the client already handles. | `crates/node/src/node/feed.rs` (`max_held_batches_per_feed`) |
 | A stream's writer logs capped at `max_writer_logs_per_stream` for a client's append | model test, acceptance | `node::model_writer_logs`: client appends, peers' copies and repair (`store_local`, fenced or not), and byte-identical retries in any order, against a reference set of the stream's live logs. A client opens logs up to the cap and is refused past it; a log held takes more; a retry of what is stored is a duplicate; a copy is never refused (failed first: a third log was taken at a cap of 2). No protocol model: one node's admission of one batch, checked before any side effect. Not verified: appends that open logs at once may pass the check together (it is not under `begin_local`'s lock), a few over the cap. | `crates/node/src/node/append.rs` (`logs_full`), `crates/node/src/store/write.rs` (`opens_past`), `crates/cluster/src/node/replicate.rs` (`append_timed`) |
+| The same cap on a cell, decided the same on every node | property and model tests, acceptance | `table::model_table`: appends of clients and of the cell itself, retries and caps that come and go, against a reference of the stream's logs: a client opens logs up to the cap of then, a log held takes more, a retry is never refused. `core::model_cell`: three nodes whose configs differ and change, through crashes, restarts and lost disks, hold the same logs (failed first, with the cap taken from each node's config: one node held writers that another had refused), and a new cell has its cap before its first write (failed first). `seg::model`: a snapshot keeps the cap under a magic of its own (`L0CSNP26`; failed first), one of `L0CSNP25` is read as with none, and any other is refused by name. No protocol model of its own: the cap is a field of the leader's drop (`Limits::logs`), an entry of the log as every other, whose order and lead `CellLog` covers (`drop_by_log`, `decide`), and it is looked at as an entry is applied, with no step between. | `crates/cell/src/table.rs` (`Table::most_logs`, `plain`), `crates/cell/src/core.rs` (`Core::logs`, `retain`, `give`), `crates/cell/src/seg.rs` (`SNAP`) |
 | A status cut at `STATUS_LOGS` logs, saying how many there are (`logs_total`, peer protocol 10) | proptest, unit, acceptance | `proto::props_status`: `logs_total` round-trips, an answer without it (a node of 9) reads as 0, and a status of `STATUS_LOGS` frontiers at the longest names, every character escaped, fits `MAX_FRAME_BYTES`. `node::status::props`: a node names the first logs in order up to its cap and counts them all (failed first: no `logs_total`). (Its scenario of 5000 writer logs went with the old engine's idle-streams option, deferred.) No protocol model: one answer, no interleaving. | `crates/wire/src/proto.rs` (`Status`, `STATUS_LOGS`), `crates/node/src/node/status.rs` |
 | A feed's request without a position (log mode: of every stream, or one stream from its start or from now by the node's log; deleted with `PEER_PROTOCOL` 6) | proptest, unit, acceptance | `proto::props::a_feed_s_request_names_a_stream_and_a_cursor_or_is_refused`: any stream and cursor round-trip through `Subscribe::decode` (an older client's `from_start` beside them too), and the same request without its stream, without its cursor or with a null stream is refused, saying what a feed needs. `node::props_damage::a_feed_without_a_stream_and_a_cursor_is_refused`: the node answers each such body with one error frame and nothing else (failed first: the node served the log feed and never answered). `features/tail.feature`: every node of a cluster refuses them, and a tail from a cursor still reads. No protocol model: the request is refused at its decode, before any step of a feed, so there is no interleaving to check; the cursor feed it leaves is `CursorFeed`'s. | `crates/wire/src/proto.rs` (`Subscribe`) |
 | A live feed of a set of streams, added to and removed from while it runs (modelled before it is built) | Rust model checker (`crates/models`, `multifeed.rs`) | 2 streams, 3 batches each, 3 adds and removes, a wire of 4 (4 batches, 5 ops nightly). Each rule turned off fails: arming before reading (`NothingMissed`), an add arming and waking the feed (`NothingMissed`), the start fixed at the add (`InOrder`), and a send that checks the member's generation, not only its membership (`InOrder`) | `crates/models/src/multifeed.rs`. The code is `LocalNode::many_feed`, checked against it by `props_many_feed` (node). The linger after a wake (`feed_wake_batch_ms`) needs no change to the model: it only puts the feed's next step later, among the writes, adds and removes the checker already interleaves at any point; `props_many_feed` runs with it on (1-19 ms) and off, and `a_feed_woken_from_idle_waits_its_linger_and_reads_what_woke_meanwhile` checks the wait itself |
@@ -570,6 +571,93 @@ second copy of a batch applied is a duplicate (`Table`); that what was acknowled
 is `NoLostAck` of `crates/models/src/cell_log.rs`; what was proposed before its client's time and is committed after it is
 in the log, as before (a slow disk's backlog of rounds, which no rule here bounds); and a commit of
 a group's position goes by no time.
+
+## When a delete is answered: `CellDeleteAck` (`crates/models/src/cell_delete_ack.rs`)
+
+A reader asks more than one node and takes what any of them has (R11 of clients/ARCHITECTURE.md).
+The node asked answered a delete once it had applied it, and a follower that had not learnt of the
+commit yet still served the stream under its lease: a read right after the answer showed the deleted
+events (the TypeScript client's acceptance scenario C05, about one round in a hundred under load).
+Now each node says how far it applied the log in `Peer::Raft` (peer protocol 40), the leader says
+how far every member did (`Core::done_by_all`), leaving out one it heard nothing of for a lease and
+more (`SILENT`), and the node asked answers once that covers the delete, or once it applied it a lease
+and more ago (`Node::answer_deletes`); so too a delete sent again, and a floor above 0
+(`Control::Floor`), each of which says that a delete took effect.
+
+| Model | Invariant | Rules (each off fails it) | Bound |
+|---|---|---|---|
+| `CellDeleteAck` | `Unseen`: no node shows the stream to a reader once the delete was answered; `InTime`: it is answered a lease and two steps after the node asked applied it at the latest | `every`, `after_apply`, `lease_over`, `asks`, `lapsed` (`Unseen`); `skips` with `falls_back` (`InTime`) | a leader and two followers, each way between them losing all it carries from any step and carrying again (one way, or both: a follower down), a follower's clock standing still a step in each lease, the answer at the leader or at a follower, a lease of three steps (six nightly) |
+
+Appends need no such wait: a node behind returns fewer batches, never one that is not in the
+log, and tells a reader it is at the end only once it applied all of its log (`whole_tail` of
+`CellOrder`, `Core::may_end`), so a reader counts it caught up only with every acknowledged batch
+(`ReadsAcked`). A delete takes away, and what a node behind still has is what a reader must not see.
+
+The code's checks: the simulator's scene `deleted_everywhere` (`model_sim.rs`: a stream written,
+deleted and read of every node at once, thirty times, the leader's word late to one follower; it
+failed on every seed before), `cut_off_and_read` (a node cut off shows nothing after the answer),
+and `leased` in `core::model_cell` (no node that shows what it has applied less than another node
+says every member did, after every step of every seed). Why skipping a member by when the leader last heard it is safe under one-way loss: a
+member's lease is only ever Raft's answer to its own ReadIndex, counted from when it asked (`Core::named`),
+so the leader heard every ask that gave one (rule `asks`; `MC_delete_ack_by_heartbeat` is a lease
+that the leader's word alone would give, and fails). Not in it: a change of leader, which is
+`CellDeleteTerms` (below); a
+clock slower than a step a lease (the margin of `SILENT` is a tenth of a lease, `CellLease` has the
+lease's own bound); and what a member applied is said at its next message to the leader, so a delete is
+answered a heartbeat or two later than before (a tick, 10 ms, each).
+
+### A member that is heard but applies nothing: `CellDeleteQuiet` (`crates/models/src/cell_delete_quiet.rs`)
+
+A member whose disk is full, or that catches up a long log, is heard and applies nothing, so the
+leader's `done_by_all` stood at what it had applied, and every delete waited the whole `SILENT`: longer
+than the Rust and Go clients wait for an answer (1.5 s), so deletes ended "outcome unknown". Now each
+member also says with each message what it may show a reader (`Shows` in `Peer::Raft`): the least
+entry it shows while it holds a lease, or will show once it applied what an answer named, none
+(`u64::MAX`) while it holds none and waits for none (`Core::shows`); and through which of its
+questions (its ReadIndex asks, by number, of its run) each is over, answered or asked a lease ago
+(`Core::seen`). The leader keeps each question it heard with what it had committed then
+(`Core::asked_of`), for Raft names that or more in the answer, until the member says it is over or it
+is a lease and more old; and counts a member as through the least of what it may show and of what
+those questions name (`Core::shows_of`), if it said so in this term. A member that takes no entry asks
+no lease of its own, and lets go of answers that name what its log lacks (`Core::pass`): it would pass
+none of them. And a ReadIndex's answer is no longer refused for want of room: its question is an entry
+of the message, on no disk, and a node with no room dropped every answer, so none of its questions
+ended.
+
+| Model | Invariant | Rules (each off fails it) | Bound |
+|---|---|---|---|
+| `CellDeleteQuiet` | `Unseen`: the member shows no reader the stream once the delete was answered; `Prompt`: once it said it may show nothing older than the delete, and no question that may begin an older lease is open, the leader may answer | `shows`, `pending`, `covers`, `by_seq` (`Unseen`); `quiet` (`Prompt`) | a leader that answers and one follower, a question at a time, what the follower says on its way while it asks again, each way losing all it carries from any step, a lease of three steps (eight nightly) |
+
+The code's check: `core::model_cell::a_member_that_applies_nothing_holds_up_what_all_applied_only_while_it_may_show_it`
+(a member at the end of its logs' list: it failed first, held for good, and with the leader's count
+alone, held by the answers it dropped), and `leased` (above) after every step of every seed. Not in it:
+a member that catches up a long log and holds answers it may yet pass holds a delete for as long as one
+of them may begin a lease, a lease from its question at most (no more than `SILENT` before); a
+change of leader (what a member says is counted in the term it said it in, and a ReadIndex, which is
+of no term, says nothing of it). A floor above 0 waits for the newest delete the node applied
+(`Core::deleted`), not for all it applied, so that writes after it do not hold it up. Not changed: an
+append refused for a floor, and an owner's floor, say that a stream was deleted before every node
+hides it; they show none of its events, and a reader that reads it then may still get them from a node
+behind for the rest of a lease.
+
+### Across a change of leader: `CellDeleteTerms` (`crates/models/src/cell_delete_terms.rs`)
+
+`CellDeleteAck` and `CellDeleteQuiet` have one leader. Review found two ways a change of leader
+broke `Unseen`, each reproduced in `core::model_cell` with links that keep their order and only delay:
+a node that had stepped down said how far it applied in the field that a follower still on it took for
+the leader's word; and a pre-vote, which carries the term the node asks for and is not in, had the new
+leader count what it said it may show as of its own term, though the node could still take an answer of
+the old leader's. Now a leader's word is a field of its own (`Shows::all`), set only while the sender
+leads and taken only of its leader in the follower's own term; and what a member may show is taken only
+of a message of the leader's term that is no pre-vote's, or its answer (`Core::heard`).
+
+| Model | Invariant | Rules (each off fails it) | Bound |
+|---|---|---|---|
+| `CellDeleteTerms` | `Unseen` | `leader_word`, `terms` | an old leader that may step down, a new one that may take the lead, the node that answers (a follower of the old one) and a member whose answer from the old leader, of before the commit, is on its way; the member may ask for a pre-vote, and joins the new term |
+
+The code's checks: `core::model_cell::a_deposed_leader_s_word_is_nobody_s` and
+`what_a_pre_vote_says_counts_in_no_term` (each failed first, `Unseen`). Not in it: more than one change
+of leader at a time, and leases themselves across terms (`CellLease`).
 
 ## What an edition hears of the cell's log: `edition::State`
 

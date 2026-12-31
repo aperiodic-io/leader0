@@ -9,7 +9,7 @@ use crate::peer::{Peer, Rate};
 use crate::read::{self, Place, View, batches};
 use crate::scrub::Found;
 use crate::seg::Segs;
-use crate::table::{Done, LOGS_MAX, Log, MOST_HELD, Rec, Refusal, Stream};
+use crate::table::{Done, Log, MOST_HELD, Rec, Refusal, Stream};
 use crate::wal::Store;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -39,6 +39,9 @@ pub const FEEDS_PER_CONN: usize = 1024;
 /// 50 MiB of them.
 pub const NAMES_PER_CONN: usize = 64 << 10;
 /// What a client is told of a stream whose tenant is on its way to another cell, or there.
+/// Why an append to an extents class that was a class of another kind when its stream was first written, is refused.
+pub const WHOLE: &str =
+    "holds batches that were not kept whole: an extents class is to be set before its first write";
 pub const MOVING: &str = "the stream is being moved to another cell, or was: try again";
 
 /// A connection and the request on it.
@@ -116,6 +119,10 @@ pub struct Frame1 {
     pub many: bool,
     pub left: usize,
     pub acks: Vec<Ack>,
+    /// Who paid, as the connection's token when the frame came: what the traffic counters count under.
+    pub payer: Payer,
+    /// Each append's batch bytes, counted when it is acknowledged.
+    pub sizes: Vec<u64>,
     /// When it came: each ack's time is `leader0_append_seconds`.
     pub since: Instant,
     /// How many of them wait at a gap. Once all the others have their ack the frame has its answer:
@@ -165,6 +172,14 @@ pub struct Pend {
     copies: u8,
     crc: u32,
     until: Instant,
+}
+
+/// A delete applied at `idx`, whose answer waits till no member shows the stream (`Node::answer_deletes`).
+pub struct Deleting {
+    pub to: To,
+    pub idx: u64,
+    pub answer: Got,
+    pub until: Instant,
 }
 
 /// A request that waits for this node to have applied entry `at` (None: the leader is asked).
@@ -416,6 +431,7 @@ fn refusal(r: Refusal) -> (OwnerCode, u64) {
         | Refusal::Lost(_)
         | Refusal::Edition(_)
         | Refusal::Groups { .. }
+        | Refusal::Whole
         | Refusal::Positions => (OwnerCode::Malformed, 0),
     }
 }
@@ -521,11 +537,14 @@ impl Node {
         self.count.frames[0] += 1;
         let frame = self.next_id;
         self.next_id += 1;
+        let payer = self.conns.get(&to.0).map_or(Payer::Cell, |c| c.end.pays());
         let f = Frame1 {
             to,
             many,
             left: bodies.len(),
             acks: vec![none(0); bodies.len()],
+            payer,
+            sizes: vec![0; bodies.len()],
             since: crate::node::now(),
             waits: 0,
         };
@@ -548,7 +567,13 @@ impl Node {
             let Some((at, b)) = rest.bodies.next() else {
                 return;
             };
-            let checked = decode_append(b).map(|(copies, batch)| {
+            let decoded = decode_append(b);
+            if let Ok((_, batch)) = &decoded
+                && let Some(f) = self.frames.get_mut(&frame)
+            {
+                f.sizes[at] = batch.len() as u64;
+            }
+            let checked = decoded.map(|(copies, batch)| {
                 if let Some(b) = cfg!(any(test, feature = "test-util"))
                     .then(|| Batch::parse(batch.clone()).ok())
                     .flatten()
@@ -735,7 +760,14 @@ impl Node {
         // (its client counts from when it asked: `Core::expire`, and by when a delete is in the log)
         let ago = self.now.saturating_duration_since(r.since).as_millis() as u64;
         let at = self.mono.saturating_sub(ago);
-        (self.core).submit(r.kind, r.head, r.body, r.req, at);
+        // (kept whole is said by the node whose client wrote, by its class: the log has it from there)
+        let whole = r.kind == Op::Append
+            && Head::of(&r.body)
+                .is_some_and(|h| self.cfg.stream(h.stream).is_some_and(|c| c.1.extents));
+        match whole {
+            true => (self.core).submit_whole(r.head, r.body, r.req, at),
+            false => (self.core).submit(r.kind, r.head, r.body, r.req, at),
+        }
     }
 
     /// The rate that `t` writes by, and who else is under it.
@@ -889,6 +921,11 @@ impl Node {
         ensure!(!s.starts_with("__"), "a stream of the node's");
         let class = self.cfg.stream(s);
         ensure!(class.is_none_or(|c| !c.1.owned), "of an owned class");
+        // (an event the broker took for one it had dropped would leave a hole in a chain)
+        ensure!(
+            class.is_none_or(|c| !c.1.extents) || b.keys().all(|k| k.is_none_or(|k| k.is_empty())),
+            "a dedup id on an extents stream"
+        );
         ensure!(
             batch.len() <= self.core.batch_most(),
             "larger than a segment"
@@ -914,6 +951,13 @@ impl Node {
             return;
         };
         self.count.ok[0] += ack.is_success() as u64;
+        // (an acknowledged append counts under who paid, by its token's prefixes at a scrape: never
+        // the token; one refused, whatever the leader says, is not acknowledged and counts nowhere here)
+        if ack.is_success() {
+            let taken = self.count.traffic.entry(f.payer).or_default();
+            taken[0] += 1;
+            taken[1] += f.sizes[at];
+        }
         let outcome = match ack.status {
             AckStatus::Ok => 0,
             AckStatus::Duplicate => 1,
@@ -979,6 +1023,36 @@ impl Node {
             Some((r.end(), r.ident) == (h.end(), batch_ident(batch)))
         };
         !t.gapped.is_empty() && Head::of(batch).and_then(is) == Some(true)
+    }
+
+    /// Answers the deletes that every member applied, as far as the leader said, or that this node
+    /// applied a lease and more ago: by then a member that did not has no lease it began before them,
+    /// and begins none before it applies them (rules `every`, `lease_over` of `CellDeleteAck`).
+    fn wait_unseen(&mut self, to: To, idx: u64, answer: Got) {
+        let wait = std::time::Duration::from_millis(crate::core::SILENT);
+        // (from now, not the turn's start: one that stood still before it read the commit would cut it short)
+        let until = crate::node::now() + wait;
+        self.deleting.push(Deleting {
+            to,
+            idx,
+            answer,
+            until,
+        });
+        self.answer_deletes();
+    }
+
+    pub fn answer_deletes(&mut self) {
+        if self.deleting.is_empty() {
+            return;
+        }
+        let all = self.core.done_by_all();
+        for d in std::mem::take(&mut self.deleting) {
+            if d.idx <= all || d.until <= self.now {
+                self.told(d.to, d.answer);
+            } else {
+                self.deleting.push(d);
+            }
+        }
     }
 
     /// Answers the appends that readers see and enough disks have.
@@ -1059,9 +1133,23 @@ impl Node {
         }
         if let (Some(Done::Refused(Refusal::Logs)), Req::Append { batch, .. }) = (&a.done, &a.req) {
             let of = Head::of(batch).map_or("", |h| h.stream);
-            let why = format!("stream {of} has {LOGS_MAX} writer logs, and has no more");
+            let cap = self.core.table.most_logs();
+            let held = self.core.table.get(of).map_or(0, |s| s.logs.len());
+            let why = format!(
+                "append refused: stream {of:?} would open a writer log past max_writer_logs_per_stream \
+                 ({cap}); it holds {held}"
+            );
             // (no share's number)
             self.say_full(u64::MAX - 1, &why);
+        }
+        if let (Some(Done::Refused(Refusal::Whole)), Req::Append { batch, .. }) = (&a.done, &a.req)
+        {
+            let of = Head::of(batch).map_or("", |h| h.stream);
+            // (no share's number)
+            self.say_full(
+                u64::MAX - 1,
+                &format!("append refused: stream {of:?} {WHOLE}"),
+            );
         }
         self.said_of(a, "no majority answered in time: it may be done or not");
     }
@@ -1138,6 +1226,9 @@ impl Node {
                 }
             }
             Req::Delete(to, _) | Req::Commit(to, _) => match committed(&a.done) {
+                // (rule `every` of `CellDeleteAck`: a reader takes what any node it asks has. One that
+                // deleted nothing waits too: it may be sent again, of a delete some node does not show yet)
+                Ok(r @ ControlResp::Deleted { .. }) => self.wait_unseen(to, a.idx, json(&r)),
                 Ok(r) => self.told(to, json(&r)),
                 Err(e) => self.error(to, e),
             },
@@ -2001,9 +2092,17 @@ impl Node {
                     floor: s.map_or(0, |s| s.floor),
                 }
             }
-            Control::Floor { stream } => ControlResp::Deleted {
-                epoch: t.get(&stream).map_or(0, |s| s.floor),
-            },
+            Control::Floor { stream } => {
+                let epoch = t.get(&stream).map_or(0, |s| s.floor);
+                // (a floor says that a delete took effect: as its answer, once no node shows the stream,
+                // rule `every` of `CellDeleteAck`. By the newest delete it applied: no write after holds it up)
+                if epoch > 0 {
+                    let answer = self.encoded(&ControlResp::Deleted { epoch });
+                    self.wait_unseen(to, self.core.deleted, answer);
+                    return Ok(());
+                }
+                ControlResp::Deleted { epoch }
+            }
             Control::Streams {
                 prefix,
                 after,
@@ -2805,6 +2904,20 @@ mod model {
         assert_eq!(n.core.oldest_wait(), Some(n.mono - 5000));
     }
 
+    /// Why: a delete's answer that waits for no word of the members waits a lease and more from when it
+    /// applied it (rule `lapsed` of `CellDeleteAck`): counted from the start of a turn that stood still
+    /// before it read the commit, a lagging member's lease could outlive it.
+    #[test]
+    fn a_delete_s_answer_waits_from_when_it_was_applied_not_from_the_turn_s_start() {
+        let (_dir, mut n, _to, t) = lone(|_| {});
+        let ago = Duration::from_millis(crate::core::SILENT);
+        n.now = crate::node::now().checked_sub(ago).unwrap();
+        let before = crate::node::now();
+        n.wait_unseen((t, 1), u64::MAX, Got::Frame(Kind::Batches, vec![]));
+        let d = n.deleting.pop().unwrap();
+        assert!(d.until >= before + ago, "{:?} < {ago:?}", d.until - before);
+    }
+
     /// Why: an owner's append before its last is refused, and the owner has to claim its stream again.
     /// So one that need not wait is not logged before one that does, nor before one that a leader
     /// was asked about and never answered.
@@ -3021,6 +3134,7 @@ mod props {
                 last: (0, 0, 0), newest: Default::default(), held: BTreeMap::new(),
             };
             let s = Stream {
+                whole: false,
                 name: "s".into(), floor, tail: (0, 0), next_lid: 0,
                 logs: logs.iter().map(log).collect::<Vec<_>>().into(), forgot: false, looked: 0, own: None, bytes: 0, from: (0, 0),
             };

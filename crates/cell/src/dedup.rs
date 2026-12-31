@@ -321,7 +321,8 @@ impl Keys {
                 Some((_, b)) => b,
                 None => g.slice(o.at..o.at + o.len),
             };
-            op::put(&mut out, o.kind, o.origin, o.tag, &[&body]);
+            // (what it says of its stream goes with it)
+            op::put_as(&mut out, o.kind, o.whole, o.origin, o.tag, &[&body]);
         }
         out
     }
@@ -475,6 +476,7 @@ mod model {
                 halved: 0,
                 most,
                 taken: None,
+                logs: None,
             },
         ))
         .unwrap()
@@ -910,6 +912,38 @@ mod model {
         ));
         n.apply();
         assert_eq!(n.table.left.ms, 7_200_000);
+    }
+
+    /// Why: that an append opens its stream kept whole goes with the op into the log. A group that has a copy of
+    /// an event left out is written again op by op, and an opener written plain would open an ordinary stream.
+    #[test]
+    fn a_group_that_is_rewritten_keeps_what_each_append_says_of_its_stream() {
+        let mut n = One::new();
+        n.put(group(1, &[(Kind::Append, &keyed("s", ("a", 1), 0, &[1]))]));
+        n.apply();
+        // (the second is a copy of the first: left out, and so the group is rewritten)
+        let mut g = 2u64.to_le_bytes().to_vec();
+        op::put_as(
+            &mut g,
+            Kind::Append,
+            true,
+            1,
+            7,
+            &[&keyed("t", ("w", 1), 0, &[0])],
+        );
+        op::put(
+            &mut g,
+            Kind::Append,
+            1,
+            8,
+            &[&keyed("s", ("b", 1), 0, &[1])],
+        );
+        n.put(g);
+        let ops = op::ops(&n.log[1], op::GROUP_HEAD).unwrap();
+        assert_eq!(
+            ops.iter().map(|o| o.whole).collect::<Vec<_>>(),
+            [true, false]
+        );
     }
 
     /// Why: a drop that is logged takes the copy before what is logged after it: left out there, the event is

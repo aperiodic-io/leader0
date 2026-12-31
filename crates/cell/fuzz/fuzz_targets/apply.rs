@@ -5,7 +5,7 @@
 //! reads back the same.
 #![no_main]
 mod any;
-use any::{Num, One, body};
+use any::{Num, One, body, is_whole};
 use leader0_cell::mv::{Pull, Row};
 use leader0_cell::table::Table;
 use leader0_cell::{edition, op, seg};
@@ -18,8 +18,11 @@ fuzz_target!(|entries: Vec<(Num, Vec<One>)>| {
         for one in ops {
             if matches!(one, One::Cut) {
                 t.cut();
-            } else if let Some((kind, body)) = body(one) {
-                op::put(&mut b, kind, 1, 1, &[&body]);
+            } else {
+                let whole = is_whole(&one);
+                if let Some((kind, body)) = body(one) {
+                    op::put_as(&mut b, kind, whole, 1, 1, &[&body]);
+                }
             }
         }
         // (`Core::note`)

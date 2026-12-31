@@ -599,7 +599,7 @@ pub fn patch(path: &Path, offset: u64, bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 
 #[given(
-    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|the nodes give lists through the control plane's log|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a ((?:node|voter) unreachable for \d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
+    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned|extents)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|the nodes give lists through the control plane's log|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a ((?:node|voter) unreachable for \d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 pub async fn cluster(
@@ -706,7 +706,7 @@ pub async fn cluster(
                 Some("batches") => "max_held_batches_per_feed",
                 _ => "compacted_stream_bytes_max",
             };
-            if old || field == "max_held_batches_per_feed" {
+            if old || field != "compacted_stream_bytes_max" {
                 v[field] = max.into();
             }
         }
@@ -764,7 +764,7 @@ pub async fn cluster(
             v["streams"] = serde_json::json!({ stream.clone(): { "copies": n } });
         }
         if !compacted.is_empty() {
-            // ("is compacted" or "is owned": the class's flag of that name)
+            // ("is compacted", "is owned" or "is extents": the class's flag of that name)
             v["streams"] = serde_json::json!({ stream.clone(): { compacted.clone(): true } });
         }
         if !tenant.is_empty() {
@@ -1606,6 +1606,37 @@ pub async fn keyed_twice(w: &mut Mesh, a: String, b: String, key: String, stream
         let batch = Batch::encode_keyed(&log, 0, &ev).unwrap();
         w.client().append(0, &batch, 1).await.unwrap();
     }
+}
+
+/// As `keyed_twice`, of a stream that takes no key: each append is refused, none stored.
+#[when(
+    regex = r#"^writers "(\w+)" and "(\w+)" each append an event with dedup key "(\w+)" to stream "([\w/-]+)", and each is refused$"#
+)]
+pub async fn keyed_twice_refused(w: &mut Mesh, a: String, b: String, key: String, stream: String) {
+    for writer in [a, b] {
+        let log = LogId {
+            stream: stream.clone(),
+            writer: writer.clone(),
+            epoch: 1,
+        };
+        let ev = [(0, key.as_bytes(), writer.as_bytes())];
+        let batch = Batch::encode_keyed(&log, 0, &ev).unwrap();
+        let e = w.client().append(0, &batch, 1).await.unwrap_err();
+        assert!(e.to_string().contains("Rejected"), "{e}");
+    }
+}
+
+/// An event appended to a stream that is refused, none stored.
+#[when(regex = r#"^a writer appends an event to stream "([\w/-]+)" and is refused$"#)]
+pub async fn append_refused(w: &mut Mesh, stream: String) {
+    let log = LogId {
+        stream,
+        writer: "late".into(),
+        epoch: 1,
+    };
+    let batch = Batch::encode(&log, 0, &[(0, &b"e"[..])]).unwrap();
+    let e = w.client().append(0, &batch, 1).await.unwrap_err();
+    assert!(e.to_string().contains("Rejected"), "{e}");
 }
 
 /// The stream's first, second or third node, as the cluster says where the stream is; while
@@ -4223,6 +4254,36 @@ pub async fn freeze(w: &mut Mesh, node: usize) {
     signal(w, node, "STOP");
 }
 
+/// A follower that is not `node`: by whom `node` says it follows, and each node's id.
+#[when(regex = r"^a node that neither leads nor is node (\d+) is frozen$")]
+pub async fn freeze_a_follower(w: &mut Mesh, node: usize) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ask = Control::Nodes {
+        stream: "any".into(),
+    };
+    let leader = loop {
+        let r = w.client().control(node, &ask).await;
+        if let Ok(ControlResp::Nodes {
+            follows:
+                Some(leader0_wire::proto::Follows {
+                    leader: Some(l), ..
+                }),
+            ..
+        }) = r
+        {
+            break l;
+        }
+        assert!(Instant::now() < deadline, "nobody leads: {r:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let mut ids = vec![];
+    for i in 0..w.n {
+        ids.push(w.status(i).await.map(|s| s.node_id));
+    }
+    let i = (0..w.n).find(|&i| i != node && ids[i] != Some(leader));
+    signal(w, i.expect("a follower that is not node {node}"), "STOP");
+}
+
 /// Producers that each send batch after batch, every one to `node` first (as the gateway
 /// does: `MeshClient::append`), with the shared client (its 1.5 s timeout); `w.waits` is
 /// the longest wait for an acknowledgement and the 99th percentile.
@@ -4551,6 +4612,33 @@ pub async fn thaw(w: &mut Mesh) {
         .for_each(|i| signal(w, i, "CONT"));
 }
 
+/// Every node is sent a read of `stream`, a frozen one too, which takes it before anything else as it
+/// runs again: what each answers holds no batch of it.
+#[then(
+    regex = r#"^every node, read as the frozen nodes run again, holds no batch of stream "([\w/-]+)"$"#
+)]
+pub async fn read_as_thawed(w: &mut Mesh, stream: String) {
+    let mc = w.client();
+    let reads: Vec<_> = (0..w.n)
+        .map(|i| {
+            let (mc, stream) = (mc.clone(), stream.clone());
+            tokio::spawn(async move { tenant_read(&mc, i, &stream).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    thaw(w).await;
+    for (i, r) in reads.into_iter().enumerate() {
+        let held = r.await.unwrap();
+        // (a node that cannot say yet shows nothing either)
+        if let Ok(held) = held {
+            assert!(
+                held.is_empty(),
+                "node {i} serves {held:?} of {stream} after its delete was answered"
+            );
+        }
+    }
+}
+
 #[then(regex = r#"^node (\d+)'s log says "([^"]+)"$"#)]
 pub async fn log_says(w: &mut Mesh, node: usize, what: String) {
     let log = w.node_log(node);
@@ -4772,6 +4860,78 @@ pub async fn tenant_delete_unknown(w: &mut Mesh, tenant: String, stream: String)
     let c = Control::Delete { stream };
     let e = mc.unwrap().control(0, &c).await.unwrap_err();
     assert!(format!("{e:#}").contains("outcome unknown"), "{e:#}");
+}
+
+/// A reader asks more than one node and takes what any of them has: once a delete is answered,
+/// every node is read at once, none of them asked again (`CellDeleteAck`, crates/models).
+#[then(
+    regex = r"^(\d+) streams, each written with (\d+) copies and deleted through node (\d+), hold no batch on any node as their deletes are answered$"
+)]
+pub async fn deleted_at_once(w: &mut Mesh, k: usize, copies: u8, node: usize) {
+    for n in 0..k {
+        let stream = format!("gone-at-once-{node}-{n}");
+        let i = new_writer(w, 200, copies);
+        w.writers[i].stream = stream.clone();
+        w.append(i, 3).await;
+        delete_stream(w, stream.clone(), node).await;
+        let mc = w.client();
+        let reads = (0..w.n).map(|i| tenant_read(&mc, i, &stream));
+        for (i, held) in futures::future::join_all(reads)
+            .await
+            .into_iter()
+            .enumerate()
+        {
+            // (a node that cannot answer yet shows nothing either)
+            if let Ok(held) = held {
+                assert!(
+                    held.is_empty(),
+                    "node {i} serves {held:?} of {stream} after its delete was answered"
+                );
+            }
+        }
+    }
+}
+
+/// A node heard, its disk full: it takes no entry (rule `floor`), so applies less than the others.
+#[then(
+    regex = r"^node (\d+) is up, its write gate closed for its disk, and it applied less than node (\d+)$"
+)]
+pub async fn full_and_behind(w: &mut Mesh, i: usize, other: usize) {
+    let disk = |name: &str| format!("{name}{{resource=\"disk\"}}");
+    // (its metrics are served: it is up)
+    assert_eq!(metric(w, i, &disk("leader0_write_gate_closed")).await, 1);
+    let (full, at) = (
+        metric(w, i, "leader0_applied_entry").await,
+        metric(w, other, "leader0_applied_entry").await,
+    );
+    assert!(full < at, "node {i} applied {full}, node {other} {at}");
+}
+
+/// Each delete answered within `ms`, at its first ask (a client's timeout: an answer later than that
+/// is an outcome it does not know), while a node is heard and applies nothing (`CellDeleteQuiet`).
+#[then(
+    regex = r"^(\d+) streams, each written with (\d+) copies and deleted through node (\d+), are each answered within (\d+) ms$"
+)]
+pub async fn deleted_in_time(w: &mut Mesh, k: usize, copies: u8, node: usize, ms: u64) {
+    let mut mc =
+        Arc::into_inner(MeshClient::new(w.addrs.clone(), w.token.clone()).unwrap()).unwrap();
+    mc.rpc_timeout = Duration::from_millis(ms);
+    for n in 0..k {
+        let stream = format!("gone-in-time-{node}-{n}");
+        let i = new_writer(w, 200, copies);
+        w.writers[i].stream = stream.clone();
+        w.append(i, 3).await;
+        let c = Control::Delete {
+            stream: stream.clone(),
+        };
+        let at = Instant::now();
+        let r = mc.control(node, &c).await;
+        let took = at.elapsed();
+        assert!(
+            r.as_ref().is_ok_and(|r| r.deleted().is_some()),
+            "the delete of {stream} after {took:?}: {r:?}"
+        );
+    }
 }
 
 #[then(regex = r#"^within (\d+) seconds stream "([\w/-]+)" holds no batch on any node$"#)]

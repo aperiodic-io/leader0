@@ -108,6 +108,8 @@ struct Sim {
     /// Each writer's batches sent, and the first not acknowledged.
     writers: HashMap<(String, String), u64>,
     retains: Option<u64>,
+    /// Each node's `max_writer_logs_per_stream`.
+    caps: [u64; N as usize],
     /// The batches of a segment.
     fill: usize,
     wiped: Option<u32>,
@@ -270,6 +272,7 @@ impl Sim {
                 each: 1 << 20,
                 all: 1 << 20,
             }),
+            max_writer_logs_per_stream: self.caps[n as usize],
         }
     }
 
@@ -302,6 +305,7 @@ impl Sim {
             deletes: HashMap::new(),
             writers: HashMap::new(),
             retains: (seed % 2 == 1).then_some(40 << 10),
+            caps: [LOGS_MAX as u64; N as usize],
             fill: 12,
             wiped: None,
             rewinds: false,
@@ -1070,6 +1074,16 @@ impl Sim {
                 c.applied
             );
             self.leased += 1;
+            // (rule `every` of `CellDeleteAck`: what a node says every member applied, one that shows
+            // what it has applied too)
+            let applied = c.applied;
+            for (m, o) in self.nodes.iter().enumerate() {
+                let all = o.core.as_ref().map_or(0, Core::done_by_all);
+                assert!(
+                    all <= applied,
+                    "Unseen: node {m} says that all applied {all}, and node {n} shows what it has, of {applied}"
+                );
+            }
         }
     }
 
@@ -1725,7 +1739,7 @@ fn a_log_that_ends_before_what_the_leader_counts_on_is_said_to() {
             ..Message::default()
         };
         m.set_msg_type(MessageType::MsgHeartbeat);
-        c.heard(lead, Peer::Raft(Box::new(m), 0, 0), out)
+        c.heard(lead, Peer::Raft(Box::new(m), 0, 0, Shows::default()), out)
     };
     says(term + 1, ends).unwrap();
     // (one that led before is not heard)
@@ -1743,7 +1757,7 @@ fn a_log_that_ends_before_what_the_leader_counts_on_is_said_to() {
     };
     m.set_msg_type(MessageType::MsgHup);
     let e = c
-        .heard(lead, Peer::Raft(Box::new(m), 0, 0), out)
+        .heard(lead, Peer::Raft(Box::new(m), 0, 0, Shows::default()), out)
         .unwrap_err();
     assert!(
         !e.is::<Short>() && !e.is::<leader0_storage::Error>(),
@@ -1803,7 +1817,8 @@ fn a_leader_does_not_fill_again_from_below_what_a_node_told_it_it_had() {
             ..Message::default()
         };
         m.set_msg_type(MessageType::MsgAppendResponse);
-        c.heard(f, Peer::Raft(Box::new(m), 0, 0), out).unwrap();
+        c.heard(f, Peer::Raft(Box::new(m), 0, 0, Shows::default()), out)
+            .unwrap();
         let pr = c.raft.as_ref().unwrap().raft.prs().get(id).unwrap();
         (pr.matched, pr.next_idx)
     };
@@ -2338,6 +2353,195 @@ fn a_node_waits_a_while_for_one_that_is_gone() {
     }
 }
 
+/// Each node's clock, as the node's loop sets it before a turn (`Node::run`).
+fn clocks(s: &mut Sim) {
+    for n in 0..N {
+        let now = s.clock(n);
+        if let Some(c) = s.nodes[n as usize].core.as_mut() {
+            c.mono = now;
+        }
+    }
+}
+
+/// Why: a member that is gone holds a delete's answer up (`done_by_all`) for a lease and more, and no
+/// longer: by then it shows no reader anything (rule `skips` of `CellDeleteAck`). Without the rule
+/// every delete took `SILENT` while a node was down, and a client's own timeout is shorter.
+#[test]
+fn a_member_that_is_gone_holds_up_what_all_applied_for_a_lease_and_no_longer() {
+    // (a lease by a clock 1% slow, told by one 1% fast)
+    const { assert!(SILENT >= LEASE + LEASE / 50) };
+    let mut s = Sim::new(2);
+    let lead = s.settle();
+    s.stop((lead + 1) % N);
+    let since = s.now;
+    let mut held = false;
+    while s.now < since + SILENT - 100 {
+        s.append(lead);
+        s.turn(&[]);
+        clocks(&mut s);
+        let c = s.core(lead);
+        assert!(c.leads());
+        held |= c.done_by_all() < c.applied;
+    }
+    assert!(
+        held,
+        "what the one that is gone did not apply was said to be applied by all"
+    );
+    while s.now < since + SILENT + 500 {
+        s.turn(&[]);
+        clocks(&mut s);
+    }
+    let c = s.core(lead);
+    assert_eq!(
+        c.done_by_all(),
+        c.applied,
+        "the one that is gone holds it up still"
+    );
+}
+
+/// Why: a member that is heard but applies nothing (its disk is full) holds a delete's answer up only
+/// while it may show a reader what it has (`CellDeleteQuiet`): once its lease is over, and every question
+/// whose answer could begin one is over, it shows nothing. Without the rule each delete waited `SILENT`
+/// while one disk was full, and a client's own timeout is shorter.
+#[test]
+fn a_member_that_applies_nothing_holds_up_what_all_applied_only_while_it_may_show_it() {
+    let mut s = Sim::new(3);
+    let lead = s.settle();
+    let full = (lead + 1) % N;
+    // (at the end of its logs' list: rule `listed`)
+    let fill = |s: &mut Sim| {
+        let c = s.core(full);
+        c.has(None, 0, 0);
+        let p = Peer::Said(c.say());
+        (0..N)
+            .filter(|&m| m != full)
+            .for_each(|m| s.put(full, m, &p));
+    };
+    let since = s.now;
+    let mut held = false;
+    while s.now < since + LEASE {
+        fill(&mut s);
+        s.append(lead);
+        s.turn(&[]);
+        clocks(&mut s);
+        let c = s.core(lead);
+        held |= c.done_by_all() < c.applied;
+    }
+    assert!(
+        held,
+        "what the full one did not apply was said to be applied by all"
+    );
+    // (the leader still proposes entries of its own, the drops of retention: each is applied by the one
+    // that is well a heartbeat or so after it. So wait for a moment with none under way. The full one is
+    // entries behind and heard throughout: while it holds this up, there is no such moment)
+    let behind = |c: &mut Core<Req>| c.done_by_all() < c.applied;
+    while s.now < since + LEASE + 500 || behind(s.core(lead)) && s.now < since + LEASE + 1000 {
+        fill(&mut s);
+        s.turn(&[]);
+        clocks(&mut s);
+    }
+    let (applied, fresh) = (s.core(full).applied, s.core(full).fresh());
+    let c = s.core(lead);
+    assert!(
+        c.leads() && !fresh && applied < c.applied,
+        "{applied} {fresh}"
+    );
+    assert_eq!(c.done_by_all(), c.applied, "the full one holds it up still");
+}
+
+/// Why: a node that takes no entry passes no answer that names what its log lacks: kept, it would
+/// say it may show that (`Core::shows`), and hold every delete up while it waits for it (rule
+/// `pending` of `CellDeleteQuiet`). What its log has it may still pass.
+#[test]
+fn a_node_that_takes_no_entry_lets_go_of_answers_beyond_its_log() {
+    let mut s = Sim::new(3);
+    let lead = s.settle();
+    let n = (lead + 1) % N;
+    let c = s.core(n);
+    let last = c.last();
+    c.named.push_back((c.mono, last + 5));
+    c.pass();
+    assert_eq!(c.named.len(), 1, "it takes entries: it may yet pass it");
+    c.has(None, 0, 0);
+    assert!(c.floor());
+    c.pass();
+    assert!(c.named.is_empty(), "{:?}", c.named);
+    assert_eq!(c.shows(), if c.fresh() { c.applied } else { u64::MAX });
+}
+
+/// Why: a floor says a delete took effect, and waits till no member shows the stream: for the newest
+/// delete a node applied, which no write after it holds up (`Core::deleted`). For all it applied, a
+/// cell that is written to answered it no sooner than a client gave up.
+#[test]
+fn a_node_knows_the_newest_delete_it_applied() {
+    let mut s = Sim::new(4);
+    let lead = s.settle();
+    let at_start = s.core(lead).deleted;
+    assert_eq!(at_start, s.core(lead).applied.min(at_start));
+    for _ in 0..20 {
+        s.append(lead);
+        s.turn(&[]);
+    }
+    let now = s.clock(lead);
+    let body = [&7u64.to_le_bytes()[..], b"s0"].concat();
+    let c = s.core(lead);
+    c.submit(Kind::Delete, vec![], body.into(), Req::Delete, now);
+    let before = c.applied;
+    for _ in 0..20 {
+        s.turn(&[]);
+    }
+    let c = s.core(lead);
+    let at = c.deleted;
+    assert!(at > before && at <= c.applied, "{before} {at}");
+    for n in (0..N).filter(|&n| n != lead) {
+        assert_eq!(s.core(n).deleted, at, "node {n}");
+    }
+    // (and not by one that deletes nothing, nor by what is written after: no append to that stream is
+    // taken now)
+    for _ in 0..20 {
+        s.delete(lead);
+        s.turn(&[]);
+    }
+    assert_eq!(s.core(lead).deleted, at);
+    assert!(s.core(lead).applied > at);
+}
+
+/// Why: a new leader counts each member as heard when it began to lead, and no sooner (`post`): it
+/// did not hear in its term what a member said before, and the member may hold a lease that an
+/// earlier leader gave it meanwhile. A node that only asked for votes leads nothing yet.
+#[test]
+fn a_leader_counts_its_members_as_heard_from_when_it_leads() {
+    let mut s = Sim::new(5);
+    let was = s.settle();
+    s.stop(was);
+    let mut before = s.now;
+    for _ in 0..2_000 {
+        s.turn(&[]);
+        clocks(&mut s);
+        let led = (0..N).filter(|&n| n != was).find(|&n| s.core(n).leads());
+        if let Some(l) = led {
+            let c = s.core(l);
+            assert_eq!(c.leads_since.0, c.term());
+            assert!(
+                c.leads_since.1 >= before,
+                "{:?} before {before}",
+                c.leads_since
+            );
+            for n in (0..N).filter(|&n| n != was && n != l) {
+                let f = s.core(n);
+                assert!(
+                    f.leads_since.0 < f.term(),
+                    "a follower: {:?}",
+                    f.leads_since
+                );
+            }
+            return;
+        }
+        before = s.now;
+    }
+    panic!("nobody leads");
+}
+
 /// Why: a node that voted for nobody in its term, as far as its disk says, may have done so and
 /// forgotten: another that is in that term spends its vote (`vote_spent`). One in an older term does not.
 #[test]
@@ -2406,7 +2610,7 @@ fn a_node_that_lacks_what_it_had_takes_no_commit_from_a_heartbeat() {
     let committed = |c: &Core<Req>| c.raft.as_ref().unwrap().raft.raft_log.committed;
     c.heard(
         lead,
-        Peer::Raft(Box::new(beat.clone()), 0, 0),
+        Peer::Raft(Box::new(beat.clone()), 0, 0, Shows::default()),
         &mut Out::default(),
     )
     .unwrap();
@@ -2417,7 +2621,7 @@ fn a_node_that_lacks_what_it_had_takes_no_commit_from_a_heartbeat() {
     (append.log_term, append.index) = end;
     c.heard(
         lead,
-        Peer::Raft(Box::new(append), 0, 0),
+        Peer::Raft(Box::new(append), 0, 0, Shows::default()),
         &mut Out::default(),
     )
     .unwrap();
@@ -2473,8 +2677,12 @@ fn a_node_that_starts_goes_by_what_the_others_say() {
             (m.log_term, m.index) = (log_term, index);
             // (or it would hold on to its leader)
             m.context = raft::CAMPAIGN_TRANSFER.to_vec().into();
-            c.heard(x, Peer::Raft(Box::new(m), 0, 0), &mut Out::default())
-                .unwrap();
+            c.heard(
+                x,
+                Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+                &mut Out::default(),
+            )
+            .unwrap();
             c.raft.as_ref().unwrap().raft.vote
         };
         let own = if more > 0 { c.me } else { was.vote };
@@ -2719,7 +2927,8 @@ fn a_node_takes_no_copy_of_less_than_its_log_has() {
         let of = m.mut_snapshot().mut_metadata();
         (of.index, of.term) = (index, term);
         let mut out = Out::default();
-        c.heard(l, Peer::Raft(Box::new(m), 0, 0), &mut out).unwrap();
+        c.heard(l, Peer::Raft(Box::new(m), 0, 0, Shows::default()), &mut out)
+            .unwrap();
         out.copy
     };
     // (what is past it, it takes at the second word)
@@ -3098,6 +3307,97 @@ fn the_state_of_an_edition_is_the_same_on_every_node() {
     }
     assert!(starts > 12 && copies > 0, "{starts} {copies}");
     assert!(noted > 250, "{noted}");
+}
+
+/// Why: an operator changes a cap one node at a time, and starts each again. What a node makes of an entry is
+/// then not to go by its own config: one would hold a writer's batch that is acknowledged, and another would
+/// have refused it, as it applied it or as it read its log again. The leader's cap is the cell's.
+#[test]
+fn a_cap_on_writer_logs_is_the_same_on_nodes_whose_configs_differ() {
+    let (mut starts, mut copies, mut refused) = (0, 0, 0);
+    for seed in 0..12 {
+        let mut s = Sim::new(seed);
+        for i in 0..6_000u32 {
+            // (each node's changes now and then, and it has it as it starts again)
+            if i % 500 == 0 {
+                s.caps[(i / 500 % N) as usize] = 2 + u64::from(i / 500 * 7 % 5);
+            }
+            s.step(true);
+            let n = i / 10 % N;
+            let now = s.clock(n);
+            if i % 10 == 0
+                && let Some(c) = &mut s.nodes[n as usize].core
+            {
+                let (stream, writer) = (format!("many{}", i / 600), format!("v{}", i / 20 % 12));
+                let log = LogId {
+                    stream,
+                    writer,
+                    epoch: 1,
+                };
+                let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+                c.submit(Kind::Append, vec![], b, Req::Delete, now);
+            }
+        }
+        let t = together_then(s, |s| {
+            let of = |n| {
+                let t = &s.core(n).table;
+                let logs = |i: u32| {
+                    let s = t.get(&format!("many{i}"))?;
+                    Some(
+                        s.logs
+                            .iter()
+                            .map(|l| l.writer.to_string())
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                (0..10).map(logs).collect::<Vec<_>>()
+            };
+            let all = [0, 1, 2].map(of);
+            assert_eq!(all[0], all[1], "seed {seed}");
+            assert_eq!(all[1], all[2], "seed {seed}");
+            refused += all[0].iter().flatten().filter(|l| l.len() < 12).count();
+        });
+        starts += t[5];
+        copies += t[2];
+    }
+    assert!(starts > 12 && copies > 0, "{starts} {copies}");
+    assert!(refused > 60, "{refused}");
+}
+
+/// Why: a new cell's clients may be there before its leader's first look at retention, and what a stream has by then
+/// it keeps: the leader says the cap before it takes anything.
+#[test]
+fn a_new_cell_has_its_cap_before_its_first_write() {
+    let mut s = Sim::new(0);
+    s.caps = [2; N as usize];
+    for n in 0..N {
+        s.stop(n);
+        s.start(n);
+    }
+    // (more at each node than the cap, whichever leads)
+    for w in 0..4 * N {
+        let (n, now) = (w % N, s.clock(w % N));
+        let (stream, writer) = ("many".to_string(), format!("v{w}"));
+        let log = LogId {
+            stream,
+            writer,
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        s.core(n)
+            .submit(Kind::Append, vec![], b, Req::Delete, now + 10_000);
+    }
+    for _ in 0..500 {
+        turn(&mut s);
+    }
+    for n in 0..N {
+        let t = &s.core(n).table;
+        assert_eq!(
+            (t.most_logs(), t.get("many").unwrap().logs.len()),
+            (2, 2),
+            "node {n}"
+        );
+    }
 }
 
 /// Why: an entry that rotted, with batches that a stream keeps past the drop to come, may be in no
@@ -4857,8 +5157,12 @@ fn a_lead_offered_to_a_node_with_an_entry_that_does_not_read_ends_no_node() {
         let mut m = Message::default();
         m.set_msg_type(MessageType::MsgTimeoutNow);
         (m.from, m.to, m.term) = (from, c.me, c.term());
-        c.heard(l, Peer::Raft(Box::new(m), 0, 0), &mut Out::default())
-            .unwrap();
+        c.heard(
+            l,
+            Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+            &mut Out::default(),
+        )
+        .unwrap();
         assert_eq!(c.raft.as_ref().unwrap().raft.state, state);
     }
 }
@@ -4880,16 +5184,24 @@ fn an_answer_that_commits_an_entry_that_does_not_read_ends_no_node() {
         // (a number that no log has is not looked for: it would take for ever)
         let mut far = m.clone();
         far.commit = u64::MAX;
-        c.heard(l, Peer::Raft(Box::new(far), 0, 0), &mut Out::default())
-            .unwrap();
+        c.heard(
+            l,
+            Peer::Raft(Box::new(far), 0, 0, Shows::default()),
+            &mut Out::default(),
+        )
+        .unwrap();
         let at = |s: &mut Sim| s.core(n).raft.as_ref().unwrap().raft.raft_log.committed;
         assert_eq!(at(&mut s), committed);
         if rots {
             rot(&s, n, committed + 1);
         }
         let c = s.core(n);
-        c.heard(l, Peer::Raft(Box::new(m), 0, 0), &mut Out::default())
-            .unwrap();
+        c.heard(
+            l,
+            Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+            &mut Out::default(),
+        )
+        .unwrap();
         assert_eq!(at(&mut s), if rots { committed } else { last });
     }
 }
@@ -5706,7 +6018,7 @@ fn a_node_alone_with_an_entry_that_does_not_read_waits() {
     let heard = |c: &mut Core<Req>, m: &Message| {
         c.heard(
             0,
-            Peer::Raft(Box::new(m.clone()), 0, 0),
+            Peer::Raft(Box::new(m.clone()), 0, 0, Shows::default()),
             &mut Out::default(),
         )
         .unwrap();
@@ -5811,7 +6123,9 @@ fn no_message_of_a_peer_reaches_protobuf() {
                     ..Message::default()
                 };
                 m.set_msg_type(<MessageType as protobuf::ProtobufEnum>::from_i32(kind).unwrap());
-                let b = Peer::Raft(Box::new(m), 0, 0).encode().concat();
+                let b = Peer::Raft(Box::new(m), 0, 0, Shows::default())
+                    .encode()
+                    .concat();
                 let Ok(p) = Peer::decode(&b.into()) else {
                     refused += 1;
                     continue;
@@ -5915,7 +6229,9 @@ fn no_numbers_of_a_peer_s_end_a_node() {
                     .into();
                 let kind = rng.random_range(0..19);
                 m.set_msg_type(<MessageType as protobuf::ProtobufEnum>::from_i32(kind).unwrap());
-                let b = Peer::Raft(Box::new(m), 0, 0).encode().concat();
+                let b = Peer::Raft(Box::new(m), 0, 0, Shows::default())
+                    .encode()
+                    .concat();
                 let Ok(p) = Peer::decode(&b.into()) else {
                     continue;
                 };
@@ -5946,7 +6262,11 @@ fn a_term_that_a_peer_says_leaves_room_for_others() {
             ..Message::default()
         };
         m.set_msg_type(MessageType::MsgHeartbeat);
-        c.heard(l, Peer::Raft(Box::new(m), 0, 0), &mut Out::default())
+        c.heard(
+            l,
+            Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+            &mut Out::default(),
+        )
     };
     for far in [term + TERMS + 1, u64::MAX / 2 - 1, u64::MAX] {
         assert!(beat(far).is_err(), "{far}");
@@ -5965,7 +6285,7 @@ fn a_term_that_a_peer_says_leaves_room_for_others() {
     // (the first is answered with where the log is; the same offer again is taken)
     for _ in 0..2 {
         let mut out = Out::default();
-        let offer = Peer::Raft(Box::new(offer.clone()), 0, 0);
+        let offer = Peer::Raft(Box::new(offer.clone()), 0, 0, Shows::default());
         assert!(c.heard(l, offer, &mut out).is_err());
         assert_eq!(out.copy, None);
     }
@@ -6053,8 +6373,12 @@ fn one_that_votes_alone_leads_with_what_is_written() {
             ..Message::default()
         };
         m.set_msg_type(kind);
-        c.heard(1, Peer::Raft(Box::new(m), 0, 0), &mut Out::default())
-            .unwrap();
+        c.heard(
+            1,
+            Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+            &mut Out::default(),
+        )
+        .unwrap();
         let r = &c.raft.as_ref().unwrap().raft;
         (r.raft_log.last_index(), c.leads())
     };
@@ -6075,8 +6399,12 @@ fn one_that_votes_alone_leads_with_what_is_written() {
         ..Message::default()
     };
     m.set_msg_type(MessageType::MsgTimeoutNow);
-    c.heard(1, Peer::Raft(Box::new(m), 0, 0), &mut Out::default())
-        .unwrap();
+    c.heard(
+        1,
+        Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+        &mut Out::default(),
+    )
+    .unwrap();
     assert!(c.leads());
 }
 
@@ -6098,7 +6426,7 @@ fn a_copy_is_not_asked_for_in_an_answer() {
     let mut say = |m: &Message| {
         c.heard(
             rest[0],
-            Peer::Raft(Box::new(m.clone()), 0, 0),
+            Peer::Raft(Box::new(m.clone()), 0, 0, Shows::default()),
             &mut Out::default(),
         )
     };
@@ -6127,7 +6455,7 @@ fn no_node_leads_before_its_log_is_written() {
             ..Message::default()
         };
         m.set_msg_type(kind);
-        let p = Peer::Raft(Box::new(m), 0, 0);
+        let p = Peer::Raft(Box::new(m), 0, 0, Shows::default());
         c.heard(l, p, &mut out).unwrap();
     };
     let e = Entry {
@@ -6161,7 +6489,7 @@ fn a_core_without_a_cell_answers() {
     assert!(c.copies(1).is_empty() && !c.hand_over());
     c.has(Some(0), u64::MAX, 0);
     assert!(!c.yields());
-    let m = Peer::Raft(Box::default(), 0, 0);
+    let m = Peer::Raft(Box::default(), 0, 0, Shows::default());
     c.heard(1, m, &mut Out::default()).unwrap();
     // its `cell.json` cannot be put in place: the storage's failure, which ends the node
     std::fs::create_dir(cfg.dir.join("cell.tmp")).unwrap();
@@ -6176,9 +6504,11 @@ fn a_core_without_a_cell_answers() {
     let mut m = Message::default();
     m.set_msg_type(MessageType::MsgHup);
     (m.from, m.to) = (s.core(0).me, s.core(1).me);
-    let e = s
-        .core(1)
-        .heard(0, Peer::Raft(Box::new(m), 0, 0), &mut Out::default());
+    let e = s.core(1).heard(
+        0,
+        Peer::Raft(Box::new(m), 0, 0, Shows::default()),
+        &mut Out::default(),
+    );
     assert!(e.is_err());
 }
 
@@ -6848,6 +7178,7 @@ fn what_the_core_before_was_asked_for_is_given_to_no_leader_again() {
         at: now,
         given: false,
         with: 7,
+        whole: false,
     };
     c.waits_on([(u64::MAX, before)].into_iter().collect());
     // (and none of it is with this core's leader)
@@ -7341,7 +7672,8 @@ fn a_node_not_yet_formed_drops_a_raft_message() {
         ..Message::default()
     };
     m.set_msg_type(MessageType::MsgHeartbeat);
-    c.heard(from, Peer::Raft(Box::new(m), 0, 0), out).unwrap();
+    c.heard(from, Peer::Raft(Box::new(m), 0, 0, Shows::default()), out)
+        .unwrap();
     assert!(c.raft.is_none() && !c.formed());
 }
 
@@ -7497,4 +7829,136 @@ fn every_node_counts_a_pass_once_it_applied_the_cell_s_drop_by_cap() {
             "seed {seed}: {passed:?}, {leader:?} leads"
         );
     }
+}
+
+/// Every message on the way from `from` to `to`, in order.
+fn all_of(s: &mut Sim, from: u32, to: u32) {
+    while s.links.get(&(from, to)).is_some_and(|l| !l.is_empty()) {
+        s.deliver(from, to);
+    }
+}
+
+/// `k` ticks of node `n`, each with its round.
+fn ticks(s: &mut Sim, n: u32, k: u32) {
+    for _ in 0..k {
+        s.now += 10;
+        let now = s.clock(n);
+        s.core(n).mono = now;
+        s.tick(n, now);
+        s.round(n, false);
+    }
+}
+
+/// A cell of three, on links that keep their order, that node 2 leads.
+fn led_by_two() -> Sim {
+    for seed in 0..40 {
+        let mut s = Sim::new(seed);
+        s.in_order = true;
+        if s.settle() == 2 {
+            return s;
+        }
+    }
+    panic!("no seed of 40 has node 2 lead");
+}
+
+fn unseen(s: &mut Sim, all: u64, x: u32) {
+    let (a, f) = (s.core(x).applied, s.core(x).fresh());
+    assert!(
+        !(f && all > a),
+        "Unseen: all through {all}, node {x} shows {a}"
+    );
+}
+
+/// Why: what a node that led said of every member is its word only while it leads, in its term: one
+/// that has stepped down says how far it applied, which a follower that still takes it for its leader
+/// would take for what every member applied (rule `leader_word` of `CellDeleteAck`).
+#[test]
+fn a_deposed_leader_s_word_is_nobody_s() {
+    let mut s = led_by_two();
+    let (l, n, m) = (2, 0, 1);
+    (0..30).for_each(|_| s.turn(&[]));
+    s.append(l);
+    s.round(l, false);
+    all_of(&mut s, l, n);
+    all_of(&mut s, l, m);
+    s.round(n, false);
+    s.round(m, false);
+    all_of(&mut s, n, l);
+    all_of(&mut s, m, l);
+    ticks(&mut s, l, 1);
+    all_of(&mut s, l, m);
+    s.round(m, false);
+    s.core(m).barrier(u64::MAX);
+    s.round(m, false);
+    ticks(&mut s, n, 5);
+    ticks(&mut s, m, 5);
+    all_of(&mut s, n, m);
+    s.round(m, false);
+    all_of(&mut s, m, n);
+    s.round(n, false);
+    all_of(&mut s, l, n);
+    s.round(n, false);
+    s.now += 5;
+    all_of(&mut s, m, l);
+    all_of(&mut s, n, l);
+    s.round(l, false);
+    all_of(&mut s, l, m);
+    let all = s.core(m).done_by_all();
+    unseen(&mut s, all, n);
+}
+
+/// Why: a pre-vote is of a term that nobody is in yet: what it says a node may show is of no term
+/// that leads, and the node may take an answer of the old leader's after it (rule `terms` of
+/// `CellDeleteAck`).
+#[test]
+fn what_a_pre_vote_says_counts_in_no_term() {
+    let mut s = led_by_two();
+    let (l, m, n) = (2, 0, 1);
+    (0..30).for_each(|_| s.turn(&[]));
+    s.stop(m);
+    s.start(m);
+    for _ in 0..200 {
+        ticks(&mut s, l, 1);
+        all_of(&mut s, l, n);
+        s.round(n, false);
+        all_of(&mut s, n, l);
+        all_of(&mut s, n, m);
+        all_of(&mut s, m, n);
+        all_of(&mut s, l, m);
+        s.round(m, false);
+        all_of(&mut s, m, l);
+        s.round(l, false);
+        if s.core(m).applied == s.core(l).applied && s.core(m).leader() == Some(l) {
+            break;
+        }
+    }
+    s.core(m).barrier(u64::MAX);
+    s.round(m, false);
+    all_of(&mut s, m, l);
+    ticks(&mut s, l, 1);
+    all_of(&mut s, l, n);
+    s.round(n, false);
+    all_of(&mut s, n, l);
+    s.round(l, false);
+    let to = s.core(n).me;
+    s.core(l).raft.as_mut().unwrap().transfer_leader(to);
+    for _ in 0..4 {
+        s.round(l, false);
+        all_of(&mut s, l, n);
+        s.round(n, false);
+        all_of(&mut s, n, l);
+    }
+    ticks(&mut s, m, 6);
+    all_of(&mut s, m, n);
+    s.append(n);
+    for _ in 0..4 {
+        ticks(&mut s, n, 1);
+        all_of(&mut s, n, l);
+        s.round(l, false);
+        all_of(&mut s, l, n);
+    }
+    let all = s.core(n).done_by_all();
+    all_of(&mut s, l, m);
+    s.round(m, false);
+    unseen(&mut s, all, m);
 }

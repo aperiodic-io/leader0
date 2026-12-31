@@ -23,7 +23,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const IDX: &[u8; 8] = b"L0CIDX03";
-pub const SNAP: &[u8; 8] = b"L0CSNP25";
+pub const SNAP: &[u8; 8] = b"L0CSNP27";
+/// As `SNAP`, of a build whose limits have no cap on writer logs (`Limits::logs`): read as none.
+const UNCAPPED: &[u8; 8] = b"L0CSNP25";
+/// As `SNAP`, of a build whose rows say nothing of whether a stream is kept whole (`Stream::whole`): read as not.
+const UNWHOLE: &[u8; 8] = b"L0CSNP26";
 const IDX_HEAD: u64 = 72;
 pub const REC: usize = 64;
 pub const DIR: usize = 32;
@@ -223,11 +227,16 @@ pub fn get_rec(g: &mut Get) -> Result<Rec, Unread> {
     Ok(r)
 }
 
-/// A row: first whether a log of it holds a batch past a gap, and whether some went (`Stream::forgot`).
+/// A row: first whether a log of it holds a batch past a gap, whether some went (`Stream::forgot`), and
+/// whether it is kept whole (`Stream::whole`).
 /// (Public for the instruction gate's `snapshot_row` alone.)
 #[doc(hidden)]
 pub fn put_row(o: &mut Vec<u8>, s: &Stream) {
-    o.push(s.logs.iter().any(|l| !l.held.is_empty()) as u8 | (s.forgot as u8) << 1);
+    o.push(
+        s.logs.iter().any(|l| !l.held.is_empty()) as u8
+            | (s.forgot as u8) << 1
+            | (s.whole as u8) << 2,
+    );
     put_bytes(o, s.name.as_bytes());
     put_u64s(o, &[s.floor, s.bytes, s.from.0, s.from.1, s.looked]);
     [s.tail.0, s.next_lid, s.logs.len() as u32]
@@ -278,7 +287,8 @@ pub fn names(dir: &Path, of: BTreeSet<u128>) -> Result<BTreeMap<u128, String>> {
 
 fn get_row(b: &[u8], last: u32) -> Result<Stream, Unread> {
     let mut g = Get(b);
-    let forgot = g.u8()? & 2 != 0;
+    let flags = g.u8()?;
+    let (forgot, whole) = (flags & 2 != 0, flags & 4 != 0);
     let (name, floor, bytes) = (g.str()?, g.u64()?, g.u64()?);
     let (from, looked) = ((g.u64()?, g.u64()?), g.u64()?);
     let (seg, next_lid) = (g.u32()?, g.u32()?);
@@ -296,6 +306,7 @@ fn get_row(b: &[u8], last: u32) -> Result<Stream, Unread> {
         own: None,
         bytes,
         from,
+        whole,
     };
     for _ in 0..g.n(85)? {
         let (lid, writer) = (g.u32()?, g.str()?);
@@ -444,7 +455,10 @@ impl Rows {
         };
         let mut m = [0; 8];
         r.exact(&mut m)?;
-        ensure!(&m == SNAP, "corrupt: no snapshot this version reads");
+        ensure!(
+            [SNAP, UNWHOLE, UNCAPPED].contains(&&m),
+            "corrupt: no snapshot this version reads"
+        );
         r.head = r.part()?.context("corrupt: a snapshot with no head")?;
         Ok(r)
     }
@@ -1430,6 +1444,36 @@ mod model {
             prop_assert!(e.contains("this version reads"), "{}", e);
         }
 
+        /// Why: a build of before the cap on writer logs would read a snapshot that has one as if
+        /// it had none, and take batches that the others refuse: it is to refuse the file by name.
+        /// Its own snapshots have no cap to lose, and are read, so its nodes need no empty disk.
+        #[test]
+        fn a_snapshot_with_a_cap_is_not_one_of_before(cap in prop::option::of(0u64..20_000), upto in 1u64..1000) {
+            let dir = tempfile::tempdir().unwrap();
+            let p = name(dir.path(), "snap", 1);
+            let put = |magic: &[u8], logs| {
+                let mut t = Table::new(2);
+                t.left.limits.push((1, crate::table::Limits { logs, ..Default::default() }));
+                let mut head = vec![];
+                put_head(&mut head, &SnapHead { seg: 1, upto, term: 1, ..Default::default() }, &t);
+                let mut b = magic.to_vec();
+                put_bytes(&mut b, &head);
+                b.extend(NONE.to_le_bytes());
+                b.extend(xxhash_rust::xxh3::xxh3_64(&b).to_le_bytes());
+                std::fs::write(&p, b).unwrap();
+                load(&p).map(|(h, t)| (h.upto, t.left.limits))
+            };
+            let says = |logs| (upto, vec![(1, crate::table::Limits { logs, ..Default::default() })]);
+            prop_assert_ne!(SNAP, UNCAPPED);
+            prop_assert_eq!(put(SNAP, cap).unwrap(), says(cap));
+            prop_assert_eq!(put(UNCAPPED, None).unwrap(), says(None));
+            prop_assert_eq!(put(UNWHOLE, cap).unwrap(), says(cap));
+            for magic in [b"L0CSNP24", b"L0CSNP28"] {
+                let e = format!("{:#}", put(magic, cap).unwrap_err());
+                prop_assert!(e.contains("no snapshot this version reads"), "{}", e);
+            }
+        }
+
         /// Why: a snapshot and an index are bytes off a disk: one that is damaged is refused,
         /// wherever the damage is, and never read as another table.
         #[test]
@@ -1886,6 +1930,7 @@ mod model {
         put_head(&mut head, &h, &Table::new(2));
         let mut row = vec![];
         let s = Stream {
+            whole: false,
             from: (0, 0),
             name: "s".into(),
             floor: 0,
@@ -1912,6 +1957,31 @@ mod model {
         };
         let no = seal(dir.path(), (&wal.store, &Segs::default()), &h, &|_| true).unwrap_err();
         assert!(format!("{no:#}").contains("segment to come"), "{no:#}");
+    }
+
+    /// Why: a stream that is kept whole is so after a snapshot and a restart, whatever the node's config
+    /// says then, and one that is not stays so.
+    #[test]
+    fn a_row_keeps_whether_its_stream_is_kept_whole() {
+        for whole in [true, false] {
+            let s = Stream {
+                whole,
+                from: (0, 0),
+                name: "s".into(),
+                floor: 0,
+                tail: (2, NONE),
+                next_lid: 0,
+                logs: vec![].into(),
+                forgot: !whole,
+                looked: 0,
+                own: None,
+                bytes: 0,
+            };
+            let mut row = vec![];
+            put_row(&mut row, &s);
+            let got = get_row(&row, 2).unwrap();
+            assert_eq!((got.whole, got.forgot), (whole, !whole));
+        }
     }
 
     /// Why: a size that a damaged or a made-up file names must be an error, never an overflow
@@ -1969,6 +2039,7 @@ mod model {
             put_head(&mut head, &h, &Table::new(2));
             let mut row = vec![];
             let s = Stream {
+                whole: false,
                 from: (0, 0),
                 name: "s".into(),
                 floor: 0,

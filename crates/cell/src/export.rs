@@ -15,7 +15,11 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use leader0_export::config::NodeConfig;
 use leader0_export::config::StreamConfig;
-use leader0_export::export::{Exporter, Host, Next};
+use leader0_export::export::{Host, Next};
+use leader0_node_agents::export::Traces;
+
+/// The cell's exporter: the envelope, and the agents' kind `otel_traces` (`leader0_node_agents::export::Traces`).
+pub type Exporter = leader0_export::export::Exporter<Traces>;
 use leader0_export::pass::Unread;
 use leader0_export::summary::Db;
 use leader0_storage::Lsn;
@@ -55,7 +59,7 @@ pub fn check(cfg: &NodeConfig) -> Result<()> {
     if let Some((k, _)) = k.filter(|_| cfg.export.is_none()) {
         anyhow::bail!("stream {k:?} export: that takes the node's export");
     }
-    Ok(())
+    leader0_node_agents::export::check(cfg)
 }
 
 /// What an operator is told of the export's streams whose log is kept for less than the dedup
@@ -74,7 +78,7 @@ pub fn open(cfg: &NodeConfig) -> Result<Option<(Arc<Exporter>, Db)>> {
     let Some(of) = &cfg.export else {
         return Ok(None);
     };
-    let x = Exporter::open(of).context("export")?;
+    let x = Exporter::open_as(of).context("export")?;
     if let Some(w) = short_logs(cfg) {
         say(format_args!("{w}"));
     }
@@ -118,7 +122,12 @@ impl Export {
             .spawn(move || {
                 let mut led = None;
                 while !stopped.load(Relaxed) {
-                    rt.block_on(step(&its, &cell, &mut led));
+                    // (a pass that panicked starts afresh: it may have left what it led half done)
+                    if !crate::panics::guarded("an export's pass", || {
+                        rt.block_on(step(&its, &cell, &mut led))
+                    }) {
+                        led = None;
+                    }
                     std::thread::sleep(every);
                 }
             })?;
