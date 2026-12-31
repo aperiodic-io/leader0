@@ -1228,7 +1228,7 @@ async fn store(
                     e.downcast_ref(),
                     Some(OwnerRefused::Fenced(_) | OwnerRefused::Deleted(_))
                 );
-                if !(over || e.reclaim()) || again {
+                if !(over || e.reclaim() || e.not_sent()) || again {
                     return Err(failed(&e));
                 }
                 again = true;
@@ -2049,7 +2049,7 @@ async fn found(
 /// and this gateway's owner then reads on: once a restart of the node.
 fn reclaims(e: &anyhow::Error) -> bool {
     e.downcast_ref::<leader0_client::Error>()
-        .is_some_and(|e| e.reclaim() || e.refused().is_some())
+        .is_some_and(|e| e.reclaim() || e.not_sent() || e.refused().is_some())
 }
 
 /// `found`'s read, of a stream that holds `from`, which is where `at` is; `found` says whether
@@ -5174,7 +5174,7 @@ mod model {
         assert_eq!(proven(&held, (3, old), gone, t).await, Some(false));
         let mesh = leader0_client::Client::connect(&["tcp://127.0.0.1:1"], "t");
         let unreached = mesh.unwrap().own("s").await.err().unwrap();
-        assert!(unreached.reclaim(), "{unreached:#}");
+        assert!(unreached.not_sent(), "{unreached:#}");
         assert_eq!(
             proven(&held, (4, old), async { Err(unreached) }, t).await,
             None

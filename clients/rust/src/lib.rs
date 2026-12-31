@@ -108,12 +108,50 @@ impl Error {
         self.downcast_ref::<StillInFlight>().is_some()
     }
 
-    /// The node that runs an owner's claim holds it no more (it restarted: `reclaim`), or
-    /// cannot be reached (it was sent nothing): nothing of the request was stored, and the
-    /// caller claims again (`Client::own`), which fences the old claim.
+    /// The node that runs an owner's claim holds it no more (it restarted: `reclaim`):
+    /// nothing of the request was stored, and the caller claims again (`Client::own`), which
+    /// fences the old claim. A request no node could be dialled for is `not_sent`, not this.
     pub fn reclaim(&self) -> bool {
         let code = self.downcast_ref::<owned::OwnerAnswer>().map(|a| a.0);
-        code == Some(proto::OwnerCode::Reclaim) || self.downcast_ref::<mesh::NotSent>().is_some()
+        code == Some(proto::OwnerCode::Reclaim)
+    }
+
+    /// The request reached no node: its node could not be dialled, or its hello was refused
+    /// or unanswered. Nothing was applied, and the caller may send it again.
+    pub fn not_sent(&self) -> bool {
+        self.downcast_ref::<mesh::NotSent>().is_some()
+    }
+}
+
+#[cfg(test)]
+mod props_error_classes {
+    use super::*;
+
+    /// Why: `Reclaim` (the owner's node holds no claim) and `NotSent` (the request reached no
+    /// node) are separate classes in the taxonomy (ARCHITECTURE.md, Errors): `reclaim()` is
+    /// true only for the owner's `reclaim` answer, and `not_sent()` only for a request that
+    /// reached no node. They overlapped (gap G6), so a caller could not tell them apart.
+    #[test]
+    fn reclaim_and_not_sent_are_separate_classes() {
+        let reclaim = Error::from(anyhow::Error::new(owned::OwnerAnswer(
+            proto::OwnerCode::Reclaim,
+            0,
+        )));
+        assert!(reclaim.reclaim(), "reclaim answer: reclaim()");
+        assert!(!reclaim.not_sent(), "reclaim answer: not not_sent()");
+
+        let not_sent = Error::from(anyhow::Error::new(mesh::NotSent(anyhow::anyhow!(
+            "no node took the dial"
+        ))));
+        assert!(!not_sent.reclaim(), "NotSent: not reclaim()");
+        assert!(not_sent.not_sent(), "NotSent: not_sent()");
+
+        let other = Error::from(anyhow::Error::new(owned::OwnerAnswer(
+            proto::OwnerCode::SeqMismatch,
+            5,
+        )));
+        assert!(!other.reclaim(), "seq_mismatch: not reclaim()");
+        assert!(!other.not_sent(), "seq_mismatch: not not_sent()");
     }
 }
 

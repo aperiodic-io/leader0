@@ -27,7 +27,7 @@ One taxonomy. Each class says what the caller may do next.
 
 | Class | Meaning | The caller | Rust | Go | TypeScript | Python |
 |---|---|---|---|---|---|---|
-| `NotSent` (a `Transport`) | the request reached no node: its node could not be dialled, or its hello was refused or unanswered | may send it again: nothing was applied | `mesh::NotSent` | `notSent` (unexported) | `NotSentError` | `NotSent` |
+| `NotSent` (a `Transport`) | the request reached no node: its node could not be dialled, or its hello was refused or unanswered | may send it again: nothing was applied | `Error::not_sent()` | `notSent` (unexported) | `NotSentError` | `NotSent` |
 | `OutcomeUnknown` | it may be stored or applied, or not, and it is not sent again | reads to find out (`deletedBelow`, a read, a takeover) | `Error::outcome_unknown()` | `ErrOutcomeUnknown` | `OutcomeUnknownError` | `OutcomeUnknown` |
 | `StillInFlight` | a producer's oldest batch not settled by its deadline: kept, the oldest still, and sent again by the next `flush` or `sync` | calls `sync` again | `Error::still_in_flight()` | `ErrStillInFlight` | `StillInFlightError` | `StillInFlight` |
 | `Refused` | none of it is stored. `reason`: `conflict` (another batch holds its identity, ack 2), `rejected` (ack 4), `fenced` or `deleted` (an owner, with the `epoch`), `malformed`. A language may add a subclass a reason (`Conflict`, `OwnerRefused`) under `Refused` | opens another producer or owner | `Error::append_refused()`, `Error::refused()` | `ErrRefused`, `*Refused` | `RefusedError` (`reason`, `epoch`) | `Refused` (`reason`, `epoch`; `OwnerRefused` for an owner's) |
@@ -114,7 +114,6 @@ request that wrote this file.
 |---|---|---|---|
 | G1 | Go | `notSent` is unexported: a caller cannot tell `NotSent` from a request sent and unanswered (R5) | #8 |
 | G3 | Rust, Go | `Refused` says no `reason`: a conflict (ack 2) and a rejection (ack 4) read alike | #10 |
-| G6 | Rust | `Error::reclaim()` is true for `NotSent` as well, so the two classes overlap | #13 |
 | G7 | Go | an append's attempt whose node could not be dialled counts as maybe stored (`tries.settle` marks any error unknown), so a refusal after it is `ErrOutcomeUnknown`, and an append no node could be dialled for ends "outcome unknown", not `NotSent` (R5); no test holds R5 | #14 |
 | G8 | Rust | no test that a tail reopened from its cursor on another node loses and repeats nothing (R13) | #15 |
 | G9 | Rust, Go | no model test (a state machine against a reference under injected faults) of the producer's window, the mesh's retry and failover, or the reader's cursor (Go: no test of R12 at all) | #16 |

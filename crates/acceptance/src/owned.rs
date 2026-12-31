@@ -66,7 +66,7 @@ pub async fn reclaiming<T>(
 ) -> leader0_client::Result<T> {
     let o = w.owned.owners.get_mut(owner).expect("an owner");
     match op(o).await {
-        Err(e) if e.reclaim() => {
+        Err(e) if e.reclaim() || e.not_sent() => {
             let o = sdk(w).own(stream).await?;
             let o = w
                 .owned
