@@ -52,7 +52,6 @@ if py.exists():
     m = re.search(r'^__version__ = "([^"]+)"', init, re.M)
     if m:
         line("clients/python/src/leader0_client/__init__.py", m.group(1))
-line("clients/rust/src/testkit.rs IMAGE", re.search(r'pub const IMAGE: &str = "ghcr.io/aperiodic-io/leader0:([^"]+)"', (root / "clients/rust/src/testkit.rs").read_text()).group(1))
 EOF
 }
 
