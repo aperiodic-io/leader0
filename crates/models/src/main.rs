@@ -19,6 +19,7 @@ mod cell_cut;
 mod cell_dedup;
 mod cell_delete_ack;
 mod cell_delete_quiet;
+mod cell_delete_terms;
 mod cell_disk;
 mod cell_fork;
 mod cell_gap;
@@ -143,6 +144,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(cell_dedup::cases());
     out.extend(cell_delete_ack::cases());
     out.extend(cell_delete_quiet::cases());
+    out.extend(cell_delete_terms::cases());
     out.extend(cell_fork::cases());
     out.extend(cell_disk::cases());
     out.extend(cell_gap::cases());
@@ -249,6 +251,7 @@ mod tests {
                 ("cell_dedup", cell_dedup::cases().len(), 7),
                 ("cell_delete_ack", cell_delete_ack::cases().len(), 8),
                 ("cell_delete_quiet", cell_delete_quiet::cases().len(), 7),
+                ("cell_delete_terms", cell_delete_terms::cases().len(), 3),
                 ("cell_fork", cell_fork::cases().len(), 18),
                 ("cell_disk", cell_disk::cases().len(), 11),
                 ("cell_gap", cell_gap::cases().len(), 7),
