@@ -283,6 +283,8 @@ pub struct Mesh {
     pub more_gateways: Vec<(Child, u16)>,
     /// The bytes acknowledged by a timed step, and its seconds.
     pub acked: (u64, u64),
+    /// The last append error of a timed step, which a step that finds nothing acknowledged names.
+    pub append_error: Arc<std::sync::Mutex<String>>,
     /// A tenant's feed of several streams: its client, the feed, and the streams it
     /// asked for, each with the sequence of the next batch a step appends.
     pub follow: Option<Follow>,
@@ -475,7 +477,9 @@ impl Mesh {
             let deadline = Instant::now() + Duration::from_secs(20);
             let f = loop {
                 match self.client().call(i, Kind::Control, body.clone()).await {
-                    Err(e) if timed_out(&e) && Instant::now() < deadline => {}
+                    Err(e) if (timed_out(&e) || moving(&e)) && Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                     f => break f.expect("fetch"),
                 }
             };
@@ -3086,6 +3090,19 @@ pub fn tenant_batch(stream: &str, seq: u64, size: usize) -> Bytes {
 /// A call that timed out: the node said nothing, and a client asks again.
 pub fn timed_out(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains("rpc timeout")
+}
+
+/// The last `n` lines of `s`.
+fn tail(s: &str, n: usize) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// A cell's follower that has not applied the entry which opened the stream refuses it as moving
+/// (`leader0_cell::serve::MOVING`): a restore returns once the cell is open, not once every
+/// follower has caught up, so a read asks again.
+pub fn moving(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("the stream is being moved to another cell")
 }
 
 /// A node that has not yet confirmed its copy of the control plane's state.
@@ -6584,19 +6601,28 @@ pub async fn tenant_appends_through_two(
     let mc = w.tenants[&tenant].clone();
     let end = Instant::now() + Duration::from_secs(secs);
     let acked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    w.append_error = Arc::default();
+    let last = w.append_error.clone();
     // four writers a node, each appending back to back to a stream of its own; one refused
     // for the rate is retried by the client, on the node it names
     let writers = [a, b].into_iter().flat_map(|n| (0..4).map(move |c| (n, c)));
     let tasks: Vec<_> = writers
         .map(|(node, c)| {
             let (mc, acked, stream) = (mc.clone(), acked.clone(), format!("{tenant}/n{node}-{c}"));
+            let last = last.clone();
             tokio::spawn(async move {
                 let mut seq = 0;
                 while Instant::now() < end {
                     let b = tenant_batch(&stream, seq, 1000);
-                    if mc.append(node, &b, 2).await.is_ok() {
-                        acked.fetch_add(1000, Ordering::Relaxed);
-                        seq += 1;
+                    match mc.append(node, &b, 2).await {
+                        Ok(_) => {
+                            acked.fetch_add(1000, Ordering::Relaxed);
+                            seq += 1;
+                        }
+                        Err(e) => {
+                            *last.lock().unwrap() =
+                                format!("{stream} at {seq} through node {node}: {e:#}")
+                        }
                     }
                 }
             })
@@ -6620,10 +6646,20 @@ pub async fn held_to_one_rate(w: &mut Mesh, kib: u64) {
         bytes <= most,
         "{bytes} bytes in {secs} s at {rate} a second"
     );
-    assert!(
-        bytes >= rate * secs / 2,
-        "{bytes} bytes in {secs} s at {rate} a second"
-    );
+    if bytes < rate * secs / 2 {
+        // (what the writers last heard, and what each node said: a short count alone does not
+        // say whether the rate or the cluster held the tenant back)
+        let last = w.append_error.lock().unwrap().clone();
+        let logs: String = (0..w.n)
+            .map(|i| {
+                format!(
+                    "--- node {i} log (tail) ---\n{}\n",
+                    tail(&w.node_log(i), 60)
+                )
+            })
+            .collect();
+        panic!("{bytes} bytes in {secs} s at {rate} a second; last append error: {last}\n{logs}");
+    }
 }
 
 #[when(
@@ -8960,38 +8996,6 @@ pub async fn waits_for_none(w: &mut Mesh, node: usize, secs: u64) {
         assert!(Instant::now() < deadline, "node {node} still waits");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-#[then(
-    regex = r#"^a client asking node (\d+) to fork stream "([\w/-]+)" is told a fork is not in this build$"#
-)]
-pub async fn fork_not_in_build(w: &mut Mesh, i: usize, stream: String) {
-    let cf: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(w.root().join("cluster.json")).unwrap()).unwrap();
-    let addr: Addr = cf["nodes"][i].as_str().unwrap().parse().unwrap();
-    let t = Duration::from_secs(5);
-    let conn = leader0_wire::transport::connect(&addr, t).await.unwrap();
-    let hello = Hello {
-        token: cf["token"].as_str().unwrap().into(),
-        node_id: None,
-        incarnation: None,
-        protocol: None,
-    };
-    let hello = serde_json::to_vec(&hello).unwrap().into();
-    conn.call(Kind::Hello, hello, t).await.unwrap();
-    let fork = leader0_wire::proto::OwnerReq::Fork {
-        from: stream,
-        at: 0,
-        to: "acme/b".into(),
-        epoch: 1,
-    };
-    let body = leader0_wire::proto::encode_owner(&fork, &[]);
-    let said = conn.call(Kind::Owner, body, t).await;
-    let e = match said {
-        Ok(f) => String::from_utf8_lossy(&f.body).into_owned(),
-        Err(e) => e.to_string(),
-    };
-    assert!(e.contains("a fork is not in this build"), "{e}");
 }
 
 /// The first batch of the last writer, fetched from node `i` and parsed as a client does: the

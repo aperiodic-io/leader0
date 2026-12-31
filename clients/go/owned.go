@@ -242,9 +242,10 @@ func (o *Owner) Len() uint64 { return o.len }
 
 // Append appends events at the next sequence numbers: the first of them, once a majority of
 // the stream's nodes hold the log through it. A refused append (a *Refused: a newer owner, a
-// delete) stores nothing a reader will read. Any other failure (the node lost, an outcome it
-// does not know) is an outcome not known (ErrOutcomeUnknown, as every append of the owner after
-// it), which leaves the owner to take over again (a new Owner), and read.
+// delete) stores nothing a reader will read. One no node could be dialled for was sent nothing,
+// and the owner takes another (rule R8). Any other failure (the node lost, an outcome it does not
+// know) is an outcome not known (ErrOutcomeUnknown, as every append of the owner after it), which
+// leaves the owner to take over again (a new Owner), and read.
 func (o *Owner) Append(ctx context.Context, events []OwnedEvent) (uint64, error) {
 	return o.append(ctx, events, false)
 }
@@ -380,8 +381,9 @@ func (o *Owner) append(ctx context.Context, events []OwnedEvent, ckpt bool) (uin
 	r, _, err := o.cl.owner(ctx, o.node, req, b)
 	var answer *OwnerAnswer
 	switch {
-	case errors.As(err, &answer) && answer.Code != "unknown", errors.As(err, new(*Refused)):
-		// (refused: nothing stored, and the claim is over)
+	case errors.As(err, &answer) && answer.Code != "unknown", errors.As(err, new(*Refused)),
+		errors.As(err, new(notSent)): // (Client.owner's last: one that took the dial ends it there)
+		// (refused, the claim over, or no node dialled: nothing stored)
 		o.poisoned = false
 		return 0, err
 	case err != nil:
