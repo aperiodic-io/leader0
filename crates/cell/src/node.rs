@@ -22,7 +22,7 @@ use crate::tls::{self, Tls};
 use crate::wal::{Store, Writer};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use leader0_export::config::{NodeConfig, StreamConfig};
+use leader0_export::config::{NodeConfig, StreamConfig, cgroup_limit};
 use leader0_export::metrics::{Histogram, SECONDS};
 use leader0_export::recovery::Recovering;
 use leader0_export::recovery::Recovery;
@@ -62,7 +62,28 @@ const CONN_WAITS: usize = 1024;
 /// Held for all clients: past it, who has the most is closed, till it is less.
 // ponytail: the same on every machine; the memory's share once the node has a bound of its own
 const ALL_OUT: usize = if cfg!(test) { 128 << 20 } else { 1 << 30 };
+
+/// What the node holds for all clients at the most, given the memory its cgroup allows (`None`: no
+/// limit): an eighth of it, and no less than two frames of the most that a client may send, or one
+/// such frame would be shed; and `ALL_OUT` at the most. The frames that clients have begun and not
+/// finished are held too, and each of many connections may claim one the size of a frame.
+fn budget(limit: Option<u64>) -> usize {
+    match limit {
+        Some(l) => usize::try_from(l / 8)
+            .unwrap_or(ALL_OUT)
+            .clamp(2 * MAX_FRAME_BYTES, ALL_OUT),
+        None => ALL_OUT,
+    }
+}
 const MAX_HELLO: usize = 64 << 10;
+/// A frame that a client begun is due this long after it is let in, and `FRAME_RATE` more bytes a
+/// second: one that takes longer is closed, however it trickles.
+const FRAME_FLOOR: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(10)
+};
+const FRAME_RATE: usize = 256 << 10;
 /// Connections that have yet to say who they are, apart from the clients' `max_conns` and the peers': as many
 /// again, and no fewer than this.
 const STRANGERS: usize = 256;
@@ -179,6 +200,11 @@ pub struct Conn {
     /// It may have whole frames in hand: they wait for it to read its answers, or for its turn.
     held: bool,
     heard: Instant,
+    /// What of the node's bound a frame of it that is begun holds (`Node::reserve`), and when that
+    /// frame is due; or that it waits for its turn, and is not read till then.
+    reserved: usize,
+    due: Option<Instant>,
+    waiting: bool,
     /// Since when its socket took nothing of what is queued.
     stuck: Option<Instant>,
     dirty: bool,
@@ -239,6 +265,12 @@ impl Conn {
             + self.asks
             // (the parts of a frame; a page's request is `MAX_HELLO` at the most, and is what asks for this)
             + (!matches!(self.end, End::Http) as usize) * self.wire.text().len()
+    }
+
+    /// What it has the node hold of answers it did not read and requests that wait: `holds`, but for
+    /// the parts of a frame, which `Node::read` bounds and `FRAME_FLOOR` ends.
+    fn unread(&self) -> usize {
+        self.holds() - (!matches!(self.end, End::Http) as usize) * self.wire.text().len()
     }
 
     fn of_client(&self) -> bool {
@@ -525,6 +557,13 @@ pub struct Node {
     pub inflated: usize,
     /// Those with no hello yet, and where they are from, the oldest first.
     strangers: Strangers,
+    /// What it holds for all clients at the most (`budget`).
+    all_out: usize,
+    /// Of it, what the frames that clients have begun hold (`reserve`), and who waits for room, in order.
+    reserved: usize,
+    waiters: VecDeque<usize>,
+    /// When the frames' due times were last moved for what the node did not read (`defer_frames`).
+    deferred_at: Instant,
     /// More may have come than was accepted: to the listener, and to the metrics'.
     comes: [bool; 2],
     /// Appends applied, and not on all the disks their clients asked for.
@@ -626,6 +665,37 @@ pub struct Node {
     away: usize,
     /// It stops once it answered what it took.
     pub leaving: bool,
+}
+
+/// What a frame claims, of the bytes `text` it has begun with, if it is more than a page's request:
+/// what is reserved of the node's bound, whole, before the rest of it is read.
+fn big_claim(text: &[u8]) -> Option<usize> {
+    let claim = (text.first_chunk::<4>()).map(|b| u32::from_le_bytes(*b) as usize);
+    // (one past what a frame may be is refused when it is taken, and holds nothing)
+    claim.filter(|&n| (MAX_HELLO + 1..=MAX_FRAME_BYTES).contains(&n))
+}
+
+/// Whether a frame of `want` bytes fits where `reserved` is held of `out`: one that is alone always does,
+/// for a frame the most it may be is no more than the bound.
+fn fits(reserved: usize, want: usize, out: usize) -> bool {
+    reserved == 0 || reserved + want <= out
+}
+
+/// When a frame of `claim` bytes, let in at `now`, is due.
+fn due_at(now: Instant, claim: usize) -> Instant {
+    now + FRAME_FLOOR + Duration::from_secs((claim / FRAME_RATE) as u64)
+}
+
+/// Whether a connection that is `end`, last heard at `heard`, whose frame is `due`, is to be closed.
+fn silent(end: &End, heard: Instant, due: Option<Instant>, now: Instant) -> bool {
+    match end {
+        End::New(at) | End::Asked(at, _) | End::Dialled(_, at) => {
+            now - *at > Duration::from_secs(5)
+        }
+        End::Http => now - heard > Duration::from_secs(5),
+        End::Peer(_) => now - heard > Duration::from_secs(3),
+        _ => due.is_some_and(|at| now > at),
+    }
 }
 
 pub fn say(what: std::fmt::Arguments) {
@@ -995,6 +1065,8 @@ pub fn run(
 ) -> Result<Option<anyhow::Error>> {
     check(&cfg)?;
     let mut n = Node::new(cfg, shares, room, archive)?;
+    // (a test's node has no limit of its own: the bound its scenarios know)
+    n.size_to(cgroup_limit().filter(|_| !cfg!(test)));
     let failed = loop {
         match stop() {
             Stop::No => {}
@@ -1183,6 +1255,11 @@ impl Node {
             + self.waits.len()
     }
 
+    /// Has the node hold at most what `budget` says of the memory it may use.
+    fn size_to(&mut self, limit: Option<u64>) {
+        self.all_out = budget(limit);
+    }
+
     fn new(cfg: NodeConfig, shares: Shares, room_of: Room, archive: Archived) -> Result<Node> {
         let tls = cfg.tls.as_ref().map(Tls::open).transpose()?.map(Arc::new);
         let local = crate::edition::open(&cfg)?;
@@ -1336,6 +1413,10 @@ impl Node {
             frames: FxHashMap::default(),
             inflated: 0,
             strangers: Strangers::default(),
+            all_out: ALL_OUT,
+            reserved: 0,
+            waiters: VecDeque::new(),
+            deferred_at: now(),
             comes: [false; 2],
             pend: vec![],
             parked: BTreeMap::new(),
@@ -1574,6 +1655,15 @@ impl Node {
     /// As much was decompressed, or made, in this turn as is in one: the clients' next is of the turns after.
     fn over(&self) -> bool {
         self.inflated > INFLATE || self.made > CONN_OUT
+    }
+
+    /// While this node holds more than it takes, clients are not read: that is no fault of a client's, and
+    /// the frame it began is due `by` later for each stretch of it.
+    fn defer_frames(&mut self, by: Duration) {
+        // (the loop itself stopped for longer than its tick, or this node holds more than it takes)
+        let stalled = by > Duration::from_secs(1) || self.full();
+        (self.conns.values_mut().filter(|c| stalled || c.stopped()))
+            .for_each(|c| c.due = c.due.map(|d| d + by));
     }
 
     /// As much is in hand as is taken: clients wait.
@@ -2086,14 +2176,9 @@ impl Node {
             self.asks = true;
         }
         if every(500) {
-            let dead = |c: &Conn| match c.end {
-                End::New(at) | End::Asked(at, _) | End::Dialled(_, at) => {
-                    self.now - at > Duration::from_secs(5)
-                }
-                End::Http => self.now - c.heard > Duration::from_secs(5),
-                End::Peer(_) => self.now - c.heard > Duration::from_secs(3),
-                _ => false,
-            };
+            let by = self.now - std::mem::replace(&mut self.deferred_at, self.now);
+            self.defer_frames(by);
+            let dead = |c: &Conn| silent(&c.end, c.heard, c.due, self.now);
             let dead: Vec<_> = (self.conns.iter().filter(|c| dead(c.1)))
                 .map(|c| *c.0)
                 .collect();
@@ -2192,6 +2277,9 @@ impl Node {
             own: 0,
             held: false,
             heard: self.now,
+            reserved: 0,
+            due: None,
+            waiting: false,
             stuck: None,
             dirty: false,
             shown: None,
@@ -2208,6 +2296,11 @@ impl Node {
         let Some(mut c) = self.conns.remove(&t) else {
             return;
         };
+        self.reserved -= c.reserved;
+        if c.waiting {
+            self.waiters.retain(|&w| w != t);
+        }
+        self.admit();
         let _ = self.poll.registry().deregister(&mut c.wire.sock);
         // (what is asked for it still is not read for, and goes)
         c.room.queued.store(usize::MAX, Relaxed);
@@ -2451,6 +2544,13 @@ impl Node {
             let c = self.conns.get_mut(&t);
             let Some(c) = c else { continue };
             let client = c.end.is_client();
+            if c.waiting {
+                // (not read, nor asked for again, till its turn: and who has gone is let go)
+                if c.wire.ended {
+                    self.close(t, "it closed");
+                }
+                continue;
+            }
             // (who has yet to say that it is a peer has nothing decompressed)
             let full = full || over && client;
             let peer = matches!(c.end, End::Peer(_) | End::Dialled(..));
@@ -2499,6 +2599,10 @@ impl Node {
                 false if matches!(c.end, End::New(_)) => {
                     c.wire.fill(&mut self.scratch[..MAX_HELLO], 1)
                 }
+                // (while a big frame is in, one that holds no room reads no more than a head and a page)
+                false if client && c.reserved == 0 && self.reserved > 0 => {
+                    c.wire.fill(&mut self.scratch[..MAX_HELLO], 1)
+                }
                 false => c.wire.fill(&mut self.scratch, TURN),
             };
             let owes = c.wire.owes();
@@ -2517,17 +2621,72 @@ impl Node {
             if owes {
                 self.dirt(t);
             }
+            if client {
+                self.reserve(t);
+            }
             match open {
                 Ok(true) => {}
                 // (what it has not been answered may be done or not, so also what is in hand still)
                 Ok(false) => self.close(t, "it closed"),
                 Err(e) => self.close(t, &e.to_string()),
             }
-            if self.conns.get(&t).is_some_and(|c| c.wire.readable) {
+            // (one that waits is not asked for again: it is let in, or let go)
+            if (self.conns.get(&t)).is_some_and(|c| c.wire.readable && !c.waiting) {
                 self.ready.push(t);
             }
         }
         Ok(())
+    }
+
+    /// Holds of the node's bound, for client `t`, what the frame it has begun claims, whole, before the
+    /// rest of it is read: one that does not fit waits its turn (first come, first served) and is not
+    /// read, so that what is let in can always be finished and let go. A page's request is none.
+    fn reserve(&mut self, t: usize) {
+        // (it may be gone: what it sent was refused)
+        if let Some(c) = self.conns.get_mut(&t) {
+            let want = big_claim(c.wire.text()).filter(|_| c.end.is_client());
+            // (one that holds or waits for a frame has it till it is whole: `take`)
+            if want.is_some() && c.reserved == 0 && !c.waiting {
+                c.waiting = true;
+                self.waiters.push_back(t);
+            }
+            self.admit();
+        }
+    }
+
+    /// Lets in those that wait, in order, while their frames fit, and no payer has more than half the bound.
+    /// Known limits: several payers that fill the bound with claims they do not send can delay others for
+    /// rounds of a frame's due time, and the due time of a client that is not read (`stopped`) is moved
+    /// for as long as it is so, which only `shed` ends.
+    fn admit(&mut self) {
+        if self.waiters.is_empty() {
+            return;
+        }
+        let mut held = FxHashMap::<Payer, usize>::default();
+        (self.conns.values().filter(|c| c.reserved > 0))
+            .for_each(|c| *held.entry(c.end.pays()).or_default() += c.reserved);
+        let cap = self.all_out / 2;
+        let mut i = 0;
+        while let Some(&t) = self.waiters.get(i) {
+            // (`close` takes who goes out of the line)
+            let c = (self.conns.get_mut(&t)).expect("one that waits is a connection");
+            let (want, payer) = (big_claim(c.wire.text()).unwrap_or(0), c.end.pays());
+            // (one that pays has no more than a half of the bound: the others pass it, in their order)
+            if !fits(held.get(&payer).copied().unwrap_or(0), want, cap) {
+                i += 1;
+                continue;
+            }
+            // (and what does not fit the room that is left is waited for, by all behind it)
+            if !fits(self.reserved, want, self.all_out) {
+                break;
+            }
+            self.waiters.remove(i);
+            self.reserved += want;
+            *held.entry(payer).or_default() += want;
+            (c.waiting, c.reserved, c.due) = (false, want, Some(due_at(self.now, want)));
+            c.wire.came(false);
+            self.ready.push(t);
+        }
     }
 
     /// The frames that `t` has whole.
@@ -2555,6 +2714,9 @@ impl Node {
             let Some(f) = c.wire.frame(most)? else {
                 return Ok(());
             };
+            // (a frame that is whole holds nothing: what follows it is begun again)
+            self.reserved -= std::mem::take(&mut c.reserved);
+            c.due = None;
             match c.end.clone() {
                 End::New(_) => self.greet(t, f)?,
                 End::Dialled(n, _) => {
@@ -2748,6 +2910,12 @@ impl Node {
         }
     }
 
+    /// Held for all clients, but for the parts of frames.
+    fn unread_all(&self) -> usize {
+        let clients = self.conns.values().filter(|c| c.of_client());
+        clients.map(Conn::unread).sum()
+    }
+
     /// Held for all clients.
     fn unsent(&self) -> usize {
         let clients = self.conns.values().filter(|c| c.of_client());
@@ -2757,20 +2925,21 @@ impl Node {
     /// Closes clients of whoever has the node hold the most, while it is too much together: by who pays, or many
     /// connections of one that read nothing would have another closed for one large answer.
     fn shed(&mut self) {
-        let mut sum = self.unsent();
-        if sum <= ALL_OUT {
+        let mut sum = self.unread_all();
+        let most = self.all_out;
+        if sum <= most {
             return;
         }
         let mut of = FxHashMap::<Payer, usize>::default();
         let clients = || self.conns.iter().filter(|(_, c)| c.of_client());
-        clients().for_each(|(_, c)| *of.entry(c.end.pays()).or_default() += c.holds());
+        clients().for_each(|(_, c)| *of.entry(c.end.pays()).or_default() += c.unread());
         // (who holds nothing is not closed for it, whoever it pays with)
         let mut all: Vec<_> = clients()
-            .filter(|(_, c)| c.holds() > 0)
-            .map(|(&t, c)| (of[&c.end.pays()], c.holds(), t))
+            .filter(|(_, c)| c.unread() > 0)
+            .map(|(&t, c)| (of[&c.end.pays()], c.unread(), t))
             .collect();
         all.sort_unstable();
-        while let Some((_, n, t)) = all.pop().filter(|_| sum > ALL_OUT) {
+        while let Some((_, n, t)) = all.pop().filter(|_| sum > most) {
             say!(
                 "a client is closed: {n} bytes of answers it did not read, and requests that wait, are held for it, and {sum} for all"
             );
