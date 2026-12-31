@@ -600,8 +600,8 @@ and `leased` in `core::model_cell` (no node that shows what it has applied less 
 says every member did, after every step of every seed). Why skipping a member by when the leader last heard it is safe under one-way loss: a
 member's lease is only ever Raft's answer to its own ReadIndex, counted from when it asked (`Core::named`),
 so the leader heard every ask that gave one (rule `asks`; `MC_delete_ack_by_heartbeat` is a lease
-that the leader's word alone would give, and fails). Not in it: a change of leader (a new leader
-counts each member as heard when it began to lead, and what an old one said is of its time); a
+that the leader's word alone would give, and fails). Not in it: a change of leader, which is
+`CellDeleteTerms` (below); a
 clock slower than a step a lease (the margin of `SILENT` is a tenth of a lease, `CellLease` has the
 lease's own bound); and what a member applied is said at its next message to the leader, so a delete is
 answered a heartbeat or two later than before (a tick, 10 ms, each).
@@ -639,6 +639,25 @@ of no term, says nothing of it). A floor above 0 waits for the newest delete the
 append refused for a floor, and an owner's floor, say that a stream was deleted before every node
 hides it; they show none of its events, and a reader that reads it then may still get them from a node
 behind for the rest of a lease.
+
+### Across a change of leader: `CellDeleteTerms` (`crates/models/src/cell_delete_terms.rs`)
+
+`CellDeleteAck` and `CellDeleteQuiet` have one leader. Review found two ways a change of leader
+broke `Unseen`, each reproduced in `core::model_cell` with links that keep their order and only delay:
+a node that had stepped down said how far it applied in the field that a follower still on it took for
+the leader's word; and a pre-vote, which carries the term the node asks for and is not in, had the new
+leader count what it said it may show as of its own term, though the node could still take an answer of
+the old leader's. Now a leader's word is a field of its own (`Shows::all`), set only while the sender
+leads and taken only of its leader in the follower's own term; and what a member may show is taken only
+of a message of the leader's term that is no pre-vote's, or its answer (`Core::heard`).
+
+| Model | Invariant | Rules (each off fails it) | Bound |
+|---|---|---|---|
+| `CellDeleteTerms` | `Unseen` | `leader_word`, `terms` | an old leader that may step down, a new one that may take the lead, the node that answers (a follower of the old one) and a member whose answer from the old leader, of before the commit, is on its way; the member may ask for a pre-vote, and joins the new term |
+
+The code's checks: `core::model_cell::a_deposed_leader_s_word_is_nobody_s` and
+`what_a_pre_vote_says_counts_in_no_term` (each failed first, `Unseen`). Not in it: more than one change
+of leader at a time, and leases themselves across terms (`CellLease`).
 
 ## What an edition hears of the cell's log: `edition::State`
 

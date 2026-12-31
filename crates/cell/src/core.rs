@@ -80,6 +80,7 @@ impl From<Shows> for Heard {
             from,
             seen,
             run,
+            ..
         } = s;
         Heard {
             done,
@@ -1235,10 +1236,11 @@ impl<R> Core<R> {
     }
 
     /// What this node says with each of Raft's messages (`Peer::Raft`).
-    fn says_shows(&mut self, done: u64) -> Shows {
+    fn says_shows(&mut self, all: u64) -> Shows {
         self.pass();
         Shows {
-            done,
+            done: self.applied,
+            all,
             from: self.shows(),
             seen: self.seen(),
             run: self.run ^ self.me,
@@ -2282,6 +2284,10 @@ impl<R> Core<R> {
                 // (rule `covers`: a member's question that a leader answers names what it has committed now
                 // or more, Raft's ReadIndex)
                 let term = m.term;
+                let pre = matches!(
+                    m.get_msg_type(),
+                    MessageType::MsgRequestPreVote | MessageType::MsgRequestPreVoteResponse
+                );
                 let asked = (m.get_msg_type() == MessageType::MsgReadIndex)
                     .then(|| m.entries.first())
                     .flatten()
@@ -2304,16 +2310,21 @@ impl<R> Core<R> {
                 }
                 if r.raft.leader_id == from {
                     self.said = (synced, full);
-                    self.said_done = shows.done;
+                }
+                // (rule `leader_word`: of its leader, in its term; one that stepped down says 0)
+                let lead = r.raft.leader_id == from && r.raft.state != StateRole::Leader;
+                if lead && term == r.raft.term {
+                    self.said_done = shows.all;
                 }
                 // (rule `after_apply`: what a member says it applied. One that leads says what all did, never
                 // more than it applied. What it may show is of the term it said it in, `CellDeleteQuiet`)
                 if r.raft.state == StateRole::Leader {
                     let was = self.heard_done.get(&from).copied().unwrap_or_default();
-                    // (a ReadIndex is of no term: what it says it may show is kept from before)
-                    let of = match term {
-                        0 => was,
-                        _ => Heard {
+                    // (a ReadIndex is of no term, a pre-vote of one the member is not in yet: what it
+                    // says it may show is kept from before, rule `terms` of `CellDeleteTerms`)
+                    let of = match term == r.raft.term && !pre {
+                        false => was,
+                        true => Heard {
                             term,
                             ..shows.into()
                         },
@@ -2618,7 +2629,8 @@ impl<R> Core<R> {
             return vec![];
         };
         let done = Shows {
-            done: self.done_by_all(),
+            done: self.applied,
+            all: self.done_by_all(),
             from: self.shows(),
             seen: self.asking.front().map_or(self.barriers, |a| a.0 - 1),
             run: self.run ^ self.me,
@@ -2798,11 +2810,12 @@ impl<R> Core<R> {
         if r.raft.state == StateRole::Leader && self.leads_since.0 != r.raft.term {
             self.leads_since = (r.raft.term, self.mono);
         }
-        let done = match r.raft.state == StateRole::Leader {
+        // (rule `leader_word` of `CellDeleteTerms`: a leader's word, only while it leads)
+        let all = match r.raft.state == StateRole::Leader {
             true => self.done_by_all(),
-            false => self.applied,
+            false => 0,
         };
-        let done = self.says_shows(done);
+        let done = self.says_shows(all);
         let Some(r) = &self.raft else { return };
         let (synced, full) = match r.raft.state == StateRole::Leader {
             true => {

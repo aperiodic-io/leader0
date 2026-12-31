@@ -7825,3 +7825,135 @@ fn every_node_counts_a_pass_once_it_applied_the_cell_s_drop_by_cap() {
         );
     }
 }
+
+/// Every message on the way from `from` to `to`, in order.
+fn all_of(s: &mut Sim, from: u32, to: u32) {
+    while s.links.get(&(from, to)).is_some_and(|l| !l.is_empty()) {
+        s.deliver(from, to);
+    }
+}
+
+/// `k` ticks of node `n`, each with its round.
+fn ticks(s: &mut Sim, n: u32, k: u32) {
+    for _ in 0..k {
+        s.now += 10;
+        let now = s.clock(n);
+        s.core(n).mono = now;
+        s.tick(n, now);
+        s.round(n, false);
+    }
+}
+
+/// A cell of three, on links that keep their order, that node 2 leads.
+fn led_by_two() -> Sim {
+    for seed in 0..40 {
+        let mut s = Sim::new(seed);
+        s.in_order = true;
+        if s.settle() == 2 {
+            return s;
+        }
+    }
+    panic!("no seed of 40 has node 2 lead");
+}
+
+fn unseen(s: &mut Sim, all: u64, x: u32) {
+    let (a, f) = (s.core(x).applied, s.core(x).fresh());
+    assert!(
+        !(f && all > a),
+        "Unseen: all through {all}, node {x} shows {a}"
+    );
+}
+
+/// Why: what a node that led said of every member is its word only while it leads, in its term: one
+/// that has stepped down says how far it applied, which a follower that still takes it for its leader
+/// would take for what every member applied (rule `leader_word` of `CellDeleteAck`).
+#[test]
+fn a_deposed_leader_s_word_is_nobody_s() {
+    let mut s = led_by_two();
+    let (l, n, m) = (2, 0, 1);
+    (0..30).for_each(|_| s.turn(&[]));
+    s.append(l);
+    s.round(l, false);
+    all_of(&mut s, l, n);
+    all_of(&mut s, l, m);
+    s.round(n, false);
+    s.round(m, false);
+    all_of(&mut s, n, l);
+    all_of(&mut s, m, l);
+    ticks(&mut s, l, 1);
+    all_of(&mut s, l, m);
+    s.round(m, false);
+    s.core(m).barrier(u64::MAX);
+    s.round(m, false);
+    ticks(&mut s, n, 5);
+    ticks(&mut s, m, 5);
+    all_of(&mut s, n, m);
+    s.round(m, false);
+    all_of(&mut s, m, n);
+    s.round(n, false);
+    all_of(&mut s, l, n);
+    s.round(n, false);
+    s.now += 5;
+    all_of(&mut s, m, l);
+    all_of(&mut s, n, l);
+    s.round(l, false);
+    all_of(&mut s, l, m);
+    let all = s.core(m).done_by_all();
+    unseen(&mut s, all, n);
+}
+
+/// Why: a pre-vote is of a term that nobody is in yet: what it says a node may show is of no term
+/// that leads, and the node may take an answer of the old leader's after it (rule `terms` of
+/// `CellDeleteAck`).
+#[test]
+fn what_a_pre_vote_says_counts_in_no_term() {
+    let mut s = led_by_two();
+    let (l, m, n) = (2, 0, 1);
+    (0..30).for_each(|_| s.turn(&[]));
+    s.stop(m);
+    s.start(m);
+    for _ in 0..200 {
+        ticks(&mut s, l, 1);
+        all_of(&mut s, l, n);
+        s.round(n, false);
+        all_of(&mut s, n, l);
+        all_of(&mut s, n, m);
+        all_of(&mut s, m, n);
+        all_of(&mut s, l, m);
+        s.round(m, false);
+        all_of(&mut s, m, l);
+        s.round(l, false);
+        if s.core(m).applied == s.core(l).applied && s.core(m).leader() == Some(l) {
+            break;
+        }
+    }
+    s.core(m).barrier(u64::MAX);
+    s.round(m, false);
+    all_of(&mut s, m, l);
+    ticks(&mut s, l, 1);
+    all_of(&mut s, l, n);
+    s.round(n, false);
+    all_of(&mut s, n, l);
+    s.round(l, false);
+    let to = s.core(n).me;
+    s.core(l).raft.as_mut().unwrap().transfer_leader(to);
+    for _ in 0..4 {
+        s.round(l, false);
+        all_of(&mut s, l, n);
+        s.round(n, false);
+        all_of(&mut s, n, l);
+    }
+    ticks(&mut s, m, 6);
+    all_of(&mut s, m, n);
+    s.append(n);
+    for _ in 0..4 {
+        ticks(&mut s, n, 1);
+        all_of(&mut s, n, l);
+        s.round(l, false);
+        all_of(&mut s, l, n);
+    }
+    let all = s.core(n).done_by_all();
+    all_of(&mut s, l, m);
+    s.round(m, false);
+    unseen(&mut s, all, m);
+}

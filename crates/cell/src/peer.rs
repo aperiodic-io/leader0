@@ -90,8 +90,11 @@ pub enum Peer {
 /// crates/models/src/cell_delete_quiet.rs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Shows {
-    /// How far it applied the log; a leader: how far every member that may show what it has did.
+    /// How far it applied the log; and as a leader, in the term of the message, how far every member
+    /// that may show what it has did (0 from one that does not lead: rule `leader_word` of
+    /// `CellDeleteTerms`).
     pub done: u64,
+    pub all: u64,
     /// The least entry of what it may show, now or once it applied what an answer named
     /// (`Core::shows`): none (`u64::MAX`) while it holds no lease and waits for none.
     pub from: u64,
@@ -104,7 +107,7 @@ pub struct Shows {
 /// A frame's body in pieces, so that an entry's bytes are not copied.
 pub type Parts = Vec<Bytes>;
 
-const MSG: usize = 1 + 4 + 1 + 17 * 8 + 1;
+const MSG: usize = 1 + 4 + 1 + 18 * 8 + 1;
 
 fn put_entry(head: &mut Vec<u8>, e: &Entry) {
     head.push(e.get_entry_type() as u8);
@@ -142,6 +145,7 @@ impl Peer {
                     *synced,
                     *full,
                     done.done,
+                    done.all,
                     done.from,
                     done.seen,
                     done.run,
@@ -221,7 +225,7 @@ impl Peer {
                 let mut m = Message::default();
                 let t = g.u8()? as i32;
                 m.set_msg_type(kind_of(t).context("a message of an unknown kind")?);
-                let mut x = [0; 17];
+                let mut x = [0; 18];
                 for x in &mut x {
                     *x = g.u64()?;
                 }
@@ -248,13 +252,14 @@ impl Peer {
                 }
                 ensure!(at == b.len(), "more than a peer's message");
                 m.entries = es.into();
-                let (done, from, seen, run) = (x[13], x[14], x[15], x[16]);
+                let (done, all, from, seen, run) = (x[13], x[14], x[15], x[16], x[17]);
                 Peer::Raft(
                     Box::new(m),
                     x[11],
                     x[12],
                     Shows {
                         done,
+                        all,
                         from,
                         seen,
                         run,
@@ -437,7 +442,7 @@ mod props {
             }).collect();
             m.entries = es.clone().into();
             let p = match which {
-                0 => Peer::Raft(Box::new(m), x[0], x[1], Shows { done: x[2], from: x[3], seen: x[4], run: x[5] }),
+                0 => Peer::Raft(Box::new(m), x[0], x[1], Shows { done: x[2], all: x[6], from: x[3], seen: x[4], run: x[5] }),
                 1 => Peer::Have(es.into_iter().next().unwrap_or_default()),
                 // (a part of no bytes is a frame's piece of none)
                 2 => Peer::Kept(x[0], streams, es.into_iter().map(|e| (e.index as u32, e.data)).collect()),
