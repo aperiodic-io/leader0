@@ -540,10 +540,25 @@ pub async fn refused_written(w: &mut Mesh, owner: String, stream: String, node: 
 
 #[when(regex = r#"^owner "(\w+)" takes stream "([\w/-]+)" over through node (\d+)$"#)]
 pub async fn takes_over_on(w: &mut Mesh, owner: String, stream: String, node: usize) {
-    let (mc, epoch) = (sdk(w).mesh().clone(), leader0_client::epoch_nanos());
-    let o = Owner::takeover_on(mc, node, &stream, epoch).await;
-    let o = o.unwrap_or_else(|e| panic!("{owner} taking {stream} over: {e:#}"));
+    let mc = sdk(w).mesh().clone();
+    // (a node just stopped may have led the cell: the claim that came to no majority in time is
+    // "may be done or not", and goes again, at a later epoch, through the election)
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let o = loop {
+        let epoch = leader0_client::epoch_nanos();
+        match Owner::takeover_on(mc.clone(), node, &stream, epoch).await {
+            Err(e) if undecided(&e) && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            r => break r.unwrap_or_else(|e| panic!("{owner} taking {stream} over: {e:#}")),
+        }
+    };
     w.owned.owners.insert(owner, o);
+}
+
+/// A claim the cell did not answer in time: it may be done or not.
+fn undecided(e: &leader0_client::Error) -> bool {
+    format!("{e:#}").contains("it may be done or not")
 }
 
 /// A few milliseconds, then node `node` killed: while what runs beside it is mid-flight.
