@@ -911,3 +911,46 @@ fn a_node_reads_a_log_whose_start_retention_took() {
     assert!(said.text().contains(BEGINS), "{}", said.text());
     assert_eq!(export_ids(&n).1.get(&log("a")), Some(&600));
 }
+
+/// Why: a restarted node holds the ids of what it exported from its own list, not from its log:
+/// a log whose start retention took still says a copy is one.
+#[test]
+fn a_restart_holds_the_ids_of_a_log_retention_took_the_start_of() {
+    // (retention is on from the restart: the first pass reads the log whole)
+    let on = std::sync::Arc::new(AtomicBool::new(false));
+    let keep = on.clone();
+    let mut n = Rig::open_with(
+        "delta",
+        serde_json::json!({ "dedup_window_ms": 60_000 }),
+        &["s"],
+        None,
+        move |c| {
+            c.tail_cache_bytes = 0;
+            c.retention_interval_ms = 20;
+            c.segment_size = 16 << 10;
+            if keep.load(Relaxed) {
+                c.streams.get_mut("s").unwrap().retention_bytes = Some(1000);
+            }
+        },
+    );
+    append_at(&mut n, "a", 0, b"k");
+    for seq in 1..600 {
+        append_at(&mut n, "a", seq, b"");
+    }
+    copies(&mut n, 0);
+    assert_eq!(rows(&n), 600);
+    on.store(true, Relaxed);
+    let mut n = n.reopen();
+    let start = |n: &Rig<Cell>| {
+        crate::read::View::of(&n.n.core.table, "s", |l| (0, l.next))
+            .and_then(|v| v.records(&n.n.core.segs).ok())
+            .and_then(|(r, _)| r.first().map(|r| r.first))
+    };
+    let t = std::time::Instant::now();
+    while !start(&n).is_some_and(|f| f > 0) {
+        n.n.turn().unwrap();
+        assert!(t.elapsed().as_secs() < 30, "retention took nothing");
+    }
+    append(&mut n, "b", b"k");
+    copies(&mut n, 1);
+}
