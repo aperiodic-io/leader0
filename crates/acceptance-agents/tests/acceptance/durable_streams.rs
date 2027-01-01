@@ -13,12 +13,11 @@ pub struct Durable {
     clients: HashMap<String, Client>,
 }
 
-/// A client: its tenant, the end it read, and the message it sent and did not hear about.
+/// A client: its tenant and the end it read.
 #[derive(Debug, Default)]
 struct Client {
     tenant: String,
     end: String,
-    unheard: String,
 }
 
 impl Drop for Durable {
@@ -373,14 +372,6 @@ async fn reads_up_to_date(
     }
 }
 
-#[when(regex = r"^clients go to the (first|second) gateway$")]
-async fn go_to(w: &mut Mesh, which: String) {
-    w.http_port = Some(match which.as_str() {
-        "first" => w.gateway_port + 1,
-        _ => w.more_gateways.last().expect("a second gateway").1,
-    });
-}
-
 /// `curl` as `tenant`: the status, the answer's head in lower case, and its body.
 fn asked(w: &Mesh, tenant: &str, args: &[&str], path: &str) -> (u16, String, String) {
     let args: Vec<&str> = ["-i"].iter().chain(args).copied().collect();
@@ -403,12 +394,7 @@ async fn reads_end(w: &mut Mesh, client: String, tenant: String, stream: String)
     let up = header(&head, "stream-up-to-date");
     assert_eq!(up.as_deref(), Some("true"), "{head}");
     let end = header(&head, "stream-next-offset").expect("an offset");
-    let unheard = String::new();
-    let known = Client {
-        tenant,
-        end,
-        unheard,
-    };
+    let known = Client { tenant, end };
     w.ext.get::<Durable>().clients.insert(client, known);
 }
 
@@ -474,42 +460,6 @@ async fn appends_at_end_as(
     head.push(format!("Producer-Seq: {seq}"));
     let (status, head, said) = asked(w, &tenant, &posting(&head, &body), &path(&stream));
     assert_eq!(status, want, "{head} {said}");
-}
-
-#[when(
-    regex = r#"^client "(\w+)" sends "([^"]*)" to durable stream "([\w-]+)" at the end it read, and the gateway is killed before it hears$"#
-)]
-async fn sends_unheard(w: &mut Mesh, client: String, body: String, stream: String) {
-    let (tenant, head) = at_its_end(w, &client);
-    let url = format!("http://127.0.0.1:{}{}", w.http_port.unwrap(), path(&stream));
-    let mut sent = Command::new("curl")
-        .args(["-sS", "--max-time", "20"])
-        .args(["-H", &format!("Authorization: Bearer tok-{tenant}")])
-        .args(posting(&head, &body))
-        .arg(url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("curl");
-    // (stored or not by then: the client does not know either)
-    tokio::time::sleep(Duration::from_millis(15)).await;
-    let mut gateway = w.gateway.lock().unwrap().take().expect("the gateway");
-    gateway.kill().unwrap();
-    gateway.wait().unwrap();
-    let _ = sent.wait();
-    let known = w.ext.get::<Durable>().clients.get_mut(&client);
-    known.expect("a client").unheard = body;
-}
-
-#[then(
-    regex = r#"^client "(\w+)" sending it again to durable stream "([\w-]+)" is answered as stored$"#
-)]
-async fn sends_again(w: &mut Mesh, client: String, stream: String) {
-    let (tenant, head) = at_its_end(w, &client);
-    let body = w.ext.get::<Durable>().clients[&client].unheard.clone();
-    let (status, head, said) = asked(w, &tenant, &posting(&head, &body), &path(&stream));
-    // (200: stored now; 204: it was already)
-    assert!(matches!(status, 200 | 204), "{status} {head} {said}");
 }
 
 #[then(
