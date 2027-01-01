@@ -40,6 +40,7 @@ mod cell_rewind;
 mod cell_room;
 mod cell_share;
 mod cell_sync;
+mod cell_tier;
 mod cell_told;
 mod checkpoint_saver;
 mod chunked_dedup;
@@ -167,6 +168,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(cell_room::cases());
     out.extend(cell_share::cases());
     out.extend(cell_sync::cases());
+    out.extend(cell_tier::cases());
     out.extend(cell_told::cases());
     out.extend(failover::cases());
     out.extend(store::cases());
@@ -275,6 +277,7 @@ mod tests {
                 ("cell_room", cell_room::cases().len(), 14),
                 ("cell_share", cell_share::cases().len(), 12),
                 ("cell_sync", cell_sync::cases().len(), 19),
+                ("cell_tier", cell_tier::cases().len(), 16),
                 ("cell_told", cell_told::cases().len(), 17),
                 ("failover", failover::cases().len(), 35),
                 ("store", store::cases().len(), 38),

@@ -686,6 +686,9 @@ pub async fn many_writers(w: &mut Mesh, stream: String, size: usize, n: usize, w
     assert_eq!(ok, n, "every append is acknowledged");
 }
 
+/// The batches of one run of `out_of_order`: under what a writer log holds past a gap (`HELD_MAX`, 1024).
+const HELD_RUN: usize = 1000;
+
 #[when(
     regex = r#"^(\d+) writers each append (\d+) batches of (\d+) bytes to stream "([\w/-]+)", the last sequence first$"#
 )]
@@ -696,16 +699,24 @@ pub async fn out_of_order(w: &mut Mesh, writers: usize, n: usize, size: usize, s
         tasks.push(tokio::spawn(async move {
             let log = log_of(&stream, &format!("w{k}"));
             let p = payload("w", k as u64, size);
-            // one at a time: every batch but the last lands before its predecessor
-            pipeline(&c, n, 1, 1, |j| {
-                let seq = (n - 1 - j) as u64;
-                Batch::encode(&log, seq, &[(seq, &p[..])]).unwrap()
-            })
-            .await
+            // (a run at a time, all of it in flight: its last sequence goes first and is held past the
+            // gap, unacknowledged, until the run's first, which goes last, fills it. A log holds
+            // `HELD_MAX` such batches, so a run is fewer)
+            let mut ok = 0;
+            for start in (0..n).step_by(HELD_RUN) {
+                let run = HELD_RUN.min(n - start);
+                ok += pipeline(&c, run, run, 1, |j| {
+                    let seq = (start + run - 1 - j) as u64;
+                    Batch::encode(&log, seq, &[(seq, &p[..])]).unwrap()
+                })
+                .await
+                .0;
+            }
+            ok
         }));
     }
     for t in tasks {
-        assert_eq!(t.await.unwrap().0, n, "every append is acknowledged");
+        assert_eq!(t.await.unwrap(), n, "every append is acknowledged");
     }
 }
 
