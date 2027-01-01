@@ -708,11 +708,23 @@ async fn load(http: &Http, nodes: &Client, stream: &str) -> anyhow::Result<Ds> {
     Ok(ds)
 }
 
-/// Whether `stream`'s log is one of this door's streams, or a fork of one: its first event but a
-/// fork's own is a config, or, where retention took that, a batch's or a checkpoint of the door's. None: there is no stream, or a fork's own event is all of it. Read as
-/// any reader reads, with no claim, which would fence the owner of a stream that is another
-/// door's or an agent's.
-async fn ours(nodes: &Client, stream: &str) -> anyhow::Result<Option<bool>> {
+/// What a stream's log says it is, looked at with no claim (`ours`).
+#[derive(Clone, Copy, PartialEq)]
+enum Whose {
+    /// Never written, or deleted.
+    Nothing,
+    /// One of this door's streams, or a fork of one: its first event but a fork's own is a
+    /// config, or, where retention took that, a batch's or a checkpoint of the door's.
+    Ours,
+    /// Another door's, or an agent's.
+    Another,
+    /// Written, and retention took all of it, or what would say whose it is.
+    Taken,
+}
+
+/// What `stream` is. Read as any reader reads, with no claim, which would fence the owner of a
+/// stream that is another door's or an agent's.
+async fn ours(nodes: &Client, stream: &str) -> anyhow::Result<Whose> {
     let mut log = nodes.consumer_at(stream, Default::default());
     let (mut waits, mut given) = (0..UNREAD_WAITS, false);
     loop {
@@ -722,20 +734,39 @@ async fn ours(nodes: &Client, stream: &str) -> anyhow::Result<Option<bool>> {
             // acknowledged, just after its answer; one that died before that never does, and
             // only a claim reads them)
             let (names, _) = nodes.streams_page(stream, "", 1).await?;
-            if names.first().is_none_or(|n| n != stream) {
-                return Ok(None);
+            let listed = names.first().is_some_and(|n| n == stream);
+            // (a stream retention took whole is listed no more, but its log has its end still)
+            if !listed {
+                let end = nodes.end(stream).await?;
+                // (and so may a deleted one's: of the epochs below its delete's)
+                let floor = match end.is_empty() {
+                    true => 0,
+                    false => nodes.deleted_below(stream).await?,
+                };
+                if !end.iter().any(|(log, &n)| n > 0 && log.epoch >= floor) {
+                    return Ok(Whose::Nothing);
+                }
             }
             if waits.next().is_none() {
-                return Ok((!given).then_some(true));
+                return Ok(match (listed, given) {
+                    (false, _) => Whose::Taken,
+                    (true, false) => Whose::Ours,
+                    (true, true) => Whose::Nothing,
+                });
             }
             tokio::time::sleep(UNREAD_WAIT).await;
         }
         for e in events {
             match Item::decode(&e.payload) {
                 Some(Item::Fork(_)) => given = true,
-                first => {
-                    let mine = matches!(first, Some(Item::Control(_)));
-                    return Ok(Some(mine || Snapshot::decode(&e.payload).is_some()));
+                Some(Item::Control(_)) => return Ok(Whose::Ours),
+                // (a copied fork's batches may begin with a message)
+                Some(Item::Data(_)) if e.seq > 0 => return Ok(Whose::Taken),
+                _ => {
+                    return Ok(match Snapshot::decode(&e.payload) {
+                        Some(_) => Whose::Ours,
+                        None => Whose::Another,
+                    });
                 }
             }
         }
@@ -748,30 +779,29 @@ const UNREAD_WAIT: Duration = Duration::from_millis(50);
 const UNREAD_WAITS: usize = 10;
 
 /// A stream this gateway holds no state of, or a state that says there is none, is looked at
-/// before it is claimed (`ours`): 404 if it is not this door's.
+/// before it is claimed (`ours`): 404 if it is not this door's, 410 if retention took it.
 async fn known(nodes: &Client, stream: &str, g: &mut Option<Ds>) -> Result<(), Response<Body>> {
     match look(nodes, stream, g).await? {
-        Some(true) => Ok(()),
-        _ => Err(not_found()),
+        Whose::Ours => Ok(()),
+        Whose::Taken => Err(taken()),
+        Whose::Nothing | Whose::Another => Err(not_found()),
     }
 }
 
-/// The same look, for a request that may create the stream: 409 if it is another's.
+/// The same look, for a request that may create the stream: 409 if it is another's, or if
+/// retention took it (created again, it would hide the loss: a delete says it is known).
 async fn creatable(nodes: &Client, stream: &str, g: &mut Option<Ds>) -> Result<(), Response<Body>> {
     match look(nodes, stream, g).await? {
-        Some(false) => Err(another_s()),
-        _ => Ok(()),
+        Whose::Another => Err(another_s()),
+        Whose::Taken => Err(refused(StatusCode::CONFLICT, TAKEN, &[])),
+        Whose::Ours | Whose::Nothing => Ok(()),
     }
 }
 
 /// `ours`, unless the state held says it is.
-async fn look(
-    nodes: &Client,
-    stream: &str,
-    g: &mut Option<Ds>,
-) -> Result<Option<bool>, Response<Body>> {
+async fn look(nodes: &Client, stream: &str, g: &mut Option<Ds>) -> Result<Whose, Response<Body>> {
     if g.as_ref().is_some_and(Ds::exists) {
-        return Ok(Some(true));
+        return Ok(Whose::Ours);
     }
     *g = None;
     ours(nodes, stream).await.map_err(|e| failed(&e))
@@ -927,15 +957,21 @@ fn gone() -> Response<Body> {
     refused(StatusCode::GONE, why, &[])
 }
 
+/// Why a stream is gone that was written, and not deleted.
+const TAKEN: &str = "the stream's start was let go by retention before it had a checkpoint: what \
+                     it was is not known; delete it to begin it again";
+
+fn taken() -> Response<Body> {
+    refused(StatusCode::GONE, TAKEN, &[])
+}
+
 /// What a stream that is not there answers: 410 if retention took it (what it held may have been
 /// written, and is not known), else 404, never written.
 fn missing(ds: &Ds) -> Response<Body> {
-    if ds.trimmed() {
-        let why = "the stream's start was let go by retention before it had a checkpoint: what it \
-                   was is not known";
-        return refused(StatusCode::GONE, why, &[]);
+    match ds.trimmed() {
+        true => taken(),
+        false => not_found(),
     }
-    not_found()
 }
 
 fn bad(why: &str) -> Response<Body> {
@@ -1265,9 +1301,16 @@ async fn delete(
     stream: &str,
 ) -> Result<Response<Body>, Response<Body>> {
     let mut g = held.ds.write().await;
-    known(nodes, stream, &mut g).await?;
-    let (ds, _) = ready(http, nodes, held, stream, &mut g, request_time()).await?;
-    if !ds.exists() {
+    // (one that retention took is deleted as any: its name is to be of use again)
+    let there = match look(nodes, stream, &mut g).await? {
+        Whose::Taken => true,
+        Whose::Ours => {
+            let (ds, _) = ready(http, nodes, held, stream, &mut g, request_time()).await?;
+            ds.exists() || ds.trimmed()
+        }
+        Whose::Nothing | Whose::Another => false,
+    };
+    if !there {
         return Err(not_found());
     }
     *g = None;
@@ -1489,7 +1532,7 @@ async fn fork(
                 continue;
             }
             if !ds.exists() {
-                return Err(not_found());
+                return Err(missing(ds));
             }
             let len = ds.owner.len();
             let at = off.and_then(|at| ds.at(at)).unwrap_or(len);
@@ -1717,7 +1760,7 @@ async fn post(
     let mut stored = vec![];
     let plan = |ds: &Ds| {
         let Some(c) = ds.config.as_ref().filter(|_| !ds.foreign) else {
-            return Plan::Answer(not_found());
+            return Plan::Answer(missing(ds));
         };
         let tail = || ("stream-next-offset", offset(ds.owner.len()));
         let closed = || ("stream-closed", "true".to_string());
@@ -5755,6 +5798,61 @@ mod model {
             assert_eq!(ask(at, "GET", plain, "", "").await.status, 410);
             assert_eq!(ask(at, "HEAD", plain, "", "").await.status, 410);
             assert_eq!(ask(at, "PUT", plain, json, "").await.status, 409);
+        }
+    }
+
+    /// Why: the same on a cell, where retention takes all that an idle stream holds, and not only
+    /// its start: a stream it took is gone, whole or in part, and one never written is not.
+    /// Nothing but a delete lets the name begin again.
+    #[tokio::test]
+    async fn a_stream_that_a_cell_s_retention_took_is_gone_until_it_is_deleted() {
+        use leader0_client::testkit::{Cluster, Options};
+        let o = (Options::nodes(1).set("segment_size", (1 << 20).into()))
+            .set("retention_bytes", (2 << 20).into())
+            .set("retention_interval_ms", 50.into());
+        let o = Options {
+            token: "tok".into(),
+            ..o
+        };
+        let c = tokio::task::spawn_blocking(move || Cluster::new(o).unwrap());
+        let c = c.await.unwrap();
+        let node = c.nodes[0].strip_prefix("tcp://").unwrap().parse().unwrap();
+        let never = |h: &mut Http| h.part_mut::<Durable>().checkpoint_every = u64::MAX;
+        let (h, by) = door(node, never).await;
+        let json = "content-type: application/json\r\n";
+        let (idle, part) = ("/v1/stream/idle", "/v1/stream/part");
+        for s in [idle, part] {
+            assert_eq!(ask(by, "PUT", s, json, "[0]").await.status, 201);
+        }
+        let fill = format!("[\"{}\"]", "x".repeat(300 << 10));
+        let taken = async {
+            for stream in ["acme/idle", "acme/part"] {
+                while first(h.client.clone(), stream)
+                    .await
+                    .starts_with(b"c{\"Config")
+                {
+                    assert_eq!(ask(by, "POST", part, json, &fill).await.status, 204);
+                }
+            }
+        };
+        (tokio::time::timeout(Duration::from_secs(60), taken).await).expect("nothing was trimmed");
+        for s in [idle, part] {
+            // (of a gateway that holds no state of it)
+            let (_h, at) = door(node, never).await;
+            for (m, body) in [("GET", ""), ("HEAD", ""), ("POST", "[1]")] {
+                assert_eq!(ask(at, m, s, json, body).await.status, 410, "{m} {s}");
+            }
+            assert_eq!(ask(at, "PUT", s, json, "").await.status, 409, "{s}");
+            assert_eq!(ask(at, "GET", s, "", "").await.status, 410, "{s}");
+            assert_eq!(ask(at, "DELETE", s, "", "").await.status, 204, "{s}");
+            assert_eq!(ask(at, "GET", s, "", "").await.status, 404, "{s}");
+            assert_eq!(ask(at, "DELETE", s, "", "").await.status, 404, "{s}");
+            assert_eq!(ask(at, "PUT", s, json, "[2]").await.status, 201, "{s}");
+            assert_eq!(ask(at, "GET", s, "", "").await.body, "[2]", "{s}");
+        }
+        for m in ["GET", "HEAD", "DELETE"] {
+            let got = ask(by, m, "/v1/stream/never", "", "").await;
+            assert_eq!(got.status, 404, "{m}");
         }
     }
 

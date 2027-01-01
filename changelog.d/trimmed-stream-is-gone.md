@@ -1,1 +1,1 @@
-- A Durable Streams stream whose start retention took before it had a checkpoint is answered `410`, not `404`: a reader that took it for never written would begin again from nothing and lose what it held, in silence.
+- A Durable Streams stream whose start retention took before it had a checkpoint is answered `410`, not `404`: a reader that took it for never written would begin again from nothing and lose what it held, in silence. So it is where retention took the whole stream, and for an append; a `PUT` is `409`, and a `DELETE` lets the name begin again.
