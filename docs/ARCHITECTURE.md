@@ -1446,7 +1446,8 @@ a node refuses, before any side effect, a batch whose record (with the longer ke
 replacement) is larger than its `segment_size` less the 4 KiB header (`Wal::fits`), from a
 client and from a peer, with `Rejected`, unless the node holds that batch already (stored
 when `segment_size` was larger: a byte-identical retry is a duplicate). Size segments above 8 MiB and 8 KiB when clients may
-send the largest batches (the default is 1 GiB). Before this the node queued such a batch and
+send the largest batches (the default is 1 GiB). A cell (`leader0-node`) takes a batch of half a
+segment at most, less 1.5 KiB (`Core::batch_most`): there, segments above 16 MiB and 4 KiB. Before this the node queued such a batch and
 the log refused it: the client was told `Unknown` and retried every node until its deadline,
 the node that had claimed its dedup ids fenced itself and exited, and a peer that had
 recorded those ids dropped the event from the client's retry as a duplicate and acknowledged

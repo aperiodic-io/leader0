@@ -162,7 +162,7 @@ def changed(range):
     return subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z", range], check=True, capture_output=True, text=True).stdout.split("\0")[:-1]
 
 
-TESTKIT, ITS_NODE = "crates/testkit/", "leader0-node-agents"
+TESTKIT, ITS_NODE = "crates/testkit/", "leader0-cell"
 
 
 def starts_a_node(names):

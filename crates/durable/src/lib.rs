@@ -735,17 +735,33 @@ async fn ours(nodes: &Client, stream: &str) -> anyhow::Result<Option<bool>> {
     }
 }
 
-/// How many events the owner of `stream` has written, as the node asked says (`Control::Owned`).
+/// How many events the owner of `stream` has written, as the first node that holds one says
+/// (`Control::Owned`), asked in turn: one may be down, or behind the others. 0 if each that
+/// answered holds none; an error if none answered.
 async fn held(nodes: &Client, stream: &str) -> anyhow::Result<u64> {
-    let c = leader0_wire::proto::Control::Owned {
+    use leader0_wire::proto::{Control, ControlResp, Kind};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let c = Control::Owned {
         stream: stream.into(),
     };
-    let r = nodes.mesh().control(0, &c).await?;
-    // (any other answer says none: the stream is not taken for the door's)
-    Ok(match r {
-        leader0_wire::proto::ControlResp::Copy { held, .. } => held,
-        _ => 0,
-    })
+    let body = serde_json::to_vec(&c)?.into();
+    let none = AtomicBool::new(false);
+    let asked = nodes.mesh().ask_in_turn(0, Kind::Control, body, true, |f| {
+        anyhow::ensure!(f.kind == Kind::ControlResp, "unexpected {:?}", f.kind);
+        // (any other answer says none: the stream is not taken for the door's)
+        match ControlResp::decode(&f.body)? {
+            ControlResp::Copy { held, .. } if held > 0 => Ok(held),
+            _ => {
+                none.store(true, Relaxed);
+                anyhow::bail!("the node holds no event of the stream")
+            }
+        }
+    });
+    match asked.await {
+        Ok((_, held)) => Ok(held),
+        Err(_) if none.load(Relaxed) => Ok(0),
+        Err(e) => Err(e),
+    }
 }
 
 /// How long `ours` waits between two reads of a log whose events no reader is given yet, and
@@ -4658,6 +4674,22 @@ mod model {
             }
         });
         via
+    }
+
+    /// Why: a cell serves with one node of three down, so a door's look at a stream claimed and
+    /// not written yet must too, whichever node is down.
+    #[tokio::test]
+    async fn a_node_that_is_down_is_not_asked_alone_what_an_owner_holds() {
+        let (node, _n) = node().await;
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let down = gone.local_addr().unwrap();
+        drop(gone);
+        let nodes = [format!("tcp://{down}"), format!("tcp://{node}")];
+        let c = Client::connect(&nodes, "tok").unwrap();
+        let mut agent = c.own("acme/claimed").await.unwrap();
+        assert_eq!(held(&c, "acme/claimed").await.unwrap(), 0);
+        agent.append(&[(0, &b"step 1"[..])]).await.unwrap();
+        assert_eq!(held(&c, "acme/claimed").await.unwrap(), 1);
     }
 
     /// Why: the door takes a stream for its own only on what the owner's copy says it holds. A node

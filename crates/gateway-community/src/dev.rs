@@ -51,7 +51,7 @@ pub fn find_node(named: Option<PathBuf>, exe: &Path, path: Option<OsString>) -> 
     found.with_context(|| {
         format!(
             "no node binary at {}: install {NODE} beside this binary or on PATH (from a clone: \
-             `cargo build -p leader0-node-agents`, with the profile this binary was built with), or name one with --node-bin",
+             `cargo build -p leader0-cell`, with the profile this binary was built with), or name one with --node-bin",
             looked[0].display()
         )
     })
@@ -401,6 +401,7 @@ mod model {
         let none = format!("{:#}", find(None).unwrap_err());
         assert!(none.contains(beside.join(NODE).to_str().unwrap()), "{none}");
         assert!(none.contains("--node-bin"), "{none}");
+        assert!(none.contains("cargo build -p leader0-cell`"), "{none}");
         std::fs::write(on.join(NODE), "").unwrap();
         assert_eq!(find(None).unwrap(), on.join(NODE));
         std::fs::write(beside.join(NODE), "").unwrap();
