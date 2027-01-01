@@ -33,11 +33,10 @@ tracing = "0.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # (`testkit`: the node its doors stand before)
 leader0-testkit = { path = "../testkit", optional = true }
-tempfile = { version = "3", optional = true }
 
 [features]
 # The doors its products' tests build, in their own crates (`leader0_gateway::testkit`)
-testkit = ["dep:tempfile", "dep:leader0-testkit"]
+testkit = ["dep:leader0-testkit"]
 
 [dev-dependencies]
 leader0-testkit = { path = "../testkit" }
@@ -45,7 +44,6 @@ leader0-testkit = { path = "../testkit" }
 futures = "0.3"
 proptest = "1"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
-tempfile = "3"
 # (the paused clock, for the door's look at idle writers)
 tokio = { version = "1", features = ["test-util"] }
 
