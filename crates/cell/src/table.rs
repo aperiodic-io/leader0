@@ -1353,6 +1353,20 @@ impl Table {
         }
     }
 
+    /// Whether a client's delete of `name` at epoch `by` takes something here: it is not refused
+    /// (`Table::apply`'s rules) and the stream holds a log or an owner, as `delete` goes by.
+    pub fn takes_delete(&self, name: &str, by: u64) -> bool {
+        if !self.marks.writes(name) || self.edition.refuses(name, Kind::Delete, false).is_some() {
+            return false;
+        }
+        let Some(s) = self.get(name) else {
+            return false;
+        };
+        let own = s.own.as_ref().map(|o| o.epoch);
+        let newest = s.logs.iter().map(|l| l.epoch).chain(own).max();
+        !own.is_some_and(|e| by < e) && newest.is_some()
+    }
+
     fn delete(&mut self, name: &str, by: u64) -> Done {
         let Some(at) = self.find(name) else {
             return Done::Deleted(0);

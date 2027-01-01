@@ -566,11 +566,22 @@ pub fn apply(
             Kind::Recorded => {
                 let (record, delete) = op::recorded(b, &o).context("corrupt: a delete's record")?;
                 o = delete;
-                t.marks.changes += 1;
                 let ms = t.stamp(idx, accept);
-                match t.edition.apply(&b[record], (idx, ms))? {
-                    Ok(()) => t.apply((idx, accept), b, &o, ident, show),
-                    no => Done::Ruled(no),
+                // (a client's retry of a delete that was taken takes nothing, and records nothing:
+                // only a delete that changes something is a change to record)
+                let body = &b[o.at..o.at + o.len];
+                let name = body.get(8..).and_then(|n| std::str::from_utf8(n).ok());
+                let takes = u64_at(body, 0)
+                    .zip(name)
+                    .is_some_and(|(n, s)| t.takes_delete(s, n));
+                if !takes {
+                    t.apply((idx, accept), b, &o, ident, show)
+                } else {
+                    t.marks.changes += 1;
+                    match t.edition.apply(&b[record], (idx, ms))? {
+                        Ok(()) => t.apply((idx, accept), b, &o, ident, show),
+                        no => Done::Ruled(no),
+                    }
                 }
             }
             _ => t.apply((idx, accept), b, &o, ident, show),
@@ -1897,6 +1908,82 @@ mod model {
             let (_, t) = load(&name(dir.path(), "snap", idx as u32)).unwrap();
             assert_eq!(t.get(STREAMS[0]).map_or(0, |s| s.logs.len()), logs, "{idx}");
         }
+    }
+
+    /// Why: a client whose answer to a delete was lost asks again, and the second takes nothing:
+    /// the stream has had no write since. Its record (an edition's audit of the delete) would be a
+    /// second entry of one delete, for each try. Only a delete that takes something is recorded.
+    #[test]
+    fn a_delete_that_takes_nothing_records_nothing() {
+        crate::edition::model::of_the_tests();
+        let log = leader0_wire::proto::LogId {
+            stream: STREAMS[0].into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let append = leader0_wire::proto::Batch::encode(&log, 0, &[(1, b"x")]).unwrap();
+        let delete = |record: &[u8]| {
+            let len = (record.len() as u32).to_le_bytes();
+            [&len[..], record, &[0xff; 8], STREAMS[0].as_bytes()].concat()
+        };
+        let (x, y, z) = (delete(b"x"), delete(b"y"), delete(b"z"));
+        let mut t = Table::new(1);
+        let mut done = vec![];
+        let all = [
+            (Kind::Append, &append[..]),
+            (Kind::Recorded, &x),
+            // (the retry)
+            (Kind::Recorded, &y),
+            (Kind::Recorded, &y),
+        ];
+        for (idx, (kind, body)) in (1..).zip(all) {
+            let mut group = 0u64.to_le_bytes().to_vec();
+            op::put(&mut group, kind, 0, 0, &[body]);
+            let group = Bytes::from(group);
+            let changes = t.marks.changes;
+            apply(&mut t, idx, &group, &mut |_, _| {}, |_, _, _, d| {
+                done.push(d)
+            })
+            .unwrap();
+            // (a record that is not applied changes nothing that is shown)
+            assert_eq!(t.marks.changes - changes, u64::from(idx == 2), "{idx}");
+        }
+        assert!(matches!(done[2], Done::Deleted(0)), "{:?}", done[2]);
+        // x was recorded: its name is taken. y was not: it is not.
+        assert!(t.edition.apply(b"x", (9, 9)).unwrap().is_err());
+        assert_eq!(t.edition.apply(b"y", (9, 9)).unwrap(), Ok(()));
+        // and a delete after a write (of a later epoch: the stream's floor is above the first) records again
+        let again = leader0_wire::proto::LogId {
+            epoch: 2,
+            ..log.clone()
+        };
+        let mut group = 0u64.to_le_bytes().to_vec();
+        op::put(
+            &mut group,
+            Kind::Append,
+            0,
+            0,
+            &[&leader0_wire::proto::Batch::encode(&again, 0, &[(1, b"x")]).unwrap()],
+        );
+        apply(
+            &mut t,
+            5,
+            &Bytes::from(group),
+            &mut |_, _| {},
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        let mut group = 0u64.to_le_bytes().to_vec();
+        op::put(&mut group, Kind::Recorded, 0, 0, &[&z]);
+        apply(
+            &mut t,
+            6,
+            &Bytes::from(group),
+            &mut |_, _| {},
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        assert!(t.edition.apply(b"z", (9, 9)).unwrap().is_err());
     }
 
     /// Why: a row of the segment being made, read off the one before, is followed into records
