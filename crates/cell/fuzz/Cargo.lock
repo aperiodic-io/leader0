@@ -1175,8 +1175,8 @@ dependencies = [
  "crc32c",
  "hashbrown",
  "leader0-export",
+ "leader0-export-agents",
  "leader0-node",
- "leader0-node-agents",
  "leader0-object",
  "leader0-storage",
  "leader0-wire",
@@ -1245,6 +1245,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "leader0-export-agents"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "bytes",
+ "futures",
+ "leader0-export",
+ "leader0-object",
+ "leader0-wire",
+ "leader0-wire-agents",
+ "parquet",
+ "rand 0.9.5",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "leader0-node"
 version = "0.9.0"
 dependencies = [
@@ -1273,24 +1291,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "xxhash-rust",
-]
-
-[[package]]
-name = "leader0-node-agents"
-version = "0.9.0"
-dependencies = [
- "anyhow",
- "blake3",
- "bytes",
- "futures",
- "leader0-node",
- "leader0-object",
- "leader0-wire",
- "leader0-wire-agents",
- "parquet",
- "rand 0.9.5",
- "serde_json",
- "tracing",
 ]
 
 [[package]]
