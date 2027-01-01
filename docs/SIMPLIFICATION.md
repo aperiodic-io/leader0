@@ -132,7 +132,7 @@ which is the old engine too.
 - `testkit` and `dev` running on the old engine.
 - The unwired `object/http.rs`.
 
-(#310, #311 and #312 are done. The gateway's hedging and the dead protocol variants are in section 8.)
+(#310, #311 and #312 are done. The gateway's hedging (S1, done) and the dead protocol variants are in section 8.)
 
 ## 3. Ranked deletions
 
@@ -441,7 +441,7 @@ adds a feature. Each is checked against `main` again before it is started.
 
 | Item | What | Size | Depends on | Risk |
 |---|---|---|---|---|
-| **S1** | The gateway's frames door appends with `MeshClient::append_round`, which passes `once_each`, so it hedges an append even against a cell: the hedged copy is forwarded to the leader and logged again. Stop it, keeping the move off a silent node. Measure the extra log bytes first. | S | — | medium: a silent node |
+| **S1** (done, #415) | The gateway's frames door hedges no append where the nodes name a leader (`MeshClient::append_round`), and asks them before its first. 20 batches of 100 kB, each slowed by 60 ms fsyncs, grew the leader's log by 2.00 times what was appended before, 1.01 after. | S | — | medium: a silent node |
 | **S2** | The frames door splits `AppendMany` into one append per stream (a known limit, noted in the code). Forward it whole. | S | S1 | medium: partial failures answer per stream |
 | **S3** | Delete the protocol variants no one sends: `Kind::{Replicate, ReplicateMany, HashOnly, ReplicateTimed, Import}`, and the `Control` and `ControlResp` variants of the mesh (`Admit`, `Place`, `Voters`, `Lacks`, `Inventory`, `Fences`, `Promise`, `Own`, `Placement`, `Fetch`, `FetchLog`, `Repair`). Those the old engine or the gateway still match wait for E7; `Placement` needs `suspend` moved off it first. | M | partly E7 | low |
 | **S4** | The error text "this node is of a mesh" (`wire/src/proto.rs`) is wrong on a cell. | S | — | low |
