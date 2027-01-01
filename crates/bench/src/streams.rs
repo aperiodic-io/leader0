@@ -445,12 +445,12 @@ mod tests {
     async fn the_steps_measure_a_node_and_hold_it_to_what_it_acknowledged() {
         use clap::Parser;
         let t = tempfile::tempdir().unwrap();
-        // (a one-node cell, in process as the fuzz targets run one; the port is bound and let go:
-        // the node binds it at once)
-        let at = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        // (a one-node cell, in process as the fuzz targets run one; the port is held, bound and
+        // not listening, so no other test's is given it before the node binds it)
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.set_reuseaddr(true).unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let at = held.local_addr().unwrap();
         let mut c =
             leader0_export::config::NodeConfig::single(0, "d0", t.path().join("n"), "tok".into());
         (c.disk_reserve_bytes, c.memory_reserve_bytes) = (Some(0), Some(0));
