@@ -6,6 +6,8 @@ mod model_compactor;
 #[cfg(test)]
 mod model_export;
 #[cfg(test)]
+mod model_export_hold;
+#[cfg(test)]
 mod model_ids;
 #[cfg(test)]
 mod model_power;
