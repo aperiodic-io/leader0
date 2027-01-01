@@ -2460,10 +2460,25 @@ The nodes of a cluster are in one place. The archive is what is left when the cl
 ```
 
 One config of the store (the design notes, U5): `url` is the default
-destination, and `destinations` those a tenant can name, by `object_store`'s urls and options
-(anything `object_store::parse_url_opts` takes; `file:///dir` for a directory, which the node
-has sync each object and its directories before a PUT is answered), credentials in the options
-or the `AWS_*` variables. Every node of a cluster has the same. A `file://` directory has one
+destination, and `destinations` those a tenant can name, each a url and options:
+`s3://bucket/prefix`, or `file:///dir` for a directory, which the node has sync each object and
+its directories before a PUT is answered (`memory:///` in tests); credentials in the options or
+the `AWS_*` variables, an option winning. The S3 store is the node's own (`crates/object`: HTTP/1.1
+over rustls on ring, Signature Version 4) and takes the options by the names the `object_store`
+library gave them: keys (`aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`); where
+the store is (`aws_region`, default `us-east-1`; `aws_endpoint` or `aws_endpoint_url_s3`;
+`aws_allow_http` for a plain `http://` endpoint; `aws_virtual_hosted_style_request`); and, with no
+static keys, where keys come from, in this order: a web identity (`aws_web_identity_token_file`
+and `aws_role_arn`, with `aws_role_session_name` and `aws_endpoint_url_sts`), a container
+(`aws_container_credentials_full_uri` or `aws_container_credentials_relative_uri`, with
+`aws_container_authorization_token_file`), else the instance's metadata (IMDSv2;
+`aws_metadata_endpoint`, `aws_imdsv1_fallback`). `aws_conditional_put` (`etag` alone),
+`aws_http1_only`, `aws_disable_bulk_delete`, `aws_disable_tagging` and `aws_copy_if_not_exists`
+are taken and change nothing. Any other option is refused at the start by name, as is an `AWS_*`
+variable that would change what is stored or how the store is reached (encryption, an unsigned
+request, a proxy url, certificates, timeouts): a proxy is the environment's (`HTTPS_PROXY`,
+`HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`), the roots the system's (`SSL_CERT_FILE` names others).
+Every node of a cluster has the same. A `file://` directory has one
 writer process: nodes that share one, on a mount or on one host, are for tests and single-host
 development only, and it is unsafe on ext4 (network filesystems are untested). A production cluster uses an object store. With no
 `object_store` nothing changes on any path. The one-node binary (`leader0-node-single`) takes `object_store` and refuses

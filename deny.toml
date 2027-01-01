@@ -28,11 +28,11 @@ exceptions = [
 # crate from crates.io. An ignore names its advisory and why it stays.
 [advisories]
 ignore = [
-  # chrono and humantime unmaintained (informational, no patched version): object_store needs
-  # both, the gateway formats its RFC 3339 dates with chrono, and the benches' and tests' iggy,
+  # chrono and humantime unmaintained (informational, no patched version): parquet needs
+  # chrono, the gateway formats its RFC 3339 dates with it, and the benches' and tests' iggy,
   # rskafka and cucumber need them too.
-  { id = "RUSTSEC-2026-0543", reason = "chrono: object_store, the gateway's dates, iggy, rskafka" },
-  { id = "RUSTSEC-2026-0542", reason = "humantime: object_store, iggy, cucumber" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono: parquet, the gateway's dates, iggy, rskafka" },
+  { id = "RUSTSEC-2026-0542", reason = "humantime: iggy, cucumber" },
   # raft-rs 0.7 (the cell's consensus) needs protobuf 2 and fxhash. The cell decodes a peer's
   # messages itself (crates/cell/src/peer.rs, `Peer::decode`) and never calls protobuf's parser.
   { id = "RUSTSEC-2024-0437", reason = "protobuf 2: raft-rs; the cell decodes peers' messages itself" },

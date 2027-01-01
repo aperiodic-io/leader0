@@ -1,6 +1,5 @@
 //! The S3 store against an S3 of the test's own, which keeps the objects, checks each
-//! request's signature and fails where it is told to; and against the `object_store` library's
-//! store on the same.
+//! request's signature and fails where it is told to, against the memory store.
 
 use super::*;
 use crate::memory::InMemory;
@@ -420,15 +419,6 @@ impl Server {
             })
     }
 
-    /// The library's.
-    fn theirs(&self) -> Arc<dyn ObjectStore> {
-        let url = "s3://bucket".parse().unwrap();
-        let mut options = self.options();
-        // (one DELETE an object, as ours)
-        options.insert("aws_disable_bulk_delete".into(), "true".into());
-        crate::library::open(&url, [], &options).unwrap().0
-    }
-
     fn fail(&self, faults: impl IntoIterator<Item = Fault>) {
         let mut f = self.fake.lock().unwrap();
         f.faults.extend(faults);
@@ -559,29 +549,6 @@ fn runtime() -> tokio::runtime::Runtime {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
-
-    /// Why: the nodes go from the library's store to this one with the same objects in the
-    /// same bucket: each operation answers as the library's did, pages of a list included.
-    #[test]
-    fn each_operation_answers_as_the_library_s_store_does(
-        ops in prop::collection::vec(op(), 1..24),
-        page in 1usize..4,
-    ) {
-        runtime().block_on(async {
-            let (ours_at, theirs_at) = (Server::start().await, Server::start().await);
-            for s in [&ours_at, &theirs_at] {
-                s.fake.lock().unwrap().page = page;
-            }
-            let (ours, theirs) = (ours_at.store(), theirs_at.theirs());
-            for op in &ops {
-                let (a, b) = (does(&ours, op).await, does(theirs.as_ref(), op).await);
-                prop_assert_eq!(a, b, "{:?}", op);
-            }
-            let kept = |s: &Server| s.fake.lock().unwrap().objects.clone();
-            prop_assert_eq!(kept(&ours_at), kept(&theirs_at));
-            Ok(())
-        })?;
-    }
 
     /// Why: whatever a store loses or refuses on the way, an answer is never wrong: done is
     /// done, "already there" is another's object, and a write that failed left the object as it

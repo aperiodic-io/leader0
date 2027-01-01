@@ -3,8 +3,7 @@
 //! `S3Put` of `crates/models`). An answer that is not the one a request asks for is an error,
 //! and a write's says when its outcome is not known.
 //!
-//! The credentials are static, of a web identity, a container or the instance (`creds`). Not
-//! yet the store `open` gives: that is still the library's.
+//! The credentials are static, of a web identity, a container or the instance (`creds`).
 
 use crate::creds::{self, Credentials};
 use crate::http::{Client, Endpoint, Fail, Framing, Response, proxy_for, system_tls};
