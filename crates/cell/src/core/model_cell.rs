@@ -168,6 +168,12 @@ struct Sim {
     /// What that was at each time, and how often a node was found that may show what it has.
     acks: BTreeMap<u64, u64>,
     leased: usize,
+    /// The newest delete that a node answered, as `Node::answer_deletes` does once all members passed
+    /// it (`done_by_all`), and how many were.
+    told: u64,
+    told_n: usize,
+    /// Nodes that take no entry for a while (a full disk), and until when.
+    stalled: [u64; N as usize],
 }
 
 const N: u32 = 3;
@@ -354,6 +360,9 @@ impl Sim {
             acks: BTreeMap::new(),
             leased: 0,
             restarts: (0, 0),
+            told: 0,
+            told_n: 0,
+            stalled: [0; N as usize],
         };
         for _ in 0..N {
             s.nodes.push(Node {
@@ -1065,7 +1074,25 @@ impl Sim {
             return;
         };
         c.mono = clock;
+        // (a delete is answered once `done_by_all` reaches it, and the answer stands: `Told`)
+        let all = self
+            .nodes
+            .iter()
+            .filter_map(|o| o.core.as_ref().map(Core::done_by_all));
+        let all = all.max().unwrap_or(0);
+        let told = self.deletes.values().copied().filter(|&d| d <= all).max();
+        if let Some(t) = told.filter(|&t| t > self.told) {
+            self.told = t;
+            self.told_n += 1;
+        }
+        let c = self.nodes[n as usize].core.as_mut().unwrap();
         if c.fresh() {
+            assert!(
+                c.applied >= self.told,
+                "Told: node {n} shows what it has, of {}, and a delete at {} was answered",
+                c.applied,
+                self.told
+            );
             let asked = c.until() - LEASE - (clock - now);
             let had = self.acks.range(..asked).next_back().map_or(0, |a| *a.1);
             assert!(
@@ -1569,6 +1596,78 @@ fn a_cell_keeps_what_it_acknowledged_through_crashes_cut_links_and_a_lost_disk()
     assert!(seeds < 24 || sum.iter().all(|x| x.1 > 0), "{sum:?}");
     let enough = |i: usize, least| sum[i].1 as u64 >= least * seeds;
     assert!(seeds < 24 || enough(0, 200) && enough(18, 100), "{sum:?}");
+}
+
+/// One run of seed `seed` with deletes: as `run`, and in some runs a node takes no entry for a while
+/// (its disk is full: `Core::has`, told to the others as `Node::tick` does).
+fn run_with_deletes(seed: u64, steps: usize) -> usize {
+    let mut s = Sim::new(seed);
+    s.lags = (!seed.is_multiple_of(3)).then(|| StdRng::seed_from_u64(seed ^ 0x1a95));
+    for i in 0..steps {
+        if seed % 2 == 0 && i % 400 == 0 {
+            let n = s.rng.random_range(0..N);
+            s.stalled[n as usize] = s.now + s.rng.random_range(100..2_000);
+        }
+        for n in 0..N {
+            let till = s.stalled[n as usize];
+            if s.now < till && s.nodes[n as usize].core.is_some() {
+                let c = s.core(n);
+                c.has(None, 0, 0);
+                let p = Peer::Said(c.say());
+                (0..N).filter(|&m| m != n).for_each(|m| s.put(n, m, &p));
+            }
+        }
+        if i % 25 == 0 {
+            let n = s.rng.random_range(0..N);
+            if s.nodes[n as usize].core.is_some() {
+                s.delete(n);
+            }
+        }
+        s.step(true);
+    }
+    s.told_n
+}
+
+/// Why: a delete is answered once every member that may show a reader what it has passed it
+/// (`Core::done_by_all`), and the answer stands: from then on no node that shows what it has shows
+/// less, whoever leads, whatever restarts, is lost, cut off or takes no entry (`Unseen` of
+/// `CellDeleteAck`, and of `CellDeleteTerms` across terms, `CellDeleteQuiet` for a full disk). `CELL_SEEDS`
+/// and `CELL_FROM` set the seeds, as for the test above (200 by default, a few seconds).
+#[test]
+fn no_node_shows_less_than_a_delete_that_was_answered_through_every_fault() {
+    let from: u64 = std::env::var("CELL_FROM")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let seeds: u64 = std::env::var("CELL_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(200);
+    let next = std::sync::atomic::AtomicU64::new(from);
+    let told = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|t| {
+        for _ in 0..4 {
+            t.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if seed >= from + seeds {
+                        break;
+                    }
+                    let r = std::panic::catch_unwind(|| run_with_deletes(seed, 6_000));
+                    let n = r.unwrap_or_else(|e| {
+                        eprintln!("seed {seed} failed (CELL_FROM={seed} CELL_SEEDS=1)");
+                        std::panic::resume_unwind(e)
+                    });
+                    told.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let told = told.into_inner();
+    assert!(
+        seeds < 24 || told as u64 >= seeds,
+        "{told} deletes answered in {seeds} runs"
+    );
 }
 
 /// Why: a tenant is told that its data is stored, and one that writes much must not have it dropped
