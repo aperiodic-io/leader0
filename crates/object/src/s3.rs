@@ -782,13 +782,24 @@ fn directory(prefix: Option<&Path>) -> String {
 
 /// `bytes a-b/n`.
 fn content_range(value: &str) -> Option<(u64, u64, u64)> {
-    let digits = |s: &str| {
-        let all = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        all.then(|| s.parse::<u64>().ok())?
+    // (over bytes, as `parse::<u64>` reads digits, overflow refused: std's parser and string
+    // search are more than the Kani proof below can unwind)
+    let digits = |s: &[u8]| {
+        let each = |n: u64, b: &u8| {
+            b.is_ascii_digit()
+                .then(|| n.checked_mul(10)?.checked_add(u64::from(b - b'0')))?
+        };
+        (!s.is_empty()).then(|| s.iter().try_fold(0, each))?
     };
-    let (range, length) = value.strip_prefix("bytes ")?.split_once('/')?;
-    let (first, last) = range.split_once('-')?;
-    let (first, last, length) = (digits(first)?, digits(last)?, digits(length)?);
+    let rest = value.as_bytes().strip_prefix(b"bytes ")?;
+    let dash = rest.iter().position(|&b| b == b'-')?;
+    let slash = rest.iter().position(|&b| b == b'/')?;
+    if slash < dash {
+        return None;
+    }
+    let first = digits(&rest[..dash])?;
+    let last = digits(&rest[dash + 1..slash])?;
+    let length = digits(&rest[slash + 1..])?;
     (first <= last && last < length).then_some((first, last, length))
 }
 

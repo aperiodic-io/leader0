@@ -1382,3 +1382,24 @@ fn a_setting_that_is_not_taken_is_refused_and_no_key_is_shown() {
         assert!(open(&[], &options(&[bad])).is_err(), "{bad:?}");
     }
 }
+
+proptest! {
+    /// Why: a ranged GET's answer is checked by its `Content-Range`: read over bytes (for the
+    /// Kani proof), it reads what `str::parse` read, and refuses what it refused.
+    #[test]
+    fn a_content_range_reads_as_the_parser_did(
+        text in prop_oneof!["bytes [0-9/-]{0,26}", "bytes [0-9]{1,21}-[0-9]{1,21}/[0-9]{1,21}", ".{0,12}"],
+    ) {
+        let parser = |value: &str| -> Option<(u64, u64, u64)> {
+            let digits = |s: &str| {
+                let all = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                all.then(|| s.parse::<u64>().ok())?
+            };
+            let (range, length) = value.strip_prefix("bytes ")?.split_once('/')?;
+            let (first, last) = range.split_once('-')?;
+            let (first, last, length) = (digits(first)?, digits(last)?, digits(length)?);
+            (first <= last && last < length).then_some((first, last, length))
+        };
+        prop_assert_eq!(content_range(&text), parser(&text), "{:?}", text);
+    }
+}
