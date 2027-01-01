@@ -4081,9 +4081,8 @@ fn a_config_it_cannot_keep_is_refused() {
     form(c, Shares::default()).unwrap();
 }
 
-/// Why: `object_store` is a field of the cell's config (S6, docs/SIMPLIFICATION.md): the node
-/// reads the archive's settings from it, and the caller does not take it out before the node
-/// runs. (Failed first: `check` refused it as "the archive is the caller's".)
+/// Why: `object_store` is a field of the cell's config: the node, and the command that makes it a
+/// cell of one, take the operator's file with it in.
 #[test]
 fn a_config_with_an_object_store_is_the_node_s_own() {
     crate::edition::model::of_the_tests();
@@ -4108,6 +4107,9 @@ fn a_config_with_an_object_store_is_the_node_s_own() {
         n.core.cfg.archive,
         c.object_store.as_ref().map(|s| s.interval_ms)
     );
+    drop(n);
+    // (`leader0-node form` takes the same file: it was refused, for the archive in it)
+    form(c, Shares::default()).unwrap();
 }
 
 /// Why: after a sync that failed nothing more may be acknowledged, so the node ends; and what a
@@ -5931,10 +5933,8 @@ fn a_write_that_waits_as_a_node_starts_over_has_no_known_outcome() {
 }
 
 /// Why: a reopen (`Node::again`) drops the old core before opening the new one on the same
-/// directory: the old holds its lock, which the new takes. A throwaway core in `dir/none` to drop
-/// the old one (how this was done) is a second core that can outlive the reopen and hold files of
-/// the node's own. (S5, docs/SIMPLIFICATION.md; failed first: the old code makes `dir/none`,
-/// which a file of that name refuses.)
+/// directory: the old holds its lock, which the new waits for, so one that outlived the reopen would
+/// fail it. Nor is a second core opened in `dir/none` to take the old one's place meanwhile.
 #[test]
 fn a_reopen_drops_the_old_core_without_a_throwaway_one() {
     let (_dir, mut n, _to, _t) = lone(|_| {});
