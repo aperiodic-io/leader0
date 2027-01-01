@@ -309,7 +309,7 @@ pub struct Packed {
 /// order, by the packs' indexes and marks as a restore judges them (`Stored::dead`); of a cell's,
 /// only a stored run's.
 pub fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
-    use leader0_node::archive::{Entry, Held, Stored, pack_index};
+    use leader0_export::archive::{Entry, Held, Stored, pack_index};
     let (mut packs, mut dirs) = (vec![], vec![dir.to_path_buf()]);
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
