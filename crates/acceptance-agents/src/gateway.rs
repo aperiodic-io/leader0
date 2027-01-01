@@ -133,7 +133,7 @@ pub fn post_encoded(w: &Mesh, stream: &str, tenant: &str) {
 )]
 pub async fn http_posts_encoded(w: &mut Mesh, calls: usize, stream: String, tenant: String) {
     w.session = text_session(calls);
-    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut enc = leader0_wire::extents::Encoder::new(Default::default());
     // (one writer log of the client's; an event this small is one chunk, one sequence)
     w.ext.get::<Encoded>().0 = (w.session.iter().enumerate())
         .map(|(seq, e)| {
@@ -189,11 +189,11 @@ pub async fn http_refuses(
         "append" => &["-X", "POST", "--data-binary", "x"],
         // one key, first with one event's bytes and then with another's
         "conflicting append" => {
-            let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+            let mut enc = leader0_wire::extents::Encoder::new(Default::default());
             std::fs::write(&file, enc.encode(0, b"first").unwrap()).unwrap();
             let (got, said) = curl(w, &tenant, &encoded, &path);
             assert_eq!(got, 200, "{said}");
-            let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+            let mut enc = leader0_wire::extents::Encoder::new(Default::default());
             std::fs::write(&file, enc.encode(0, b"other").unwrap()).unwrap();
             &encoded
         }
