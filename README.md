@@ -27,7 +27,7 @@ giving up durable replication.
   one copy within the configured window.
 - **Consumers resume on any node.** Commit a cursor, reconnect to another node and continue.
 - **Streams are cheap; partitions are unnecessary.** Each writer has its own ordered log. One
-  stream per symbol, session or tenant is normal, and idle streams release their memory.
+  stream per symbol, session or tenant is normal.
 - **Hot data and history use the same system.** Recent events stay on local disks; selected streams
   can tier to object storage or export deduplicated Parquet in a Delta table for DuckDB, Spark,
   Trino and DataFusion.
@@ -38,7 +38,7 @@ more clusters: which streams go to which is your choice. See the [guarantee docu
 for the exact contract and its limits.
 
 **Not built yet** ([docs/proposals/cell.md](docs/proposals/cell.md#not-built-yet)):
-write caching, a cap on writer logs, fair group filling between prefixes, `delete_within_ms`, a key
+write caching, fair group filling between prefixes, `delete_within_ms`, a key
 for each node, tiered streams, an upload limit and separate packs for the object store, idle streams
 leaving memory, and some metrics. A panicking request does not fail alone: one bad request can take
 the node down. **Dropped:** compacted streams (not before 1.0), `copy` into a cluster of this
