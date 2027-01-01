@@ -1218,6 +1218,38 @@ describe("owner", () => {
     await assert.rejects((await answering("control", () => owner({ is: "stored", seq: 1 }))).readCheckpoint(), /unexpected answer to an owner's control/);
     await assert.rejects((await answering("control", () => owner({ is: "stored", seq: 1 }))).lastHandoff(), /unexpected answer to an owner's control/);
   });
+  test("a stream name of 1 to 255 bytes is claimed; another is refused before a node is asked", async () => {
+    const asked: string[] = [];
+    const [n] = await cluster(1, (r) => {
+      asked.push(String(head(r).op));
+      return owner({ is: "claimed", epoch: head(r).epoch, len: 0, ckpt: null });
+    });
+    const c = client([n]);
+    await c.own("x");
+    await c.own("é".repeat(127) + "x"); // (255 bytes)
+    assert.equal(asked.length, 2);
+    for (const bad of ["", "é".repeat(127) + "xx"]) await assert.rejects(c.own(bad), /1\.\.255 bytes/);
+    assert.equal(asked.length, 2);
+  });
+  test("only a checkpoint moves the checkpoint's number; a handoff says where it is from and to", async () => {
+    const bodies: string[] = [];
+    const ns = await cluster(1, (r) => {
+      const h = head(r);
+      if (h.op === "claim") return owner({ is: "claimed", epoch: h.epoch, len: 0, ckpt: null });
+      bodies.push(dec.decode(r.body));
+      return owner({ is: "stored", seq: bodies.length - 1 });
+    });
+    const o = await client(ns).own("s");
+    await o.append([ev("a")]);
+    assert.equal(o.checkpointSeq, undefined);
+    await o.checkpoint(1n, "{}");
+    assert.equal(o.checkpointSeq, 1n);
+    await o.handoff(2n, "b", "n");
+    await o.append([ev("c")]);
+    assert.equal(o.checkpointSeq, 1n);
+    assert.match(bodies[1], /"type":"checkpoint","state":\{\}\}/);
+    assert.match(bodies[2], new RegExp(`"type":"handoff","from":${o.epoch},"to":"b","note":"n"`));
+  });
   test("a checkpoint and a handoff that do not read are refused, and none is none", async () => {
     const control = (fields: object) => answering("control", () => owner({ is: "control", ...fields }));
     for (const ckpt of [[1], [1, 2, 3], "x", 5, ["x", 1]]) await assert.rejects((await control({ ckpt })).readCheckpoint(), /a bad checkpoint/, JSON.stringify(ckpt));
