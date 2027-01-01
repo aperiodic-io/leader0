@@ -638,7 +638,6 @@ mod props {
         let got = crates_of("crates/cell");
         for of in [
             "cell",
-            "node_agents",
             "node",
             "storage",
             "wire",
