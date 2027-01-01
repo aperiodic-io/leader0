@@ -1071,9 +1071,10 @@ impl Table {
                     Kind::Append => {
                         // (what the cell writes itself is owed: it would be written again for ever)
                         let most = if cell { LOGS_MAX } else { self.most_logs() };
-                        let empty = self
-                            .get(h.stream)
-                            .is_none_or(|s| s.logs.is_empty() && s.own.is_none());
+                        // (none of whose logs went with retention, `Stream::crowded`: such a one holds its
+                        // history still)
+                        let empty = (self.get(h.stream))
+                            .is_none_or(|s| s.logs.is_empty() && s.own.is_none() && !s.forgot);
                         let done = self.plain(h, rec, no, most, show);
                         let taken = matches!(done, Done::Stored(_) | Done::Waits);
                         if taken && (opens || empty) {

@@ -2061,3 +2061,33 @@ proptest! {
         }
     }
 }
+
+/// Why: retention may let every writer log of a stream go (`Stream::crowded`, which sets `forgot`) while the
+/// stream is not deleted: it holds its history still, in the archive too. An append after that opens nothing,
+/// whatever it says: a node whose class says otherwise is not to end, or begin, the stream's tiering
+/// (`Stream::tier`). A delete is what opens it again.
+#[test]
+fn a_stream_whose_logs_went_keeps_whether_it_is_tiered() {
+    for tier in [true, false] {
+        let mut t = Table::new(1);
+        let mut put = |t: &mut Table, idx: u64, writer: &str, says: bool| {
+            let mut b = (100_000 + idx * 10).to_le_bytes().to_vec();
+            let a = batch("x/s", writer, 1, 0, 1, 0);
+            op::put_opening(&mut b, Kind::Append, (false, says), 0, idx, &[&a]);
+            let mut got = None;
+            crate::seg::apply(t, idx, &b.into(), &mut |_, _| {}, |_, _, _, d| {
+                got = Some(d)
+            })
+            .unwrap();
+            got.unwrap()
+        };
+        assert!(matches!(put(&mut t, 1, "w", tier), Done::Stored(_)));
+        // (as `Stream::crowded` leaves it: every log gone, and some forgotten)
+        let at = t.row("x/s");
+        let s = &mut t.streams[at as usize];
+        (s.logs, s.forgot) = (Logs::default(), true);
+        let got = put(&mut t, 2, "v", !tier);
+        assert!(matches!(got, Done::Stored(_)), "{got:?}");
+        assert_eq!(t.get("x/s").unwrap().tier, tier);
+    }
+}
