@@ -881,6 +881,29 @@ impl Client {
         Ok(out)
     }
 
+    /// Whether retention has taken anything of `stream`, of any writer, and can have taken a value
+    /// (never of a compacted stream): what a reader that finds
+    /// a value missing needs to know before it takes it for never written. Asked of as many of its
+    /// nodes as `latest` asks, so one that held a put is among them; an error if fewer answer, or
+    /// are of a version before `Control::Ends`.
+    pub async fn trimmed(&self, stream: &str) -> Result<bool> {
+        // (a compacted stream keeps its newest value of every key, and has no dedup window to say:
+        // what it lacks was never put. A node that does not say either is asked, as before)
+        if let Ok((_, None)) = self
+            .mc
+            .nodes_and_dedup(stream, self.preferred(stream))
+            .await
+        {
+            return Ok(false);
+        }
+        let c = Control::Ends {
+            stream: stream.into(),
+        };
+        let answers = (self.ask_latest(stream, &c, |r| r.ends()).await).map_err(Error)?;
+        let took = |(ends, _): &proto::EndsAnswer| ends.iter().any(|&(_, _, trim, _)| trim > 0);
+        Ok(answers.iter().any(took))
+    }
+
     /// The newest epoch of `writer` the nodes of `stream` that answer name
     /// (`Control::Ends`): the epoch below which they take no batch of it. 0 if none answers.
     async fn newest(&self, stream: &str, writer: &str) -> u64 {
@@ -1126,6 +1149,27 @@ impl Client {
     }
 
     async fn latest_ordered_(&self, stream: &str) -> anyhow::Result<LatestAnswer> {
+        let c = Control::Latest {
+            stream: stream.into(),
+        };
+        let take = |r| match r {
+            ControlResp::Latest {
+                entries,
+                order,
+                floor,
+            } => Some((entries, order, floor)),
+            _ => None,
+        };
+        Ok(merge_latest(self.ask_latest(stream, &c, take).await?))
+    }
+
+    /// The answers to `c` of as many of `stream`'s nodes as meet every two that acknowledged a put.
+    async fn ask_latest<T>(
+        &self,
+        stream: &str,
+        c: &Control,
+        take: impl Fn(ControlResp) -> Option<T>,
+    ) -> anyhow::Result<Vec<T>> {
         let start = self.preferred(stream);
         let nodes = readers(
             self.mc.nodes_of(stream, start).await,
@@ -1134,19 +1178,8 @@ impl Client {
         );
         let n = nodes.len();
         let need = n - n.min(2) + 1; // the producers' copies: n.min(2)
-        let c = Control::Latest {
-            stream: stream.into(),
-        };
-        let answers = (self.ask_quorum(nodes, (need, need), &c, |r| match r {
-            ControlResp::Latest {
-                entries,
-                order,
-                floor,
-            } => Some((entries, order, floor)),
-            _ => None,
-        }))
-        .await?;
-        Ok(merge_latest(answers.into_iter().map(|(_, a)| a).collect()))
+        let answers = self.ask_quorum(nodes, (need, need), c, take).await?;
+        Ok(answers.into_iter().map(|(_, a)| a).collect())
     }
 
     /// `c` to the first `need` of `nodes` at once, and to the next for each that fails or
@@ -2958,9 +2991,16 @@ impl<R: Rebuild> Consumer<R> {
         mut body: Bytes,
         times: Option<&[u64]>,
     ) -> anyhow::Result<Option<Vec<Event>>> {
-        if body.remaining() < 4 {
+        if body.is_empty() {
             return Ok(None);
         }
+        // (fewer than a length's 4 bytes after the last batch: damage, not an end)
+        let mut rest = &body[..];
+        while rest.len() >= 4 {
+            let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            rest = rest.get(4 + len..).context("truncated batches")?;
+        }
+        anyhow::ensure!(rest.is_empty(), "bytes after the batches");
         let mut out = vec![];
         // writer logs its hook goes back in: the rest of this read is not theirs
         let mut rewound = std::collections::HashSet::new();
@@ -5808,7 +5848,7 @@ mod props_latest {
     }
 
     /// A stand-in node: no list of the stream's nodes (the client asks them all), and
-    /// `answer` to `Latest` and `Position`.
+    /// `answer` to `Latest`, `Position` and `Ends`.
     async fn latest_node(answer: ControlResp) -> String {
         latest_node_after(answer, Duration::ZERO, Default::default()).await
     }
@@ -5819,14 +5859,26 @@ mod props_latest {
         wait: Duration,
         asked: Arc<std::sync::atomic::AtomicUsize>,
     ) -> String {
+        latest_node_nodes(answer, None, wait, asked).await
+    }
+
+    /// `latest_node_after`, and `nodes` to `Nodes` if it is some (else an error, as a node with
+    /// no list of the stream's nodes).
+    async fn latest_node_nodes(
+        answer: ControlResp,
+        nodes: Option<ControlResp>,
+        wait: Duration,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
         use crate::proto::Frame;
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
         let body = Bytes::from(serde_json::to_vec(&answer).unwrap());
+        let nodes = nodes.map(|n| Bytes::from(serde_json::to_vec(&n).unwrap()));
         tokio::spawn(async move {
             while let Ok((mut c, _)) = l.accept().await {
-                let (body, asked) = (body.clone(), asked.clone());
+                let (body, asked, nodes) = (body.clone(), asked.clone(), nodes.clone());
                 tokio::spawn(async move {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
@@ -5837,10 +5889,16 @@ mod props_latest {
                                 crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
                             _ => match serde_json::from_slice(&f.body).unwrap() {
-                                Control::Latest { .. } | Control::Position { .. } => {
+                                Control::Latest { .. }
+                                | Control::Position { .. }
+                                | Control::Ends { .. } => {
                                     asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     tokio::time::sleep(wait).await;
                                     Frame::new(Kind::ControlResp, f.req_id, body.clone())
+                                }
+                                Control::Nodes { .. } if nodes.is_some() => {
+                                    let n = nodes.clone().unwrap();
+                                    Frame::new(Kind::ControlResp, f.req_id, n)
                                 }
                                 _ => Frame::new(Kind::Error, f.req_id, Bytes::from_static(b"no")),
                             },
@@ -5853,6 +5911,67 @@ mod props_latest {
             }
         });
         addr
+    }
+
+    /// Why: a compacted stream keeps the newest value of every key whatever retention takes, so a
+    /// key it lacks was never written, and `trimmed` says no (its nodes say it has no dedup
+    /// window, `Nodes::dedup`): an agent that starts on one for the first time is not told it may
+    /// have lost a checkpoint. One that keeps a window says what its nodes do.
+    #[tokio::test]
+    async fn a_compacted_stream_is_never_trimmed_of_what_it_keeps() {
+        let ends = ControlResp::Ends {
+            ends: vec![("w".into(), 1, 3, 5)],
+            newest: vec![],
+        };
+        let nodes = |dedup| ControlResp::Nodes {
+            nodes: vec![crate::proto::Member {
+                id: 1,
+                domain: String::new(),
+                addr: String::new(),
+                group: None,
+            }],
+            dedup,
+            earlier: 0,
+            follows: None,
+        };
+        let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let mut said = vec![];
+        for dedup in [None, Some((60_000, 7))] {
+            let n = latest_node_nodes(
+                ends.clone(),
+                Some(nodes(dedup)),
+                Duration::ZERO,
+                asked.clone(),
+            )
+            .await;
+            let client = Client::connect(&[&n, &n, &n], "tok").unwrap();
+            said.push(client.trimmed("state").await.unwrap());
+        }
+        assert_eq!(said, [false, true]);
+    }
+
+    /// Why: a value missing from a stream retention took part of may be one it took. Any node
+    /// asked that says so is enough, one node down is no matter, and with too few nodes, or nodes
+    /// that do not know the question, the answer is an error, never "nothing was taken".
+    #[tokio::test]
+    async fn trimmed_is_what_any_of_enough_nodes_says_and_an_error_of_too_few() {
+        let ends = |trim| ControlResp::Ends {
+            ends: vec![("v".into(), 1, 0, 5), ("w".into(), 1, trim, 5)],
+            newest: vec![],
+        };
+        let (kept, kept2) = (latest_node(ends(0)).await, latest_node(ends(0)).await);
+        let cut = latest_node(ends(3)).await;
+        let old = latest_node(ControlResp::Committed).await;
+        let down = "tcp://127.0.0.1:1".to_string();
+        let ask = async |nodes: [&String; 3]| {
+            let client = Client::connect(&nodes, "tok").unwrap();
+            client.trimmed("state").await.ok()
+        };
+        assert_eq!(ask([&kept, &kept2, &down]).await, Some(false));
+        assert_eq!(ask([&kept, &cut, &down]).await, Some(true));
+        assert_eq!(ask([&down, &cut, &kept]).await, Some(true));
+        assert_eq!(ask([&kept, &down, &down]).await, None);
+        assert_eq!(ask([&kept, &old, &down]).await, None);
     }
 
     /// Why: one node's answer, the stream's preferred node's, missed a put the other two
@@ -7992,6 +8111,184 @@ mod model_chunked_read {
             for (i, &n) in got.iter().enumerate() {
                 let any = sent.iter().flatten().any(|&x| x == i);
                 prop_assert_eq!(n, any as usize, "event {}", i);
+            }
+        }
+    }
+}
+
+/// The conformance suite every client runs (clients/conformance, clients/ARCHITECTURE.md): every
+/// entry of `damaged.json` refused by the decoder this client reads that kind of bytes with
+/// (rule R14).
+#[cfg(test)]
+mod props_conformance {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Why: a decoder that reads damage is a client that delivers what no node wrote; the corpus
+    /// is the one every client refuses (`damaged.json`, generated from the golden corpus).
+    #[tokio::test]
+    async fn every_damaged_input_of_the_conformance_corpus_is_refused() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../conformance/damaged.json");
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let entries = json["entries"].as_array().unwrap();
+        let mut kinds = std::collections::BTreeSet::new();
+        for e in entries {
+            let (name, kind) = (e["name"].as_str().unwrap(), e["kind"].as_str().unwrap());
+            kinds.insert(kind);
+            let b = Bytes::from(unhex(e["hex"].as_str().unwrap()));
+            let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+            let mut reader = client.consumer_at("s", Default::default());
+            let refused = match kind {
+                "batch" => Batch::parse(b).and_then(|x| x.keyed()).is_err(),
+                "batches" => reader.take(b, None).is_err(),
+                "timed_batches" => match crate::proto::decode_timed_batches(b) {
+                    Err(_) => true,
+                    Ok((times, rest)) => reader.take(rest, Some(&times)).is_err(),
+                },
+                "frame_header" => {
+                    assert_eq!(b.len(), 13, "{name}");
+                    let mut buf = bytes::BytesMut::new();
+                    rpc::read_frame(&mut &b[..], &mut buf).await.is_err()
+                }
+                "acks" => {
+                    let n = e["n"].as_u64().unwrap() as usize;
+                    crate::proto::decode_acks(b, n).is_err()
+                }
+                "owner" => crate::proto::decode_owner::<serde_json::Value>(&b).is_err(),
+                other => panic!("{name}: a kind of damage this client does not know: {other}"),
+            };
+            assert!(refused, "{name} ({}) read", e["why"]);
+        }
+        assert_eq!(kinds.len(), 6, "{kinds:?}");
+        assert!(entries.len() >= 90);
+    }
+
+    /// How this client meets each scenario of `scenarios.json`: by the tests of `tests/` that
+    /// run it against real `leader0-node` processes (`Ok`), or skipped by name (`Err`: why).
+    const SCENARIOS: [(&str, Result<&[&str], &str>); 21] = [
+        (
+            "C01",
+            Ok(&["replicas_publish_the_same_events_and_a_reader_sees_each_once_in_writer_order"]),
+        ),
+        (
+            "C02",
+            Ok(&["a_committed_position_resumes_on_another_node_losing_and_repeating_nothing"]),
+        ),
+        ("C03", Ok(&["a_cluster_delivers_every_acked_event_once"])),
+        ("C04", Err("a cell has no compacted streams yet")),
+        (
+            "C05",
+            Ok(&["a_deleted_stream_reads_as_empty_and_its_name_works_for_new_producers"]),
+        ),
+        (
+            "C06",
+            Err(
+                "tests/model.rs reads large events back chunked; none of 9 MiB is refused unchunked",
+            ),
+        ),
+        (
+            "C07",
+            Err(
+                "producers_compress_by_default_and_readers_decompress runs none and zstd; no test lz4",
+            ),
+        ),
+        (
+            "C08",
+            Err(
+                "a producer whose token is refused says StillInFlight, not NotSent; no test against a node",
+            ),
+        ),
+        (
+            "C09",
+            Err(
+                "a retry is held by a_producer_at_a_log_it_names_continues_it_and_its_retry_is_a_duplicate; no test of a conflict against a node",
+            ),
+        ),
+        (
+            "C10",
+            Err("no test takes an owned stream over against a node"),
+        ),
+        (
+            "C11",
+            Err("no test kills a node between a producer's appends"),
+        ),
+        (
+            "C12",
+            Err("no test kills a producer's node with its window out"),
+        ),
+        (
+            "C13",
+            Err("a stalled node's unknown batch is held by unit tests, not against a node"),
+        ),
+        (
+            "C14",
+            Err("a delete sent and not answered is held by unit tests, not against a node"),
+        ),
+        (
+            "C15",
+            Err("a delete whose node is down is held by unit tests, not against a node"),
+        ),
+        (
+            "C16",
+            Err(
+                "an owner's append a node took and did not answer is held by unit tests, not against a node",
+            ),
+        ),
+        (
+            "C17",
+            Err("an owner whose node was killed is held by unit tests, not against a node"),
+        ),
+        (
+            "C18",
+            Ok(&["a_tail_reopened_from_its_cursor_loses_and_repeats_nothing"]),
+        ),
+        (
+            "C19",
+            Err("no test follows a set of streams across a kill of a part's node"),
+        ),
+        ("C20", Err("no test runs a cluster over TLS")),
+        (
+            "C21",
+            Err("a producer behind a clock ahead is held by unit tests, not against a node"),
+        ),
+    ];
+
+    /// Why: a scenario no client names is one no client notices when it breaks; the table above
+    /// is held to `scenarios.json`, and each test it names to exist.
+    #[test]
+    fn every_scenario_of_the_conformance_file_is_covered_or_skipped_by_name() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        let file = std::fs::read_to_string(format!("{dir}/conformance/scenarios.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&file).unwrap();
+        let ids: Vec<_> = json["scenarios"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap().to_owned())
+            .collect();
+        let have: Vec<_> = SCENARIOS.iter().map(|(id, _)| id.to_string()).collect();
+        assert_eq!(ids, have);
+        let sources = [
+            std::fs::read_to_string(format!("{dir}/rust/tests/sdk.rs")).unwrap(),
+            std::fs::read_to_string(format!("{dir}/rust/tests/model.rs")).unwrap(),
+        ];
+        for (id, how) in SCENARIOS {
+            match how {
+                Ok(tests) => {
+                    assert!(!tests.is_empty(), "{id}");
+                    for t in tests {
+                        let f = format!("fn {t}(");
+                        assert!(sources.iter().any(|s| s.contains(&f)), "{id}: no test {t}");
+                    }
+                }
+                Err(why) => assert!(!why.is_empty(), "{id}"),
             }
         }
     }

@@ -38,6 +38,10 @@ import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+# A package with no tests of its own, and the one whose tests run its code (mutants.sh's group()
+# has cargo-mutants run that one's: `<group>.package`)
+TESTED_BY = {"leader0-export-agents": "leader0-node-agents"}
+
 DEF = re.compile(r"\b(?:const|static)\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:")
 
 
@@ -89,7 +93,7 @@ def grouped(mutants, files, ran):
     for m in mutants:
         w = wanted(m, files)
         tests = frozenset(t for t, r in ran.items()
-                          if t[0].split("::")[0] == m["package"]
+                          if t[0].split("::")[0] == TESTED_BY.get(m["package"], m["package"])
                           and any(r.get(f, set()) & ls for f, ls in w.items()))
         groups.setdefault((m["package"], tests), []).append(m["name"])
     return sorted(((t, names) for (_, t), names in groups.items()),
@@ -210,7 +214,9 @@ def main(list_json, cov, tests_txt, out):
         (out / f"{stem}.args").write_text("".join(a + "\n" for a in narrowed(args, tests)))
         (out / f"{stem}.targets").write_text("".join(a + "\n" for a in targets(tests)))
         t = [v for x, v in times.items() if x in tests or not tests and x[0].split("::")[0]
-             == package] or [0.0]
+             == TESTED_BY.get(package, package)] or [0.0]
+        (out / f"{stem}.package").write_text(
+            "--test-package=%s\n" % TESTED_BY[package] if package in TESTED_BY else "")
         # three times the instrumented run's (itself slower than the mutants' build)
         (out / f"{stem}.timeout").write_text("%d\n" % max(60, 3 * max(max(t), sum(t) / threads)))
 
@@ -276,6 +282,11 @@ def test():
     # (#112's ran as one, its models' mutants under leader0-client's 60 s: 14 false timeouts)
     two = grouped([mutant("h", 5), mutant("u", 1, package="b", file="b/src/lib.rs")], files, ran)
     assert sorted(ns for _, ns in two) == [["h"], ["u"]], two
+    # a package with no tests of its own: the tests of the one that has them, and no other's
+    x = mutant("x", 3, package="leader0-export-agents")
+    at = {"a/src/lib.rs": {3}}
+    assert grouped([x], files, {("leader0-node-agents", "t"): at, ("leader0-cell", "t"): at}) == [
+        ({("leader0-node-agents", "t")}, ["x"])]
     # a coverage run that says nothing of the mutated files is broken, not a diff no test runs:
     # every mutant would run against every test, under a timeout made of no times
     one = [mutant("f", 3)]

@@ -2951,7 +2951,7 @@ pub async fn second_on_one_directory(w: &mut Mesh, i: usize, secs: u64, msg: Str
     let mut held = vec![];
     for k in ["listen_tcp", "listen_metrics", "listen_http"] {
         if v.get(k).is_some_and(|x| !x.is_null()) {
-            let (socket, at) = leader0_node::test_util::reserve();
+            let (socket, at) = reserve();
             held.push(socket);
             v[k] = at.to_string().into();
         }
@@ -5257,15 +5257,26 @@ pub async fn retry_refused(w: &mut Mesh, stream: String) {
     }
 }
 
+/// A port held until the test is over: a free one is bound with `SO_REUSEADDR` and kept, so
+/// that no other bind to port 0 takes it before the node it is for.
+fn reserve() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+    let s = tokio::net::TcpSocket::new_v4().unwrap();
+    s.set_reuseaddr(true).unwrap();
+    s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let at = s.local_addr().unwrap();
+    (s, at)
+}
+
 #[then(regex = r#"^a client's own delete record for stream "([\w/-]+)" is refused by every node$"#)]
 pub async fn forged_delete_refused(w: &mut Mesh, stream: String) {
     // as a node writes a delete (the floors' stream), with the highest floor there is
     let log = LogId {
-        stream: leader0_node::store::FLOORS.into(),
+        stream: "__floors".into(),
         writer: "client".into(),
         epoch: 1,
     };
-    let e = leader0_node::store::encode_floor(&stream, u64::MAX);
+    // (an event of the floors' stream: version 1, the epoch, the stream's name)
+    let e = [&[1u8][..], &u64::MAX.to_le_bytes(), stream.as_bytes()].concat();
     let b = Batch::encode(&log, 0, &[(0, &e[..])]).unwrap();
     for i in 0..w.n {
         let r = w.client().append(i, &b, 1).await;

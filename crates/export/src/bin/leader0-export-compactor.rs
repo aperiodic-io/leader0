@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
-//! The export's compactor, beside the nodes (`leader0_node::export::compactor`).
+//! The export's compactor, beside the nodes (`leader0_export::export::compactor`).
 
 use anyhow::Context;
 use clap::Parser;
-use leader0_node::export::{ExportConfig, compactor::Compactor};
+use leader0_export::export::{ExportConfig, compactor::Compactor};
 
 /// Merges the small files of a Delta table that Leader0 nodes export.
 #[derive(Parser)]
@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let mut c = Compactor::open(&cfg)?;
     loop {
-        let r = c.pass(leader0_node::store::now_ms()).await;
+        let r = c.pass(leader0_wire::cursor::now_ms()).await;
         match r {
             _ if args.once => return r,
             Ok(()) => {}
