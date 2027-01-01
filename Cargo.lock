@@ -1609,7 +1609,7 @@ dependencies = [
  "cucumber",
  "futures",
  "leader0-client",
- "leader0-node",
+ "leader0-export",
  "leader0-storage",
  "leader0-wire",
  "leader0-wire-agents",
