@@ -635,6 +635,54 @@ def ctl_cursor_at(stream: str, time_ms: int) -> bytes:
     return dumps({"op": "cursor_at", "stream": stream, "time_ms": time_ms})
 
 
+FOLDED = U64  # a cursor's fold mark: this epoch of the writer, and every lower one it does not name, is read to its end
+
+
+def _reads_from(c: Cursor, writer: str, epoch: int) -> int:
+    """Where ``c`` reads log (writer, epoch) from: its entry; for one it does not name, for good
+    (``FOLDED``) if a later epoch of the writer is a mark, else its start (0)."""
+    if (writer, epoch) in c:
+        return c.get(writer, epoch)
+    return FOLDED if any(w == writer and e > epoch and s == FOLDED for w, e, s in c) else 0
+
+
+def normal_position(c: Cursor) -> Cursor:
+    """``c`` in the fewest entries that read as it does (Rust's ``normal``, Go's ``normalPosition``):
+    per writer with a mark (its highest folded epoch), none below its floor (the lowest epoch below
+    the mark it names short of its end, or else the mark), no other folded one below the mark, and
+    none at its start above the mark."""
+    marks: dict[str, int] = {}
+    for w, e, s in c:
+        if s == FOLDED and e > marks.get(w, -1):
+            marks[w] = e
+    floors = dict(marks)
+    for w, e, s in c:
+        if w in marks and s != FOLDED and e < marks[w] and e < floors[w]:
+            floors[w] = e
+    out = Cursor()
+    for w, e, s in c:
+        below = w in floors and e < floors[w]
+        unread = s == 0 and (w not in marks or e > marks[w])
+        marked = s == FOLDED and w in marks and e < marks[w]
+        if not (below or unread or marked):
+            out.set(w, e, s)
+    return out
+
+
+def join_positions(ga: int, a: Cursor, gb: int, b: Cursor) -> tuple[int, Cursor]:
+    """Two commits of a group's position as one (Rust's ``join_positions``, Go's ``joinPositions``;
+    the Resume model's rule A): the higher generation's whole; of one generation, per writer log the
+    further of where each reads it from, in its normal form. A pointwise max: the same whatever the
+    order."""
+    if ga != gb:
+        return (ga, normal_position(a)) if ga > gb else (gb, normal_position(b))
+    out = Cursor()
+    for c in (a, b):
+        for w, e, _ in c:
+            out.set(w, e, max(_reads_from(a, w, e), _reads_from(b, w, e)))
+    return ga, normal_position(out)
+
+
 def ctl_position(group: str, stream: str) -> bytes:
     return dumps({"op": "position", "group": group, "stream": stream})
 

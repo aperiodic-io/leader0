@@ -1,6 +1,6 @@
 # Simplification plan
 
-Measured on main `31eef78`. This is a plan, not a change. Its aim is to cut the code a reader has to
+Measured on main `31eef78` (section 9 on `d8f9d68`). This is a plan, not a change. Its aim is to cut the code a reader has to
 know before 1.0, and to do it before any new feature lands. Nothing here keeps compatibility with
 0.10 or earlier. No one runs leader0 in production, and no release before 1.0 supports a rolling
 upgrade.
@@ -132,7 +132,7 @@ which is the old engine too.
 - `testkit` and `dev` running on the old engine.
 - The unwired `object/http.rs`.
 
-(#310, #311 and #312 are done. The gateway's hedging and the dead protocol variants are in section 8.)
+(#310, #311 and #312 are done. The gateway's hedging (S1, done) and the dead protocol variants are in section 8.)
 
 ## 3. Ranked deletions
 
@@ -241,11 +241,11 @@ is deleted. Here is what blocks it, item by item, in order:
 | **E4** | `testkit`, `dev` (`gateway-community/src/dev.rs`) and the tests of the gateway's crates start `leader0-node` as a one-node cell, not `leader0-node-single-agents`. `testkit`'s config gains `retention_ms`, because the cell refuses a stream with no age limit. | E6, K | 1–2 |
 | **K** (done) | The Kafka listener on the cell (measured below). Its door answers the cell's refusal of an oversized batch as `MESSAGE_TOO_LARGE`, its tests' node gets segments large enough for the batches they send, and a `@cluster` scenario kills the leader during a produce. | E7 | 1: done |
 | **T** | Tiered streams on the cell, with split packs and the upload limit, on the archive's object-store path (below). | E7 (so `object_store.feature`'s tiered scenarios move rather than go) | 5–6 |
-| **E5** | The `node` suite runs against a one-node cell. Each of the 148 old-engine-only scenarios is either **kept** (it passes on the cell, perhaps after a step change), **ported** (a feature the cell keeps; see the list below), or **deleted** with the name of a feature section 4 drops. Do it file by file, `storage`, `single-node`, `export` and `object_store` first. Kept scenarios move to `@core` (the `cluster` suite's one-node cell). Done: `storage` (26: 17 kept; 1 ported, the gap metric's, which the cell's own twin in the file already is; 8 deleted: 5 of `copy_ratio`, 1 of the commit delay (`commit_delay_us`, `commit_siblings`, which the cell refuses as the mesh's), 1 of the old engine's default spare fill, zeros, where the cell's is `fallocate`, and 1 of a batch stored past a gap, which a cell holds unacknowledged instead; its one `@nightly` scenario moves to `@core` too); `single-node` (18: 15 kept; 2 deleted, of idle streams leaving memory, deferred, and of `require_node_keys` on a node with no peers, not built on a cell (L), whose refusal by name `config.feature` now holds; 1 left on `leader0-node-single`, of that binary's edition itself, which goes with it in E6 and E7; and its `@fair` `@disk` scenario, which no job runs, deleted with fair group filling, deferred); `export` (20: 19 kept, the 4 of the compactor with `leader0-export-compactor`, which stays (section 3, item 1: E7 moves it out of `crates/node`); 1 deleted, of a writer whose first batch is numbered past a Delta long, which a cell holds as past a gap: `export_tests::model_export`'s two tests of a log past a Delta long hold the export's side); `object_store` (16: 4 ported, 3 to `archive.feature` on a one-node cell's archive, the torn and lost PUT with the S3 stand-in's knobs taught a cell's pack names, and the refusal of a release before's sections to `config.feature`'s rows, `packs` and `archive`; 2 deleted, the delete's and retention's marks in the store (`delete_within_ms`, L); 10 left on `leader0-node-single`: the backup's, which goes with `backup.rs` in E7, and until T the 7 tiered, split packs and the upload limit; the cell's refusals of a class's `pack`, `tier` and `remote_retention_ms` are `config.feature`'s rows too); `catch-up` (3), `connections` (2), `cursor-writers` (1), `cursor` (2) and `delete` (1): 9 kept as they were; `diskfull` (1: deleted, the old engine's `streams.redb` failing an fsync, a database a cell does not have; the file's log fsync is `single-node.feature`'s); `community` (6) and `owned-one-node` (6) kept as they were, `metrics` (4: 2 kept, the prefix counter's ported to the cell among them; 2 deleted, the index entries in RAM and the waits for the store's lock, metrics section 4 drops) and `owned` (1 `@community`, deleted: the old engine's `streams.redb` growing); `tail` (2), `tokens` (2), `usage` (1), `list` (1), `large` (2), `oversize` (1), `feed-gaps` (1) and `writegate` (2: 1 kept; 1 deleted, of a delete freeing a full disk's room within a bound, `delete_within_ms` (L), which a cell holds back to its log's segments): 10 kept as they were; `compacted-cap` (3) deleted with compacted streams; `panic` (3) ported, with the cell's own `test-util` fault and its abort of a panicking log thread (a unit test and 4 scenarios, one of three nodes); `dormant` (1 `@node`, of writer logs in a status, under the idle-streams option) deleted, deferred, the file's `@cluster` one not being E5's; `writer-logs` (1) ported: the cell serves `max_writer_logs_per_stream` (capped at the table's `LOGS_MAX`), and the scenario runs on it as `@core`; `dedup` (7: 5 kept, the "Community edition" step out of two; 2 deleted, of a delete's rewrite past a dedup key (`delete_within_ms`, L) and of a compacted stream's keys); `damage` (5: 3 kept; 2 deleted, of a read or a seek by time past an index file a running node cannot read, which a cell answers from its table in memory and never refuses), `formats` (5 kept; the batch of another format is refused by the client's decoder, naming the format, where the old engine refused to start: a cell serves its log's batches as stored), `lostwrites` (5: 4 kept; 1 deleted, of the commit delay, which a cell refuses as the mesh's), `recovery` (3: 1 kept; 2 deleted, the phases and the killed start, whose twins on a cell are in `storage.feature`), `scrub` (1) and `encryption` (1) kept; `memory` (19 `@memory`, run by `scale.yml`: 13 kept, with the old engine's memory settings out of their tables (`hot_streams_bytes`, `summary_cache_bytes`, `inflight_bytes`); 2 deleted, of the index entries in RAM and of a compacted stream; 4 left on `leader0-node-single` because the cell fails them: bytes in flight past the bound (293 MiB against 288), a million streams past the bound (912 against 640, idle streams not leaving RAM, deferred), 300,000 writer logs of a stream (capped at `LOGS_MAX`, 10,000), writers appending out of order (a cell holds a batch past a gap unacknowledged)). The 200 connections claiming a frame and sending most of it are kept: the cell was killed by a 256 MiB cgroup, its bound being 1 GiB whatever the limit, and now reserves each frame whole against an eighth of the limit).; `community-node` (7) stays on `leader0-node-single` with the Community edition itself, which goes in E6 and E7 (3 of its Community refusals, 4 of the one-node backup and its restore, which section 4 drops); `object_store`'s 10 wait for T and E7 as above. **Not yet sorted:** `panic` (3, on `leader0-node-single` until the cell has a panic hook and a rule for a panicking core thread), which waits for its port. | E6 | 3–4 |
+| **E5** | The `node` suite runs against a one-node cell. Each of the 148 old-engine-only scenarios is either **kept** (it passes on the cell, perhaps after a step change), **ported** (a feature the cell keeps; see the list below), or **deleted** with the name of a feature section 4 drops. Do it file by file, `storage`, `single-node`, `export` and `object_store` first. Kept scenarios move to `@core` (the `cluster` suite's one-node cell). Done: `storage` (26: 17 kept; 1 ported, the gap metric's, which the cell's own twin in the file already is; 8 deleted: 5 of `copy_ratio`, 1 of the commit delay (`commit_delay_us`, `commit_siblings`, which the cell refuses as the mesh's), 1 of the old engine's default spare fill, zeros, where the cell's is `fallocate`, and 1 of a batch stored past a gap, which a cell holds unacknowledged instead; its one `@nightly` scenario moves to `@core` too); `single-node` (18: 15 kept; 2 deleted, of idle streams leaving memory, deferred, and of `require_node_keys` on a node with no peers, not built on a cell (L), whose refusal by name `config.feature` now holds; 1 left on `leader0-node-single`, of that binary's edition itself, which goes with it in E6 and E7; and its `@fair` `@disk` scenario, which no job runs, deleted with fair group filling, deferred); `export` (20: 19 kept, the 4 of the compactor with `leader0-export-compactor`, which stays (section 3, item 1; its binary is built from `crates/export` now, not `crates/node`); 1 deleted, of a writer whose first batch is numbered past a Delta long, which a cell holds as past a gap: `export_tests::model_export`'s two tests of a log past a Delta long hold the export's side); `object_store` (16: 4 ported, 3 to `archive.feature` on a one-node cell's archive, the torn and lost PUT with the S3 stand-in's knobs taught a cell's pack names, and the refusal of a release before's sections to `config.feature`'s rows, `packs` and `archive`; 2 deleted, the delete's and retention's marks in the store (`delete_within_ms`, L); 10 left on `leader0-node-single`: the backup's, which goes with `backup.rs` in E7, and until T the 7 tiered, split packs and the upload limit; the cell's refusals of a class's `pack`, `tier` and `remote_retention_ms` are `config.feature`'s rows too); `catch-up` (3), `connections` (2), `cursor-writers` (1), `cursor` (2) and `delete` (1): 9 kept as they were; `diskfull` (1: deleted, the old engine's `streams.redb` failing an fsync, a database a cell does not have; the file's log fsync is `single-node.feature`'s); `community` (6) and `owned-one-node` (6) kept as they were, `metrics` (4: 2 kept, the prefix counter's ported to the cell among them; 2 deleted, the index entries in RAM and the waits for the store's lock, metrics section 4 drops) and `owned` (1 `@community`, deleted: the old engine's `streams.redb` growing); `tail` (2), `tokens` (2), `usage` (1), `list` (1), `large` (2), `oversize` (1), `feed-gaps` (1) and `writegate` (2: 1 kept; 1 deleted, of a delete freeing a full disk's room within a bound, `delete_within_ms` (L), which a cell holds back to its log's segments): 10 kept as they were; `compacted-cap` (3) deleted with compacted streams; `panic` (3) ported, with the cell's own `test-util` fault and its abort of a panicking log thread (a unit test and 4 scenarios, one of three nodes); `dormant` (1 `@node`, of writer logs in a status, under the idle-streams option) deleted, deferred, the file's `@cluster` one not being E5's; `writer-logs` (1) ported: the cell serves `max_writer_logs_per_stream` (capped at the table's `LOGS_MAX`), and the scenario runs on it as `@core`; `dedup` (7: 5 kept, the "Community edition" step out of two; 2 deleted, of a delete's rewrite past a dedup key (`delete_within_ms`, L) and of a compacted stream's keys); `damage` (5: 3 kept; 2 deleted, of a read or a seek by time past an index file a running node cannot read, which a cell answers from its table in memory and never refuses), `formats` (5 kept; the batch of another format is refused by the client's decoder, naming the format, where the old engine refused to start: a cell serves its log's batches as stored), `lostwrites` (5: 4 kept; 1 deleted, of the commit delay, which a cell refuses as the mesh's), `recovery` (3: 1 kept; 2 deleted, the phases and the killed start, whose twins on a cell are in `storage.feature`), `scrub` (1) and `encryption` (1) kept; `memory` (19 `@memory`, run by `scale.yml`: 13 kept, with the old engine's memory settings out of their tables (`hot_streams_bytes`, `summary_cache_bytes`, `inflight_bytes`); 2 deleted, of the index entries in RAM and of a compacted stream; 4 left on `leader0-node-single` because the cell fails them: bytes in flight past the bound (293 MiB against 288), a million streams past the bound (912 against 640, idle streams not leaving RAM, deferred), 300,000 writer logs of a stream (capped at `LOGS_MAX`, 10,000), writers appending out of order (a cell holds a batch past a gap unacknowledged)). The 200 connections claiming a frame and sending most of it are kept: the cell was killed by a 256 MiB cgroup, its bound being 1 GiB whatever the limit, and now reserves each frame whole against an eighth of the limit).; `community-node` (7) stays on `leader0-node-single` with the Community edition itself, which goes in E6 and E7 (3 of its Community refusals, 4 of the one-node backup and its restore, which section 4 drops); `object_store`'s 10 wait for T and E7 as above. **Not yet sorted:** `panic` (3, on `leader0-node-single` until the cell has a panic hook and a rule for a panicking core thread), which waits for its port. | E6 | 3–4 |
 | **E6** | `release.yml` ships `leader0-node` alone, and the Community install docs say `init --nodes 1`. | E7 | 1 |
 | **E7** | Delete `crates/node` (less E1's crate) and `crates/node-agents`, the old engine's models (item 2) and, once T has its own, `tiered`, its CI jobs (shuttle, Kani, the `node` suite against `leader0-node-single`, the perf-gate rows of `leader0-node-single`), and the old engine's sections of AGENTS.md, `spec/README.md` and `docs/`. **Not before** the export's model and property tests that drive a `LocalNode` (`crates/node/src/export_tests/`, moved there in E1) are ported to the cell's `Host`, beside `crates/cell/src/node/model_node/model_export.rs`: deleting them with `LocalNode` would leave the export's code run by no formal check. | — | 2 |
 
-**Not verified after E7 until ported:** the export (`crates/export/src/export*`: Parquet, Delta, Iceberg, the ids and the compactor) loses the model and property tests that drive a `LocalNode` (`crates/node/src/export_tests/`) once `crates/node` goes. They are ported to the cell's `Host` first, or E7 waits; until then the formal-coverage gate would not see the export's lines run, and `spec/README.md` says so. The porting has begun beside `crates/cell/src/node/model_node/model_export.rs`, one test file at a time (#383): `props_ext.rs`, and the 29 tests of `props_bounds.rs` that need no node; its ten that drive a `LocalNode` are still to port.
+**Not verified after E7 until ported:** the export (`crates/export/src/export*`: Parquet, Delta, Iceberg, the ids and the compactor) loses the model and property tests that drive a `LocalNode` (`crates/node/src/export_tests/`) once `crates/node` goes. They are ported to the cell's `Host` first, or E7 waits; until then the formal-coverage gate would not see the export's lines run, and `spec/README.md` says so. The porting has begun beside `crates/cell/src/node/model_node/model_export.rs`, one test file at a time (#383): `props_ext.rs` and all 39 tests of `props_bounds.rs` (its ten that drove a `LocalNode` now run on a cell's node, one pass at a time, in `model_node/props_bounds.rs`); the `model_*` files are still to port.
 
 **The Kafka listener on a cell (K), done.** `crates/kafka` reaches the nodes only
 through `leader0-client` (`Client` and `Owner`), and the cell serves every owner request except
@@ -278,9 +278,15 @@ keeps past the disk's age limit, until `remote_retention_ms`:
    the archive has it. A read from the start begins at the remote floor. A delete is refused,
    to be tried again, while the store does not answer. A busy stream's age limit leaves the other
    streams' packs whole. The upload cap never holds an append past its ack. Each rule gets a
-   switch and a config that fails without it. About 600 lines.
+   switch and a config that fails without it. About 600 lines. Done: `crates/models/src/cell_tier.rs`
+   (spec/README.md's `CellTier`). It finds two parts of this design not needed (a delete that asks
+   the store, the index in a run's state) and six the code needs (a pass for a floor's op alone, a
+   read that catches up before it looks again, the old pack reaped only once the op naming its
+   rewrite is applied, and its run's state put again first, only over the state the compaction
+   read, and a sweep of the packs no index names, which the model leaves out).
 2. **An index of what the archive holds of a tiered stream** (stream → run, pack, range). It is
-   kept in a run's `State`, so a node replaced empty finds it in the bucket. About 1 PR.
+   kept in the table, so a node given a snapshot has it (`CellTier`'s `in_table`); a run's `State`
+   need not carry it, for a restore reads every run's packs. About 1 PR.
 3. **The cold read:** a cursor read below the disk's floor is served by a ranged GET of the pack.
    A pack gone under the read is looked up again. 1 PR.
 4. **The archive's own retention:** compaction drops what is past `remote_retention_ms` for a
@@ -429,6 +435,9 @@ separate type (at wire v2), and the reader's record of what it missed. Every rem
 5. **Write caching** (W).
 6. **Low priority** (L): fair group filling, `delete_within_ms`, per-node keys.
 7. **Any time** (section 8): S1 to S6 one PR each; G1 to G3 as their dependencies land.
+8. **The second pass** (section 9): N1 to N8 now and in parallel with everything above; N9 to N11
+   with E4 (N11 is item 5, resized); N12 and `cell_feed` before E7; N13 to N21 with and after E7;
+   the client cuts of 9.4 with wire v2.
 
 Every PR in this plan says which test failed first, or, for a deletion, which scenarios and
 formal checks still hold the promise. Every PR runs `scripts/ci-local.sh` and the formal gate
@@ -441,15 +450,144 @@ adds a feature. Each is checked against `main` again before it is started.
 
 | Item | What | Size | Depends on | Risk |
 |---|---|---|---|---|
-| **S1** | The gateway's frames door appends with `MeshClient::append_round`, which passes `once_each`, so it hedges an append even against a cell: the hedged copy is forwarded to the leader and logged again. Stop it, keeping the move off a silent node. Measure the extra log bytes first. | S | — | medium: a silent node |
+| **S1** (done, #415) | The gateway's frames door hedges no append where the nodes name a leader (`MeshClient::append_round`), and asks them before its first. 20 batches of 100 kB, each slowed by 60 ms fsyncs, grew the leader's log by 2.00 times what was appended before, 1.01 after. | S | — | medium: a silent node |
 | **S2** | The frames door splits `AppendMany` into one append per stream (a known limit, noted in the code). Forward it whole. | S | S1 | medium: partial failures answer per stream |
 | **S3** | Delete the protocol variants no one sends: `Kind::{Replicate, ReplicateMany, HashOnly, ReplicateTimed, Import}`, and the `Control` and `ControlResp` variants of the mesh (`Admit`, `Place`, `Voters`, `Lacks`, `Inventory`, `Fences`, `Promise`, `Own`, `Placement`, `Fetch`, `FetchLog`, `Repair`). Those the old engine or the gateway still match wait for E7; `Placement` needs `suspend` moved off it first. | M | partly E7 | low |
 | **S4** | The error text "this node is of a mesh" (`wire/src/proto.rs`) is wrong on a cell. | S | — | low |
-| **S5** | `Node::again` opens a throwaway core in `dir/none` to drop the old one. Hold the core as an `Option`. | S | — | medium: recovery path |
-| **S6** | `log_shares` is cut from the JSON and the config serialized again, and `object_store` is taken out before the node runs (`cell/src/main.rs`): make both fields of the cell's config. | S | E2's config (done) | low |
+| **S5** (done, #417) | `Node::again` holds the core as an `Option` (`CoreCell`) and drops the old one before it opens the new: no throwaway core in `dir/none`. | S | — | medium: recovery path |
+| **S6** (done, #417) | `log_shares` and `object_store` are fields of the cell's config: neither is cut out before the node runs. | S | E2's config (done) | low |
 | **G1** | `Http::has_owner` asks several nodes and counts majorities; on a cell one node answers. | S | E4 | medium: OTLP's ambiguous appends |
 | **G2** | `durable` polls up to 10 × 50 ms (`UNREAD_WAIT`) and the agents' tasks await `Owner::told()` for a plain reader to see an owned write. On a cell a committed write is visible once applied: remove the waits where a read through any node is shown to see it. | S | E4 | medium: read your writes through a follower |
-| **G3** | The Kafka listener claims every partition when a topic is created, for the mesh's fencing rule. Claim at first use. | S | K | low |
+| **G3** (done) | The Kafka listener claimed every partition when a topic was created, for the mesh's fencing rule. It claims one at its first use. | S | K | low |
 
 The multi-node reads of `Latest`, `Position`, `CursorAt` and an empty `ReadCursor` are the SDK's,
 which the gateway calls: they go with item 5.
+
+## 9. The second pass: what is left once there is one engine
+
+Measured on main `d8f9d68`, with `crates/node` and `crates/node-agents` taken as deleted (E7).
+Counts are physical lines, split as in the rest of this plan (code / formal / test) by a script
+that counts `props*`, `model*` and `proofs*` modules as formal and `#[cfg(test)]` modules,
+`tests/`, `benches/` and `examples/` as test. Go, Python and TypeScript are `wc -l` with the test
+files apart. Callers are found by `grep` over the workspace less the two deleted crates. A figure
+marked *estimate* is one; every other figure was counted. Nothing here adds a feature.
+
+### 9.1 What the earlier sections have wrong
+
+| Where | What the plan says | What was measured | Change |
+|---|---|---|---|
+| Section 1, the cell | 59,820 all, 20,654 code | 70,055 all; 27,583 code, of which `world.rs` (1,819) and `disk.rs` (946) are test-only (`#[cfg(test)]` at their `mod` lines) and `crates/cell/fuzz` (1,852) is fuzzing: about 22,970 lines of shipped code | Update the table |
+| Item 2, old-engine models | 8,368 | 8,291 in the same 11 files, plus `tiered` 543 | Figure only |
+| Item 5, the SDKs' mesh layer | ~4,000 (estimate) | 1,744 lines of code that exist only for the mesh and 5,282 of their tests: **about 7,000**, up to 8,600 with the functions that keep a smaller body. Rust 3,069 (its mesh client is `crates/wire/src/client.rs` and `cursor.rs`, not `clients/rust`), Go 2,039, Python 1,190, TypeScript 728 (plus 509 of multi-node fakes). The list misses two parts: the split of a multi-stream feed into one part per node, and the per-append `copies` byte, which the cell reads only to refuse `copies > nodes` | Resize; add the two parts, and the 65 places that handle a node older than protocol 19, which every SDK already refuses (9.4, N11) |
+| Item 6, mesh-era docs | ~3,000 (estimate) | About 4,650 in its own list; 5,800 with `500k-streams.md` (587) and `node-scale-up.md` (576), both of the old engine; `spec/README.md` is not in the item and adds 2,282 to 2,951 (N2) | Resize; N2 does most of it now, not at E7 |
+| S3, dead variants | `Fetch`, `FetchLog`, `Repair` among the dead | The cell serves all three (`serve.rs`, `Control::Fetch`, `FetchLog`, `Repair`), and `leader0-node repair` sends `Repair`. `HashOnly` and `ReplicateMany` can go now: `OLDEST_PEER_PROTOCOL` equals `PEER_PROTOCOL`, so no peer that sends them can connect. The rest is about 680 lines of `leader0-wire`, `import.rs` (110, no user) included | Keep the three; S3 is two PRs, one now and one at E7 |
+| E2 (done) | the cell's own config | The engine still takes `NodeConfig` through `CellConfig::node` (`cell/src/config.rs`); 26 of `NodeConfig`'s 64 fields are read by nothing after E7 | Its second half is N16 |
+| E5 | the old-engine-only scenarios wait on `leader0-node-single` | 11 of them run in no job: `community-node.feature`'s 7 (tagged `@community_build`) and the 4 `@node` scenarios of `memory.feature`, which `scale.yml` leaves out | N4 |
+| E7's CI list | "the perf-gate rows of `leader0-node-single`" | There are none: every row starts `leader0-node`. What is left is `perf-gate.yml`'s paths and its fallback for old merge bases. The full list of what E7 deletes from CI and scripts is in 9.6 | Replace the clause |
+| E7's precondition | port `crates/node/src/export_tests/` to the cell's `Host` | 6,072 lines are left to port (`model_export` 2,248, `model_iceberg` 1,708, `model_ids` 992, `model_iceberg_review` 629, `model_compactor` 495). 29 of the 39 ported `props_bounds` tests need no node | N12: port to a fake `Host` in `crates/export`, not into the cell |
+| E7, the models | item 2 and `tiered` | `livefeed` (1,723) and `multifeed` (622) name only the old engine's `Store` and `Node`. Once they go, **the cell's feeds have no protocol model** | N13: a `cell_feed` model, or a "Not verified" row, before E7 |
+| Wire v2, `NotLeader` | deletes "the clients' hashing and hedging" | It also deletes the clients' leader following (R21 in `clients/ARCHITECTURE.md`): 11,405 lines, the largest client cut of the plan (N23) | Add it to the row |
+| Wire v2, fixed-size `Ack` | "six languages" | Four (the C and C++ SDKs are gone): about 233 lines. The gain is dropping `copies` and `nodes` from the ack and the append | Figure only |
+| Section 1, binaries | `leader0-node` and `leader0-node-single` ship | No gateway-side binary ships (`leader0-gateway-community`, the `leader0` CLI, `leader0-kafka` are built only in CI), though QUICKSTART and the integration docs tell an operator to run them | E6 decides what ships (owner) |
+
+### 9.2 The proposals, ranked
+
+Ranked by lines removed per unit of risk and effort. *Data risk* is the risk to acknowledged data
+under AGENTS.md's invariants. Sizes are PRs. N1 to N8 need nothing else and can each start now, in
+parallel.
+
+| # | What goes or moves | Lines (code / formal / test) | Data risk | PRs | After |
+|---|---|---:|---|---:|---|
+| **N1** | 159 step definitions no feature line uses (`acceptance/src/lib.rs` 1,668, `mesh/archive.rs` and `mesh/followed.rs` 480, the agents' steps 201): control-plane tenants and keys, audit on the control plane, entitlement, `place`, repair of the mesh, compacted `latest`, per-tenant destinations, `delete_within_ms` | 2,481 test | none | 1 | — |
+| **N2** | `spec/README.md`'s sections on the 16 models already deleted (`mesh_a`, `mesh_b`, `voters`, `control`, `lists`, …; the file says nothing runs them), the 157 citations of deleted model paths across the tree (`frames.rs::poll` cites `mesh_b.rs` and `lists.rs`), and `docs/ARCHITECTURE.md`'s sections on `crates/cluster`, already gone (the control plane 253, placement 121, list changes 333, groups 65, replacing a node 73, options 59) | 1,584 + 904 docs | none | 1–2 | — |
+| **N3** | `bench/agentflow`: nothing builds it, and it carries a PostgreSQL backend | 2,518 Rust (1,915 / 603 / 0) + a 1,576-line lock file | none | 1 | owner |
+| **N4** | The 11 scenarios that run in no job (9.1, E5): delete `community-node.feature` (108 lines) with the Community build it tests, and port or delete the 4 memory scenarios now, rather than leave them for E7 | ~170 | none | 1 | — |
+| **N5** | The unwired `object/http.rs` (only a fuzz target calls it), its fuzz target and `rustls-native-certs` | 805 / 1,027 / 0 | none | 1 | owner (#199, #280) |
+| **N6** | Jepsen's `membership` nemesis and `--durability cache`, which the node always refuses; `gate.py`'s 9 probes for merge bases that no longer exist | ~150 + ~30 | none | 1 | — |
+| **N7** | One way to run the Kafka listener: the gateway's `listen_kafka` door. The standalone `leader0-kafka` binary (`main.rs` 44), its 14-field config (11 fields repeat the gateway's) and `admit::Operator` (135) go; `kafka-listener.feature`'s 20 scenarios run on the door | ~300 (estimate; the config's share) | none | 1–2 | owner (it is documented) |
+| **N8** | `leader0-wire-agents` folds into `leader0-wire` (the cell links both; its `fork.rs` is a re-export; `coverage-gate.sh` gates it under `leader0-node-agents`, which E7 deletes); `wire/src/codec.rs`, the agents' trace codec, goes with it | ~50; one crate fewer | none | 1 | — |
+| **N9** | The frames door becomes a plain forwarder to the cell, S2 and G1 with it: `preferred` and its xxh3 routing, the `Control::Nodes` rewrite, the quorum cases of `Latest`, `Position`, `CursorAt`, the multi-node `ReadEvent`, `forward` and `poll` (`n - copies + 1`), the test module `model_latest` (744, all multi-node), and in `leader0-wire` the calls only the gateway makes (`ask_in_turn`, `feed_in_turn`, the hedging `in_turn`, the multi-node `read_event`, `append_round`, which the Kafka listener's commit also calls) | ~630 / ~1,150 / 0 | low: the node's ack passes through; no answer stays `Unknown`. A `Delete` is still sent once until wire v2 makes it idempotent | 2 | E4 |
+| **N10** | One test-node launcher: `crates/testkit` (778) into `leader0_client::testkit` (506), which starts the same binary once E4 lands; the gateway's `testkit` feature goes | ~500 | none | 1 | E4 |
+| **N11** | Item 5 as measured (9.1), with the dead fallbacks for nodes older than protocol 19 folded in: Rust first as the reference, then Go, Python and TypeScript in parallel | ~1,750 / — / ~5,300, up to ~8,600 | medium: reads through any node must see committed writes (the cell's read barrier) | 4 | E4 |
+| **N12** | The export is tested without a cell: the 29 node-free `props_bounds` tests move back beside `export/bounds.rs`; the 6,072 lines left in `export_tests` are ported to a fake `Host` inside `crates/export` (~300, estimate; the trait has 15 methods), not into the cell's `model_node` (10,090). The `test-util` and `test-sizes` features, the `test_pub!` macro (109 uses) and 60 paired visibility `cfg`s go, and the cell drops its dev-dependencies on `parquet`, `avro` and `miniz` | ~−250 net; moves ~7,000 | none: a test move | 2–3 | now; it shortens E7 |
+| **N13** | Models whose code E7 deletes, beyond item 2: `livefeed` 1,723 and `multifeed` 622 (replaced by a `cell_feed` model of `CursorFeed` and `LivePush`, model first, or a "Not verified" row), `latest` 247 (compacted streams, dropped), `fork` 405 (into `cell_fork`), and with N11 `start_time` 348 and the `hedge` part of `client.rs` (~213–305) | ~3,300 formal, less the new model | none, if `cell_feed` comes first | 2 | E7, N11 |
+| **N14** | `export/summary.rs` cut to the export's ids database: its other tables, codecs, `Registry`, placement, snapshots, `durable_in_runs` and the `open_failing` / `open_counting` hooks are the old engine's `streams.redb`. The export needs `Db::open`, `share`, `fault`, `fence_with`, `write` and `durable` (~180). `export.redb` keeps its two tables, so no format bump; the fence stays | ~−1,075 / −790 / 0 | low: the export's fence on a failed write stays, with its test | 1 | E7 |
+| **N15** | `leader0-storage` cut to what the cell calls: 402 lines of `log.rs` with no other caller (`read_payload_many` and `coalesce_runs`, `by_key*`, `Log::scrub`, `retain` / `retirable` / `drop_until*`, `wait_indexed`, `segment_keys`, …), the by-key section of the `.idx` file (~65), 11 of the 20 `Stats` fields, 4 failpoints, and the `sim` feature (turmoil, 14 `cfg` sites, `tests/sim_disk.rs`), which no workflow builds. Write caching stays, for W | ~−400 / −270 / −1,000 | medium: the index loses a section, a format change: its version goes 4 → 5, and an index of another version is already rebuilt from its segment. The group commit, `scan`, `DropFiles::finish` and record validation are untouched | 2 | E7 |
+| **N16** | The engine takes `CellConfig`, and `NodeConfig` goes: its 26 fields read by nothing (148 lines and 78 of their defaults); the other 38 mirror `CellConfig`. The cell already refuses the dead ones by name | ~−400 / −150 (estimate) | none | 1–2 | E7 |
+| **N17** | Crate boundaries after E7: `leader0-export` is the export alone (Parquet, Delta, Iceberg, ids and its database, the compactor). The cell takes `config`, `disk`, `metrics`, `sigterm`, `recovery`, `seed`, `pass` and `archive.rs` (1,795 / 729, moved; the export uses one constant of `archive.rs`). `obj.rs` goes to `leader0-object`, less its ~107 dead lines. The features `sim`, `test-sizes` and `enterprise` go (`enterprise` only sets the default copy count: `copies_of(nodes)` replaces it). After N11, the mesh client leaves `leader0-wire` for `clients/rust`, and `wire/src/control.rs`, which only the cell uses, moves into it: `leader0-wire` is the protocol alone | ~−110 and moves | none | 3–4 | N16, N11 |
+| **N18** | The two acceptance suites become one crate (there is one World already; `acceptance-agents` reuses it), and `acceptance.py` loses its `Suite` plumbing and the agents' re-exec | ~−200 (estimate) | none | 1 | E4, E7 |
+| **N19** | The models' cases: 216 hand-written case structs (2,460 lines) in the models that stay, and the 12-line `cases!` macro defined in 27 files, become one shared macro with a row per case. The same cases run, and `assert_cases` pins each module's count | ~−2,550 formal | none | 2–3 | E7, #222 |
+| **N20** | The gateway's product crates (`agents`, `durable`, `otlp`, `proxy`, `gateway-community`) into `gateway`: the split is already uneven (AG-UI, the export, share and chain are in `gateway`), and the coverage gate treats them as one. The CLI stops linking the whole gateway, the Kafka listener with it, for three helpers | <300; 5 crates fewer | none | 2 | E7 |
+| **N21** | The cell's large units split into modules, no lines saved: `impl Core` (one 2,406-line block), `serve::control` (one 620-line function), `node.rs` (startup, connections and metrics in 3,406 lines) into `core/{retain,mend,hand_over}`, `serve/{control,feed,own}`, `node/{start,conn,metrics}`. A `leader0-cell-core` crate is possible: the log side (11,852 / 18,670) reaches the serving side only through `node::now` and `node::say` | 0 | none | 2–3 | T, E3 |
+
+**Not proposed, and why:** merging the `cell_*` models (none overlaps in rule; the delete models
+split one rule by fault on purpose, and a merge trades lines for state space); generating the
+SDKs' control types from Rust (the builders are small); putting the batch codec of Python and
+TypeScript behind `clients/codec` (it would cut ~3,600 lines but add a native library, built
+today for Linux x86_64 only); merging the two fuzz workspaces (their lock files are generated);
+the scripts' self-tests (30–45% of the large gate scripts: they test the gates). `raft` and
+`protobuf` stay: they are the engine, and their replacement is an owner's decision, after wire v2.
+
+### 9.3 What breaks, and what checks it after
+
+- **N1, N2, N3, N6:** nothing a client or an operator sees. No scenario loses a step it uses.
+- **N4:** the Community build's refusals lose their scenarios with that build (E6, E7). The memory
+  bounds the cell fails are recorded in E5's entry already; a scenario comes back with each bound.
+- **N5:** nothing runs `object/http.rs`; an S3 client of our own comes back, if ever, with #280.
+- **N7:** an operator who ran `leader0-kafka` alone runs the gateway with a `listen_kafka` door.
+  The listener's scenarios and `model_door` stay.
+- **N9, N11:** a client keeps its API and sees fewer connections. Batch identity and same-bytes
+  retries (R1) keep a retry a duplicate. What the fan-outs gave (reads that see a write
+  acknowledged through another node) is the cell's read of what it has applied after the commit,
+  which each PR shows with a scenario through a follower.
+- **N12, N13:** the export keeps every test, run on a fake `Host`. The feeds keep a model only if
+  `cell_feed` lands first; otherwise `spec/README.md` says so, as E7's entry requires.
+- **N14, N15, N16:** no setting is lost (the cell refuses each dead field by name already). Ack
+  means durable stays with `leader0-storage`'s group commit and the export's fence. N15's index
+  change is the one format change of this section, and it follows "formats are versioned".
+
+### 9.4 Wire v2 (section 5), the client side measured
+
+| Part | Client lines that go |
+|---|---:|
+| `NotLeader` inline: the clients' leader following, R21 (`wire/src/client/follow.rs` 2,405; Go 970 + 2,521 tests; Python 618 + 2,221; TypeScript 528 + 1,365; `conformance/follow.json` 169; the `follow` model 608; ~100 in `client.rs`). In its place: on `NotLeader{addr}` the same bytes are sent there; on a close or a timeout, the next node. About 50 to 100 lines per SDK, with a small model first. `leader.feature`'s frozen-node scenario is rewritten | 11,405 |
+| One kind of stream: the owner layer, gross (Rust 831 + 215 + 107; Go 429 + 579 tests; Python 402; TypeScript 447). About half goes: claims, epochs and the expected number stay as producer options | ~3,010 gross |
+| Dedup in apply, with restore carrying the dedup ids: the consumer's dedup window of Rust (366 + 780 tests, `model_rebuild`, `props_seen`) and Go (275 + 568). Python and TypeScript have none today | ~2,000 |
+| A fixed-size `Ack`, without `copies` and `nodes` | ~233 |
+| An idempotent `Delete` | ~170 |
+
+Two further parts cost an API or a format and are the owner's to take or leave: refusing a dedup
+id over 1,024 bytes instead of hashing it in the client (xxh3 then leaves Python, 222 lines, and
+TypeScript, 284), and dropping the LZ4 batch format (~400).
+
+### 9.5 Order
+
+1. **Now, each one PR, in parallel:** N1, N2, N4, N6, N8, the first half of S3 (9.1), and N12's
+   first PR: about 5,400 lines. With the owner's answer, N3, N5 and N7: about 4,650 more.
+2. **With E4:** N9 and N10; then N11, Rust first, the other three SDKs in parallel.
+3. **Before E7:** N12 done; `cell_feed` (N13) modelled, or its row in "Not verified".
+4. **With E7:** N13, the second half of S3, and the list in 9.6.
+5. **After E7, in parallel:** N14, N15 and N16; then N17 (after N16 and N11), N18, N20.
+6. **After E7 and #222:** N19.
+7. **After T and E3:** N21.
+8. **Wire v2:** the client cuts of 9.4, each part model first.
+
+In all, adding the rows above: about 10,000 lines now (N1 to N8), about 9,300 with E4 (N9 to N11,
+most of it N11's tests), about 10,500 at and after E7 (N13 to N20), and about 15,300 of the clients
+at wire v2 (9.4, the owner layer counted at half). N12 and N21 move code rather than remove it.
+
+### 9.6 What E7 deletes from CI and the scripts
+
+Measured, so that E7's PR can be checked against it: in `ci.yml`, the disk filter and
+`node=true` of the paths step, the Community test step, shuttle's `-p leader0-node`, the Kani
+row of `leader0-node`, the two builds of `leader0-node-agents` and the `node` acceptance leg;
+`config-suite-nightly.yml`'s `leader0-node-single`; `release.yml`'s two `--bin leader0-node-single`
+(E6); `perf-gate.yml`'s paths of `crates/node/**` and `crates/node-agents/**` and its fallback for
+old merge bases; `acceptance.py`'s `node` suite and builds; `scripts/test-node.sh` (all 39 lines);
+`ci-paths.py`'s rules and asserts of the old engine; `coverage-gate.sh`'s two gates of
+`leader0-node` and `leader0-node-agents`; `formal-gate.py`'s old-engine paths; `mutants.sh`'s
+`node` run (~60 lines) and `mutants-select.py`'s row; `ci-local.sh`'s old-engine step;
+`shipped-features.sh`, `third-party.py` and `release.sh`'s `leader0-node-single` (E6);
+`bench/traces-export/run.py` (port it in E4, or delete it) and `crates/bench/src/streams.rs`'s
+old-engine node. `crates/cell/fuzz` and the two acceptance crates still depend on `leader0-node`
+(#432 and #435 are in flight for these).

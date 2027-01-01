@@ -131,7 +131,7 @@ export, the SDK's agent features, the gateway and its products) are in
 | A client moves its appends off a node that stops answering, or was cut off, to the leader another node names (`client::follow`) | Rust model (`crates/models`, `client/MC_follow*`), model tests, Kani, proptest, acceptance | Three nodes and a leadership handed over, with 1 and 2 faults, and four nodes with 2 at once: a node frozen, killed, cut off, or out of this client's hearing alone, healed at any step. `Once`: no copy sent for an answer while the home works and follows the leader. `Ends`: the append is acknowledged. Fourteen rules, a config with each off that must fail ("Following the leader", below). `Asking` beside the rules said once more, over any answers in any order, and held to `clients/conformance/follow.json`; the client at nodes over TCP that freeze, die or are cut off while up to five producers send (`client::follow::model_follow`); `leader.feature` against real nodes |
 | The Go SDK does the same (`clients/go/follow.go`) | model and property tests (`go test -race`) | `clients/go/follow_test.go`: `asking` held to `clients/conformance/follow.json` and, over any answers in any order, to the rules said once more; producers at nodes over TCP that freeze, die or are cut off, and elect a leader: no append waits long past the election, each node is sent each producer's batches in order and without a gap, a home that works is never left; a batch's attempts, ended by hand in any order and way, the client closed or the deadline past: told refused only if none that was sent may have stored it; and a test of each fault alone. The protocol is the row above's model. Not verified: that a Go client in front of real nodes moves (`leader.feature` runs the Rust one, and no node here fills the field); the waits are the wall clock's, bounded with what the machine stalled |
 | Whether a producer's home stays when an answer that names a leader lists another node first (R21, rule 6): a home that stored one of its own appends since it became the home stays, any other gives way to the node listed first, and a home that fails is left all the same | model tests, the same runs in every SDK | The `first` runs of `clients/conformance/follow.json`, taken by each SDK's home (`Home::listed` in `crates/wire/src/client/follow.rs`, `gate.listed` in Go, `Home.listed` in TypeScript and Python): a home that stored one of its own stays, one whose appends only another node stored gives way, as does one that stored none; a home that stored, then failed, is left for the next in turn, which gives way until it stores one of its own. Each producer chooses its first home by it. Failed first: Go's run of a home whose appends only another node stored, and of the next home after a failure (it counted another node's store and the home before's); Rust's `a_producer_asks_again_and_keeps_its_appends_where_they_moved` (a guessed home that stored its own moved to the node listed first); in Python and TypeScript the home had no such rule (the runs failed on its absence). Not verified: the rule in front of real nodes (`leader.feature` names a leader from the start, so no home is guessed) | `model_follow::a_listed_node_takes_a_home_that_stored_none_of_its_own_as_every_sdk_does`, `clients/go/follow_test.go` (`TestModelAListedNodeTakesAHomeThatStoredNoneOfItsOwnAsEverySDKDoes`), `follow.test.ts`, `test_follow.py` |
-| A hedged append: one batch sent to the next node while the first has not answered (`MeshClient::append`; a producer whose nodes name a leader sends it to the leader alone, `model_follow::a_hedging_client_sends_a_slow_leader_s_batch_to_it_alone`; the gateway and clusters that name none still hedge) | Rust model (`crates/models`), model test | Attempts that arrive, are answered, or are given up on and arrive later, at any nodes in any order, the batch spreading between nodes, and the append deadline passing at any step with attempts in flight (an outcome unknown; that it is said by the deadline, not an attempt's `rpc_timeout` after it, is timing the model has no clock for: `client::props::an_attempt_in_flight_does_not_outlast_the_append_deadline`): `client/MC_hedge` keeps `AckedOnce`, `HedgeNeverConflicts` and `RefusedStoresNothing`; `client/MC_hedge_encoded_again` (each attempt encoded anew) fails `AckedOnce`, and on one node (`_one_node`) `HedgeNeverConflicts`, `MC_hedge_refuses_in_flight` (a refusal said while another attempt flies) and `MC_hedge_forgets_silence` (a refusal said after an attempt given up on) fail `RefusedStoresNothing`. The mesh side, two attempts of a batch at any two of 3 nodes at once, crashes and a lost disk: `mesh/MC_append_hedged` (one batch; two batches outgrow 15 GB). The code against a reference that tries the nodes in turn: `client::props::a_hedged_append_settles_as_the_nodes_tried_in_turn_say`, for one round of it too (`MeshClient::append_round`, the gateway's for a tenant: the same attempts, at most one to each node, given up on by an `rpc_timeout`, which the model's given-up attempts cover). Which node is next is the model's free choice (any node, any order), so a producer's, hedged among the stream's nodes and failed over to the client's others once none of those flies (`MeshClient::append_to`, `tries` in `clients/rust`), keeps the same invariants; that it is that order: `client::props::a_hedge_goes_to_the_next_node_it_is_told_to_try`, `client::props::a_slow_stream_s_node_is_not_hedged_to_another_but_one_down_is_failed_over`, `props::an_append_is_hedged_among_the_stream_s_nodes_from_its_home_or_all_if_none_say` | `crates/models/src/client.rs` (`hedge`), `crates/models/src/mesh_a.rs` |
+| A hedged append: one batch sent to the next node while the first has not answered (`MeshClient::append`; a producer whose nodes name a leader sends it to the leader alone, `model_follow::a_hedging_client_sends_a_slow_leader_s_batch_to_it_alone`, and so does the gateway, `model_follow::a_round_against_a_cell_sends_a_slow_leader_s_batch_to_it_alone`; clusters that name none still hedge) | Rust model (`crates/models`), model test | Attempts that arrive, are answered, or are given up on and arrive later, at any nodes in any order, the batch spreading between nodes, and the append deadline passing at any step with attempts in flight (an outcome unknown; that it is said by the deadline, not an attempt's `rpc_timeout` after it, is timing the model has no clock for: `client::props::an_attempt_in_flight_does_not_outlast_the_append_deadline`): `client/MC_hedge` keeps `AckedOnce`, `HedgeNeverConflicts` and `RefusedStoresNothing`; `client/MC_hedge_encoded_again` (each attempt encoded anew) fails `AckedOnce`, and on one node (`_one_node`) `HedgeNeverConflicts`, `MC_hedge_refuses_in_flight` (a refusal said while another attempt flies) and `MC_hedge_forgets_silence` (a refusal said after an attempt given up on) fail `RefusedStoresNothing`. The mesh side, two attempts of a batch at any two of 3 nodes at once, crashes and a lost disk: `mesh/MC_append_hedged` (one batch; two batches outgrow 15 GB). The code against a reference that tries the nodes in turn: `client::props::a_hedged_append_settles_as_the_nodes_tried_in_turn_say`, for one round of it too (`MeshClient::append_round`, the gateway's for a tenant: the same attempts, at most one to each node, given up on by an `rpc_timeout`, which the model's given-up attempts cover). Which node is next is the model's free choice (any node, any order), so a producer's, hedged among the stream's nodes and failed over to the client's others once none of those flies (`MeshClient::append_to`, `tries` in `clients/rust`), keeps the same invariants; that it is that order: `client::props::a_hedge_goes_to_the_next_node_it_is_told_to_try`, `client::props::a_slow_stream_s_node_is_not_hedged_to_another_but_one_down_is_failed_over`, `props::an_append_is_hedged_among_the_stream_s_nodes_from_its_home_or_all_if_none_say` | `crates/models/src/client.rs` (`hedge`), `crates/models/src/mesh_a.rs` |
 | A tenant is answered through the gateway within its own timeout while a node is frozen: an append, a read, the newest values and a position of several nodes, a feed's opening; a delete and a list are sent past it (the first after the node freezes can take longer, if it is the first the gateway asks); a commit when sent again | proptest, unit, acceptance | `client::props::a_request_in_turn_is_answered_in_time_by_a_node_that_can`: 1 to 3 nodes, each answering, refusing the dial, frozen before it or silent after it, any first node: the first that can answers, no later node is asked, a commit is never at two nodes at once. `client::props::a_round_asks_each_node_once_and_a_slow_or_old_one_does_not_hold_it`. The door: `frames::model_append_many::a_tenant_is_answered_within_its_timeout_while_the_node_asked_first_is_frozen`, `frames::model_latest::what_several_nodes_answer_comes_within_the_tenant_s_timeout_with_one_frozen` (each of 3 nodes frozen in turn). An append's safety is the row above's; a read changes nothing, so it needs no protocol model; that it ends in time is timing the models have no clock for | `crates/wire/src/client.rs` (`ask_in_turn`, `append_round`), `crates/gateway/src/frames.rs`, `features/cluster/gateway.feature` |
 | A delete that is done is above every writer and every owner acknowledged on two nodes before it began, whichever peers did not answer it and while the stream moves; and each node that answered, the ones the stream is leaving too, has applied it when it returns, unless it takes longer than a timeout to store it (`a_delete_reaches_a_node_its_stream_is_leaving`, `a_delete_waits_for_each_node_that_answered`) | `leader0-models` (`deletes/Counted`), proptest, unit | 4 nodes, a stream moving from three of them to another three, a batch and an owner's promise stored in any order, the delete at any node of the new list, each peer answering both questions in turn or silent at either, the leaving node handing off and the asked one settling at any time. Off, each fails: EachList (all but one of the nodes answer, by the list before and by the one now), Named (a list an answer names counts, for a node that never went by it), Again (the node looks at its own copy once more after the answers) with `WriterDeleted`; BothAnswers (a node counts once it answered both) with `OwnerHeard`. At the code, the count against a reference of any lists and answers, and deletes at a node whose peers are down, refuse a question, name an earlier list or are slow to apply it, or that is handed a batch meanwhile. Not covered: a batch written with `copies: 1`, whose one node may be the silent one | `crates/models/src/deletes.rs`, `node::tests::props_counted` |
 | A delete that is done is on two of the stream's nodes (its one node, if it has one) by each list of nodes the node that took it goes by once its record is acknowledged, a list taken while the record was on its way too: too few of a list's nodes say that they have all of the stream, and lack the delete, for a reader to be told so (`a_delete_in_flight_as_its_node_takes_a_list_counts_by_that_list_too`) | `leader0-models` (`deletes/Recorded`), unit | 4 nodes and three lists (two nodes, the other two, then three; or, `MC_recorded_overlap`, lists that share nodes), each node taking each list, following the logs of the nodes of the lists before and settling at any time, the record stored at any time on the node that took the delete and on its peer. Off, each fails with `DeletedServed`: AtAck (`MC_recorded_as_begun`: only the list it began with counts), Since (`MC_recorded_last_list`: only the last one), After (`MC_recorded_not_after`: a node settles with the log of one that does not go by the list yet). At the code, a delete whose peer stores the record after the node took no list, one, or two. Not covered: a node that fails, or that is taken as silent and left out of a settle; a list that only a peer's answer names (`Counted`'s rule Named asks its nodes, and this does not count it); a delete sent again | `crates/models/src/deletes.rs`, `node::tests::props_counted` |
@@ -154,10 +154,10 @@ export, the SDK's agent features, the gateway and its products) are in
 | E5: compaction and Delta checkpoints. Delta replay compatibility: checkpoints are applied layout-first regardless of row order; a commit with `commitInfo` (Delta Kernel's and delta-rs's) is accepted without a trailing newline, while this node's own cut at a line's end, truncated, blank, duplicate-action and duplicate-key lines are refused (review of this change: a key given twice dropped an action, and a cut before a newline applied part of a commit); UUID (JSON or Parquet) and multi-part checkpoints the replay would need (refused by name; one whose commits are all listed is passed over: review of this change), `delta.appendOnly` (review of this change: it forbids the removes this node writes), non-parquet metadata formats, unsupported protocol/table features, deletion vectors and unknown actions/fields fail closed while standard metadata fields (`name`, `description`) are accepted and checkpointed; Hadoop URI path encoding and relative log-path naming (including `_staged_commits/`) are adapted from `delta-kernel-rs` (Apache-2.0, `NOTICE`) and covered by `export::delta::props` (`every_ascii_byte_encodes_or_passes_as_hadoop_does`, `paths_round_trip_and_invalid_utf8_is_refused`, `log_file_names_and_refusals`) and `export::props` (`a_commit_without_a_final_newline_and_reordered_checkpoint_rows_read_back`, `unsupported_delta_features_and_actions_are_refused`, `uuid_and_multipart_checkpoints_are_refused_by_name`, `a_doubled_key_and_an_own_commit_cut_at_a_line_s_end_are_refused`, `an_append_only_table_is_refused`, `a_checkpoint_of_another_kind_the_replay_does_not_need_is_passed_over`). Each pass merges a partition's files under `target_file_bytes` into one once it holds `compact_files` (10), the smallest first up to `target_file_bytes`, in one commit that removes them and adds it (`Exporter::compact`, `merge`): its rows less those of a log deleted below or past retention, dropped if a delete came while it was written, committed by `PutMode::Create` only while every file it merges is live in the version it lands on (refused: the versions missed are read, the watermarks checked as a commit's). Every `checkpoint_interval` (10) commits, a Parquet checkpoint of the table (`checkpoint`: protocol, metaData, watermarks, live files, removed ones) and `_last_checkpoint` naming it; the node's own replay starts from the newest checkpoint listed, whatever `_last_checkpoint` says (a writer of an older version may have put it last, or its checkpoint may be gone: review of an earlier change) (`Table::of_checkpoint`, its actions applied as a commit, `apply`'s checks). A purged file's tombstone leaves the table, and a checkpoint holds those within `compact_grace_ms` alone (review of an earlier change: they grew without bound). A merge that dropped rows is `dataChange: true` | Rust model checker, proptest (model-based), property tests, Kani, libFuzzer, acceptance | The `ExportCompact` model below: compaction racing commits, crashes and a takeover; `Once`, `NoLoss`, `NoResurrect`, each rule off failing one. `export_tests::model_export::the_export_takes_the_reference_s_steps` gains `compact_files: 2`, `checkpoint_interval: 2`, a pass that fails after its merged file is put (a crash mid-compaction: the file an orphan), one whose compaction a delete overtakes (`Faults::overtaken`: dropped) and the log's commits behind its checkpoint deleted (Delta's log cleanup): after every pass no row twice, only rows the reference holds, at most one file a partition; at the end exactly its rows, and `_last_checkpoint` there once the table passed version 2. `export::props::a_checkpoint_reads_back_as_the_table_it_was_made_of` (files, removed ones, watermarks, partitions, schema; a cut one refused, and a flipped bit either refused or re-encoded to the same table). `a_damaged_checkpoint_panic_is_an_error` keeps the fuzzer's one-byte Parquet-reader panic as a regression, and `every_bit_flip_of_a_data_file_is_refused_or_read` flips every bit of a data file (review of this change: a data file, read by the same reader in a compaction's merge, was not contained, and its panic ended the export's task for good): the `parquet` crate's reader is one boundary (`parquet_rows`), its panic the read's error, the pass failing and the next going on; only the reader's own steps are inside (`parquet_step`: opening it, each row, and a checkpoint row's rendering, `to_json_value`, which unwraps a timestamp out of chrono's range: code review of this change, `a_checkpoint_its_reader_cannot_render_is_refused`), so this module's decoding of a row (`checkpoint_action`, `rows_of_n`) still panics where it would (the fuzz targets find it); a data file's list elements are read as the strings this module writes, any other refused (`a_data_file_whose_list_holds_no_strings_is_refused`: they were rendered by `to_json_value` too); a stack overflow is no panic and aborts the process, so recursion is bounded before the reader runs (independent code review of this change: `a_parquet_schema_nested_past_its_bound_is_refused_before_it_is_read`, a footer nesting 100000 groups): a footer must begin with its version and its schema's list, whose elements (`footer_elements`, Kani `export::proofs::footer_elements_never_panics_and_counts_only_a_version_then_a_schema`, every file of up to 24 bytes) are at most 4096, the reader opened on a thread whose 64 MiB stack holds that many levels of the crate's schema recursion (about 5 KB a level in a debug build), and a schema nested past 64 levels refused before its readers of rows (a recursion a level too) are built; the crate copies each leaf's path into it, so a schema's elements times its footer's bytes are at most 256 MiB (a second code review: 4000 leaves under one 100 KB name took 400 MB; `a_parquet_schema_whose_paths_would_outgrow_its_bound_is_refused_before_it_is_built`); a number Delta types as long (a file's size and times, a txn's version) past `i64::MAX` is refused in a commit, which a checkpoint wrote negative and every later start refused (`a_commit_number_past_a_long_is_refused_without_changing_the_table`), as is `metaData.createdTime` (a second code review); a writer's log whose next batch ends past it is held where its watermark still is a long, warned of at each pass that reads it, and the rest of the table goes on (`model_export::a_log_past_a_delta_long_is_held_and_the_rest_of_the_table_goes_on`: refused at the commit, it had failed every pass after its files were put, the other streams stopped and orphans piled up), and so is one that local retention trimmed past it, the watermark moved no further than the long, what it moved over counted as skipped once and what was trimmed at or past the long in the warning alone (`model_export::a_log_retention_trims_past_a_delta_long_is_held_and_the_rest_goes_on`; `export.feature`'s scenario of it went with E5, as a cell's writer cannot reach a sequence past the long: a batch past a gap is held, post-merge review of #79: the skip had moved it past, and every pass failed the same way); `a_checkpoint_at_the_last_version_is_refused` and `a_commit_at_the_last_version_is_refused_without_changing_the_table` cover the version boundary. libFuzzer's `delta_log` feeds arbitrary bytes to commit JSON and classic checkpoint reading, requiring refused commits to leave the table unchanged, accepted commits to re-encode and replay identically, and accepted checkpoints to re-encode to the same table (604 s locally, 592,620 executions, no crashes in the final run; 20 s in CI, a 16384-byte input cap; seeds are commits and a checkpoint written by the export properties). `export::delta::proofs::version20_bytes_never_panics_and_reads_the_exact_version` proves the hand-written version parser on every slice up to 20 bytes (21 unwinds). `a_merge_of_files_another_node_merged_is_dropped`: a node's compaction refused because another node merged its files meanwhile reads the versions it missed and drops its merge (`live_check`). `features/export.feature`: a node killed 6 times at a random moment of passes that each compact leaves each event once and each partition one file; DuckDB's `delta_scan` and the restarted node read the table from its checkpoint after the commits up to it were deleted; a node whose newest checkpoint has the fuzzer's damaged byte says `a damaged Parquet file` at each pass, goes on taking appends, and leaves the Delta log as it was (failed first: the reader's panic ended the export's task, which said nothing more) | A checkpoint's add has no `modificationTime` (0) or stats; old commits and checkpoints are never deleted by the node (a reader starts from `_last_checkpoint`; Delta's log cleanup, or a bucket lifecycle rule, may delete them). A merged file under `target_file_bytes` is merged again with the next ones (a row rewritten about every `compact_files` commits of its partition; `Limitation:`). Not verified: Kani on the checkpoint and `_last_checkpoint` decoders (the `parquet` crate's reader and serde_json: not within Kani's reach; `delta_log` and the props cover classic checkpoints only to the bounds above, and a reader panic is contained at the reader's boundary rather than proved absent: the panic hook still reports it in the log, beside the pass's error); memory on a hostile Parquet file: an object is refused past its bound before it is read (1 GiB a checkpoint, a data file its committed size), the reader's lists are bounded by the bytes left, and its pages by `export::bounds` (the row of the export's bounds below); that a kill of the scenario lands inside a compaction (its moment is random within passes that each compact: the model test's fault puts the merged file and stops, every time) | `export_tests::model_export`, `export::props`, `features/export.feature` |
 | The export's compactor as a process of its own (`leader0-export-compactor`, Delta, a `file://` table refused; modelled before it was built): it asks no node anything, a stream's delete being the floor the nodes commit to the table | Rust model checker (`crates/models/src/export_compactor.rs`), proptest (model-based), acceptance | The `ExportCompactor` model: a node that exports 4 events across a delete it may learn of late, a compactor that may stop at any step, at most 8 table versions. Invariants: each event at most once (`Once`), none lost (`NoLoss`), nothing deleted back in the table once it was out (`NoResurrect`), nothing deleted left once all is done (`DeletesPropagate`). `MC_compactor` holds; each rule off fails: the node says the floor (`publish`), a merge drops what is under it (`drop_deleted`), is dropped when the floor moved as it read (`floor_check`) or a file it took is gone (`live_check`), commits by create (`create`), says its oldest epoch (`min_tag`), and a file of both sides of the floor is written again (`repair`). The `MC_node_merges` configs are a node's own merges (it knows a delete by its record, not by the table's floor): they hold, and `drop_deleted`, `floor_check`, `min_tag` and `repair` off each fail. The code: `export_tests::model_compactor::the_table_is_a_reference_s` (exports, deletes learnt late, passes of two compactors and restarts, against the set of events exported and not deleted, after every step), and a test for each rule of a merge; each rule turned off in the code fails one of them. In the nodes, Delta and Iceberg: `export_tests::model_export::deleted_rows_in_a_file_with_newer_ones_leave_the_table` (a commit's own file and a merge's, `compact_files` 0 and 2), `the_export_takes_the_reference_s_steps` with a delete learnt late (`LateDelete`), and `a_file_with_deleted_rows_that_does_not_read_is_left`; no acceptance scenario makes a node learn of a delete late (`export.feature`'s deletes cover the rest). The agents' messages: `msg_repair` and `MsgGone` of `ExportCompact`, and `export::props::the_trace_tables_take_the_reference_s_steps` in `crates/node-agents` (`LateDelete`), `two_nodes_replace_a_messages_file_once` and `a_file_of_both_sides_that_does_not_read_stops_no_pass` beside it. `features/export.feature`: the compactor killed 6 times as it merges; a deleted stream leaves the table. Not verified: Iceberg and the agents' tables (refused); events past `remote_retention_ms`, which leave with the newest of their day (`events_accepted_on_other_days_are_not_merged`) | `crates/export/src/export/compactor.rs`, `Exporter::merge_by`, `Exporter::mixed`, `Exporter::unsaid` (`crates/export/src/export.rs`), `mixed_iceberg` (`crates/export/src/export/iceberg.rs`), `gone` (`crates/node-agents/src/export.rs`) |
 | Export format choice: `ExportFormat::Iceberg` (`crates/export/src/export/iceberg.rs`): an Iceberg v2 table (metadata JSON, Avro manifests and list, Parquet under `data/`, scalar promoted columns, identity partitions), with dedup, deletes, retention and compaction as Delta's; `export.format` is `delta` or `iceberg`, `parquet` refused at config load, a table root of the other format refused | Rust model checker, proptest, model tests, libFuzzer, acceptance | The `ExportIceberg` model (`crates/models/src/export_iceberg.rs`, 134613 states; `export_iceberg::tests` pins every case's verdict and reach): two exporters (the second an old owner), a crash at any step, a commit landing with its answer lost; `Once`, `NoLoss`, `Monotone`, `HintValid`, `HintMonotone`, `HintFresh`, each rule off failing one (`create`, `atomic`, `wm_check`, `hint_raise`, `hint_cas`, `heal`, and `compact_check`: review of this change, a compaction refused adopted a table another node moved its log in), and it holds with no lease. `export_tests::model_iceberg` runs the real exporter: a reopened table, a refused commit catching up, a stale watermark stopping the pass, a compaction overtaken, the watermarks surviving an engine's expiry of snapshots, a compaction moving no watermark (its find: rows read and not written were lost across a restart), the hint healed at load, a purge touching `data/` alone, a bounded metadata history, a cut manifest or manifest list refused, the other format's table refused. `export::iceberg::props_iceberg`: a manifest list round-trips and one cut or flipped reads as a prefix or is refused, the metadata round-trips and a changed field id, format version or location is refused, and arbitrary metadata bytes up to 256 bytes are refused or re-encode to the same value. `export::iceberg::props_iceberg_numbers::manifest_numbers_are_refused_or_read_exactly`: an Avro row count or size outside its destination type is refused, never narrowed or signed into another value, and an entry's status past 0 to 2 or a delete file (`content` 1 or 2) is refused (review of this change: a status of 7 read as a live file, a delete file as data); `props_iceberg::a_manifest_list_naming_a_delete_manifest_is_refused` (review of this change: a manifest of deletes read as one of data). An Avro writer schema that refers to a named type is refused before a value is decoded (`avro_reader`; independent code review of this change: `apache-avro` decodes by a recursion a level of the value, unbounded where a record holds itself, and a 100 KB manifest overflowed the stack, aborting the process: `props_iceberg_numbers::a_manifest_whose_schema_refers_to_itself_is_refused_before_it_is_decoded`); without one a value nests no deeper than its schema, whose JSON `serde_json` reads to 128 levels; an array of items no bytes encode (null, a record of nulls, a fixed of none) is refused too (`avro_min_bytes`; a second code review: a 126-byte manifest list took 1.8 GB), so a value holds no more items than its block has bytes, inflated. `model_iceberg::a_commit_past_the_last_sequence_number_is_refused_without_changing_the_table`: metadata at the last sequence number refuses the commit, no metadata or manifest added (review of this change: the addition overflowed). libFuzzer's `iceberg_metadata` feeds arbitrary bytes to the metadata loader, and `iceberg_manifest` feeds them to both Avro readers and the manifest file validation; anything accepted re-encodes through the exporter's writers and validates as the same value, records and files. Each ran 603 s locally (5,276,531 and 745,627 executions respectively, no crashes) and runs 20 s in CI, with a 16384-byte input cap; seeds are the metadata, manifest and manifest list written by `config_and_codec_props`. `features/export.feature`: DuckDB's `iceberg_scan` reads the topic, a node killed mid-export resumes with every event once, a deleted stream leaves the table, `parquet` and unknown formats refused at start | Not verified: Kani on the Avro and metadata decoders (`apache-avro` and serde_json are not within Kani's reach; the two libFuzzer targets and props cover them only to the bounds above, not exhaustively; their memory is a multiple of the object's bytes, which are bounded at 1 GiB before it is read: no item without a byte of its own, `avro_min_bytes`; and a deflated Avro block, which an engine may write, counts as inflated, within `export::bounds::INFLATED_BYTES` a file); S3 `Update` of `version-hint.text` under two concurrent writers (a reader may see an older whole snapshot; the node loads by listing, never by the hint); orphan data and manifest files (never swept: a bucket lifecycle rule); map and list columns, schema evolution and time travel past 100 snapshots (refused or not offered) | `crates/models/src/export_iceberg.rs`, `export::iceberg`, `features/export.feature` |
-| What a file of the export's table may make the node allocate (`export/bounds.rs`, under every reader of the table's files, the agents' messages table's too: `export::parquet_rows`). `INFLATED_BYTES`, 128 MiB (two archive `MAX_CHUNK`s): what all of one Avro file's deflated blocks may inflate to; `PAGE_BOUND`, 512 MiB (`MERGE_BYTES`): what one Parquet page may, past the largest event a build's kind decodes (`MAX_EVENT_BYTES`, 256 MiB). An Avro file's decoded values, each 32 bytes and a record's copy of its field names, are held to `FILE_BYTES`. A Parquet file may decode to `FILE_BYTES`, 1 GiB (the bound on the other objects read), or 128 times its size if more, and never past 8 GiB. Avro: `avro_plain` holds every declared length of the header (1024 entries at most) and of each block against the file and inflates deflated blocks (the only codec built in; another is refused) within the bound; `avro_block` then reads every value of every block strictly by its schema (`apache-avro` allocates a `fixed`'s size and a count's items before the bytes are there, and reads a union past the end as null), and no record field or array item may take no bytes. Parquet: `check_pages` reads every page header before the `parquet` crate reads a page (the crate allocates a header's `uncompressed_page_size` and a dictionary's `num_values`): the compressed size within the column chunk, the chunk within the file, the uncompressed size within `PAGE_BOUND`, a dictionary no more values than its bytes hold, only the PLAIN, RLE and dictionary encodings (the delta ones size buffers by counts inside a page), only header fields it knows, in the short form, so it reads what the crate reads; a list's or map's values, with what their dictionary indices expand to and their fields' long names, before its row is built; then each row is charged as it is read, a value 32 bytes and its bytes. Each refusal is an error that names the file. A commit splits a partition's rows into files of half of `FILE_BYTES` of events at most (`MERGE_BYTES`) and a compaction takes no more, counting long column names as reading does, so it reads back what it writes (the agents' messages files too); an event whose one row is charged past `MERGE_BYTES` (millions of list items) is left out of the table, warned of and counted in `leader0_export_skipped_total`. A compaction leaves as it is, says so in the log and goes on past, a file it cannot read or one of more than half `MERGE_BYTES` | proptest, Kani, libFuzzer | `export_tests::props_bounds`, each failed first: a manifest list inflating past its bound; a page and a dictionary that say they hold gigabytes (2 GiB allocated, an abort on 68 GB); a `fixed` of 2^62 bytes (an abort), a count past a block's bytes, a field of no bytes, a header of 2000 entries; a map with one long value the node wrote and refused; a long list name; a commit past the bound in one file; a compaction failing every pass on one unreadable file, or never merging because two large files came first (independent review of this change). Also: each lie of a page header, small pages and repeated dictionary values past a file's bound, the node's largest values read back, Avro files rewritten equal to what they held, the refused file named. From a second review, each failed first: a 150 MiB value the node wrote and refused; a long column name in a map, counted by reading and not by writing; a long Avro field name copied into each record; 100 null columns charged under what they take; the messages table's reader and writer outside the bounds; a row past what a file may hold written all the same; a messages file the store failed to give once left out of compaction for good. Kani: a thrift field and number of any 12 bytes, an Avro length of any 12, dictionary indices of 3 bytes and widths up to 2 bits (`export::bounds::proofs`). Not verified: the page header's and the Avro block's walks by proof (a whole page header did not finish in Kani; the props); that the walk and the crate read every header and every dictionary index alike beyond what the tests write (the strict forms are the argument); that the crate allocates nothing else from a declared count (read in 60.2.0, not proved); the memory of what is within the bounds, which is a multiple of it (a row's or an Avro value's structures over its bytes: an uncompressed 1 GiB manifest, or 128 MiB inflated of tiny values, can still take several GB); a file of an engine's with delta encodings, index pages or other header fields is refused; a file this node merged before these bounds, past 1 GiB of events and 128 times its size, is refused, by name, and left out of compaction; the dedup window does not read it (`export::ids`); a spans file so stops the agents' table while a messages file of its topic and day is due for removal (`carried` reads the spans that stay). A messages file merged by an earlier version still stops its table: the agents' export reads a partition's messages files before it writes there, so every pass of that table that writes that topic and day fails, by the file's name, for all its topics, until the file and the spans naming its messages leave retention, or a Delta commit removes it, which loses its messages (deleting the object alone does not; `docs/EXPORT-FORMATS.md`). A messages file missing from the store likewise fails each compaction that picks it, as a spans file does | `export_tests::props_bounds`; its tests that need no node also on the cell, `node::model_node::props_bounds`; `export::bounds::proofs` |
+| What a file of the export's table may make the node allocate (`export/bounds.rs`, under every reader of the table's files, the agents' messages table's too: `export::parquet_rows`). `INFLATED_BYTES`, 128 MiB (two archive `MAX_CHUNK`s): what all of one Avro file's deflated blocks may inflate to; `PAGE_BOUND`, 512 MiB (`MERGE_BYTES`): what one Parquet page may, past the largest event a build's kind decodes (`MAX_EVENT_BYTES`, 256 MiB). An Avro file's decoded values, each 32 bytes and a record's copy of its field names, are held to `FILE_BYTES`. A Parquet file may decode to `FILE_BYTES`, 1 GiB (the bound on the other objects read), or 128 times its size if more, and never past 8 GiB. Avro: `avro_plain` holds every declared length of the header (1024 entries at most) and of each block against the file and inflates deflated blocks (the only codec built in; another is refused) within the bound; `avro_block` then reads every value of every block strictly by its schema (`apache-avro` allocates a `fixed`'s size and a count's items before the bytes are there, and reads a union past the end as null), and no record field or array item may take no bytes. Parquet: `check_pages` reads every page header before the `parquet` crate reads a page (the crate allocates a header's `uncompressed_page_size` and a dictionary's `num_values`): the compressed size within the column chunk, the chunk within the file, the uncompressed size within `PAGE_BOUND`, a dictionary no more values than its bytes hold, only the PLAIN, RLE and dictionary encodings (the delta ones size buffers by counts inside a page), only header fields it knows, in the short form, so it reads what the crate reads; a list's or map's values, with what their dictionary indices expand to and their fields' long names, before its row is built; then each row is charged as it is read, a value 32 bytes and its bytes. Each refusal is an error that names the file. A commit splits a partition's rows into files of half of `FILE_BYTES` of events at most (`MERGE_BYTES`) and a compaction takes no more, counting long column names as reading does, so it reads back what it writes (the agents' messages files too); an event whose one row is charged past `MERGE_BYTES` (millions of list items) is left out of the table, warned of and counted in `leader0_export_skipped_total`. A compaction leaves as it is, says so in the log and goes on past, a file it cannot read or one of more than half `MERGE_BYTES` | proptest, Kani, libFuzzer | `export_tests::props_bounds`, each failed first: a manifest list inflating past its bound; a page and a dictionary that say they hold gigabytes (2 GiB allocated, an abort on 68 GB); a `fixed` of 2^62 bytes (an abort), a count past a block's bytes, a field of no bytes, a header of 2000 entries; a map with one long value the node wrote and refused; a long list name; a commit past the bound in one file; a compaction failing every pass on one unreadable file, or never merging because two large files came first (independent review of this change). Also: each lie of a page header, small pages and repeated dictionary values past a file's bound, the node's largest values read back, Avro files rewritten equal to what they held, the refused file named. From a second review, each failed first: a 150 MiB value the node wrote and refused; a long column name in a map, counted by reading and not by writing; a long Avro field name copied into each record; 100 null columns charged under what they take; the messages table's reader and writer outside the bounds; a row past what a file may hold written all the same; a messages file the store failed to give once left out of compaction for good. Kani: a thrift field and number of any 12 bytes, an Avro length of any 12, dictionary indices of 3 bytes and widths up to 2 bits (`export::bounds::proofs`). Not verified: the page header's and the Avro block's walks by proof (a whole page header did not finish in Kani; the props); that the walk and the crate read every header and every dictionary index alike beyond what the tests write (the strict forms are the argument); that the crate allocates nothing else from a declared count (read in 60.2.0, not proved); the memory of what is within the bounds, which is a multiple of it (a row's or an Avro value's structures over its bytes: an uncompressed 1 GiB manifest, or 128 MiB inflated of tiny values, can still take several GB); a file of an engine's with delta encodings, index pages or other header fields is refused; a file this node merged before these bounds, past 1 GiB of events and 128 times its size, is refused, by name, and left out of compaction; the dedup window does not read it (`export::ids`); a spans file so stops the agents' table while a messages file of its topic and day is due for removal (`carried` reads the spans that stay). A messages file merged by an earlier version still stops its table: the agents' export reads a partition's messages files before it writes there, so every pass of that table that writes that topic and day fails, by the file's name, for all its topics, until the file and the spans naming its messages leave retention, or a Delta commit removes it, which loses its messages (deleting the object alone does not; `docs/EXPORT-FORMATS.md`). A messages file missing from the store likewise fails each compaction that picks it, as a spans file does | `export_tests::props_bounds`; all its tests also on the cell, `node::model_node::props_bounds` (the ten that drove a `LocalNode` run a cell's node one pass at a time; the set-aside of an unreadable file is asserted through how often the others merge); `export::bounds::proofs` |
 | The Core uploader and the `REMOTE` index (the design notes, U3): a node alone (`object_store`) puts its streams' durable batches in `PCAP` packs a scope a pass (`tier::Uploader::pass`), records each chunk in `REMOTE` in `streams.redb` only once its pack reads back (`confirm`, `Uploader::flush`), adopts the store's packs whose index reads and whose chunks decode at its first pass and an hour apart (`reads`, `Uploader::adopt`: a replaced node, a PUT whose answer a crash took), marks a delete and a retention floor in its next pack and drops the rows they make dead, and compacts the packs holding those logs, `REMOTE` moved to each rewrite before the old pack goes `compact_grace_ms` later (`compact_confirms`, `Uploader::moved`, `Packer::reap`) | proptest (model-based), property tests, acceptance | `tier::model_tiered`: the real node and uploader over a `file://` store, appends to 3 streams, passes, a torn PUT, a lost answer, the store down and back, deletes, retention past every batch, restarts, against a reference of what was acknowledged: after every step every row of `REMOTE` names a pack that reads whole and holds the row's sequences byte for byte as acknowledged, and after a pass that went through every batch the node holds of a log not deleted is in a row and no deleted log has one (24 cases a run; 200 by hand). Without the read-back it fails at once (a torn pack recorded). Its finds, each fixed: a log appended before a restart and never put waited in no dirty set (the look at everything now visits every log the node holds); a pass that looked at everything and then failed counted the look done (logs it alone finds waited an hour). `summary::props_remote`: a row and a pack's name round-trip and refuse damage and a cut, a look-up returns the row covering its sequence and none past the log's chunks or of another log whose stream's name begins with this one's (its find: a range unbounded at its end read into the next log's rows), a newer row's format refused by name. `tier::props_tier`: the passes `until_fault` starts put a batch within an interval (a failed one said, the next going on), and a node restarted before it put is behind until its first look; a torn PUT records nothing and the next pass puts it again; a replaced node adopts only a pack whose index reads and a chunk that decodes, removes a pack cut short and leaves an object that is no pack, and fails its look when the store lists and does not answer a GET; a row names its own chunk in a pack of several logs, adopted and rewritten; a log held at a gap is put up to it, and a full pack is put first; a pack mostly dead by a retention mark is put again, `REMOTE` moved at once and the old pack kept for `compact_grace_ms`; a row moves to the copy `dedupe` leaves (its find: the row went with the older pack); a tomb's pack goes at the look once nothing it kills is left; the config's defaults. `features/object_store.feature` (`@community`, the Community binary): a backup of the stopped node saying the store is not in it. Its scenarios of every batch in the packs once and of the node killed while it puts went with E5 (this uploader has none now; a cell's archive has its own, `features/archive.feature`), and so did those of a delete and retention as marks (`delete_within_ms`, L) | Not verified: (cold reads, remote retention and `tier: true`: the row below); adopt checks a pack's size by its name and its index, and each chunk it records by decoding it, not the pack whole; (a PUT whose answer is lost without a crash now sends the node to look at everything before its next PUT: the SyncLoop row, `look_after_fail`) | `tier::model_tiered`, `tier::props_tier`, `summary::props_remote`, `features/object_store.feature` |
 | The cluster as clients see it, under faults: no acknowledged event lost, nothing refused read, no event stored or delivered twice, writer logs dense and in order, owned streams fenced and acknowledged once per position, committed positions never skipping, in both durability modes | Jepsen 0.3.16 and Elle (list-append at serializable), the suite's own checkers | Real node processes (5 or more, the Leader0 and the full build) under partitions, SIGKILL with un-fsynced writes lost (LazyFS), pauses, clock skew and jumps, a full disk, membership changes and whole-cluster restarts; what a model or a test in one process cannot reach: the real network, filesystem and clocks together. Bounded by run time (the standard suite: 300 s a test), not exhaustive | `jepsen/README.md`, `jepsen/src/jepsen/leader0/workloads.clj`; "Jepsen" below |
-| A release's identity: each binary's `--version` is its name and the workspace's version; the Rust SDK's `testkit::IMAGE` is the release's Core image | unit (in `props` modules), acceptance | A fixed string, so one case decides it; the scenario runs the real binaries | `cli::props::the_binary_says_its_release`, `community::props_version`, `testkit::props::the_default_image_is_this_release` (feature `testkit`: release.yml's `crates` job), `features/version.feature` |
+| A release's identity: each binary's `--version` is its name and the workspace's version | unit (in `props` modules), acceptance | A fixed string, so one case decides it; the scenario runs the real binaries | `cli::props::the_binary_says_its_release`, `community::props_version`, `features/version.feature` |
 
 Not verified: the release machinery (`.github/workflows/release.yml`, `.github/workflows/cut-release.yml`,
 `scripts/release.sh`, `Dockerfile`, docs/RELEASING.md). It is CI configuration and shell, with no
@@ -491,6 +491,43 @@ it, and then has it, is `who_makes_room_in_a_full_share_has_it_in_a_quiet_cell`,
 `who_is_full_may_write_what_makes_room` and
 `what_is_kept_counts_for_no_more_than_it_did_in_the_log`.
 
+## Tiered streams on a cell: `CellTier` (`crates/models/src/cell_tier.rs`)
+
+Step T of docs/SIMPLIFICATION.md, modelled before it is built: a tiered stream's batches stay in the
+cell's archive past the disk's age limit, until `remote_retention_ms`, and a read below the disk's
+floor is a ranged GET of the pack the table's index names. The old `Tiered` model's promises, on a
+replicated log: a floor, a pass's `Stored` op and a compaction's op are decided by the leader and
+applied later, after other ops, or dropped by a leader change; a pass reads the table, puts its packs
+and state, and proposes its op in three steps, and its put may die (the next pass puts it again) or
+land after an election; a node that no longer leads finishes in the bucket what it began, beside the new leader's own pass
+and compaction; a follower is behind by any amount, and may be replaced empty and given
+the leader's snapshot; node 1's config says the tiered stream is not.
+
+| Model | Invariant | Rules (each off fails it) | Bound |
+|---|---|---|---|
+| `CellTier` | `Kept`, `Readable`, `NoResurrect`, `FromStart`, `Restores`, `OthersWhole`, `AckFree` | `stored_first` (`Kept`), `in_table` (`Readable`), `catch_up` (`Readable`), `retry_while` (`Readable`, 3 passes), `reap_after_apply` (`Kept`), `restate` (`Restores`), `state_as_read` (`Restores`), `cut_as_stored` (`Restores`), `cut_by_table` (`Kept`), `floors_gate` (`NoResurrect`), `start_at_remote` (`FromStart`), `split` (`OthersWhole`), `paced_pass` (`AckFree`) | two nodes, a tiered stream of 3 batches and a delete, 2 passes, 2 compactions, a leader change, a replacement, a cold read (2.3M states, 10 s); with a second stream of a batch and no delete (8.0M, 35 s); nightly: 3 passes (44.0M, 173 s) |
+
+What the model says the plan's design has more of than it needs: a delete need not ask the store,
+nor be refused while it does not answer (the old engine's node replaced empty knew nothing of a log
+the store held; a cell's table has every batch's place, and a delete is an op of its log: reads refuse
+the deleted batches from its place on, whatever the packs still hold, compaction drops them once a
+stored state names the delete, and a restore before that is of the table before it); nor need
+the index be in a run's state (a restore reads every run's packs, as `CellBucket`'s does, and a
+restored cell archives what it was given again). What it says the code needs besides: a pass due for a
+floor's op alone (compaction cuts at what a stored state says, `cut_as_stored`); a read's look again
+after it has applied the log as far as the leader has it (`catch_up`); an old pack deleted only once
+the op naming its rewrite is applied, and its run's state put again first (`reap_after_apply`,
+`restate`), over the state the compaction read or not at all (`state_as_read`: one that led may put it
+after the new leader's compaction of the same run, and name again a pack that one reaped). The floors
+are the leader's config's, by an op, as the cell's retention is today: a leader whose config leaves the
+tier out ends the stream's history for every node. A late put of a run of a node that no longer leads holds as it is (its state's marks are an older table's, and
+its op is never proposed), and no run's op rolls the index back (ops apply in the order decided, and
+take the most of each). Not verified: a torn put (`CellBucket`'s); an emptied run's state dropped (none
+is: a restore would see a gap); the store down; the disk's room while a restore's copy is stored
+again; a read racing a delete; more than one tiered stream; the sweep of what no index names (a late
+run's packs, a rewrite whose op was dropped): without one in the code, deleted batches in them stay in
+the bucket.
+
 ## A node whose disk lost what it synced: `CellRewind`'s `keeps_match` (`crates/models/src/cell_rewind.rs`)
 
 A leader does not fill again a node whose log lacks what that leader counted as its and committed:
@@ -571,7 +608,7 @@ The code's checks: the simulator's scene `deleted_everywhere` (`model_sim.rs`: a
 deleted and read of every node at once, thirty times, the leader's word late to one follower; it
 failed on every seed before), `cut_off_and_read` (a node cut off shows nothing after the answer),
 and `leased` in `core::model_cell` (no node that shows what it has applied less than another node
-says every member did, after every step of every seed). Why skipping a member by when the leader last heard it is safe under one-way loss: a
+says every member did, after every step of every seed), and `no_node_shows_less_than_a_delete_that_was_answered_through_every_fault` (the answer stands: once `done_by_all` reached a delete, no node that shows what it has applied less, through leader transfers, restarts, a lost disk and a replaced voter, cut and delayed links, a node whose links carry nothing for longer than a lease, and a node that takes no entry; it failed with the member check of `done_by_all` switched off, and with `SILENT` cut to 200 ms, and `CELL_SEEDS`/`CELL_FROM` widen it). Why skipping a member by when the leader last heard it is safe under one-way loss: a
 member's lease is only ever Raft's answer to its own ReadIndex, counted from when it asked (`Core::named`),
 so the leader heard every ask that gave one (rule `asks`; `MC_delete_ack_by_heartbeat` is a lease
 that the leader's word alone would give, and fails). Not in it: a change of leader, which is
@@ -593,8 +630,11 @@ questions (its ReadIndex asks, by number, of its run) each is over, answered or 
 (`Core::asked_of`), for Raft names that or more in the answer, until the member says it is over or it
 is a lease and more old; and counts a member as through the least of what it may show and of what
 those questions name (`Core::shows_of`), if it said so in this term. A member that takes no entry asks
-no lease of its own, and lets go of answers that name what its log lacks (`Core::pass`): it would pass
-none of them. And a ReadIndex's answer is no longer refused for want of room: its question is an entry
+no lease of its own, drops the one it has, and lets go of every answer that could give it one back
+(`Core::pass`): kept till it ran out, a lease begun just before its disk filled held the next delete up
+for the rest of it, longer than a client waits (`features/delete.feature` failed so;
+`core::model_cell::a_node_that_takes_no_entry_holds_no_lease`, failed first). In the model this is a
+lease that ends early, which shows less. And a ReadIndex's answer is no longer refused for want of room: its question is an entry
 of the message, on no disk, and a node with no room dropped every answer, so none of its questions
 ended.
 
@@ -1467,6 +1507,371 @@ lock, so what there is to check is the state a step leaves, not an interleaving 
 
 Not verified: how long an append waits. That is a measurement (`private:results/copy-forward.md`,
 `crates/cluster/tests/copy_forward.rs`) and the `@copy-forward` scenario's bound.
+
+### Wire codecs: property tests in `crates/wire` and `crates/node`
+
+`proto::props` (2,000 cases each, in the `test` job): batches of every codec (PCB4, PCZ6,
+PCZ7) parse back to what was encoded, events, sequence numbers and times included; a valid
+batch with up to three bytes changed or cut short, its CRC recomputed so it reaches the
+structural checks, never panics `parse`, and a batch `parse` accepts is walked by every accessor
+(`keys`, `try_events`, `keyed`, `without`, each `expect`ing what `parse` validated) without a
+panic; arbitrary bytes under a matching CRC behind each magic never panic; acks, append and
+replicate bodies and log keys round-trip and any bytes decode or are refused.
+PCZ7 (the Rust and Go producers' default, `set_batch_codec`: PCZ6's layout, its block one zstd frame): a block
+of either codec with a byte changed, or that decompresses to one byte fewer or one more than
+its header's raw length, is refused by `visit_events`, `try_events` and `readable` alike, the
+longer one without holding more than that length (a zstd frame can claim gigabytes), and its
+raw length reads from the header as PCZ6's does
+(`visit_events_refuses_damaged_compressed_blocks`, `the_raw_length_from_the_header_is_the_parsed_one`;
+both failed first for want of the format). The Go SDK reads Rust's PCZ7 bytes, with dropped
+events, and refuses damage (`TestZstdBatchesRead`, `go_fixtures.rs`); `features/storage.feature`
+has a zstd producer read across a node's restart, and a block that does not decompress refused
+by every node. A PCZ7 block is one standard frame that says its raw length and nothing
+else (no skippable, concatenated or legacy frame, none without its length), which libzstd
+alone would take: the Rust readers and the Go SDK refuse the same six blocks
+(`a_zstd_block_is_one_frame_that_says_its_length`, failed first on a skippable frame;
+`TestOddZstdBlocksAreRefusedAsRustRefusesThem`, failed first on three), and the Rust readers
+take the Go producer's frames (`the_go_producer_s_zstd_batches_read_here`). The gateway's door
+for encoded events, which encodes a batch again on each retry, writes lz4, whose bytes do not
+change with a libzstd upgrade (`an_encoded_event_goes_in_an_lz4_batch_the_same_on_every_retry`,
+failed first).
+Not verified: a Kani proof of the zstd decode (libzstd is C, outside Kani; its
+header is PCZ6's, and batches are beyond Kani, above).
+Repair's inventory answer (`Inventory::encode`/`decode`, format PCI1, asked for by
+`Control::Inventory`'s `format`): it reads back in binary, one in JSON (of a node before it) is
+refused, it is refused cut short, with bytes after it or of another version (by its version
+byte), a damaged byte is refused or read as exactly the bytes it now is, and any bytes after
+its magic, or none, never panic (`an_inventory_reads_back_in_binary_and_json_or_damage_is_refused`).
+That a node answers in binary and refuses an ask for another format is
+`node::tests::props::an_inventory_is_answered_in_binary_and_an_ask_for_another_format_is_refused`,
+and a peer of a release before is refused at its hello (peer protocol 19 alone). Not verified: a
+Kani proof of `Inventory::decode` (not attempted: it builds `String`s and a `Vec`, returns
+anyhow errors and falls back to serde_json, what keeps Kani from finishing the other codecs
+here). The encoding is no step of `Inventory`: it adds no message, retry or state.
+`node::props`: compacted-stream snapshots round-trip and damaged ones (CRC recomputed) are
+refused. No bug found.
+
+### The store against a reference model: `store::model`
+
+A state-machine property test of `Store` (64 runs of up to 30 operations, in the `test` job):
+reserves of random ranges (exact retries, partial overlaps, conflicting contents), durable marks
+in any order and failed writes, checked after every step against a reference of the per-node
+rules `Replication` assumes (an exact retry is a duplicate, any other overlap a conflict, a
+failed write frees its range, only durable batches are served) and of frontier arithmetic (the
+durable prefix from 0, and one past the highest durable sequence). No discrepancy found.
+Each retry that found its batch pending or durable (`Reserve::Duplicate`) keeps its receiver,
+and after every step it must say how that write ended and nothing else: pending while it is,
+durable once marked so, failed once failed, closed (no outcome) after a crash; a later
+reservation of the same range has waiters of its own. A duplicate of a pending batch told
+durable (an ack before the bytes are synced) fails it. At the node,
+`props_alone::a_retry_waiting_on_a_write_that_fails_is_not_a_duplicate`: a retry waiting on a
+write that then fails writes the batch itself (`LocalNode::store_unexpired`, `State::Failed`),
+and on a log that cannot sync is refused; answering it as a duplicate fails the test.
+
+### The segment log against a list of records: `model` in `crates/storage/tests/log.rs`
+
+Appends of 1 to 3 records with keys from a set of three (16 KiB segments, so rolls and sealed
+index files come quickly), flushes, retention by size and by age, dropping the tail cache,
+deleting a sealed segment's index file and reopening, and clean reopens, with and without write
+caching; after every step `read`, `entries`, `sealed` and `by_key` agree with the model:
+records below the floor are gone, the sealed segments tile the log from it, each one's by-key
+lookup holds exactly its records of the key by `first_seq` (the order of `IDX_VERSION` 2, kept in 3),
+retention by age drops exactly the leading run of segments whose records are all older, and a
+lost index file is rebuilt. It catches a by-key section sorted by record index instead of
+`first_seq`. No discrepancy found.
+
+### The WAL: `wal::model`
+
+Bursts of plain and replacing appends submitted before any is awaited (so the writer groups
+them), retention, and the data fsync failing after a random number of syncs, with and without
+write caching: acks arrive in submit order with consecutive LSNs, each acked batch reads back
+with its bytes and its key (replacing or not), a failure fences the WAL (`fatal`), and from then
+on nothing is acknowledged or retained. No discrepancy found.
+
+**The commit delay** (`commit_delay_us`, `commit_siblings`; PostgreSQL's `commit_delay`). The
+same properties run with the delay on (every group after the first waits for more,
+`with_a_commit_delay_the_wal_acks_in_order_and_never_after_a_failed_fsync`): the wait is on the
+WAL thread before a group is taken, so no ack can come before its group's fsync. The rule
+(`Delay::after`) is a function of the group before (its size, its fsync's time), checked
+against a table (`the_wait_is_the_delay_capped_by_the_fsync_before_once_a_group_held_commit_
+siblings`: no wait under `commit_siblings`, the fsync before's time capped by `commit_delay_us`,
+none for a zero wait). The writer's use of it is checked by the waits it begins and those that
+run out (`leader0_commit_delay_waits_total`, `_waits_out_total`), not by elapsed time, so a loaded machine changes nothing (an earlier change's tests
+measured time and failed on a loaded runner): a writer alone and a group under
+`commit_siblings` begin none (the second found by cargo-mutants); under a queue the wait lets a
+later append join the group, two groups without it; it ends once as many batches as the group
+before held have come (failed first on a fixed wait, which at 4 writers cut the many-streams
+benchmark's appends/s from 4.4k to 2.5k); and it runs out at the fsync before's time, not
+`commit_delay_us` (an uncapped wait cut appends/s on tmpfs from 15.5-18.2k to 14.4-14.9k). `WalGate`
+needs no change: the wait only delays the thread's intake,
+which the model already takes in any order and at any time. Not run under shuttle (`model_shuttle`, the
+delay off): shuttle's `recv_timeout` never times out, so the wait would be a deadlock there
+that it is not on the real channel; with no wait to make the thread does not call it.
+
+### The write gate: `WriteGate` (`crates/models/src/gate.rs`)
+
+**Models.** Two nodes, each batch on both. A node's disk is a count of free units; a batch takes
+one on each node that writes it (a duplicate takes none). A client's append is admitted at its
+origin (`Gate::admit`, in `LocalNode::serve_write`) or refused while the gate is closed; the
+origin writes, then sends the fresh replicate, admitted at the peer by the same rule
+(`Node::replicate` with `fenced`); a refused one answers `Unknown` and the client retries.
+Repair copies what the peer holds and the node lacks, waiting under the floor (half the
+reserve: `Gate::repair`, which counts the copy as an admission, in `fetch_missing` and a hand-off's `replicate`). Batches expire;
+retention needs headroom and frees what expired. Another writer on the volume takes units
+(`Fill`); a node may crash once, losing what was pending.
+
+**Abstracts away.** Segments and spares (a unit is what a write takes, a roll's segment
+included), the memory half (it admits by the same rule on another measure and writes nothing),
+more than two nodes, deletes (a rewrite in retention's pass), and a half it cannot measure: a
+volume that says no size (0 blocks, a filesystem with no statfs, as LazyFS 0.3.0) is not known
+(`volume_of`), that half stays open and `leader0_write_gate_unknown` says so (found by the Jepsen
+suite, where a volume of 0 bytes closed the gate for good; not modelled: a measure the model
+never lacks). Its checks: leader0-export's `disk::props_volume::a_volume_of_no_size_is_not_known` (the old `volume()` gave
+`Some((0, 0))`), `gate::props::a_half_guarded_and_not_measured_is_unknown_and_open`,
+`features/writegate.feature` (a node whose volume says no size takes appends and says so).
+
+**Checks.** `NoSpaceFault` (no write finds the disk full), `AckDurable` (an acknowledged batch
+is on both nodes until it expires), `OnlyNewWrites` (a step: the gate refuses only a client's
+append or a fresh replicate).
+
+| Config | Bound | Result |
+|---|---|---|
+| `MC_gate` | 4 batches, 5 units a disk, reserve 4, headroom 1, one fill, one crash | all hold, 19.8M states |
+| `MC_gate_no_fills` | as `MC_gate`, no fill | all hold, 6.5M states |
+| `MC_gate_open` (expect) | clients' appends not gated | `NoSpaceFault` fails |
+| `MC_gate_uncounted` (expect) | what is admitted and not written not counted | `NoSpaceFault` fails |
+| `MC_gate_replicas_open` (expect) | fresh replicates not gated | `NoSpaceFault` fails |
+| `MC_gate_short_acked` (expect) | a refused replica counted as a copy | `AckDurable` fails |
+| `MC_gate_repair_unbounded` (expect) | repair with no floor | `NoSpaceFault` fails |
+| `MC_gate_refuses_all` (expect) | the gate refuses repair and retention too | `OnlyNewWrites` fails |
+| `MC_gate_filled_past_margin` (expect) | the stated tolerance: another writer takes two units, past the margin between reserve and floor | `NoSpaceFault` fails |
+
+**At the code.** `gate::props` drives `Gate` against a reference of the model's admission (with
+pending bytes, the floor, the memory half); `node::props_gate` a client's append through
+`serve_write` under and over each reserve, with `/metrics`;
+`model_acked::under_the_write_gate_a_fresh_replicate_is_refused_and_repair_waits_under_its_floor`
+the replicate, hand-off and repair paths. `writegate.feature` fills a node's disk (the
+`lostwrites.c` shim with a size) until the gate refuses, and sees retention reopen it and
+nothing acknowledged lost across a power cut.
+
+**The log's room.** The same rule guards the segments the log's manifest has room for (36 held back,
+18 from repair): the model with a unit a segment, which no other writer takes (`MC_gate_no_fills`).
+What the writes pending may begin is counted from their bytes (`Gate::log_short`), which
+`gate::props` checks against the same formula, not against a log. A retention pass copies before it
+drops, so it makes only copies the log takes (`Gate::log_takes`), and a delete's rewrite what a share
+of the room holds (`Gate::log_share`):
+`model_followed::a_delete_in_a_log_near_its_room_reopens_the_gate_a_pass_at_a_time` (failed first: the
+first pass filled the log to its last segment). An owner's append is admitted at the door
+(`LocalNode::serve_write`, `Kind::Owner`), its copy at a peer under the floor's rule.
+`model_acked::a_node_whose_log_fills_refuses_new_writes_and_is_not_fenced` fills two nodes' logs
+through the client's path and failed first, the origin fenced by `local_failed`; in it a pass that
+copies a stream's batches forward reopens the gate. `storage.feature` does it with processes, on one
+node and on two.
+
+**Not verified.** That the 36 segments cover what a retention pass copies forward before it drops
+any: one that needs more makes none and drops nothing (docs/MEMORY.md, "A full manifest"). That the default reserve (two segments) covers what a pass writes on a given
+disk: a retention pass's copies forward are bounded by `copy_ratio`, not by the reserve, and a
+node configured to copy more than the reserve between passes can still fill its disk. Another
+writer on the volume past the margin is the stated tolerance.
+
+### The write-caching gate: `WalGate` (`crates/models/src/wal.rs`)
+
+**Models.** Workers submitting their own batches one after another under write caching, and hold
+scopes opened and ended among them (`Wal::hold`): the gate's mutex, then the log's; a batch that fits is written by the worker, one that rolls raises
+the gate and is queued; with the gate up a batch is queued under the gate. The WAL thread: at the
+top of its loop, with the gate up, the next queued batch, or lifting the gate when nothing is
+queued; a blocking receive; retention jobs, which raise the gate before taking the log; queued
+batches appended by the thread (which may roll). Slow steps (a roll, a retention job) hold the
+log's lock. What the thread takes from the channel it holds in a queue per tenant (`Fair`,
+byte-fair turns) and logs a tenant's head at a time, any tenant's: whose turn it is, and how
+many bytes a turn takes, is `wal::model_fair`'s, not the model's. Each worker is a writer log,
+and a log's batches are one tenant's.
+
+**Abstracts away.** Payloads, the deferred fsync (short, under the lock only to begin and end
+it), the sync past twice `flush_bytes` on the worker (bounded by `flush_bytes`), errors.
+
+**Checks.** `InOrder` (each worker's batches reach the log in its submit order),
+`NeverWaitsOnSlow` (no worker waits for the log's lock while a roll or a retention job holds it),
+`Complete` (once nothing can happen, every batch is logged and every job ran).
+
+| Config | Bound | Result |
+|---|---|---|
+| `MC_gate` | 2 workers x 2 batches, 1 job, any batch may roll, a job taken with batches held (`JobHeld`) | all hold, 2,384 states |
+| `MC_gate_job_idle` | as `MC_gate`, a job taken only with nothing held (the code before `JobHeld`) | all hold, 2,064 states |
+| `MC_gate_ungated` (expect) | the code before the gate: a worker rolls on itself | `NeverWaitsOnSlow` fails |
+| `MC_gate_hold` | as `MC_gate`, with 2 hold scopes (`Wal::hold`) opened and ended among the workers, the thread, the rolls and the job | all hold, 24,306 states |
+| `MC_gate_hold_queued_past` (expect) | a submit with the gate up queued while a scope's stash holds earlier batches (`join_stash` off) | `InOrder` fails |
+| `MC_gate_hold_waits` (expect) | a scope's end with the gate up writes the stash itself (`queue_if_gated` off) | `NeverWaitsOnSlow` fails |
+| `MC_gate_clear_early` (expect) | the gate lifted with batches still queued | `InOrder` fails |
+| `MC_gate_clear_held` (expect) | the gate lifted with the channel empty and a batch held for its tenant's turn | `InOrder` fails |
+| `MC_gate_any_held` (expect) | a turn takes any held batch, not the head of its tenant's queue | `InOrder` fails |
+
+**Found.** Before the gate (an earlier change to an earlier change) a worker rolled the segment on itself under the log's
+lock, and every worker that submitted meanwhile waited for the roll's syncs (and a zero-fill
+with no spare), as it did for retention on the WAL thread (`MC_gate_ungated`). Test:
+`wal::tests::under_write_caching_a_submit_never_waits_for_a_roll` (failed first: the submit
+waited 129 ms of a 129 ms roll).
+
+**A frame's batches as one group (`Wal::hold`, modelled before it was built).** Under write
+caching each batch was a write of its own on its caller, a `pwrite` and the log's lock: at one
+record a batch, `Wal::submit_as` was 17-19% of a replica's CPU (`Log::append_bytes` 13-14%,
+`pwrite` 7-8%). A node's frame handlers (`AppendMany`, `ReplicateMany`, `ReplicateTimed`) now
+poll their batches' first steps under a hold scope (`Wal::held`): every batch submitted while
+one is open joins its stash, whatever the gate (`join_stash`: queued or written at once it would
+go before the stash's earlier batches); when a scope ends what is held so far is written as one
+group, each batch its own LSN, or, with the gate up or a stash that rolls, queued to the thread
+behind what waits there (`queue_if_gated`: written by the scope's end it would wait for a slow
+step). A stash takes at most what one group may (`room`): a batch that would take it past writes
+it first (`a_stash_never_grows_past_what_one_group_may_take`, failed first: the log refused a
+group of 51 MB, every batch of it failed); and each scope's end writes it, open scopes or not, so
+overlapping frames do not hold acks (`each_hold_s_end_writes_what_is_held_so_far`, failed first).
+Not modelled: overlapping scopes (the model opens one at a time; the shuttle run's two
+appenders overlap theirs on the code) and the group's bound (the log's own). Without write caching a scope does nothing: the thread groups batches already. Tests:
+`wal::model_hold` (a frame of 8 batches was 8 writes, failed first; across rolls in submit
+order) and `wal::model_shuttle`, whose appenders submit in scopes too
+(with `join_stash` taken out it finds a writer out of submit order). Single-record appends in the
+perf gate's mesh (write caching): node CPU per message 7% lower from one producer, 13% from 16.
+
+**A step does not stop the intake (`JobHeld`).** The thread stopped reading the channel once it
+had a retention job, until the batches queued before it were logged: a tenant's batch that came
+just after waited for another tenant's whole backlog, a group commit each, whatever the turns
+(the fairness scenario on a loaded disk). It reads on: what came after the job takes its turns,
+and the job runs once those before it are logged; a second job waits in the channel for the
+first. The model takes a job with batches held too; its invariants hold.
+`wal::model::a_tenant_s_batch_is_not_logged_behind_another_tenant_s_backlog_and_a_step` failed
+first (logged after 586 batches of the neighbour's, against a quantum of 195).
+
+**Early seals (service plan, stage 10).** `Wal::seal` is one more retention job in the model's sense (`Job`, `JobLog`, `Slow`: the gate is raised, the log is taken, a slow step runs): the model needed no change, and `MC_gate` covers it as it covers a copy or a drop.
+
+**Byte-fair turns (service plan, X5).** The model was extended before the writer was: with the
+queues per tenant, the gate's rule "nothing queued behind it" has to count what the thread
+holds as well as the channel (`MC_gate_clear_held`), which the writer keeps by lifting the gate
+only when its queues are empty. `wal::model_fair` checks `Fair` itself (every item out once, a
+tenant's in its order, groups that fit and are full, two tenants with a backlog within a
+quantum and a batch of each other), and
+`wal::model::a_tenant_s_batch_is_not_logged_behind_another_tenant_s_backlog` the writer (failed
+first on the writer that filled its groups in arrival order: the batch was logged after the
+neighbour's whole backlog).
+
+### The real threads under shuttle: `wal::model_shuttle`, `log::model_shuttle`, `node::model_shuttle`
+
+**Checks the code, not a model of it.** Under `--cfg shuttle` (ci.yml's `shuttle` job; the
+nightly's) the WAL's mutexes, channel and thread, and the storage log's `RwLock`s and LSN bounds,
+are shuttle's (one `use` each, `crates/node/src/wal.rs` and `crates/storage/src/log.rs`; the
+store's and the dedup window's in `crates/node/src/timed.rs`); the
+tests run the real `Wal` and `Log` in a temporary directory under shuttle's random and PCT
+(depth 3) schedulers. `wal::model_shuttle`: three writers, each its own tenant, pipelining four
+batches of 100 to 1,700 bytes into 4 KiB of segment room (rolls every few batches), a caller
+sealing and syncing (retention jobs, which raise the gate), and a reader; with write caching
+and without. Its invariants are `WalGate`'s on the code: `InOrder` (a writer's LSNs in its submit
+order), `Complete` (every batch acknowledged once, at its own LSN, and read back with its
+bytes), and a reader finds every record below the end it saw. `log::model_shuttle`: an
+appender's two groups against a reader (`read`, `read_payload_many`) and a `clear_cache`, the
+cache holding every record, one, or cleared under the read: a record below the end a reader
+saw is read back, the same. `node::model_shuttle`: two threads each `begin_local` two batches on a
+real node (its dedup window's, store's and WAL's locks shuttle's). With dedup off, when no lock is
+held from the look at a batch to its write, a batch sent on both is logged once; with a window, a
+copy begun after the first was acknowledged is dropped, no event is dropped of both, and two
+streams drop nothing of each other. A fifth of the schedules of the others: each opens a node.
+
+| Bound | Result |
+|---|---|
+| 1,000 schedules a scheduler and test (PR), 20,000 (nightly); a fifth of them for `node::model_shuttle` | all hold |
+| `**g = true` taken out of `Wal::submit_as` (a rolling batch that does not raise the gate) | `InOrder` fails: writer 0 at `[0, 7, 4, 8]` |
+| `*g &= first.is_some()` as `*g = false` in `writer` (`MC_gate_clear_held`) | `InOrder` fails: writer 0 at `[0, 11, 3, 6]` |
+| `next_lsn` published before the group's index entries and cache inserts (`Log::append_with`) | a reader finds lsn 0 gone below the end 1 |
+
+**Not verified, and why.** `NeverWaitsOnSlow`: shuttle has no clock, and a caller that waits for
+the log's lock waits correctly; taking `*gate.lock() = true` out of a retention job passes here
+(`WalGate`'s `MC_gate_ungated` and `wal::tests::under_write_caching_a_submit_never_waits_for_a_roll`
+cover it). Weaker orderings: shuttle runs every atomic as `SeqCst`, so a `Release` or `Acquire`
+too weak is not found. The deferred fsync's deadline: shuttle's `recv_timeout` never times out,
+so the flush runs from a `Wake`, a `Sync` job or the close. In the storage test no segment rolls:
+the index write a roll hands off runs on an OS thread of its own, which shuttle does not run
+(the segment log's model test and `SegmentRoll` cover the roll). Storage's locks under the
+WAL harness are std's (the `cfg` is the crate's own tests'): the WAL test explores the hand-off,
+the storage test the reads. In the WAL test the threads the log starts are real OS threads
+outside shuttle, the preallocator (`Log::open`) and the index write each roll hands off
+(`Log::roll`, `leader0-seal`): their interleavings with the WAL's are not explored, and a failing
+schedule may not replay exactly.
+
+**Why not loom.** loom 0.7.3 was tried first, on the same storage test: it ran a handful of
+executions and missed the early-`next_lsn` publish above. Its DPOR checks a store against an
+atomic's one last access (`rt/atomic.rs`, `last_dependent_access`), so a thread's own load before
+its store (the append's `next_lsn()`, then `next_lsn.store`) hides another thread's load: a thread
+doing `x.load(); x.store(1)` and another `x.load()` is explored once, and never sees 1. Shuttle,
+whose schedules are sampled rather than reduced, found it.
+
+### RPC frames: `rpc::props`
+
+Frames of every kind with random ids and bodies, the stream cut into random reads: they read
+back in order and end cleanly; cut inside a frame, the frames before the cut read back and the
+read fails; any bytes read as frames or fail, never a panic. No bug found.
+
+### A batch no segment holds: `node::props`
+
+`a_batch_no_segment_can_hold_is_refused_and_the_node_goes_on` (segments of 16 and 64 KiB,
+batches from 64 bytes under a segment's room to 64 over, keyed or not): a batch whose record,
+with a replacement's key, fits the room is acknowledged, one that does not is `Rejected` by
+the node a client sent it to and by a peer it is replicated to, the node never fences, and it
+takes the next batch. Against the rule spelled out (`encoded_len` of the replacing key and
+the batch), not against `Wal::fits`. `features/single-node.feature` holds the promise on a
+one-node cell now, whose own bound is about half a segment (`Core::batch_most`). On three nodes, the release before acknowledged an event that no node held (SESSION-LOG
+§8); no scenario here runs a peer's replicate of such a batch now, only this property does.
+
+`a_retry_of_a_batch_stored_under_larger_segments_is_a_duplicate` (one case, not a property:
+64 KiB segments, a 40 KiB batch from a client and one from a peer, the node reopened with
+16 KiB segments): the size is checked only of a batch the node does not hold
+(`Node::too_large`), so a byte-identical retry is a duplicate whatever `segment_size` is
+now. It was `Rejected` before (the test failed first), which tells a client whose first answer
+was lost that nothing is stored. `features/single-node.feature` has the scenario on a node
+restarted with smaller segments (it failed first too, then on three nodes); it runs on a one-node cell now.
+
+### The dedup window: `dedup::model`
+
+Checks, records (what a replica or repair keeps) and clock ticks against a map of each id's
+last-kept second. Without the cap dedup is exact (a duplicate iff kept within the window,
+inclusive); at any cap it never claims a duplicate for an id not kept within the window, and
+catches every id kept within `effective_window_s`.
+
+**Found and fixed.** Past `max_entries`, `record` dropped the oldest quarter of the recorded ids
+without shortening the window, so `effective_window_s` (`leader0_dedup_window_seconds`) kept
+reporting ids as remembered that were gone, and could drop ids of the current second (the
+check path keeps a second's ids: the cap is soft within a second). It now raises the window's
+floor past what it drops, and never drops the current second. Test:
+`at_the_cap_dedup_is_sound_and_keeps_its_effective_window` (failed first: an id recorded at 100
+missed at 100 within a reported 0 s window).
+
+**Found and fixed (a market's open).** At its own cap a stream's window lost a quarter of the
+time from the window's start, not from its oldest id: a burst of seconds in a window of minutes,
+on a real clock, stepped through seconds that held no id, a walk of every id under the node's
+dedup lock each batch, about 20 batches before any id went, and the stream grew past its cap
+meanwhile. It now cuts from the oldest second it holds, as the cross-stream cap does. And the
+ids a stream's own cap drops within the window are counted, as the cross-stream cap's are
+(`leader0_dedup_capped_ids_total{dropped="window"}`), and the stream named in the log. Tests:
+`dedup::tests::past_its_cap_a_stream_drops_its_oldest_ids_at_the_next_batch_whatever_its_window`
+(failed first: all 30 ids of 3 seconds kept at a cap of 10) and
+`dedup::model::past_a_stream_s_own_cap_every_id_it_drops_is_counted` (failed first: none
+counted); `features/dedup.feature`, "A burst past a stream's dedup cap shortens its window at
+once" (failed first: none counted, and 4,000 ids kept at a cap of 1,000).
+
+### The whole path: `crates/cluster/tests/sdk_model.rs`
+
+A 3-node cluster on loopback, optionally one node down from the start until it joins and runs
+a repair pass. Two producer replicas send events with dedup ids from a set of 24, a compacted
+stream takes puts; then a reader from the beginning reads each acked id exactly once and each
+writer in order, a reader that commits partway and resumes from the commit reads the rest
+exactly, a reader at the end reads nothing, and `latest` is the newest value of every key. 256
+runs of up to 24 steps.
+
+**Found and fixed.** `Consumer::poll` (Rust and Go) returned no events whenever the batches it
+fetched held none for the reader (a producer replica's copy whose events dedup all dropped, or
+one the cursor was past), though it is documented as empty only when caught up: a reader that
+reads until an empty poll stopped short (here: everything after b's copy of an event a sent).
+It now reads on until events come back or no batch does. Tests:
+`a_poll_is_empty_only_when_caught_up_even_past_a_batch_dedup_emptied` (Rust,
+`crates/cluster/tests/sdk.rs`) and `TestAPollIsEmptyOnlyWhenCaughtUpEvenPastABatchDedupEmptied`
+(Go); both failed first, reading only `t0`. And repair's dedup keys, above.
 
 ## Listing streams: `store::model_list`, `node::props_list`
 
@@ -3995,9 +4400,8 @@ the Community node's one node (Go: `startAny`; Rust: `any_cluster`); a test of w
 nodes do is skipped there, naming the node's own refusal (since an earlier change, `--nodes 3: this binary
 runs one node; for a cluster run leader0-node (Core)`, and `peers (2 given): ...`; before, `...
 needs the Enterprise edition`: Go's `t.Skip`, and the Rust tests' skipped lines, which the job
-counts). The testkit reads that refusal from a node that exited (`testkit::OneNodeOnly`, was
-`NeedsEnterprise`; `testkit::props`), and fails a
-test on any other exit. A test skips only on the run that asks for the Community node
+counts). The Rust suite now runs on a cell built from the tree, which takes one to three nodes
+(CI's `clients-rust`), and skips nothing. A test skips only on the run that asks for the Community node
 (`LEADER0_EDITION=community`, which only `sdk-community` sets), and only for the refusal of a
 cluster: elsewhere that refusal is an Enterprise binary that lost its edition, a failure, and
 the node's other refusals (write caching, an archive, `--tenant`) fail a test on any run (Go:

@@ -4,11 +4,9 @@
 #![no_main]
 use arbitrary::Arbitrary;
 use bytes::{Bytes, BytesMut};
+use leader0_wire::proto::{Batch, BatchCodec, Frame, Kind, LogId, decode_append, encode_append};
+use leader0_wire::rpc::read_frame;
 use libfuzzer_sys::fuzz_target;
-use leader0_node::proto::{
-    Batch, BatchCodec, Frame, Kind, LogId, decode_append, encode_append,
-};
-use leader0_node::rpc::read_frame;
 use std::task::{Context, Poll, Waker};
 
 #[derive(Arbitrary, Debug)]
@@ -58,7 +56,11 @@ fuzz_target!(|i: Input| {
         _ => Batch::encode_with(BatchCodec::Zstd, &log, i.first_seq, &ev),
     };
     let Ok(made) = made else { return };
-    let f = sent(Frame::new(Kind::Append, i.req_id, encode_append(i.copies, &made)));
+    let f = sent(Frame::new(
+        Kind::Append,
+        i.req_id,
+        encode_append(i.copies, &made),
+    ));
     assert!(f.kind == Kind::Append && f.req_id == i.req_id);
     let (c, back) = decode_append(f.body).unwrap();
     assert_eq!(c, i.copies);

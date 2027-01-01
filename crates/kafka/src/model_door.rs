@@ -2010,6 +2010,97 @@ async fn a_rebalance_waits_for_every_member() {
     );
 }
 
+/// Why (issue #408): a partition is claimed at its first produce, not when its topic is
+/// created. Creating a topic claims no partition; the first produce to a partition takes its
+/// stream over. Two producers racing for a partition's first use are fenced correctly: one
+/// whose takeover another owner at a higher epoch beat is fenced, takes the stream over again
+/// above the epoch that fenced it, and its append lands after the other's.
+#[tokio::test]
+async fn a_partition_is_claimed_at_its_first_produce_not_at_topic_creation() {
+    let n = node().await;
+    let (d, _, _) = door(n.addr(), |_| {}).await;
+    let st = d.tenant("acme/").await.unwrap();
+    // creating a topic claims no partition
+    assert_eq!(st.set_topic("t", 3).await.unwrap(), 0);
+    {
+        let map = &st.owners.lock().await.map;
+        for p in 0..3 {
+            assert!(
+                !map.contains_key(&st.part_stream("t", p)),
+                "partition {p} claimed at topic creation"
+            );
+        }
+    }
+    // the first produce claims its partition; one not produced to stays unclaimed
+    let stream = st.part_stream("t", 0);
+    assert_eq!(st.append(&stream, &[(1, b"first")]).await.unwrap(), 0);
+    assert!(st.owners.lock().await.map.contains_key(&stream));
+    assert!(
+        !st.owners
+            .lock()
+            .await
+            .map
+            .contains_key(&st.part_stream("t", 1)),
+        "partition 1 claimed without a produce"
+    );
+    // two producers racing for the first use of a fresh partition: an external owner takes
+    // the stream over at a higher epoch and appends before the listener's first produce.
+    // The listener is fenced, takes the stream over above the epoch that fenced it, and its
+    // append lands after the other's.
+    let fresh = st.part_stream("t", 2);
+    let high = u64::MAX / 4;
+    let mut other = Owner::takeover(Arc::clone(n.client().mesh()), &fresh, high)
+        .await
+        .unwrap();
+    other.append(&[(1, b"racer")]).await.unwrap();
+    drop(other);
+    assert_eq!(
+        st.append(&fresh, &[(2, b"mine")]).await.unwrap(),
+        1,
+        "fenced, then above it"
+    );
+    assert!(st.epochs.load(Ordering::Relaxed) >= high + 2);
+}
+
+/// Why (issue #408): two listeners whose first produces to a partition run at once both claim
+/// it. Whoever is fenced appends again above the other or is refused: no append answered is
+/// lost, stored twice or given another's offset, and none refused as fenced is stored (one cut
+/// off by the other's claim may say that its outcome is unknown).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_listeners_racing_for_a_partition_s_first_produce_are_fenced() {
+    let n = node().await;
+    let (a, _, _) = door(n.addr(), |_| {}).await;
+    let (b, _, _) = door(n.addr(), |_| {}).await;
+    let (a, b) = (
+        a.tenant("acme/").await.unwrap(),
+        b.tenant("acme/").await.unwrap(),
+    );
+    assert_eq!(a.set_topic("t", 16).await.unwrap(), 0);
+    for p in 0..16 {
+        let stream = a.part_stream("t", p);
+        let (x, y) = tokio::join!(
+            a.append(&stream, &[(1, b"of a")]),
+            b.append(&stream, &[(1, b"of b")])
+        );
+        a.evict(&stream).await; // (its claim may be the one fenced)
+        let held = read_all(&a, &stream).await;
+        for (r, data) in [(x, "of a"), (y, "of b")] {
+            let at: Vec<u64> = (held.iter().filter(|(_, d)| d == data).map(|h| h.0)).collect();
+            match r {
+                Ok(seq) => assert_eq!(at, [seq], "{p}: {data}"),
+                Err(e) if format!("{e:#}").contains("outcome is unknown") => {
+                    assert!(at.len() <= 1, "{p}: {data} stored twice")
+                }
+                Err(e) => {
+                    assert!(format!("{e:#}").contains("fenced"), "{p}: {e:#}");
+                    assert!(at.is_empty(), "{p}: {data} refused and stored");
+                }
+            }
+        }
+        assert!(!held.is_empty(), "{p}: neither got the partition");
+    }
+}
+
 /// Why: the listener's claims are bounded (`open_streams`): an idle one goes and its
 /// partition's next request takes the stream over again, reading what it holds; an owner that
 /// another took over is fenced, and the listener takes the stream over again above it, once;
@@ -2248,11 +2339,14 @@ async fn with_the_node_gone_requests_are_refused_not_acknowledged() {
         produce_one(&mut c, "t", 1, &raw).await,
         (REQUEST_TIMED_OUT, -1)
     );
-    // (each partition was claimed when its topic was created, `Tenant::claim_partitions`: a
-    // stream no owner has held needs every node's promise, so a produce later needs a majority;
-    // with the node gone its appends time out)
+    // (a partition no produce claimed yet is claimed at this produce, which fails at the
+    // claim: the node is gone. A batch with an identity whose stream cannot be claimed is a
+    // storage error, not a timeout)
     let raw = idempotent(&records(1, 0), pid, 0, 0);
-    assert_eq!(produce_one(&mut c, "t", 2, &raw).await.0, REQUEST_TIMED_OUT);
+    assert_eq!(
+        produce_one(&mut c, "t", 2, &raw).await.0,
+        KAFKA_STORAGE_ERROR
+    );
     // (a claim its failed append dropped: no high watermark; a claim held: its own)
     for (p, hwm) in [(2, -1), (3, 1)] {
         let b = fetch_body(4, 0, 1, 1 << 20, "t", &[(p, 0)]);
@@ -2401,41 +2495,6 @@ async fn a_client_that_signed_in_is_not_held_to_an_unsigned_peers_limits() {
         0,
         "answered after idling"
     );
-}
-
-/// Why (review of `Tenant::claim_partitions`): a topic's partitions are claimed as it is
-/// created, one at a time under the owners' lock. One that cannot be claimed (in a cluster
-/// a node down, which the next shares; here, standing in for it, a plain writer's batch on
-/// the stream) would have each wait out its peers' timeouts with every partition's request
-/// behind it. The first failure, of any kind, ends the claims: those left are claimed at
-/// their first request.
-#[tokio::test]
-async fn a_topic_s_claims_stop_at_the_first_that_fails() {
-    let n = node().await;
-    let (d, _, _) = door(n.addr(), |_| {}).await;
-    let st = d.tenant("acme/").await.unwrap();
-    let log = leader0_wire::proto::LogId {
-        stream: st.part_stream("t", 0),
-        writer: "w".into(),
-        epoch: 1,
-    };
-    let b = leader0_wire::proto::Batch::encode(&log, 0, &[(0, &b"plain"[..])]).unwrap();
-    let append = leader0_wire::proto::encode_append(1, &b);
-    let kind = leader0_wire::proto::Kind::Append;
-    let said = n.client().mesh().raw(0, kind, append).await.unwrap();
-    assert!(
-        leader0_wire::proto::parse_frame_ack(&said)
-            .unwrap()
-            .is_success()
-    );
-    assert_eq!(st.set_topic("t", 3).await.unwrap(), 0);
-    let map = &st.owners.lock().await.map;
-    for p in 1..3 {
-        assert!(
-            !map.contains_key(&st.part_stream("t", p)),
-            "{p} claimed past a failure"
-        );
-    }
 }
 
 /// Why: the cell caps a batch at about half a segment (`Core::batch_most`), which with small

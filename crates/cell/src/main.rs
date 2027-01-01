@@ -221,7 +221,7 @@ fn serve_config(args: &[String]) -> Result<(NodeConfig, Shares)> {
 
 /// `node::run`, till a SIGTERM.
 fn serve(
-    (mut cfg, shares): (NodeConfig, Shares),
+    (cfg, shares): (NodeConfig, Shares),
     term: &leader0_export::sigterm::Stop,
 ) -> Result<Option<anyhow::Error>> {
     let deadline = Duration::from_millis(cfg.drain_timeout_ms);
@@ -237,13 +237,8 @@ fn serve(
             Err(_) => Stop::No,
         }
     };
-    // (the node's own check refuses the mesh's `object_store`: here it is the cell's archive, and
-    // `interval_ms` how old a segment gets)
-    let archive = match cfg.object_store.take() {
-        Some(s) => Some((s.interval_ms, leader0_cell::bucket::archive(&s)?)),
-        None => None,
-    };
-    leader0_cell::node::run(cfg, shares, stop, room, archive)
+    // (`object_store` stays in the config: the node reads the archive's settings from it)
+    leader0_cell::node::run(cfg, shares, stop, room, None)
 }
 
 /// What the bucket of a lost cell has, into an empty one.
@@ -344,9 +339,9 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("check") => {
-            let (mut cfg, shares) = config(&args)?;
-            if let Some(s) = cfg.object_store.take() {
-                leader0_cell::bucket::archive(&s)?;
+            let (cfg, shares) = config(&args)?;
+            if let Some(s) = &cfg.object_store {
+                leader0_cell::bucket::archive(s)?;
             }
             says();
             leader0_cell::edition::open(&cfg)?;

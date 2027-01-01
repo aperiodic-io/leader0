@@ -1,5 +1,5 @@
 #![no_main]
-use leader0_node::export::fuzz::{iceberg_manifest, iceberg_manifest_list};
+use leader0_export::export::fuzz::{iceberg_manifest, iceberg_manifest_list};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

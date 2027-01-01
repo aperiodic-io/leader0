@@ -422,6 +422,12 @@
       "hex": "77000000504342340c007261772e7472616465732e780a0070726f64756365722d6115cd853dfe9c97172a0000000000000003000000000000000000000001401e18240a060007000200000074726164652d317431020000000000000000000000000003000000000000000100050000006b68656c6c6f3e1de4bd0000"
     },
     {
+      "name": "a Batches body of 2 bytes alone",
+      "kind": "batches",
+      "why": "bytes that are no batch, not an empty answer",
+      "hex": "0000"
+    },
+    {
       "name": "a Batches body of a damaged batch",
       "kind": "batches",
       "why": "checksum",
