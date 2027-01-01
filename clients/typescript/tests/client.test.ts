@@ -1187,6 +1187,125 @@ describe("owner", () => {
     const [m] = await cluster(1, () => owner({ is: "stored", seq: 1 }));
     await assert.rejects(client([m]).takeover("s", 1n), ProtocolError);
   });
+
+  // Why (one malformed answer per check of src/owner.ts, each a ProtocolError and nothing stored or
+  // believed): a node's answer is data. An owner that trusted a claim without its length, a store
+  // without its number, or a checkpoint or handoff of another shape would hand its caller a number
+  // that no node gave.
+  const answering = async (op: string, answer: () => ReturnType<typeof owner>) => {
+    const ns = await cluster(1, (r) => {
+      const h = head(r);
+      if (h.op === "claim") return owner({ is: "claimed", epoch: h.epoch, len: 0, ckpt: null });
+      return h.op === op ? answer() : undefined;
+    });
+    return client(ns).own("s");
+  };
+  test("a claim's answer that does not read is refused", async () => {
+    const bad: (object | string)[] = [
+      "[]",
+      "5",
+      {},
+      { is: 5 },
+      { is: "stored", seq: 1 },
+      { is: "claimed", epoch: 1, ckpt: null },
+      { is: "claimed", epoch: 1, len: "x", ckpt: null },
+      { is: "claimed", epoch: 1, len: 0 , ckpt: "x" },
+      { is: "claimed", epoch: 1, len: 0, ckpt: [1] },
+    ];
+    for (const a of bad) {
+      const [n] = await cluster(1, () => owner(a));
+      await assert.rejects(client([n]).takeover("s", 1n), ProtocolError, JSON.stringify(a));
+    }
+    const [k] = await cluster(1, () => ({ kind: K.Batches, body: new Uint8Array() }));
+    await assert.rejects(client([k]).takeover("s", 1n), /frame kind/);
+    const [w] = await cluster(1, () => owner({ is: "claimed", epoch: 1, len: 3, ckpt: 2 }));
+    const o = await client([w]).takeover("s", 1n);
+    assert.deepEqual([o.len, o.checkpointSeq], [3n, 2n]);
+    const [z] = await cluster(1, () => owner({ is: "stored", seq: 1 }));
+    await assert.rejects(client([z]).takeover("s", 1n), /unexpected stored answer to a claim/);
+  });
+  test("an append's, read's and control's answer that does not read is refused", async () => {
+    for (const a of [{ is: "claimed" }, { is: "stored" }, { is: "stored", seq: "x" }]) {
+      const o = await answering("append", () => owner(a));
+      await assert.rejects(o.append([ev("x")]), ProtocolError, JSON.stringify(a));
+    }
+    await assert.rejects((await answering("append", () => owner({ is: "events" }))).append([ev("x")]), /unexpected events answer to an owner's append/);
+    await assert.rejects((await answering("read", () => owner({ is: "stored", seq: 1 }))).read(0n), /unexpected answer to an owner's read/);
+    await assert.rejects((await answering("control", () => owner({ is: "stored", seq: 1 }))).readCheckpoint(), /unexpected answer to an owner's control/);
+    await assert.rejects((await answering("control", () => owner({ is: "stored", seq: 1 }))).lastHandoff(), /unexpected answer to an owner's control/);
+  });
+  test("a stream name of 1 to 255 bytes is claimed; another is refused before a node is asked", async () => {
+    const asked: string[] = [];
+    const [n] = await cluster(1, (r) => {
+      asked.push(String(head(r).op));
+      return owner({ is: "claimed", epoch: head(r).epoch, len: 0, ckpt: null });
+    });
+    const c = client([n]);
+    await c.own("x");
+    await c.own("é".repeat(127) + "x"); // (255 bytes)
+    assert.equal(asked.length, 2);
+    for (const bad of ["", "é".repeat(127) + "xx"]) await assert.rejects(c.own(bad), /1\.\.255 bytes/);
+    assert.equal(asked.length, 2);
+  });
+  test("only a checkpoint moves the checkpoint's number; a handoff says where it is from and to", async () => {
+    const bodies: string[] = [];
+    const ns = await cluster(1, (r) => {
+      const h = head(r);
+      if (h.op === "claim") return owner({ is: "claimed", epoch: h.epoch, len: 0, ckpt: null });
+      bodies.push(dec.decode(r.body));
+      return owner({ is: "stored", seq: bodies.length - 1 });
+    });
+    const o = await client(ns).own("s");
+    await o.append([ev("a")]);
+    assert.equal(o.checkpointSeq, undefined);
+    await o.checkpoint(1n, "{}");
+    assert.equal(o.checkpointSeq, 1n);
+    await o.handoff(2n, "b", "n");
+    await o.append([ev("c")]);
+    assert.equal(o.checkpointSeq, 1n);
+    assert.match(bodies[1], /"type":"checkpoint","state":\{\}\}/);
+    assert.match(bodies[2], new RegExp(`"type":"handoff","from":${o.epoch},"to":"b","note":"n"`));
+  });
+  test("a checkpoint and a handoff that do not read are refused, and none is none", async () => {
+    const control = (fields: object) => answering("control", () => owner({ is: "control", ...fields }));
+    for (const ckpt of [[1], [1, 2, 3], "x", 5, ["x", 1]]) await assert.rejects((await control({ ckpt })).readCheckpoint(), /a bad checkpoint/, JSON.stringify(ckpt));
+    for (const handoff of [[1, 2, "b"], [1, 2, "b", "n", 0], [1, "x", "b", "n"], ["x", 2, "b", "n"], [1, 2, 5, "n"], [1, 2, "b", 5], "x", 5]) {
+      await assert.rejects((await control({ handoff })).lastHandoff(), /a bad handoff/, JSON.stringify(handoff));
+    }
+    for (const f of [{}, { ckpt: null, handoff: null }]) {
+      const o = await control(f);
+      assert.equal(await o.readCheckpoint(), null);
+      assert.equal(await o.lastHandoff(), null);
+    }
+  });
+  test("a refusal's code says what is thrown, and its words when it has none", async () => {
+    const refuse = async (code: string, fields: object = {}) => {
+      const o = await answering("read", () => owner({ is: "refused", code, ...fields }));
+      return o.read(0n).then(
+        () => undefined,
+        (e: unknown) => e,
+      ) as Promise<never>;
+    };
+    const fenced = (await refuse("fenced", { at: 7, why: "newer" })) as RefusedError;
+    assert.ok(fenced instanceof RefusedError);
+    assert.deepEqual([fenced.reason, fenced.epoch, fenced.message], ["fenced", 7n, "leader0: fenced: newer"]);
+    const deleted = (await refuse("deleted", { at: 3 })) as RefusedError;
+    assert.deepEqual([deleted.reason, deleted.epoch, deleted.message], ["deleted", 3n, "leader0: deleted: "]);
+    const malformed = (await refuse("malformed", { at: 3, why: "bad" })) as RefusedError;
+    assert.deepEqual([malformed.reason, malformed.epoch], ["malformed", undefined]);
+    const unknown = await refuse("unknown", { why: "lost" });
+    assert.ok((unknown as object) instanceof OutcomeUnknownError);
+    assert.equal((unknown as Error).message, "leader0: unknown: lost");
+    const reclaim = (await refuse("reclaim", { at: 5, why: "restarted" })) as ReclaimError;
+    assert.ok(reclaim instanceof ReclaimError);
+    assert.deepEqual([reclaim.answer, reclaim.at, reclaim.message], ["reclaim", 5n, "leader0: reclaim: restarted"]);
+    const other = (await refuse("odd", { why: 9 })) as OwnerAnswerError;
+    assert.ok(other instanceof OwnerAnswerError && !(other instanceof ReclaimError) && !(other instanceof RefusedError));
+    assert.deepEqual([other.answer, other.at, other.message], ["odd", 0n, "leader0: odd: "]);
+    // (no code at all: an answer of no name)
+    const nameless = (await refuse(undefined as never)) as OwnerAnswerError;
+    assert.deepEqual([nameless.answer, nameless.message], ["", "leader0: : "]);
+  });
 });
 
 describe("the error taxonomy (clients/ARCHITECTURE.md)", () => {

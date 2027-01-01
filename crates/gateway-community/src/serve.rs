@@ -30,7 +30,7 @@ enum Cmd {
         /// and writes the streams).
         #[arg(long)]
         listen: bool,
-        /// The node binary: by default, leader0-node-single-agents beside this one or on PATH.
+        /// The node binary: by default, leader0-node beside this one or on PATH.
         #[arg(long)]
         node_bin: Option<PathBuf>,
     },

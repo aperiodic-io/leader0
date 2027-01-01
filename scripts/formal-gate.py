@@ -40,6 +40,7 @@ WORKSPACES = {"": ("crates/", "clients/"), "apps": ("apps/",)}
 # crate's binaries' `src/bin/` (a main: argument parsing and process setup).
 EXEMPT = {
     "crates/cell/src/main.rs": "the leader0-node binary: argument parsing and process setup",
+    "crates/cell/src/bin.rs": "the leader0-node binary's body, which a binary with an edition of its own runs too: argument parsing and process setup",
     "crates/node/src/bin/": "the leader0-node-single CLI: argument parsing and process setup",
     "crates/node/src/community.rs": "the leader0-node-single CLI's body, which a build with an addon's binary runs too",
     "crates/export/src/sigterm.rs": "process setup: SIGTERM's thread (the drain it starts is gated)",

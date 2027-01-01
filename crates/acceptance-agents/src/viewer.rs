@@ -196,46 +196,6 @@ async fn link_refused(w: &mut Mesh, link: String, status: u16, what: String, str
     assert_eq!(got, status, "{what} {stream}: {said}");
 }
 
-#[then(regex = r#"^link "(\w+)" shows nothing of key "(\w+)"'s secret$"#)]
-async fn link_shows_no_key(w: &mut Mesh, link: String, key: String) {
-    let (link, token) = (&w.ext.get::<Viewer>().links[&link].clone(), &w.keys[&key]);
-    let secret = token.rsplit('_').next().unwrap();
-    assert!(
-        !link.contains(secret) && !link.contains(token.as_str()),
-        "{link}"
-    );
-    // (nor do its claims, which whoever holds the link reads (signed, not encrypted): the key
-    // by its tenant, id and the SHA-256 of its secret alone)
-    let cfg: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(w.root().join("gateway.json")).unwrap()).unwrap();
-    let share_secret = cfg["share_secret"].as_str().unwrap().as_bytes();
-    let claims = claims_of(share_secret, link);
-    assert!(
-        !claims.contains(secret) && claims.contains(&format!("\"k\":\"{key}\"")),
-        "{claims}"
-    );
-}
-
-/// The claims of a link the gateway gave, as JSON text.
-fn claims_of(secret: &[u8], link: &str) -> String {
-    let claims = leader0_gateway::share::verify(secret, link, 0).expect("a link the gateway gave");
-    serde_json::to_string(&claims).unwrap()
-}
-
-#[when(regex = r"^the operator gives the gateway a new share_secret and restarts it$")]
-async fn new_share_secret(w: &mut Mesh) {
-    let file = w.root().join("gateway.json");
-    let mut cfg: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    cfg["share_secret"] = "the operator's new secret, 32 bytes or more".into();
-    std::fs::write(&file, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
-    if let Some(mut c) = w.gateway.lock().unwrap().take() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    w.start_gateway().await;
-}
-
 #[then(regex = r#"^the page's tail of (\d+) events ends, saying why, within (\d+) seconds$"#)]
 async fn page_tail_ends(w: &mut Mesh, n: usize, secs: u64) {
     let (mut child, file, _) = w

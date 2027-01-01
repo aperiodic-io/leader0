@@ -85,7 +85,7 @@ gate 'crates/cell/src/' leader0-cell 83 "$@"
 # the trace codec (crates/wire/src/codec.rs) and the SDKs' C ABI over it (clients/codec)
 gate '(crates/wire/src/codec\.rs|clients/codec/src/)' leader0-codec 83 "$@"
 # the agents' wire, their addon to the node and the Rust SDK's agent features
-gate '(crates/(wire|node)-agents|clients/rust-agents)/src/' leader0-node-agents 98 "$@"
+gate '(crates/(wire|node|export)-agents|clients/rust-agents)/src/' leader0-node-agents 98 "$@"
 # the gateway (crates/gateway), its products and the trace router
 gate 'crates/(gateway|otlp|proxy|durable|agents|router)/src/' leader0-gateway 98 "$@"
 # the gateway's process and the `leader0` command: argument parsing, which the scenarios run

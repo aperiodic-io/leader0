@@ -145,10 +145,10 @@ mod props_gateway {
         // (never read) the reads the node has answered, once their number stands still
         let answered = async || {
             let m = c.node.metrics().await;
-            let mut lines = m.lines();
-            let line = lines.find(|l| l.starts_with("leader0_read_bytes_total{"));
-            let read: f64 = line.map_or(0.0, |l| l.rsplit(' ').next().unwrap().parse().unwrap());
-            (read / (6 << 20) as f64) as u64
+            let line = m
+                .lines()
+                .find(|l| l.starts_with("leader0_requests_total{kind=\"control\",outcome=\"ok\"}"));
+            line.map_or(0, |l| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
         };
         let mut seen = answered().await;
         loop {
