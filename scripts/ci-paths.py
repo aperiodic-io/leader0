@@ -162,7 +162,7 @@ def changed(range):
     return subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z", range], check=True, capture_output=True, text=True).stdout.split("\0")[:-1]
 
 
-TESTKIT, ITS_NODE = "crates/testkit/", "leader0-node-agents"
+TESTKIT, ITS_NODE = "crates/testkit/", "leader0-cell"
 
 
 def starts_a_node(names):
@@ -400,7 +400,7 @@ def main():
                             {"name": "c", "version": "1", "dependencies": ["a"]}, {"name": "d", "version": "1"}]}
         assert [(p["name"], p["version"]) for p in locked("a", lock)] == [("a", "1"), ("b", "2"), ("c", "1")]
         # perf-gate.yml runs for what its binaries are built from, not for a crate's own tests (the
-        # cell takes the Traces type from node-agents till E7, so those two are built in)
+        # cell takes the Traces type from export-agents, and node-agents is built in till E7)
         assert all(runs(perf, f) for f in ("crates/cell/src/lib.rs", "crates/node-agents/src/lib.rs", "crates/wire-agents/src/lib.rs", "crates/bench/src/main.rs", "bench/perf-gate/gate.py"))
         assert not any(runs(perf, f) for f in ("crates/otlp/src/lib.rs", "crates/cell/tests/node.rs", "clients/codec/src/lib.rs"))
         # a job that does not ask whether the pull request is a draft is found, one that needs a

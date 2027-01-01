@@ -251,7 +251,7 @@ struct ClusterFile {
     ca: Option<PathBuf>,
 }
 
-fn client_from(path: &std::path::Path) -> Result<std::sync::Arc<MeshClient>> {
+pub fn client_from(path: &std::path::Path) -> Result<std::sync::Arc<MeshClient>> {
     let text = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let c: ClusterFile = serde_json::from_slice(&text)?;
     if let Some(ca) = &c.ca {

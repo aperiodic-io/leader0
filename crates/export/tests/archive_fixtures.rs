@@ -5,12 +5,12 @@
 include!("../../../clients/fixtures/corpus.rs");
 
 use bytes::Bytes;
-use leader0_node::archive::{
+use leader0_export::archive::{
     CHUNK, Entry, Item, PACK, VERSION, decode_chunk, encode_chunk, encode_pack, pack_index,
     pack_split, walk_chunk,
 };
-use leader0_node::obj;
-use leader0_node::proto::{Batch, LogId};
+use leader0_export::obj;
+use leader0_export::proto::{Batch, LogId};
 
 const FILE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),

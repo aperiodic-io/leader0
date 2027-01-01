@@ -27,16 +27,15 @@
 ;; on a full disk read back as zeros, and the node refused to start (a false failure). With the
 ;; disk fault, a kill loses nothing; without it, the policy stands.
 (deftest kills-lose-nothing-when-the-disk-fault-runs-on-lazyfs
-  (is (= :none (d/lose-policy {:lazyfs true :faults #{:disk :kill} :durability :fsync})))
-  (is (= :none (d/lose-policy {:lazyfs true :faults #{:disk} :durability :cache :lose :one})))
-  (is (= :all (d/lose-policy {:lazyfs true :faults #{:kill} :durability :fsync})))
-  (is (= :one (d/lose-policy {:lazyfs true :faults #{:kill} :durability :cache})))
-  (is (= :one (d/lose-policy {:lazyfs true :faults #{:kill} :durability :fsync :lose :one})))
-  (is (= :all (d/lose-policy {:lazyfs false :faults #{:disk :kill} :durability :fsync}))
+  (is (= :none (d/lose-policy {:lazyfs true :faults #{:disk :kill}})))
+  (is (= :none (d/lose-policy {:lazyfs true :faults #{:disk} :lose :one})))
+  (is (= :all (d/lose-policy {:lazyfs true :faults #{:kill}})))
+  (is (= :one (d/lose-policy {:lazyfs true :faults #{:kill} :lose :one})))
+  (is (= :all (d/lose-policy {:lazyfs false :faults #{:disk :kill}}))
       "without LazyFS nothing is lost anyway: the policy is left as it is"))
 
-;; A wipe loses one node's disk for good: beside kills (with lost tails), restarts, membership
-;; moves or a full disk it can take a majority of a stream's copies, which loses data by
+;; A wipe loses one node's disk for good: beside kills (with lost tails), restarts or a full
+;; disk it can take a majority of a stream's copies, which loses data by
 ;; construction. `--nemesis all` leaves it out, a run asks for it by name, and the suite runs
 ;; it alone.
 (deftest the-wipe-is-asked-for-by-name-and-never-beside-faults-that-take-copies
@@ -47,7 +46,6 @@
     (is (empty? (errors "all")))
     (is (not (contains? (d/parse-faults "all") :wipe)))
     (is (re-find #"wipe cannot run" (str (first (errors "wipe,kill")))))
-    (is (re-find #"wipe cannot run" (str (first (errors "wipe,membership")))))
     (is (some #{#{:wipe}} d/standard-faults) "the suite runs it alone")
     (is (not-any? #(and (:wipe %) (< 1 (count %))) d/standard-faults))))
 
@@ -55,6 +53,17 @@
 ;; behind another's of the same writer is refused, then goes past the newest epoch the nodes
 ;; name (rule R18, clients/ARCHITECTURE.md). The cursor workload, whose readers fold writers'
 ;; epochs, runs with its sidecars' clocks skewed unless the run says how far; the others not.
+;; A cell's members do not change yet: `membership` is no fault a run can ask for, alone or
+;; in a list (the old harness knew it and refused it only as a conflict).
+(deftest membership-is-an-unknown-fault
+  (let [errors (fn [s] (:errors (clojure.tools.cli/parse-opts ["--nemesis" s] d/cli-opts)))]
+    (is (re-find #"unknown fault" (str (first (errors "membership")))))
+    (is (re-find #"unknown fault" (str (first (errors "kill,membership")))))))
+
+;; The node refuses write caching (flush_delay_ms > 0): a run has no durability to choose.
+(deftest a-run-has-no-durability-option
+  (is (not-any? #(#{"--durability MODE" "--flush-delay-ms MS"} (second %)) d/cli-opts)))
+
 (deftest the-cursor-workload-runs-with-its-clients-clocks-skewed
   (is (= 60 (d/client-skew {:workload :cursor})))
   (is (= 0 (d/client-skew {:workload :cursor :client-skew-s 0})) "a run that says 0")

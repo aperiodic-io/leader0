@@ -746,6 +746,11 @@ async fn ours(nodes: &Client, stream: &str) -> anyhow::Result<Whose> {
                 if !end.iter().any(|(log, &n)| n > 0 && log.epoch >= floor) {
                     return Ok(Whose::Nothing);
                 }
+            } else if held(nodes, stream).await? == 0 {
+                // (a cell lists a stream that is claimed and holds nothing, since its owner is about
+                // to write it: its owner's copy says whether there is an event, told or not yet.
+                // Nothing: it is no door's, and a claim of it here would fence its owner)
+                return Ok(Whose::Nothing);
             }
             if waits.next().is_none() {
                 return Ok(unread(listed, given));
@@ -792,6 +797,35 @@ fn unread(listed: bool, given: bool) -> Whose {
         (false, _) => Whose::Taken,
         (true, false) => Whose::Ours,
         (true, true) => Whose::Nothing,
+    }
+}
+
+/// How many events the owner of `stream` has written, as the first node that holds one says
+/// (`Control::Owned`), asked in turn: one may be down, or behind the others. 0 if each that
+/// answered holds none; an error if none answered.
+async fn held(nodes: &Client, stream: &str) -> anyhow::Result<u64> {
+    use leader0_wire::proto::{Control, ControlResp, Kind};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let c = Control::Owned {
+        stream: stream.into(),
+    };
+    let body = serde_json::to_vec(&c)?.into();
+    let none = AtomicBool::new(false);
+    let asked = nodes.mesh().ask_in_turn(0, Kind::Control, body, true, |f| {
+        anyhow::ensure!(f.kind == Kind::ControlResp, "unexpected {:?}", f.kind);
+        // (any other answer says none: the stream is not taken for the door's)
+        match ControlResp::decode(&f.body)? {
+            ControlResp::Copy { held, .. } if held > 0 => Ok(held),
+            _ => {
+                none.store(true, Relaxed);
+                anyhow::bail!("the node holds no event of the stream")
+            }
+        }
+    });
+    match asked.await {
+        Ok((_, held)) => Ok(held),
+        Err(_) if none.load(Relaxed) => Ok(0),
+        Err(e) => Err(e),
     }
 }
 
@@ -2890,7 +2924,7 @@ mod model {
 
     /// A node alone, and where it listens.
     async fn node() -> (SocketAddr, Node) {
-        node_of(1 << 20).await
+        node_of(8 << 20).await
     }
 
     /// As `node`, with segments of `segment` bytes (a batch at the door's most needs 4 MiB).
@@ -4732,6 +4766,110 @@ mod model {
         assert_eq!(ask(a, "POST", missing, TEXT, "y").await.status, 204);
     }
 
+    /// A relay to `node` that answers a question of what an owner holds (`Control::Owned`) with
+    /// `says`, or with an error where there is none, and passes all else on.
+    async fn no_copy_of_owners(
+        node: SocketAddr,
+        says: Option<leader0_wire::proto::ControlResp>,
+    ) -> SocketAddr {
+        use leader0_wire::proto::{Control, Frame, Kind};
+        let bytes = |f: &Frame| {
+            let mut b = Default::default();
+            f.encode_into(&mut b);
+            b
+        };
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let via = relay.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((from, _)) = relay.accept().await {
+                let to = TcpStream::connect(node).await.unwrap();
+                let ((mut fr, fw), (mut tr, mut tw)) = (from.into_split(), to.into_split());
+                let fw = Arc::new(tokio::sync::Mutex::new(fw));
+                let (answers, says) = (fw.clone(), says.clone());
+                tokio::spawn(async move {
+                    let mut buf = Default::default();
+                    while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut tr, &mut buf).await {
+                        let _ = fw.lock().await.write_all(&bytes(&f)).await;
+                    }
+                });
+                tokio::spawn(async move {
+                    let mut buf = Default::default();
+                    while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut fr, &mut buf).await {
+                        let owned = f.kind == Kind::Control
+                            && matches!(serde_json::from_slice(&f.body), Ok(Control::Owned { .. }));
+                        if owned {
+                            let no = match &says {
+                                Some(r) => Frame::new(
+                                    Kind::ControlResp,
+                                    f.req_id,
+                                    r.encode().unwrap().into(),
+                                ),
+                                None => Frame::new(Kind::Error, f.req_id, "no answer".into()),
+                            };
+                            let _ = answers.lock().await.write_all(&bytes(&no)).await;
+                            continue;
+                        }
+                        let _ = tw.write_all(&bytes(&f)).await;
+                    }
+                });
+            }
+        });
+        via
+    }
+
+    /// Why: a door that cannot learn what the owner's copy holds (each node asked fails) does not
+    /// guess: the request is answered as a node's failure, not as "not this door's", and nothing is
+    /// claimed, so the agent that claimed the stream is not fenced and its next append is taken.
+    #[tokio::test]
+    async fn a_door_that_cannot_ask_what_an_owner_holds_claims_nothing() {
+        let (node, _n) = node().await;
+        let (http, at) = door(no_copy_of_owners(node, None).await, |_| {}).await;
+        let mut agent = http.client.own("acme/claimed").await.unwrap();
+        let got = ask(at, "GET", "/v1/stream/claimed", "", "").await;
+        assert!(got.status >= 500, "{} {}", got.status, got.body);
+        let got = ask(at, "PUT", "/v1/stream/claimed", TEXT, "x").await;
+        assert!(got.status >= 500, "{} {}", got.status, got.body);
+        agent.append(&[(0, &b"step 1"[..])]).await.unwrap();
+    }
+
+    /// Why: a cell serves with one node of three down, so a door's look at a stream claimed and
+    /// not written yet must too, whichever node is down.
+    #[tokio::test]
+    async fn a_node_that_is_down_is_not_asked_alone_what_an_owner_holds() {
+        let (node, _n) = node().await;
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let down = gone.local_addr().unwrap();
+        drop(gone);
+        let nodes = [format!("tcp://{down}"), format!("tcp://{node}")];
+        let c = Client::connect(&nodes, "tok").unwrap();
+        let mut agent = c.own("acme/claimed").await.unwrap();
+        assert_eq!(held(&c, "acme/claimed").await.unwrap(), 0);
+        agent.append(&[(0, &b"step 1"[..])]).await.unwrap();
+        assert_eq!(held(&c, "acme/claimed").await.unwrap(), 1);
+    }
+
+    /// Why: the door takes a stream for its own only on what the owner's copy says it holds. A node
+    /// that answers the question with no copy (a node of another edition, a deleted stream) leaves
+    /// the stream of an agent that claimed it, and wrote nothing yet, alone: the door claims nothing,
+    /// so the agent is not fenced and its next append is taken.
+    #[tokio::test]
+    async fn a_node_that_says_no_copy_leaves_a_claimed_stream_to_its_owner() {
+        let (node, _n) = node().await;
+        let (http, at) = door(
+            no_copy_of_owners(
+                node,
+                Some(leader0_wire::proto::ControlResp::Deleted { epoch: 0 }),
+            )
+            .await,
+            |_| {},
+        )
+        .await;
+        let mut agent = http.client.own("acme/claimed").await.unwrap();
+        let got = ask(at, "GET", "/v1/stream/claimed", "", "").await;
+        assert_eq!(got.status, 404, "{}", got.body);
+        agent.append(&[(0, &b"step 1"[..])]).await.unwrap();
+    }
+
     /// Why: this door's layout names every stream under the tenant's prefix, an agent's owned
     /// ones too. A read of one that is not this door's must not claim it, which fenced the
     /// agent: its next append was refused, by a reader's GET. Nor does a read of a name with no
@@ -5795,6 +5933,7 @@ mod model {
     #[tokio::test]
     async fn a_stream_that_retention_trimmed_is_served_from_what_is_kept() {
         let n = (one_node().set("retention_bytes", 1 << 20))
+            .set("segment_size", 1 << 20)
             .set("retention_interval_ms", 50)
             .start()
             .await;
@@ -5932,7 +6071,7 @@ mod model {
         let many = format!("[{}1]", "1,".repeat(most as usize - 1));
         // (its producers' table: 60 KB in a checkpoint)
         let full = format!("[\"{}\"]", "x".repeat((1 << 20) - (20 << 10)));
-        for (i, (segment, body)) in [(4 << 20, many), (1 << 20, full)].iter().enumerate() {
+        for (i, (segment, body)) in [(4 << 20, many), (2 << 20, full)].iter().enumerate() {
             let (node, _n) = node_of(*segment).await;
             let (h, at) = door(node, |h| h.part_mut::<Durable>().checkpoint_every = 1).await;
             let s = &format!("/v1/stream/full-{i}");
