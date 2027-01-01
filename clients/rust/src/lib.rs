@@ -881,12 +881,17 @@ impl Client {
         Ok(out)
     }
 
-    /// Whether retention has taken anything of `stream` on a node of it: what a reader that finds
-    /// a value missing needs to know before it takes it for never written. An error if a node
-    /// does not answer.
+    /// Whether retention has taken anything of `stream`, of any writer: what a reader that finds
+    /// a value missing needs to know before it takes it for never written. Asked of as many of its
+    /// nodes as `latest` asks, so one that held a put is among them; an error if fewer answer, or
+    /// are of a version before `Control::Ends`.
     pub async fn trimmed(&self, stream: &str) -> Result<bool> {
-        let answers = self.ends(stream).await.map_err(Error)?;
-        Ok(took_any(&answers))
+        let c = Control::Ends {
+            stream: stream.into(),
+        };
+        let answers = (self.ask_latest(stream, &c, |r| r.ends()).await).map_err(Error)?;
+        let took = |(ends, _): &proto::EndsAnswer| ends.iter().any(|&(_, _, trim, _)| trim > 0);
+        Ok(answers.iter().any(took))
     }
 
     /// The newest epoch of `writer` the nodes of `stream` that answer name
@@ -1134,6 +1139,27 @@ impl Client {
     }
 
     async fn latest_ordered_(&self, stream: &str) -> anyhow::Result<LatestAnswer> {
+        let c = Control::Latest {
+            stream: stream.into(),
+        };
+        let take = |r| match r {
+            ControlResp::Latest {
+                entries,
+                order,
+                floor,
+            } => Some((entries, order, floor)),
+            _ => None,
+        };
+        Ok(merge_latest(self.ask_latest(stream, &c, take).await?))
+    }
+
+    /// The answers to `c` of as many of `stream`'s nodes as meet every two that acknowledged a put.
+    async fn ask_latest<T>(
+        &self,
+        stream: &str,
+        c: &Control,
+        take: impl Fn(ControlResp) -> Option<T>,
+    ) -> anyhow::Result<Vec<T>> {
         let start = self.preferred(stream);
         let nodes = readers(
             self.mc.nodes_of(stream, start).await,
@@ -1142,19 +1168,8 @@ impl Client {
         );
         let n = nodes.len();
         let need = n - n.min(2) + 1; // the producers' copies: n.min(2)
-        let c = Control::Latest {
-            stream: stream.into(),
-        };
-        let answers = (self.ask_quorum(nodes, (need, need), &c, |r| match r {
-            ControlResp::Latest {
-                entries,
-                order,
-                floor,
-            } => Some((entries, order, floor)),
-            _ => None,
-        }))
-        .await?;
-        Ok(merge_latest(answers.into_iter().map(|(_, a)| a).collect()))
+        let answers = self.ask_quorum(nodes, (need, need), c, take).await?;
+        Ok(answers.into_iter().map(|(_, a)| a).collect())
     }
 
     /// `c` to the first `need` of `nodes` at once, and to the next for each that fails or
@@ -2264,13 +2279,6 @@ fn fold(cursor: &mut Cursor, stream: &str, answers: &[Ends]) {
             cursor.insert(log(mark), FOLDED);
         }
     }
-}
-
-/// Whether any node's answer says retention took something of a log (`trim` past the start).
-fn took_any(answers: &[Ends]) -> bool {
-    answers
-        .iter()
-        .any(|(logs, _)| logs.values().any(|&(trim, _)| trim > 0))
 }
 
 /// The logs `cursor` names above their writer's mark that retention took all of on every
@@ -5823,7 +5831,7 @@ mod props_latest {
     }
 
     /// A stand-in node: no list of the stream's nodes (the client asks them all), and
-    /// `answer` to `Latest` and `Position`.
+    /// `answer` to `Latest`, `Position` and `Ends`.
     async fn latest_node(answer: ControlResp) -> String {
         latest_node_after(answer, Duration::ZERO, Default::default()).await
     }
@@ -5852,7 +5860,9 @@ mod props_latest {
                                 crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
                             _ => match serde_json::from_slice(&f.body).unwrap() {
-                                Control::Latest { .. } | Control::Position { .. } => {
+                                Control::Latest { .. }
+                                | Control::Position { .. }
+                                | Control::Ends { .. } => {
                                     asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     tokio::time::sleep(wait).await;
                                     Frame::new(Kind::ControlResp, f.req_id, body.clone())
@@ -5868,6 +5878,30 @@ mod props_latest {
             }
         });
         addr
+    }
+
+    /// Why: a value missing from a stream retention took part of may be one it took. Any node
+    /// asked that says so is enough, one node down is no matter, and with too few nodes, or nodes
+    /// that do not know the question, the answer is an error, never "nothing was taken".
+    #[tokio::test]
+    async fn trimmed_is_what_any_of_enough_nodes_says_and_an_error_of_too_few() {
+        let ends = |trim| ControlResp::Ends {
+            ends: vec![("v".into(), 1, 0, 5), ("w".into(), 1, trim, 5)],
+            newest: vec![],
+        };
+        let (kept, kept2) = (latest_node(ends(0)).await, latest_node(ends(0)).await);
+        let cut = latest_node(ends(3)).await;
+        let old = latest_node(ControlResp::Committed).await;
+        let down = "tcp://127.0.0.1:1".to_string();
+        let ask = async |nodes: [&String; 3]| {
+            let client = Client::connect(&nodes, "tok").unwrap();
+            client.trimmed("state").await.ok()
+        };
+        assert_eq!(ask([&kept, &kept2, &down]).await, Some(false));
+        assert_eq!(ask([&kept, &cut, &down]).await, Some(true));
+        assert_eq!(ask([&down, &cut, &kept]).await, Some(true));
+        assert_eq!(ask([&kept, &down, &down]).await, None);
+        assert_eq!(ask([&kept, &old, &down]).await, None);
     }
 
     /// Why: one node's answer, the stream's preferred node's, missed a put the other two
@@ -8009,26 +8043,5 @@ mod model_chunked_read {
                 prop_assert_eq!(n, any as usize, "event {}", i);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod props_trimmed {
-    use super::*;
-
-    /// Why: a value missing from a stream that retention trimmed may be one it took; a reader
-    /// must be able to tell (`took_any`). A log nothing was taken of says no.
-    #[test]
-    fn retention_took_something_when_any_log_of_any_node_says_so() {
-        let log = |w: &str| LogId {
-            stream: "s".into(),
-            writer: w.into(),
-            epoch: 1,
-        };
-        let ends = |t: u64, e: u64| -> Ends { ([(log("w"), (t, e))].into(), Default::default()) };
-        assert!(!took_any(&[]));
-        assert!(!took_any(&[ends(0, 5), ends(0, 0)]));
-        assert!(took_any(&[ends(0, 5), ends(3, 5)]));
-        assert!(took_any(&[ends(5, 5)]));
     }
 }
