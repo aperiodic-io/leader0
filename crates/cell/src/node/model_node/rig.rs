@@ -135,7 +135,7 @@ impl<H: Host> Rig<H> {
         let n = &mut self.n;
         until("it is applied", || {
             n.turn().unwrap();
-            n.core.table.get(&*log.stream).is_some_and(|s| {
+            n.core.table.get(&log.stream).is_some_and(|s| {
                 (s.logs.iter())
                     .any(|l| (&*l.writer, l.epoch) == (&*log.writer, log.epoch) && l.next > end)
             })
