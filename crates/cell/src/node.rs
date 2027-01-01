@@ -657,6 +657,9 @@ pub struct Node {
     parts: ([Duration; PARTS.len()], Instant),
     /// The clients that were read.
     read_last: Round,
+    /// (tests: who was closed, and why, for the test that finds a connection gone to say so)
+    #[cfg(test)]
+    pub(crate) closed: Vec<(usize, String)>,
     pub looked: bool,
     /// When this node knew of a leader last.
     pub led_at: Instant,
@@ -1512,6 +1515,8 @@ impl Node {
             longest: Longest::default(),
             parts: (Default::default(), now()),
             read_last: Round::default(),
+            #[cfg(test)]
+            closed: Vec::new(),
             clocks: Clocks::default(),
             count: Count::default(),
             gone: 0,
@@ -2341,6 +2346,8 @@ impl Node {
         let Some(mut c) = self.conns.remove(&t) else {
             return;
         };
+        #[cfg(test)]
+        self.closed.push((t, why.to_string()));
         self.reserved -= c.reserved;
         if c.waiting {
             self.waiters.retain(|&w| w != t);
