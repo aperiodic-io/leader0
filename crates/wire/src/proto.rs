@@ -987,8 +987,10 @@ pub fn hello_protocol(hello: &[u8]) -> Result<u32> {
         .ok()
         .and_then(|h| h.cell)
     {
-        bail!("a node of cell {cell}: a cell node and a mesh node share no log; run both sides \\
-             on the same engine");
+        bail!(
+            "a node of cell {cell}: a cell node and a mesh node share no log; run both sides \\
+             on the same engine"
+        );
     }
     let hello = serde_json::from_slice::<Hello>(hello).ok();
     let Some(v) = hello.and_then(|h| h.protocol) else {
@@ -3767,8 +3769,8 @@ mod props {
     /// ("this node is of a mesh") was wrong on a cell node, which is not of a mesh.
     #[test]
     fn a_hello_that_names_a_cell_is_refused_telling_the_operator_what_to_do() {
-        let hello = serde_json::to_vec(&serde_json::json!({ "token": "t", "cell": "cell-1" }))
-            .unwrap();
+        let hello =
+            serde_json::to_vec(&serde_json::json!({ "token": "t", "cell": "cell-1" })).unwrap();
         let e = hello_protocol(&hello).unwrap_err().to_string();
         assert!(e.contains("cell-1"), "{e}");
         assert!(
