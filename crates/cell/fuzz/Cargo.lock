@@ -1176,7 +1176,6 @@ dependencies = [
  "hashbrown",
  "leader0-export",
  "leader0-export-agents",
- "leader0-node",
  "leader0-object",
  "leader0-storage",
  "leader0-wire",
@@ -1258,37 +1257,6 @@ dependencies = [
  "rand 0.9.5",
  "serde_json",
  "tracing",
-]
-
-[[package]]
-name = "leader0-node"
-version = "0.9.0"
-dependencies = [
- "anyhow",
- "apache-avro",
- "blake3",
- "bytes",
- "clap",
- "crc32c",
- "futures",
- "leader0-export",
- "leader0-object",
- "leader0-storage",
- "leader0-wire",
- "libc",
- "litemap",
- "miniz_oxide",
- "parking_lot 0.12.5",
- "parquet",
- "rand 0.9.5",
- "redb",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
- "xxhash-rust",
 ]
 
 [[package]]
