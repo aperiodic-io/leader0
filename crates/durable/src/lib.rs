@@ -4618,6 +4618,62 @@ mod model {
         assert_eq!(ask(a, "POST", missing, TEXT, "y").await.status, 204);
     }
 
+    /// A relay to `node` that answers a question of what an owner holds (`Control::Owned`) with
+    /// no copy, a deleted stream's answer, and passes all else on.
+    async fn no_copy_of_owners(node: SocketAddr) -> SocketAddr {
+        use leader0_wire::proto::{Control, ControlResp, Frame, Kind};
+        let bytes = |f: &Frame| {
+            let mut b = Default::default();
+            f.encode_into(&mut b);
+            b
+        };
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let via = relay.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((from, _)) = relay.accept().await {
+                let to = TcpStream::connect(node).await.unwrap();
+                let ((mut fr, fw), (mut tr, mut tw)) = (from.into_split(), to.into_split());
+                let fw = Arc::new(tokio::sync::Mutex::new(fw));
+                let answers = fw.clone();
+                tokio::spawn(async move {
+                    let mut buf = Default::default();
+                    while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut tr, &mut buf).await {
+                        let _ = fw.lock().await.write_all(&bytes(&f)).await;
+                    }
+                });
+                tokio::spawn(async move {
+                    let mut buf = Default::default();
+                    while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut fr, &mut buf).await {
+                        let owned = f.kind == Kind::Control
+                            && matches!(serde_json::from_slice(&f.body), Ok(Control::Owned { .. }));
+                        if owned {
+                            let no = ControlResp::Deleted { epoch: 0 }.encode().unwrap();
+                            let no = Frame::new(Kind::ControlResp, f.req_id, no.into());
+                            let _ = answers.lock().await.write_all(&bytes(&no)).await;
+                            continue;
+                        }
+                        let _ = tw.write_all(&bytes(&f)).await;
+                    }
+                });
+            }
+        });
+        via
+    }
+
+    /// Why: the door takes a stream for its own only on what the owner's copy says it holds. A node
+    /// that answers the question with no copy (a node of another edition, a deleted stream) leaves
+    /// the stream of an agent that claimed it, and wrote nothing yet, alone: the door claims nothing,
+    /// so the agent is not fenced and its next append is taken.
+    #[tokio::test]
+    async fn a_node_that_says_no_copy_leaves_a_claimed_stream_to_its_owner() {
+        let (node, _n) = node().await;
+        let (http, at) = door(no_copy_of_owners(node).await, |_| {}).await;
+        let mut agent = http.client.own("acme/claimed").await.unwrap();
+        let got = ask(at, "GET", "/v1/stream/claimed", "", "").await;
+        assert_eq!(got.status, 404, "{}", got.body);
+        agent.append(&[(0, &b"step 1"[..])]).await.unwrap();
+    }
+
     /// Why: this door's layout names every stream under the tenant's prefix, an agent's owned
     /// ones too. A read of one that is not this door's must not claim it, which fenced the
     /// agent: its next append was refused, by a reader's GET. Nor does a read of a name with no
