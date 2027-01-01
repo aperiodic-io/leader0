@@ -197,7 +197,7 @@ fn routes(n: &Node) -> Routes {
 }
 
 /// `export::Host` of a cell's node.
-struct Cell {
+pub(crate) struct Cell {
     cfg: Arc<NodeConfig>,
     db: Db,
     send: Post,
@@ -210,7 +210,7 @@ struct Cell {
 
 /// A cell's host, which asks its node by `send`.
 #[cfg(test)]
-pub(crate) fn host(cfg: Arc<NodeConfig>, db: Db, send: Post) -> impl Host {
+pub(crate) fn host(cfg: Arc<NodeConfig>, db: Db, send: Post) -> Cell {
     Cell::new(cfg, db, send)
 }
 
@@ -259,7 +259,7 @@ impl Cell {
     }
 
     /// Whether something was deleted since the last ask.
-    fn deleted(&self, now: u64) -> bool {
+    pub(crate) fn deleted(&self, now: u64) -> bool {
         std::mem::replace(&mut *self.deletes.lock(), now) != now
     }
 

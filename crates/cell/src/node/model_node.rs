@@ -5199,7 +5199,15 @@ fn live_feeds_of_a_client_that_does_not_read_go_on_from_the_log() {
 }
 
 fn lone_of(shares: Shares, with: impl Fn(&mut NodeConfig)) -> (tempfile::TempDir, Node, To, usize) {
-    let dir = tempfile::tempdir().unwrap();
+    lone_in(tempfile::tempdir().unwrap(), shares, with)
+}
+
+/// A node on this test's thread, its data in `dir`: one that was there is recovered.
+pub fn lone_in(
+    dir: tempfile::TempDir,
+    shares: Shares,
+    with: impl Fn(&mut NodeConfig),
+) -> (tempfile::TempDir, Node, To, usize) {
     let mut c = NodeConfig::single(0, "d", dir.path().join("n"), "own".into());
     c.retention_ms = Some(YEAR);
     c.listen_tcp = Some(([127, 0, 0, 1], ports(1)[0]).into());

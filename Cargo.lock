@@ -1736,6 +1736,7 @@ dependencies = [
  "slog",
  "tempfile",
  "tokio",
+ "tracing",
  "tracing-subscriber",
  "xxhash-rust",
 ]
