@@ -709,7 +709,7 @@ async fn load(http: &Http, nodes: &Client, stream: &str) -> anyhow::Result<Ds> {
 }
 
 /// What a stream's log says it is, looked at with no claim (`ours`).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Whose {
     /// Never written, or deleted.
     Nothing,
@@ -748,28 +748,50 @@ async fn ours(nodes: &Client, stream: &str) -> anyhow::Result<Whose> {
                 }
             }
             if waits.next().is_none() {
-                return Ok(match (listed, given) {
-                    (false, _) => Whose::Taken,
-                    (true, false) => Whose::Ours,
-                    (true, true) => Whose::Nothing,
-                });
+                return Ok(unread(listed, given));
             }
             tokio::time::sleep(UNREAD_WAIT).await;
         }
         for e in events {
-            match Item::decode(&e.payload) {
-                Some(Item::Fork(_)) => given = true,
-                Some(Item::Control(_)) => return Ok(Whose::Ours),
-                // (a copied fork's batches may begin with a message)
-                Some(Item::Data(_)) if e.seq > 0 => return Ok(Whose::Taken),
-                _ => {
-                    return Ok(match Snapshot::decode(&e.payload) {
-                        Some(_) => Whose::Ours,
-                        None => Whose::Another,
-                    });
-                }
+            match first_look(e.seq, &e.payload) {
+                First::Given => given = true,
+                First::Is(whose) => return Ok(whose),
             }
         }
+    }
+}
+
+/// What the first event a reader is given of a stream says of it (`ours`).
+#[derive(Debug, PartialEq, Eq)]
+enum First {
+    /// A fork's record: the stream is given, and what follows says whose it is.
+    Given,
+    Is(Whose),
+}
+
+/// `ours`' look at the event `payload` at `seq`.
+fn first_look(seq: u64, payload: &[u8]) -> First {
+    First::Is(match Item::decode(payload) {
+        Some(Item::Fork(_)) => return First::Given,
+        Some(Item::Control(_)) => Whose::Ours,
+        // (a copied fork's batches may begin with a message)
+        Some(Item::Data(_)) if seq > 0 => Whose::Taken,
+        _ => match Snapshot::decode(payload) {
+            Some(_) => Whose::Ours,
+            None => Whose::Another,
+        },
+    })
+}
+
+/// What `ours` says of a stream no reader is given an event of, in the end: `listed` is that
+/// the nodes list it. One that retention took whole is listed no more; one listed whose events
+/// no reader is given yet is its owner's, who died before it told the nodes, unless a fork's
+/// record was given (and nothing after it).
+fn unread(listed: bool, given: bool) -> Whose {
+    match (listed, given) {
+        (false, _) => Whose::Taken,
+        (true, false) => Whose::Ours,
+        (true, true) => Whose::Nothing,
     }
 }
 
@@ -2499,6 +2521,50 @@ impl Sse {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    proptest! {
+        /// Why: what a reader first reads of a stream says whose it is: a door's own record is
+        /// ours, a message past the start is of a stream retention took the start of (never
+        /// another's), one at the start is another's unless a checkpoint, and a fork's record
+        /// says only that the stream is given. A `first_look` that mistook a trimmed stream for
+        /// another's would answer 404 of what was written.
+        #[test]
+        fn a_first_event_says_whose_stream_it_is(
+            seq in 0u64..3,
+            body in prop::collection::vec(any::<u8>(), 0..8),
+            kind in 0u8..4,
+        ) {
+            let payload = match kind {
+                0 => Item::Data(body.clone().into()).encode(),
+                1 => Item::Control(Control::Batch {
+                    producer: None, stream_seq: None, closed: false, at_ms: 0,
+                }).encode(),
+                2 => b"{\"type\":\"fork\"}".to_vec(),
+                _ => body.clone(),
+            };
+            let look = first_look(seq, &payload);
+            match (Item::decode(&payload), seq) {
+                (Some(Item::Fork(_)), _) => prop_assert_eq!(look, First::Given),
+                (Some(Item::Control(_)), _) => prop_assert_eq!(look, First::Is(Whose::Ours)),
+                (Some(Item::Data(_)), 1..) => prop_assert_eq!(look, First::Is(Whose::Taken)),
+                _ => prop_assert!(matches!(look, First::Is(Whose::Ours | Whose::Another))),
+            }
+        }
+
+        /// Why: a stream listed whose events no reader is given is its owner's until a fork's
+        /// record was given; one not listed is taken by retention, whatever was given.
+        #[test]
+        fn a_stream_no_reader_is_given_is_taken_when_not_listed_else_ours_or_nothing(
+            listed in any::<bool>(), given in any::<bool>(),
+        ) {
+            let want = match (listed, given) {
+                (false, _) => Whose::Taken,
+                (true, false) => Whose::Ours,
+                (true, true) => Whose::Nothing,
+            };
+            prop_assert_eq!(unread(listed, given), want);
+        }
+    }
 
     /// Why: what a fork refused is answered with tells the client what to do: the door's own
     /// refusal as it is (429, and wait), a source gone 404, a stream in the way 409, and
