@@ -881,6 +881,29 @@ impl Client {
         Ok(out)
     }
 
+    /// Whether retention has taken anything of `stream`, of any writer, and can have taken a value
+    /// (never of a compacted stream): what a reader that finds
+    /// a value missing needs to know before it takes it for never written. Asked of as many of its
+    /// nodes as `latest` asks, so one that held a put is among them; an error if fewer answer, or
+    /// are of a version before `Control::Ends`.
+    pub async fn trimmed(&self, stream: &str) -> Result<bool> {
+        // (a compacted stream keeps its newest value of every key, and has no dedup window to say:
+        // what it lacks was never put. A node that does not say either is asked, as before)
+        if let Ok((_, None)) = self
+            .mc
+            .nodes_and_dedup(stream, self.preferred(stream))
+            .await
+        {
+            return Ok(false);
+        }
+        let c = Control::Ends {
+            stream: stream.into(),
+        };
+        let answers = (self.ask_latest(stream, &c, |r| r.ends()).await).map_err(Error)?;
+        let took = |(ends, _): &proto::EndsAnswer| ends.iter().any(|&(_, _, trim, _)| trim > 0);
+        Ok(answers.iter().any(took))
+    }
+
     /// The newest epoch of `writer` the nodes of `stream` that answer name
     /// (`Control::Ends`): the epoch below which they take no batch of it. 0 if none answers.
     async fn newest(&self, stream: &str, writer: &str) -> u64 {
@@ -1126,6 +1149,27 @@ impl Client {
     }
 
     async fn latest_ordered_(&self, stream: &str) -> anyhow::Result<LatestAnswer> {
+        let c = Control::Latest {
+            stream: stream.into(),
+        };
+        let take = |r| match r {
+            ControlResp::Latest {
+                entries,
+                order,
+                floor,
+            } => Some((entries, order, floor)),
+            _ => None,
+        };
+        Ok(merge_latest(self.ask_latest(stream, &c, take).await?))
+    }
+
+    /// The answers to `c` of as many of `stream`'s nodes as meet every two that acknowledged a put.
+    async fn ask_latest<T>(
+        &self,
+        stream: &str,
+        c: &Control,
+        take: impl Fn(ControlResp) -> Option<T>,
+    ) -> anyhow::Result<Vec<T>> {
         let start = self.preferred(stream);
         let nodes = readers(
             self.mc.nodes_of(stream, start).await,
@@ -1134,19 +1178,8 @@ impl Client {
         );
         let n = nodes.len();
         let need = n - n.min(2) + 1; // the producers' copies: n.min(2)
-        let c = Control::Latest {
-            stream: stream.into(),
-        };
-        let answers = (self.ask_quorum(nodes, (need, need), &c, |r| match r {
-            ControlResp::Latest {
-                entries,
-                order,
-                floor,
-            } => Some((entries, order, floor)),
-            _ => None,
-        }))
-        .await?;
-        Ok(merge_latest(answers.into_iter().map(|(_, a)| a).collect()))
+        let answers = self.ask_quorum(nodes, (need, need), c, take).await?;
+        Ok(answers.into_iter().map(|(_, a)| a).collect())
     }
 
     /// `c` to the first `need` of `nodes` at once, and to the next for each that fails or
@@ -5815,7 +5848,7 @@ mod props_latest {
     }
 
     /// A stand-in node: no list of the stream's nodes (the client asks them all), and
-    /// `answer` to `Latest` and `Position`.
+    /// `answer` to `Latest`, `Position` and `Ends`.
     async fn latest_node(answer: ControlResp) -> String {
         latest_node_after(answer, Duration::ZERO, Default::default()).await
     }
@@ -5826,14 +5859,26 @@ mod props_latest {
         wait: Duration,
         asked: Arc<std::sync::atomic::AtomicUsize>,
     ) -> String {
+        latest_node_nodes(answer, None, wait, asked).await
+    }
+
+    /// `latest_node_after`, and `nodes` to `Nodes` if it is some (else an error, as a node with
+    /// no list of the stream's nodes).
+    async fn latest_node_nodes(
+        answer: ControlResp,
+        nodes: Option<ControlResp>,
+        wait: Duration,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
         use crate::proto::Frame;
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
         let body = Bytes::from(serde_json::to_vec(&answer).unwrap());
+        let nodes = nodes.map(|n| Bytes::from(serde_json::to_vec(&n).unwrap()));
         tokio::spawn(async move {
             while let Ok((mut c, _)) = l.accept().await {
-                let (body, asked) = (body.clone(), asked.clone());
+                let (body, asked, nodes) = (body.clone(), asked.clone(), nodes.clone());
                 tokio::spawn(async move {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
@@ -5844,10 +5889,16 @@ mod props_latest {
                                 crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
                             _ => match serde_json::from_slice(&f.body).unwrap() {
-                                Control::Latest { .. } | Control::Position { .. } => {
+                                Control::Latest { .. }
+                                | Control::Position { .. }
+                                | Control::Ends { .. } => {
                                     asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     tokio::time::sleep(wait).await;
                                     Frame::new(Kind::ControlResp, f.req_id, body.clone())
+                                }
+                                Control::Nodes { .. } if nodes.is_some() => {
+                                    let n = nodes.clone().unwrap();
+                                    Frame::new(Kind::ControlResp, f.req_id, n)
                                 }
                                 _ => Frame::new(Kind::Error, f.req_id, Bytes::from_static(b"no")),
                             },
@@ -5860,6 +5911,67 @@ mod props_latest {
             }
         });
         addr
+    }
+
+    /// Why: a compacted stream keeps the newest value of every key whatever retention takes, so a
+    /// key it lacks was never written, and `trimmed` says no (its nodes say it has no dedup
+    /// window, `Nodes::dedup`): an agent that starts on one for the first time is not told it may
+    /// have lost a checkpoint. One that keeps a window says what its nodes do.
+    #[tokio::test]
+    async fn a_compacted_stream_is_never_trimmed_of_what_it_keeps() {
+        let ends = ControlResp::Ends {
+            ends: vec![("w".into(), 1, 3, 5)],
+            newest: vec![],
+        };
+        let nodes = |dedup| ControlResp::Nodes {
+            nodes: vec![crate::proto::Member {
+                id: 1,
+                domain: String::new(),
+                addr: String::new(),
+                group: None,
+            }],
+            dedup,
+            earlier: 0,
+            follows: None,
+        };
+        let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let mut said = vec![];
+        for dedup in [None, Some((60_000, 7))] {
+            let n = latest_node_nodes(
+                ends.clone(),
+                Some(nodes(dedup)),
+                Duration::ZERO,
+                asked.clone(),
+            )
+            .await;
+            let client = Client::connect(&[&n, &n, &n], "tok").unwrap();
+            said.push(client.trimmed("state").await.unwrap());
+        }
+        assert_eq!(said, [false, true]);
+    }
+
+    /// Why: a value missing from a stream retention took part of may be one it took. Any node
+    /// asked that says so is enough, one node down is no matter, and with too few nodes, or nodes
+    /// that do not know the question, the answer is an error, never "nothing was taken".
+    #[tokio::test]
+    async fn trimmed_is_what_any_of_enough_nodes_says_and_an_error_of_too_few() {
+        let ends = |trim| ControlResp::Ends {
+            ends: vec![("v".into(), 1, 0, 5), ("w".into(), 1, trim, 5)],
+            newest: vec![],
+        };
+        let (kept, kept2) = (latest_node(ends(0)).await, latest_node(ends(0)).await);
+        let cut = latest_node(ends(3)).await;
+        let old = latest_node(ControlResp::Committed).await;
+        let down = "tcp://127.0.0.1:1".to_string();
+        let ask = async |nodes: [&String; 3]| {
+            let client = Client::connect(&nodes, "tok").unwrap();
+            client.trimmed("state").await.ok()
+        };
+        assert_eq!(ask([&kept, &kept2, &down]).await, Some(false));
+        assert_eq!(ask([&kept, &cut, &down]).await, Some(true));
+        assert_eq!(ask([&down, &cut, &kept]).await, Some(true));
+        assert_eq!(ask([&kept, &down, &down]).await, None);
+        assert_eq!(ask([&kept, &old, &down]).await, None);
     }
 
     /// Why: one node's answer, the stream's preferred node's, missed a put the other two
