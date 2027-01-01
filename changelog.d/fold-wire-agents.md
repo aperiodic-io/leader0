@@ -1,0 +1,1 @@
+- `leader0-wire-agents` is folded into `leader0-wire`: `leader0_wire_agents::extents` is now `leader0_wire::extents` and `leader0_wire_agents::fork` is `leader0_wire::fork`. No behaviour change.

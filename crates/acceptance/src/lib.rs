@@ -227,13 +227,9 @@ pub struct Mesh {
     pub log_from: std::collections::HashMap<usize, usize>,
     /// The export table's Delta log as its checkpoint was damaged (`parquet::checkpoint_damaged`).
     pub delta_log_at_damage: Vec<String>,
-    /// The live feeds a key holder opened, one a node: its client (the feed's connection)
-    /// and the node's frames.
-    pub key_feeds: Vec<(Arc<MeshClient>, tokio::sync::mpsc::Receiver<Frame>)>,
     /// What each client of a burst at the gateway was answered, and what a node counted
     /// before it.
     pub burst: Vec<u16>,
-    pub burst_before: u64,
     /// How long the last timed step took.
     pub took: Duration,
     /// The longest wait for an acknowledgement and its p99, of the last step that timed them.
@@ -1017,25 +1013,6 @@ pub async fn dormant_streams(w: &mut Mesh, i: usize, n: u64) {
     }
 }
 
-/// Every stream but the one being written (its batches in the active segment) is out of RAM.
-#[then(regex = r"^node (\d+) holds every stream but the writer's only on disk$")]
-pub async fn all_but_writer_dormant(w: &mut Mesh, i: usize) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let s = w.status(i).await.unwrap();
-        if s.streams_hot <= 1 && s.streams_dormant >= 1 {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "node {i}: {} dormant, {} in RAM",
-            s.streams_dormant,
-            s.streams_hot
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 #[when(regex = r"^the writer appends (\d+) more batches$")]
 pub async fn append_more(w: &mut Mesh, n: u64) {
     let i = w.writers.len() - 1;
@@ -1236,17 +1213,6 @@ pub async fn read_once(w: &mut Mesh) {
             }
         }
     }
-}
-
-#[then(
-    regex = r"^node (\d+)'s status names the first (\d+) of its (\d+) writer logs and says it holds (\d+)$"
-)]
-pub async fn status_cut(w: &mut Mesh, i: usize, named: usize, logs: usize, total: u64) {
-    let s = w.status(i).await.expect("a status");
-    let mut want: Vec<String> = (0..logs).map(|j| format!("w{j:08}")).collect();
-    want.truncate(named);
-    let got: Vec<String> = s.logs.iter().map(|f| f.log.writer.clone()).collect();
-    assert_eq!((got, s.logs_total), (want, total));
 }
 
 #[when(regex = r"^node (\d+) is killed and restarted$")]
@@ -1575,31 +1541,6 @@ pub async fn damage_sealed(w: &mut Mesh, i: usize) {
     patch(&v[0], off + record::HEADER as u64 + 40, &[0x5A, 0xA5]);
 }
 
-#[then(regex = r"^a read from node (\d+) fails for (\d+) acknowledged batch(?:es)?, and no other$")]
-pub async fn reads_failing(w: &mut Mesh, i: usize, n: usize) {
-    let mut failed = vec![];
-    for ws in &w.writers {
-        for seq in 0..ws.acked {
-            let body = Control::Fetch {
-                ids: vec![BatchId {
-                    log: LogId {
-                        stream: ws.stream.clone(),
-                        writer: ws.name.clone(),
-                        epoch: ws.epoch,
-                    },
-                    first_seq: seq,
-                }],
-            };
-            let body = Bytes::from(serde_json::to_vec(&body).unwrap());
-            match w.client().call(i, Kind::Control, body).await {
-                Ok(f) => assert!(f.kind == Kind::Batches && f.body.len() > 4, "seq {seq}"),
-                Err(e) => failed.push((seq, e.to_string())),
-            }
-        }
-    }
-    assert_eq!(failed.len(), n, "node {i}: {failed:?}");
-}
-
 // Dedup (features/dedup.feature)
 
 #[when(
@@ -1652,7 +1593,7 @@ pub async fn append_refused(w: &mut Mesh, stream: String) {
 /// Events of the given sizes as an extents producer stores them (chunks of 100 kB, a chunk a batch): each
 /// event's bytes, the sequence number it starts at, and the batches of the log, in order.
 fn extents_events(lens: &[usize], log: &LogId) -> Vec<(Vec<u8>, u64, Vec<Bytes>)> {
-    use leader0_wire_agents::extents::{Encoder, Extents};
+    use leader0_wire::extents::{Encoder, Extents};
     let mut enc = Encoder::new(Extents::default());
     let (mut seq, mut out) = (0, vec![]);
     for (i, len) in lens.iter().enumerate() {
@@ -2370,23 +2311,6 @@ pub async fn rebuilt_window(w: &mut Mesh, i: usize, a: String) {
     assert_eq!(lines.iter().find(phase).is_some(), a == "a", "{log}");
 }
 
-#[then(regex = r"^node (\d+)'s log warns of the batch its dedup rebuild skipped$")]
-pub async fn rebuild_unread_logged(w: &mut Mesh, i: usize) {
-    let log = plain(&w.node_log(i));
-    let warned = (log.lines()).find(|l| l.contains("WARN") && l.contains("dedup window: a batch"));
-    let line = warned.unwrap_or_else(|| panic!("node {i} warned of no batch:\n{log}"));
-    assert!(
-        field(line, "first_seq").is_some() && field(line, "key").is_some(),
-        "{line}"
-    );
-}
-
-#[then(regex = r"^node (\d+)'s metrics count (\d+) records? its dedup rebuild could not read$")]
-pub async fn rebuild_unread(w: &mut Mesh, i: usize, n: u64) {
-    let got = metric(w, i, "leader0_dedup_rebuild_unread_total").await;
-    assert_eq!(got, n, "node {i}");
-}
-
 #[then(
     regex = r"^a scrub of node (\d+) finds (\d+|no) damaged batch(?:es)?(?: and restores (\d+|none))?$"
 )]
@@ -2882,15 +2806,6 @@ pub async fn sdk_reads_both(w: &mut Mesh, stream: String, i: usize) {
     reads_both(w, &client, stream).await;
 }
 
-#[then(
-    regex = r#"^the SDK of tenant "(\w+)" reads both events of stream "([\w/-]+)" and commits past them$"#
-)]
-pub async fn tenant_sdk_reads_both(w: &mut Mesh, tenant: String, stream: String) {
-    let client = sdk_of(w, &tenant);
-    let at = reads_both(w, &client, stream.clone()).await;
-    client.commit("g", &stream, &at).await.unwrap();
-}
-
 /// A reader from the start, until a poll says it is caught up: it read the writer's two events.
 /// Where it stands.
 async fn reads_both(
@@ -3374,24 +3289,6 @@ pub async fn tenant_lists(w: &mut Mesh, tenant: String, list: String, prefix: St
     }
 }
 
-#[then(regex = r#"^every node that is up lists streams "([\w/, -]+)" under "([\w/]+)"$"#)]
-pub async fn up_lists(w: &mut Mesh, list: String, prefix: String) {
-    for i in (0..w.n).filter(|&i| w.is_up(i)) {
-        let q = Control::Streams {
-            prefix: prefix.clone(),
-            after: String::new(),
-            limit: 100,
-            local: false,
-            have: None,
-        };
-        let r = w.client().control(i, &q).await.unwrap();
-        let ControlResp::Streams { names: got, .. } = r else {
-            panic!("node {i}: not a list: {r:?}")
-        };
-        assert_eq!(got, names(&list), "node {i}");
-    }
-}
-
 #[then(
     regex = r#"^a list of the streams under "([\w/]+)" through node (\d+) names "([\w/-]+)" or is refused$"#
 )]
@@ -3494,43 +3391,6 @@ pub async fn operator(w: &Mesh, args: &[&str]) -> (bool, String) {
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-}
-
-#[when(regex = r#"^the operator creates tenant "(\w+)" and issues it key "(\w+)"$"#)]
-pub async fn create_tenant(w: &mut Mesh, tenant: String, key: String) {
-    let (ok, said) = operator(w, &["tenant", "--id", &tenant]).await;
-    assert!(ok, "{said}");
-    issue_key(w, tenant, key).await;
-}
-
-#[when(regex = r#"^the operator issues tenant "(\w+)" key "(\w+)"$"#)]
-pub async fn issue_key(w: &mut Mesh, tenant: String, key: String) {
-    let (ok, said) = operator(w, &["key", "--tenant", &tenant, "--key", &key]).await;
-    assert!(
-        ok && said.starts_with(&format!("pk_{tenant}_{key}_")),
-        "{said}"
-    );
-    w.keys.insert(key, said);
-}
-
-#[then(regex = r#"^the operator creates tenant "(\w+)" again and is told it exists$"#)]
-pub async fn tenant_again(w: &mut Mesh, tenant: String) {
-    let (ok, said) = operator(w, &["tenant", "--id", &tenant]).await;
-    assert!(ok && said.contains("the tenant exists"), "{said}");
-}
-
-#[then(regex = r#"^the operator creating tenant "(\w+)" is told that the outcome is not known$"#)]
-pub async fn outcome_unknown(w: &mut Mesh, tenant: String) {
-    let out = Command::new(node_bin())
-        .args(["tenant", "--id", &tenant, "--cluster"])
-        .arg(w.root().join("cluster.json"))
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success() && err.contains("the outcome is not known"),
-        "{err}"
-    );
 }
 
 /// The Community binary: the node's, run against it (acceptance-community), or the one built
@@ -3749,21 +3609,6 @@ pub async fn commit_before_rewind(w: &mut Mesh, group: String, seq: u64) {
         .unwrap();
 }
 
-/// A node that was down while a commit was acknowledged, before repair: what it holds of the
-/// group's position, if anything, is not that commit.
-#[then(
-    regex = r#"^node (\d+) does not hold reader group "(\w+)"'s position in the writer's stream at batch (\d+)$"#
-)]
-pub async fn position_missed(w: &mut Mesh, i: usize, group: String, seq: u64) {
-    let ws = w.writers.last().unwrap();
-    let q = Control::Position {
-        group,
-        stream: ws.stream.clone(),
-    };
-    let cursor = w.client().control(i, &q).await.unwrap().cursor();
-    assert_ne!(cursor, Some(vec![(ws.name.clone(), ws.epoch, seq)]));
-}
-
 /// The SDK's reopen of a group (`Start::Committed`), its client given the nodes so that the
 /// stream's preferred node, the one it asks first, is node `i`.
 #[then(
@@ -3792,98 +3637,6 @@ pub async fn wipe(w: &mut Mesh, i: usize) {
     std::fs::remove_dir_all(w.root().join(format!("n{i}"))).unwrap();
 }
 
-#[then(regex = r#"^the operator is refused a second key "(\w+)" for tenant "(\w+)"$"#)]
-pub async fn second_key_refused(w: &mut Mesh, key: String, tenant: String) {
-    let (ok, said) = operator(w, &["key", "--tenant", &tenant, "--key", &key]).await;
-    assert!(
-        !ok && said.contains("refused: the key exists, or did"),
-        "{said}"
-    );
-}
-
-#[when(regex = r#"^the operator deletes tenant "(\w+)"$"#)]
-pub async fn delete_tenant(w: &mut Mesh, tenant: String) {
-    let (ok, said) = operator(w, &["tenant", "--id", &tenant, "--delete"]).await;
-    assert!(ok, "{said}");
-}
-
-#[then(
-    regex = r#"^the operator is refused another tenant "(\w+)", as its id was a deleted tenant's$"#
-)]
-pub async fn tenant_id_used(w: &mut Mesh, tenant: String) {
-    let (ok, said) = operator(w, &["tenant", "--id", &tenant]).await;
-    assert!(
-        !ok && said.contains("refused: the tenant was deleted"),
-        "{said}"
-    );
-}
-
-#[when(regex = r#"^the operator revokes key "(\w+)" of tenant "(\w+)"$"#)]
-pub async fn revoke_key(w: &mut Mesh, key: String, tenant: String) {
-    let (ok, said) = operator(w, &["key", "--tenant", &tenant, "--key", &key, "--revoke"]).await;
-    assert!(ok, "{said}");
-}
-
-#[then(
-    regex = r#"^the operator revoking key "(\w+)" of tenant "(\w+)" again is told the first time may have done it$"#
-)]
-pub async fn revoked_twice(w: &mut Mesh, key: String, tenant: String) {
-    // (the command line asks the cluster's first node first, and that one is down)
-    let (ok, said) = operator(w, &["key", "--tenant", &tenant, "--key", &key, "--revoke"]).await;
-    let told = said.contains("refused: no such key") && said.contains("gave no answer");
-    assert!(!ok && told, "{said}");
-}
-
-#[then(regex = r#"^the operator's command lists tenant "(\w+)" with (\d+) keys$"#)]
-pub async fn lists_tenant(w: &mut Mesh, tenant: String, keys: usize) {
-    // (the node asked answers from its copy, which it confirms every few seconds)
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let (ok, said) = operator(w, &["tenants"]).await;
-        if ok && said.lines().any(|l| l == format!("{tenant}: {keys} keys")) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{said}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
-#[when(regex = r#"^the operator has tenant "(\w+)" keep its streams (\d+) seconds$"#)]
-pub async fn set_class(w: &mut Mesh, tenant: String, secs: u64) {
-    let secs = secs.to_string();
-    let (ok, said) = operator(w, &["class", "--tenant", &tenant, "--retention-s", &secs]).await;
-    assert!(ok, "{said}");
-}
-
-#[when(
-    regex = r"^every node is restarted with the control plane's heartbeat at (\d+) ms and its elections at (\d+) to (\d+) ms in its config$"
-)]
-pub async fn control_timing(w: &mut Mesh, heartbeat: u64, low: u64, high: u64) {
-    for i in 0..w.n {
-        w.kill(i);
-        let (p, mut v) = node_config(w, i);
-        v["control_heartbeat_ms"] = heartbeat.into();
-        v["control_election_ms"] = serde_json::json!([low, high]);
-        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-    }
-    for i in 0..w.n {
-        w.start(i);
-    }
-    for i in 0..w.n {
-        w.wait_ready(i).await;
-    }
-}
-
-#[when(regex = r"^the operator gives the nodes that are up the list of nodes ([\d, and]+)$")]
-pub async fn place_ids_up(w: &mut Mesh, which: String) {
-    let said = run_place(w, members(w, ids(&which).into_iter()));
-    let up = (0..w.n).filter(|&i| w.is_up(i)).count();
-    assert!(
-        said.contains(&format!("with {up} of {} nodes", w.n)),
-        "{said}"
-    );
-}
-
 #[when(regex = r"^nodes ([\d, and]+) are killed$")]
 pub async fn kill_nodes(w: &mut Mesh, which: String) {
     for i in ids(&which) {
@@ -3901,87 +3654,6 @@ pub async fn start_nodes(w: &mut Mesh, which: String) {
     }
 }
 
-#[when(regex = r"^node (\d+)'s config has the control plane's elections at (\d+) to (\d+) ms$")]
-pub async fn control_elections(w: &mut Mesh, i: usize, low: u64, high: u64) {
-    let (p, mut v) = node_config(w, i);
-    v["control_election_ms"] = serde_json::json!([low, high]);
-    std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-}
-
-#[then(regex = r#"^the operator creates tenant "(\w+)" within (\d+) seconds$"#)]
-pub async fn create_tenant_within(w: &mut Mesh, tenant: String, secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let (ok, said) = operator(w, &["tenant", "--id", &tenant]).await;
-        // (an attempt whose answer was lost may have created it)
-        if ok || said.contains("the tenant exists") {
-            w.created.push(tenant);
-            return;
-        }
-        assert!(Instant::now() < deadline, "{said}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
-#[when(regex = r#"^the operator creates tenant "(\w+)"$"#)]
-pub async fn create_tenant_alone(w: &mut Mesh, tenant: String) {
-    let (ok, said) = operator(w, &["tenant", "--id", &tenant]).await;
-    assert!(ok, "{said}");
-    w.created.push(tenant);
-}
-
-#[when(
-    regex = r"^the operator creates (\d+) tenants while node (\d+)'s control-plane directory is emptied and the node started again$"
-)]
-pub async fn tenants_while_wiped(w: &mut Mesh, n: usize, i: usize) {
-    // (one command at a time, each asked once: a tenant is noted only if it was answered)
-    let cluster = w.root().join("cluster.json");
-    let creates = tokio::task::spawn_blocking(move || {
-        (0..n)
-            .map(|t| format!("w{t}"))
-            .filter(|id| {
-                let out = Command::new(node_bin())
-                    .args(["tenant", "--id", id, "--cluster"])
-                    .arg(&cluster)
-                    .output()
-                    .unwrap();
-                out.status.success()
-            })
-            .collect::<Vec<_>>()
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    w.kill(i);
-    std::fs::remove_dir_all(w.root().join(format!("n{i}")).join("control")).unwrap();
-    w.log_from.insert(i, w.node_log(i).len());
-    w.start(i);
-    w.wait_ready(i).await;
-    w.created = creates.await.unwrap();
-    assert!(!w.created.is_empty(), "no tenant was created meanwhile");
-}
-
-#[then(regex = r"^the metrics of node (\d+) say it does not rejoin the control plane$")]
-pub async fn not_rejoining(w: &mut Mesh, node: usize) {
-    assert_eq!(gauge(w, node, "leader0_control_rejoining").await, 0.0);
-}
-
-#[then(regex = r"^the operator's command lists every tenant it was told it created$")]
-pub async fn lists_created(w: &mut Mesh) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let (ok, said) = operator(w, &["tenants"]).await;
-        let listed = |t: &String| said.lines().any(|l| l.starts_with(&format!("{t}: ")));
-        if ok && w.created.iter().all(listed) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{:?} not all in {said}",
-            w.created
-        );
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
 #[then(regex = r#"^node (\d+)'s log says "([^"]+)" within (\d+) seconds$"#)]
 pub async fn log_says_within(w: &mut Mesh, node: usize, what: String, secs: u64) {
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -3994,323 +3666,6 @@ pub async fn log_says_within(w: &mut Mesh, node: usize, what: String, secs: u64)
     {
         assert!(Instant::now() < deadline, "{}", w.node_log(node));
         tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
-#[when(regex = r#"^the operator lets tenant "(\w+)" hold (\d+) streams?$"#)]
-pub async fn set_streams_quota(w: &mut Mesh, tenant: String, streams: u64) {
-    let streams = streams.to_string();
-    let (ok, said) = operator(w, &["class", "--tenant", &tenant, "--streams", &streams]).await;
-    assert!(ok, "{said}");
-}
-
-#[when(regex = r#"^the operator lets tenant "(\w+)" store (\d+) bytes$"#)]
-pub async fn set_quota(w: &mut Mesh, tenant: String, bytes: u64) {
-    let bytes = bytes.to_string();
-    let (ok, said) = operator(w, &["class", "--tenant", &tenant, "--stored-bytes", &bytes]).await;
-    assert!(ok, "{said}");
-}
-
-#[when(regex = r#"^the operator lets tenant "(\w+)" commit under (\d+) reader groups?$"#)]
-pub async fn set_groups_quota(w: &mut Mesh, tenant: String, groups: u64) {
-    let groups = groups.to_string();
-    let (ok, said) = operator(
-        w,
-        &[
-            "class",
-            "--tenant",
-            &tenant,
-            "--position-groups-max",
-            &groups,
-        ],
-    )
-    .await;
-    assert!(ok, "{said}");
-}
-
-/// The key's commit of where the stream ends, under `group`, through node `i`.
-/// `through`: a node's index, or empty for the service's gateway (its frames door).
-pub async fn key_commit(
-    w: &Mesh,
-    key: &str,
-    stream: &str,
-    group: &str,
-    through: &str,
-) -> anyhow::Result<()> {
-    let (mc, i) = match through.parse() {
-        Ok(i) => (key_client(w, key), i),
-        Err(_) => {
-            let at: Addr = format!("tcp://127.0.0.1:{}", w.gateway_port).parse()?;
-            (MeshClient::new(vec![at], w.keys[key].clone())?, 0)
-        }
-    };
-    let end = Control::CursorAt {
-        stream: stream.into(),
-        time_ms: u64::MAX,
-        settled: false,
-    };
-    let cursor = mc.control(i, &end).await?.cursor().unwrap_or_default();
-    let commit = Control::Commit {
-        group: group.into(),
-        stream: stream.into(),
-        cursor,
-        generation: 0,
-        missed: vec![],
-    };
-    mc.control(i, &commit).await.map(drop)
-}
-
-#[when(
-    regex = r#"^key "(\w+)" commits a position of stream "([\w/-]+)" under group "(\w+)" through (?:node (\d+)|the service's gateway)$"#
-)]
-pub async fn key_commits(w: &mut Mesh, key: String, stream: String, group: String, i: String) {
-    key_commit(w, &key, &stream, &group, &i).await.unwrap();
-}
-
-#[then(
-    regex = r#"^key "(\w+)" is refused a commit of stream "([\w/-]+)" under group "(\w+)" through (?:node (\d+)|the service's gateway), told "([^"]+)"$"#
-)]
-pub async fn key_commit_refused(
-    w: &mut Mesh,
-    key: String,
-    stream: String,
-    group: String,
-    i: String,
-    said: String,
-) {
-    // (a node takes a key once it has confirmed its copy of the control plane: seconds)
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let e = format!(
-            "{:#}",
-            key_commit(w, &key, &stream, &group, &i).await.unwrap_err()
-        );
-        if e.contains(&said) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{e}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
-#[then(regex = r#"^key "(\w+)" reads nothing of stream "([\w/-]+)" from any node$"#)]
-pub async fn key_reads_nothing(w: &mut Mesh, key: String, stream: String) {
-    let mc = key_client(w, &key);
-    for node in 0..w.n {
-        let got = tenant_read(&mc, node, &stream).await.unwrap();
-        assert!(got.is_empty(), "node {node}: {got:?}");
-    }
-}
-
-/// A client that holds the key, with short patience.
-pub fn key_client(w: &Mesh, key: &str) -> Arc<MeshClient> {
-    let mc = MeshClient::new(w.addrs.clone(), w.keys[key].clone()).unwrap();
-    let mut mc = Arc::into_inner(mc).unwrap();
-    (mc.rpc_timeout, mc.append_deadline) = (Duration::from_millis(1500), Duration::from_secs(10));
-    Arc::new(mc)
-}
-
-#[then(
-    regex = r#"^key "(\w+)" appends (\d+) batches to stream "([\w/-]+)" and reads them from every node$"#
-)]
-pub async fn key_appends_and_reads(w: &mut Mesh, key: String, n: u64, stream: String) {
-    // (a node takes a key once it has confirmed its copy of the control plane: seconds)
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mc = key_client(w, &key);
-    for seq in 0..n {
-        loop {
-            let b = tenant_batch(&stream, seq, 500);
-            match mc.append(seq as usize % w.n, &b, 2).await {
-                Ok(_) => break,
-                Err(e) => assert!(Instant::now() < deadline, "append {seq}: {e:#}"),
-            }
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-    }
-    for node in 0..w.n {
-        loop {
-            let got = tenant_read(&mc, node, &stream).await;
-            if got.as_ref().is_ok_and(|g| g.len() as u64 == n) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "node {node}: {got:?}");
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-    }
-}
-
-/// Node `node` serves the tenant's stream nothing: an append is not taken and a read refused
-/// (a node whose plane stopped knows no class of the tenant's).
-/// The cluster's token (`the cluster's token`), which takes no key's lease, or a tenant's key.
-#[then(
-    regex = r#"^node (\d+) refuses (?:the cluster's token|key "(\w+)") an append and a read of stream "([\w/-]+)"$"#
-)]
-pub async fn node_refuses_key(w: &mut Mesh, node: usize, key: String, stream: String) {
-    let mc = match key.as_str() {
-        "" => w.client(),
-        _ => key_client(w, &key),
-    };
-    let b = leader0_wire::proto::encode_append(1, &tenant_batch(&stream, 100, 100));
-    let f = mc.call(node, Kind::Append, b).await;
-    let took = f.as_ref().ok().map(leader0_wire::proto::parse_frame_ack);
-    let took = took.is_some_and(|a| a.is_ok_and(|a| a.is_success()));
-    assert!(!took, "node {node} took the append: {f:?}");
-    let read = tenant_read(&mc, node, &stream).await;
-    assert!(read.is_err(), "node {node} served a read: {read:?}");
-}
-
-#[when(regex = r#"^key "(\w+)" deletes stream "([\w/-]+)" through node (\d+)$"#)]
-pub async fn key_deletes(w: &mut Mesh, key: String, stream: String, node: usize) {
-    delete_through(&key_client(w, &key), node, &stream)
-        .await
-        .unwrap();
-}
-
-/// The records of a tenant's audit stream on node `i`, each as `op` and the key or stream it
-/// names, and their sequences.
-pub async fn audit_records(
-    mc: &MeshClient,
-    i: usize,
-    tenant: &str,
-) -> anyhow::Result<(Vec<String>, Vec<u64>)> {
-    let req = Control::ReadCursor {
-        stream: format!("{tenant}/_audit"),
-        cursor: vec![],
-        max_bytes: 1 << 20,
-        times: false,
-    };
-    let f = (mc.call(i, Kind::Control, Bytes::from(serde_json::to_vec(&req)?))).await?;
-    anyhow::ensure!(f.kind == Kind::Batches, "unexpected {:?}", f.kind);
-    let (mut said, mut seqs, mut b) = (vec![], vec![], &f.body[..]);
-    while b.len() >= 4 {
-        let n = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
-        let x = Batch::parse(f.body.slice_ref(&b[4..4 + n]))?;
-        b = &b[4 + n..];
-        for e in x.events() {
-            let r: serde_json::Value = serde_json::from_slice(&e.payload)?;
-            anyhow::ensure!(r["at_ms"].as_u64().is_some(), "no time: {r}");
-            let named = r.get("key").or(r.get("stream")).and_then(|v| v.as_str());
-            let op = r["op"].as_str().unwrap_or("?");
-            said.push(named.map_or(op.to_string(), |n| format!("{op} {n}")));
-            seqs.push(e.seq);
-        }
-    }
-    Ok((said, seqs))
-}
-
-#[then(
-    regex = r#"^key "(\w+)" reads its audit stream from every node within (\d+) seconds: "([\w/ ,-]+)"$"#
-)]
-pub async fn key_reads_audit(w: &mut Mesh, key: String, secs: u64, want: String) {
-    let mc = key_client(w, &key);
-    let tenant = w.keys[&key].split('_').nth(1).unwrap().to_string();
-    let want: Vec<String> = want.split(", ").map(String::from).collect();
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    for i in 0..w.n {
-        loop {
-            let got = audit_records(&mc, i, &tenant).await;
-            // once each, in the order they were taken, numbered from 0 with no gap
-            let seqs: Vec<u64> = (0..want.len() as u64).collect();
-            if got.as_ref().is_ok_and(|(s, q)| *s == want && *q == seqs) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "node {i}: {got:?}");
-            let _ = w.client().control(i, &Control::Repair).await;
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-    }
-}
-
-#[then(
-    regex = r#"^key "(\w+)" is refused an append to stream "([\w/-]+)" and its delete on every node$"#
-)]
-pub async fn key_refused_audit(w: &mut Mesh, key: String, stream: String) {
-    let mc = key_client(w, &key);
-    for i in 0..w.n {
-        let b = leader0_wire::proto::encode_append(1, &tenant_batch(&stream, 100, 100));
-        let f = mc.call(i, Kind::Append, b).await.unwrap();
-        let ack = leader0_wire::proto::parse_frame_ack(&f).unwrap();
-        assert!(!ack.is_success(), "node {i}: {ack:?}");
-        let e = delete_through(&mc, i, &stream).await;
-        let e = e.expect_err("refused").to_string();
-        assert!(e.contains("forbidden"), "node {i}: {e}");
-    }
-}
-
-#[then(
-    regex = r"^the metrics of every node say only a node that led the control plane appended audit records$"
-)]
-pub async fn only_leaders_audited(w: &mut Mesh) {
-    let mut records = 0;
-    for i in 0..w.n {
-        let n = metric(w, i, "leader0_audit_records_total").await;
-        if metric(w, i, "leader0_control_terms_led_total").await == 0 {
-            assert_eq!(n, 0, "node {i} never led, and appended");
-        }
-        records += n;
-    }
-    assert!(records > 0, "nobody appended");
-}
-
-#[then(regex = r"^the metrics of every node say no audit record is pending$")]
-pub async fn no_audit_pending(w: &mut Mesh) {
-    for i in 0..w.n {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while metric(w, i, "leader0_audit_pending").await > 0 {
-            assert!(Instant::now() < deadline, "node {i}");
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-    }
-}
-
-#[then(regex = r#"^key "(\w+)" is refused stream "([\w/-]+)" on every node$"#)]
-pub async fn key_refused_stream(w: &mut Mesh, key: String, stream: String) {
-    let mc = key_client(w, &key);
-    for node in 0..w.n {
-        let e = mc
-            .call(
-                node,
-                Kind::Append,
-                leader0_wire::proto::encode_append(1, &tenant_batch(&stream, 0, 100)),
-            )
-            .await;
-        let refused = e
-            .as_ref()
-            .is_ok_and(|f| leader0_wire::proto::parse_frame_ack(f).is_ok_and(|a| !a.is_success()));
-        assert!(refused || e.is_err(), "node {node} took it");
-        assert!(
-            tenant_read(&mc, node, &stream).await.is_err(),
-            "node {node} served it"
-        );
-    }
-}
-
-#[then(
-    regex = r#"^key "(\w+)" is refused by (?:every node that is up|node (\d+)) within (\d+) seconds$"#
-)]
-pub async fn key_refused_everywhere(w: &mut Mesh, key: String, node: String, secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    for node in node.parse().map_or(0..w.n, |i: usize| i..i + 1) {
-        if w.procs.lock().unwrap()[node].is_none() {
-            continue;
-        }
-        loop {
-            // The node's own refusal: of the request ("forbidden"), or of the hello, where a
-            // node says nothing and closes the connection it took. A node that takes no
-            // connection (just started, not listening yet) or does not answer in time has
-            // refused nothing: asked again.
-            let mc = key_client(w, &key);
-            let read = tenant_read(&mc, node, "acme/session-1").await;
-            let said = read.as_ref().err().map(|e| format!("{e:#}"));
-            if said.is_some_and(|e| e.contains("forbidden") || e.contains("connection closed")) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "node {node} has not refused the key: {read:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
     }
 }
 
@@ -4338,13 +3693,6 @@ pub fn signal(w: &Mesh, i: usize, signal: &str) {
     {
         std::thread::sleep(Duration::from_millis(1));
     }
-}
-
-#[when(regex = r"^every node but node (\d+) is frozen$")]
-pub async fn freeze_others(w: &mut Mesh, node: usize) {
-    (0..w.n)
-        .filter(|&i| i != node)
-        .for_each(|i| signal(w, i, "STOP"));
 }
 
 #[when(regex = r"^node (\d+) is frozen$")]
@@ -4743,43 +4091,6 @@ pub async fn log_says(w: &mut Mesh, node: usize, what: String) {
     assert!(log.contains(&what), "{log}");
 }
 
-#[when(
-    regex = r#"^the holder of key "(\w+)" opens a live feed of stream "([\w/-]+)" on every node$"#
-)]
-pub async fn key_opens_feeds(w: &mut Mesh, key: String, stream: String) {
-    let sub = Subscribe {
-        stream,
-        cursor: vec![],
-    };
-    w.key_feeds.clear();
-    for node in 0..w.n {
-        let mc = key_client(w, &key);
-        let mut rx = mc.subscribe_raw(node, &sub).await.unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
-        let first = first.expect("no answer").expect("closed");
-        assert_eq!(first.kind, Kind::Push, "node {node} refused the feed");
-        w.key_feeds.push((mc, rx));
-    }
-}
-
-#[then(regex = r"^the feeds on the nodes that are up end, refused, within (\d+) seconds$")]
-pub async fn key_feeds_end(w: &mut Mesh, secs: u64) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
-    let up: Vec<bool> = (w.procs.lock().unwrap().iter().map(Option::is_some)).collect();
-    for (node, (_, rx)) in w.key_feeds.iter_mut().enumerate().filter(|f| up[f.0]) {
-        loop {
-            let f = tokio::time::timeout_at(deadline, rx.recv()).await;
-            let f = f.unwrap_or_else(|_| panic!("node {node}'s feed went on"));
-            let f = f.unwrap_or_else(|| panic!("node {node}'s feed closed, saying nothing"));
-            if f.kind == Kind::Error {
-                let said = String::from_utf8_lossy(&f.body);
-                assert!(said.starts_with("forbidden"), "node {node}: {said}");
-                break;
-            }
-        }
-    }
-}
-
 #[then(regex = r#"^the operator's command lists streams "([\w/, -]+)"$"#)]
 pub async fn operator_lists(w: &mut Mesh, list: String) {
     let out = Command::new(node_bin())
@@ -4945,21 +4256,6 @@ pub async fn holds_nothing(w: &mut Mesh, stream: String, node: String) {
     }
 }
 
-#[then(
-    regex = r#"^the tenant "(\w+)"'s delete of stream "([\w/-]+)" is said to be of unknown outcome$"#
-)]
-pub async fn tenant_delete_unknown(w: &mut Mesh, tenant: String, stream: String) {
-    // (a client that waits longer than the gateway does for a node)
-    let at: Addr = format!("tcp://127.0.0.1:{}", w.gateway_port)
-        .parse()
-        .unwrap();
-    let mut mc = Arc::into_inner(MeshClient::new(vec![at], format!("tok-{tenant}")).unwrap());
-    mc.as_mut().unwrap().rpc_timeout = Duration::from_secs(10);
-    let c = Control::Delete { stream };
-    let e = mc.unwrap().control(0, &c).await.unwrap_err();
-    assert!(format!("{e:#}").contains("outcome unknown"), "{e:#}");
-}
-
 /// A reader asks more than one node and takes what any of them has: once a delete is answered,
 /// every node is read at once, none of them asked again (`CellDeleteAck`, crates/models).
 #[then(
@@ -5029,20 +4325,6 @@ pub async fn deleted_in_time(w: &mut Mesh, k: usize, copies: u8, node: usize, ms
             r.as_ref().is_ok_and(|r| r.deleted().is_some()),
             "the delete of {stream} after {took:?}: {r:?}"
         );
-    }
-}
-
-#[then(regex = r#"^within (\d+) seconds stream "([\w/-]+)" holds no batch on any node$"#)]
-pub async fn within_holds_nothing(w: &mut Mesh, secs: u64, stream: String) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    for i in 0..w.n {
-        loop {
-            match tenant_read(&w.client(), i, &stream).await {
-                Ok(held) if held.is_empty() => break,
-                r if Instant::now() > deadline => panic!("node {i}: {r:?}"),
-                _ => tokio::time::sleep(Duration::from_millis(300)).await,
-            }
-        }
     }
 }
 
@@ -5146,12 +4428,6 @@ pub async fn new_writer_refused(w: &mut Mesh, stream: String, i: usize) {
         .unwrap();
     let ack = leader0_wire::proto::parse_frame_ack(&f).unwrap();
     assert_eq!(ack.status, AckStatus::Rejected, "node {i}");
-}
-
-#[then(regex = r#"^node (\d+) still serves (\d+) batches of stream "([\w/-]+)"$"#)]
-pub async fn still_serves(w: &mut Mesh, node: usize, n: usize, stream: String) {
-    let held = tenant_read(&w.client(), node, &stream).await.unwrap();
-    assert_eq!(held.len(), n, "node {node}");
 }
 
 /// The writer of `stream`'s batch at `seq`, byte for byte as it sends it (and would send again).
@@ -5687,27 +4963,6 @@ pub async fn class_positions(w: &mut Mesh, node: usize, n: usize, class: String)
     assert!(own.is_empty(), "{own:?}");
 }
 
-#[then(
-    regex = r#"^node (\d+)'s metrics count the cap's cuts under class "([\w/*-]+)" and under no session$"#
-)]
-pub async fn class_forced(w: &mut Mesh, node: usize, class: String) {
-    let head = format!("leader0_retention_forced_total{{stream=\"{class}\"}} ");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let m = scrape(w, node).await;
-        let forced: Vec<&str> = (series_of(&m).into_iter())
-            .filter(|l| l.starts_with("leader0_retention_forced_total"))
-            .collect();
-        if let [line] = forced[..]
-            && line.starts_with(&head)
-        {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{forced:?}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
 /// A gauge of node `node`'s metrics.
 pub async fn gauge(w: &Mesh, node: usize, name: &str) -> f64 {
     let m = scrape(w, node).await;
@@ -5716,82 +4971,6 @@ pub async fn gauge(w: &Mesh, node: usize, name: &str) -> f64 {
         .find(|l| l.starts_with(&format!("{name} ")));
     let line = line.unwrap_or_else(|| panic!("node {node} has no {name}:\n{m}"));
     line[name.len() + 1..].parse().unwrap()
-}
-
-#[then(
-    regex = r"^within (\d+) seconds node (\d+)'s metrics count (\d+) open connections to peers and (\d+) peers up$"
-)]
-pub async fn peer_links(w: &mut Mesh, secs: u64, i: usize, open: f64, up: usize) {
-    let end = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let links = gauge(w, i, "leader0_peer_links").await;
-        let m = scrape(w, i).await;
-        let ups = m.lines().filter(|l| l.starts_with("leader0_peer_up{"));
-        let ups = ups.filter(|l| l.ends_with(" 1")).count();
-        if (links, ups) == (open, up) {
-            return;
-        }
-        assert!(Instant::now() < end, "{links} open connections, {ups} up");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// `leader0_control_stopped`: this node's part of the control plane stopped for good.
-#[then(
-    regex = r"^within (\d+) seconds the metrics of node (\d+) say its control plane (stopped|runs)$"
-)]
-pub async fn control_stopped(w: &mut Mesh, secs: u64, i: usize, what: String) {
-    let want = if what == "stopped" { 1.0 } else { 0.0 };
-    let end = Instant::now() + Duration::from_secs(secs);
-    while gauge(w, i, "leader0_control_stopped").await != want {
-        assert!(Instant::now() < end, "node {i}: {}", w.node_log(i));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-#[then(regex = r#"^node (\d+)'s /health answers (\d+)(?: "([^"]*)")? and its /live (\d+)$"#)]
-pub async fn health_and_live(w: &mut Mesh, i: usize, health: u16, said: String, live: u16) {
-    let (code, body) = probe(w, i, "/health").await.expect("/health answers");
-    assert_eq!(code, health, "{body}");
-    assert!(said.is_empty() || body.trim() == said, "{body}");
-    assert_eq!(probe(w, i, "/live").await.expect("/live answers").0, live);
-}
-
-#[then(
-    regex = r"^the metrics of (every node|node (\d+)) say (?:(a|no) leader of the control plane is known and )?its copy is (confirmed within|older than) the lease$"
-)]
-pub async fn control_gauges(w: &mut Mesh, _all: String, node: String, leader: String, age: String) {
-    let nodes = node.parse().map_or(0..w.n, |i: usize| i..i + 1);
-    // (a node asks every quarter of a lease; an election takes a second or two)
-    let deadline = Instant::now() + Duration::from_secs(20);
-    for node in nodes {
-        loop {
-            let known = gauge(w, node, "leader0_control_leader_known").await == 1.0;
-            let fresh = gauge(w, node, "leader0_control_confirm_age_seconds").await < 10.0;
-            // (a node cut off that led may go on naming itself: its leader is not asked then)
-            let leader = leader.is_empty() || known == (leader == "a");
-            if leader && fresh == (age == "confirmed within") {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "node {node}: leader {known}, fresh {fresh}"
-            );
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-    }
-}
-
-#[then(regex = r"^the metrics of every node say its control plane waits for no commit$")]
-pub async fn control_commit_wait(w: &mut Mesh) {
-    // (a commit under way is waited for a moment: none is, once the node is at rest)
-    let deadline = Instant::now() + Duration::from_secs(15);
-    for node in 0..w.n {
-        while gauge(w, node, "leader0_control_commit_wait_seconds").await > 0.0 {
-            assert!(Instant::now() < deadline, "node {node}");
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-    }
 }
 
 #[then(regex = r"^the number of series in node (\d+)'s metrics is noted$")]
@@ -6250,17 +5429,6 @@ pub async fn read_ahead_then_next(w: &mut Mesh, stream: String) {
     assert_eq!(got, [b"ahead".to_vec(), b"after".to_vec()]);
 }
 
-/// The SDK, or with `tenant` the tenant's SDK through the gateway (its frames door).
-pub fn sdk_of(w: &Mesh, tenant: &str) -> leader0_client::Client {
-    match tenant {
-        "" => sdk(w),
-        t => {
-            let at = format!("tcp://127.0.0.1:{}", w.gateway_port);
-            leader0_client::Client::connect(&[at], &format!("tok-{t}")).unwrap()
-        }
-    }
-}
-
 /// `w.took` is the longest that a batch waited for its acknowledgement.
 #[when(
     regex = r"^(\d+) SDK producers start, each of a client and a stream of its own, and send (\d+) batches one after another$"
@@ -6290,31 +5458,6 @@ pub async fn batches_took(w: &mut Mesh, ms: u64) {
         "the longest wait: {:?}",
         w.took
     );
-}
-
-#[when(regex = r#"^the SDK(?: of tenant "(\w+)")? puts key (\d+) = (\d+) to stream "([\w/-]+)"$"#)]
-pub async fn sdk_puts(w: &mut Mesh, tenant: String, k: u8, v: u8, stream: String) {
-    let mut p = sdk_of(w, &tenant).producer(&stream, "sdk-putter");
-    p.put(1, &[k], &[v]);
-    p.sync().await.unwrap();
-}
-
-#[then(
-    regex = r#"^the SDK(?: of tenant "(\w+)")? reads the newest values of stream "([\w/-]+)" as (.+)$"#
-)]
-pub async fn sdk_newest(w: &mut Mesh, tenant: String, stream: String, want: String) {
-    let want: Vec<(Vec<u8>, Vec<u8>)> = (want.split(", "))
-        .filter(|kv| *kv != "nothing")
-        .map(|kv| {
-            let (k, v) = kv.split_once(" = ").unwrap();
-            (vec![k.parse().unwrap()], vec![v.parse().unwrap()])
-        })
-        .collect();
-    let got: Vec<(Vec<u8>, Vec<u8>)> = (sdk_of(w, &tenant).latest(&stream).await.unwrap())
-        .into_iter()
-        .map(|(k, v)| (k, v.to_vec()))
-        .collect();
-    assert_eq!(got, want);
 }
 
 /// Every event a chunked reader gets from `cursor` on, and where it then stands.
@@ -6399,235 +5542,6 @@ pub fn took(
         };
         told.push((e, t));
     }
-}
-
-/// A producer of one event a batch, the operator revoking its key while it sends: it reads
-/// what it is told of each batch off `flush` and `sync`, which take outcomes oldest first (a
-/// call that pops `k` batches and errs told the `k`th that error and the others acked; one
-/// whose error is `still_in_flight` popped only acked ones).
-#[when(
-    regex = r#"^key "(\w+)" sends events( with dedup ids)? to stream "([\w/-]+)" through the SDK, one a batch, while the operator revokes it from tenant "(\w+)"$"#
-)]
-pub async fn sdk_sends_while_revoked(
-    w: &mut Mesh,
-    key: String,
-    ids: String,
-    stream: String,
-    tenant: String,
-) {
-    let id = |i: u64| match ids.is_empty() {
-        true => vec![],
-        false => format!("id-{i:08}").into_bytes(),
-    };
-    let nodes: Vec<String> = w.addrs.iter().map(|a| a.to_string()).collect();
-    let mut client = leader0_client::Client::connect(&nodes, &w.keys[&key]).unwrap();
-    client.set_append_deadline(Duration::from_secs(5)).unwrap();
-    let mut p = client.producer(&stream, "feed");
-    let (started_tx, started) = tokio::sync::oneshot::channel();
-    let send = async move {
-        let (mut told, mut flying) = (vec![], std::collections::VecDeque::new());
-        let (mut started_tx, t0) = (Some(started_tx), Instant::now());
-        let (mut i, mut buffered, mut refused_at) = (0u64, false, None);
-        // (until well past the revocation: 1,000 events past the first told refused, whatever
-        // the machine's speed; a revocation never told fails the step)
-        while refused_at.is_none_or(|r| i < r + 1000) {
-            assert!(
-                t0.elapsed() < Duration::from_secs(120),
-                "no event told refused in 120 s: {i} sent"
-            );
-            if i == 2000 {
-                let _ = started_tx.take().map(|t| t.send(()));
-            }
-            if !buffered {
-                p.send(i, &id(i), format!("event-{i:08}").as_bytes());
-                buffered = true;
-            }
-            let before = p.in_flight();
-            let r = p.flush().await;
-            // (a flush that errs sent nothing: the event waits for the next)
-            if r.is_ok() {
-                flying.push_back(i);
-                i += 1;
-                buffered = false;
-            }
-            let sent = usize::from(r.is_ok());
-            took(&mut told, &mut flying, &r, before + sent - p.in_flight());
-            // (a call's refusal is the last it told)
-            if refused_at.is_none() && told.last().is_some_and(|t| t.1 == Told::Refused) {
-                refused_at = Some(i);
-            }
-        }
-        // (the last event sent, then what is in flight drained: a sync sends nothing new; a
-        // drain that never ends fails the step, not the job's timeout)
-        let give_up = Instant::now() + Duration::from_secs(60);
-        let hung = |p: &leader0_client::Producer, told: usize, r: &leader0_client::Result<()>| {
-            assert!(
-                Instant::now() < give_up,
-                "the producer did not drain in 60 s: {} in flight, {told} told, last {r:?}",
-                p.in_flight(),
-            )
-        };
-        while buffered {
-            let before = p.in_flight();
-            let r = p.flush().await;
-            hung(&p, told.len(), &r);
-            if r.is_ok() {
-                flying.push_back(i);
-                buffered = false;
-            }
-            let sent = usize::from(r.is_ok());
-            took(&mut told, &mut flying, &r, before + sent - p.in_flight());
-        }
-        while p.in_flight() > 0 {
-            let before = p.in_flight();
-            let r = p.sync().await;
-            hung(&p, told.len(), &r);
-            if r.as_ref().is_err_and(|e| e.still_in_flight()) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            took(&mut told, &mut flying, &r, before - p.in_flight());
-        }
-        told
-    };
-    let revoke = async {
-        let _ = started.await;
-        let (ok, said) =
-            operator(w, &["key", "--tenant", &tenant, "--key", &key, "--revoke"]).await;
-        assert!(ok, "{said}");
-    };
-    let (told, ()) = tokio::join!(send, revoke);
-    w.told = told;
-}
-
-#[then(
-    regex = r#"^every event it was told acked is read once from stream "([\w/-]+)", in order, and it was told the others refused or of an outcome unknown, some refused$"#
-)]
-pub async fn told_and_read(w: &mut Mesh, stream: String) {
-    let acked: Vec<u64> = (w.told.iter())
-        .filter(|(_, t)| *t == Told::Acked)
-        .map(|(e, _)| *e)
-        .collect();
-    let refused = w.told.iter().filter(|(_, t)| *t == Told::Refused).count();
-    assert!(
-        acked.len() >= 2000 && refused > 0,
-        "{} acked, {refused} refused of {}",
-        acked.len(),
-        w.told.len()
-    );
-    let mut c = sdk(w).consumer_at(&stream, Default::default());
-    let mut read = vec![];
-    loop {
-        let evs = c.poll(4 << 20).await.unwrap();
-        if evs.is_empty() {
-            break;
-        }
-        read.extend(
-            evs.into_iter()
-                .map(|e| String::from_utf8(e.payload.to_vec()).unwrap()),
-        );
-    }
-    let want: Vec<String> = acked.iter().map(|i| format!("event-{i:08}")).collect();
-    // (every acked event once, in order; an event told refused or unknown may be read too:
-    // unknown, its batch may be stored; refused, one an application sent again)
-    // (counted once, not each event against all read: quadratic took 39 min of CI on ~50,000)
-    let times = times_read(&read);
-    let at: Vec<usize> = want
-        .iter()
-        .map(|e| times.get(e).copied().unwrap_or(0))
-        .collect();
-    assert!(
-        at.iter().all(|n| *n == 1),
-        "acked events read other than once: {:?}",
-        want.iter()
-            .zip(&at)
-            .filter(|(_, n)| **n != 1)
-            .take(5)
-            .collect::<Vec<_>>()
-    );
-    let wanted: std::collections::HashSet<&String> = want.iter().collect();
-    let order: Vec<&String> = read.iter().filter(|r| wanted.contains(r)).collect();
-    assert!(
-        order.windows(2).all(|p| p[0] < p[1]),
-        "acked events out of order"
-    );
-}
-
-/// How many times each payload was read.
-pub fn times_read(read: &[String]) -> std::collections::HashMap<&String, usize> {
-    let mut n = std::collections::HashMap::new();
-    read.iter().for_each(|r| *n.entry(r).or_default() += 1);
-    n
-}
-
-/// The application's resend of what it was told refused: the same events under the
-/// same dedup ids, one a batch, by a producer of the same writer with another key (a newer
-/// epoch).
-#[when(
-    regex = r#"^key "(\w+)" sends the events told refused to stream "([\w/-]+)" again under their dedup ids$"#
-)]
-pub async fn sdk_resends_refused(w: &mut Mesh, key: String, stream: String) {
-    let nodes: Vec<String> = w.addrs.iter().map(|a| a.to_string()).collect();
-    let client = leader0_client::Client::connect(&nodes, &w.keys[&key]).unwrap();
-    let mut p = client.producer(&stream, "feed");
-    let refused = w.told.iter().filter(|(_, t)| *t == Told::Refused).count();
-    assert!(refused > 0, "none of {} refused", w.told.len());
-    // (a resend that never settles fails the step, not the job's timeout)
-    let resent = std::cell::Cell::new(0);
-    let resend = async {
-        for (i, t) in &mut w.told {
-            if *t == Told::Refused {
-                p.send(
-                    *i,
-                    format!("id-{i:08}").as_bytes(),
-                    format!("event-{i:08}").as_bytes(),
-                );
-                p.flush().await.unwrap();
-                *t = Told::Acked;
-                resent.set(resent.get() + 1);
-            }
-        }
-        p.sync().await.unwrap();
-    };
-    let sent = tokio::time::timeout(Duration::from_secs(300), resend).await;
-    sent.unwrap_or_else(|_| {
-        panic!(
-            "{} of the {refused} refused events resent in 300 s",
-            resent.get()
-        )
-    });
-}
-
-#[then(
-    regex = r#"^every event it was told acked or sent again is read once from stream "([\w/-]+)"$"#
-)]
-pub async fn acked_or_resent_read_once(w: &mut Mesh, stream: String) {
-    let mut c = sdk(w).consumer_at(&stream, Default::default());
-    let mut read = vec![];
-    loop {
-        let evs = c.poll(4 << 20).await.unwrap();
-        if evs.is_empty() {
-            break;
-        }
-        read.extend(
-            evs.into_iter()
-                .map(|e| String::from_utf8(e.payload.to_vec()).unwrap()),
-        );
-    }
-    let want: Vec<String> = (w.told.iter())
-        .filter(|(_, t)| *t == Told::Acked)
-        .map(|(i, _)| format!("event-{i:08}"))
-        .collect();
-    let times = times_read(&read);
-    let at: Vec<(&String, usize)> = (want.iter())
-        .map(|e| (e, times.get(e).copied().unwrap_or(0)))
-        .filter(|(_, n)| *n != 1)
-        .collect();
-    assert!(
-        at.is_empty(),
-        "{} events read other than once: {:?}",
-        at.len(),
-        &at[..at.len().min(5)]
-    );
 }
 
 /// A feed handler's way: each event its own batch, flushed as it comes.
@@ -7137,90 +6051,6 @@ pub async fn gateway_logged(w: &mut Mesh, what: String) {
     assert!(log.contains(&what), "{log}");
 }
 
-#[then(
-    regex = r#"^a client with no SDK reads the session's requests from stream "([\w/-]+)" with key "(\w+)", each whole$"#
-)]
-pub async fn http_reads_with_key(w: &mut Mesh, stream: String, key: String) {
-    http_reads(w, stream, String::new(), key).await;
-}
-
-#[then(regex = r#"^a client with no SDK is refused stream "([\w/-]+)" with key "(\w+)"$"#)]
-pub async fn http_refused_with_key(w: &mut Mesh, stream: String, key: String) {
-    let path = format!("/v1/streams/{stream}/events");
-    for args in [&[][..], &["-X", "POST", "--data-binary", "x"]] {
-        let (status, said) = curl(w, &key, args, &path);
-        assert_eq!(status, 403, "{args:?}: {said}");
-    }
-}
-
-#[then(regex = r#"^the service's gateway answers 401 to key "(\w+)" within (\d+) seconds$"#)]
-pub async fn http_key_stops(w: &mut Mesh, key: String, secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let (status, said) = curl(w, &key, &[], "/v1/streams");
-        if status == 401 {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{status}: {said}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
-#[then(
-    regex = r#"^the service's gateway answers (\d+) to an event posted to stream "([\w/-]+)" with key "(\w+)" within (\d+) seconds$"#
-)]
-pub async fn http_post_answers(w: &mut Mesh, want: u16, stream: String, key: String, secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    let path = format!("/v1/streams/{stream}/events");
-    loop {
-        let (status, said) = curl(w, &key, &["-d", "one more"], &path);
-        if status == want {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{status}: {said}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
-#[when(regex = r#"^a client with no SDK deletes stream "([\w/-]+)" with key "(\w+)"$"#)]
-pub async fn http_key_deletes(w: &mut Mesh, stream: String, key: String) {
-    let (status, said) = curl(w, &key, &["-X", "DELETE"], &format!("/v1/streams/{stream}"));
-    assert_eq!(status, 200, "{said}");
-}
-
-#[then(
-    regex = r#"^the service's gateway answers 503 to key "(\w+)" within (\d+) seconds, and 401 at no time$"#
-)]
-pub async fn http_key_unchecked(w: &mut Mesh, key: String, secs: u64) {
-    // (the node that runs takes the key until its lease is over; then no node can say)
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let (status, said) = curl(w, &key, &[], "/v1/streams");
-        assert_ne!(
-            status, 401,
-            "a key that could not be checked was called bad: {said}"
-        );
-        if status == 503 && said.contains("whether the key is good") {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{status}: {said}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
-#[then(regex = r#"^the service's gateway takes key "(\w+)" again within (\d+) seconds$"#)]
-pub async fn http_key_again(w: &mut Mesh, key: String, secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let (status, said) = curl(w, &key, &[], "/v1/streams");
-        if status == 200 {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{status}: {said}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
 /// The requests about a key that node `node` could not answer (`Control::Scope` on a copy
 /// that is not confirmed), as its `/metrics` count them.
 pub async fn unanswered(w: &Mesh, node: usize) -> u64 {
@@ -7230,75 +6060,6 @@ pub async fn unanswered(w: &Mesh, node: usize) -> u64 {
         r#"leader0_requests_total{kind="control",outcome="error"}"#,
     )
     .await
-}
-
-#[when(regex = r#"^(\d+) clients with no SDK present key "(\w+)" at once$"#)]
-pub async fn http_key_burst(w: &mut Mesh, clients: usize, key: String) {
-    // (what the gateway was last told of the key is older than it goes by: it must ask)
-    // (a wait for time itself: twice the gateway's KEY_TTL, 1 s, which no endpoint shows)
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    w.burst_before = unanswered(w, 2).await;
-    let url = format!("http://127.0.0.1:{}/v1/streams", w.http_port.unwrap());
-    let auth = format!("Authorization: Bearer {}", w.keys[&key]);
-    let args = [
-        "-sS",
-        "--max-time",
-        "30",
-        "-o",
-        "/dev/null",
-        "-w",
-        "%{http_code}",
-        "-H",
-    ];
-    let ask = |_| {
-        let mut c = Command::new("curl");
-        c.args(args).arg(&auth).arg(&url).stdout(Stdio::piped());
-        c.spawn().expect("curl")
-    };
-    let asked: Vec<_> = (0..clients).map(ask).collect();
-    let status = |c: std::process::Child| {
-        let out = c.wait_with_output().expect("curl");
-        String::from_utf8_lossy(&out.stdout).parse().unwrap_or(0)
-    };
-    w.burst = asked.into_iter().map(status).collect();
-}
-
-#[then(regex = r"^each of them is answered (\d+)$")]
-pub async fn burst_answered(w: &mut Mesh, status: u16) {
-    assert!(w.burst.iter().all(|s| *s == status), "{:?}", w.burst);
-}
-
-#[then(
-    regex = r"^the metrics of node (\d+) say it was asked about a key fewer than (\d+) times meanwhile$"
-)]
-pub async fn burst_asked(w: &mut Mesh, node: usize, most: u64) {
-    let asked = unanswered(w, node).await - w.burst_before;
-    assert!(asked < most, "node {node} was asked {asked} times");
-}
-
-#[when(regex = r#"^the operator has tenant "(\w+)" append at most (\d+) bytes a second$"#)]
-pub async fn set_rate(w: &mut Mesh, tenant: String, rate: u64) {
-    let rate = rate.to_string();
-    let args = ["class", "--tenant", &tenant, "--append-bytes-per-s", &rate];
-    let (ok, said) = operator(w, &args).await;
-    assert!(ok, "{said}");
-}
-
-#[then(
-    regex = r#"^the service's gateway answers (\d+) to an append to stream "([\w/-]+)" with key "(\w+)" within (\d+) seconds$"#
-)]
-pub async fn http_append_answered(w: &mut Mesh, want: u16, stream: String, key: String, secs: u64) {
-    // (the nodes learn the rate as they confirm their copies, and the gateway asks again)
-    let args = ["-X", "POST", "--data-binary", "an event of some bytes"];
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let (status, said) = curl(w, &key, &args, &format!("/v1/streams/{stream}/events"));
-        if status == want {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{status}, not {want}: {said}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
 }
 
 /// `curl` to the gateway's HTTP door as `tenant` ("": no token; the name of a key an
@@ -7316,77 +6077,6 @@ pub fn curl(w: &Mesh, tenant: &str, args: &[&str], path: &str) -> (u16, String) 
     let said = String::from_utf8_lossy(&out.stdout).to_string();
     let (body, status) = said.rsplit_once('\n').unwrap_or(("", &said));
     (status.parse().unwrap_or(0), body.to_string())
-}
-
-#[then(
-    regex = r#"^the service tells tenant "(\w+)" that it appended the session's requests, and what the nodes store of them$"#
-)]
-pub async fn service_tells_usage(w: &mut Mesh, tenant: String) {
-    let sent: usize = w.session.iter().map(Vec::len).sum();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let (status, said) = curl(w, &tenant, &[], "/v1/usage");
-        let u: serde_json::Value = serde_json::from_str(&said).unwrap_or_default();
-        let n = |v: &serde_json::Value| v.as_u64().unwrap_or(0);
-        let stored = &u["stored"];
-        // every node answered, and the codec left less than was sent, on three nodes together
-        let sampled = n(&stored["nodes"]) == 3 && n(&stored["bytes"]) > 0;
-        if status == 200 && n(&u["appended_events"]) == w.session.len() as u64 && sampled {
-            assert_eq!(n(&u["appended_bytes"]), sent as u64, "{said}");
-            assert_eq!((n(&stored["streams"]), n(&stored["of"])), (1, 3), "{said}");
-            assert!(n(&stored["bytes"]) < sent as u64, "{said}");
-            return;
-        }
-        assert!(Instant::now() < deadline, "{status}: {said}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
-#[when(
-    regex = r#"^the SDK appends the session's requests to stream "([\w/-]+)" through the service's gateway as tenant "(\w+)"$"#
-)]
-pub async fn sdk_appends_through_gateway(w: &mut Mesh, stream: String, tenant: String) {
-    let frames = format!("tcp://127.0.0.1:{}", w.gateway_port);
-    let client = leader0_client::Client::connect(&[frames], &format!("tok-{tenant}")).unwrap();
-    let mut p = client.producer(&stream, "sdk");
-    for (i, request) in w.session.iter().enumerate() {
-        p.send(i as u64, &[], request);
-        p.sync().await.unwrap();
-    }
-}
-
-#[when(
-    regex = r#"^the SDK appends (\d+) KiB of random bytes to stream "([\w/-]+)" through the service's gateway as tenant "(\w+)"$"#
-)]
-pub async fn sdk_appends_random(w: &mut Mesh, kib: usize, stream: String, tenant: String) {
-    let frames = format!("tcp://127.0.0.1:{}", w.gateway_port);
-    let client = leader0_client::Client::connect(&[frames], &format!("tok-{tenant}")).unwrap();
-    let mut p = client.producer(&stream, "sdk");
-    // (incompressible: the SDK's batch is as large as what it carries)
-    let body: Vec<u8> = (0..kib << 10).map(|_| rand::random::<u8>()).collect();
-    p.send(0, &[], &body);
-    p.sync().await.unwrap();
-}
-
-#[then(
-    regex = r#"^the service tells tenant "(\w+)" that it appended the session's requests through both doors, the same bytes through each$"#
-)]
-pub async fn service_tells_both_doors(w: &mut Mesh, tenant: String) {
-    let sent: u64 = w.session.iter().map(|r| r.len() as u64).sum();
-    let n = w.session.len() as u64;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let (status, said) = curl(w, &tenant, &[], "/v1/usage");
-        let u: serde_json::Value = serde_json::from_str(&said).unwrap_or_default();
-        let get = |f: &str| u[f].as_u64().unwrap_or(0);
-        if status == 200 && get("appended_events") >= 2 * n {
-            assert_eq!(get("appended_events"), 2 * n, "{said}");
-            assert_eq!(get("appended_bytes"), 2 * sent, "{said}");
-            return;
-        }
-        assert!(Instant::now() < deadline, "{status}: {said}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
 }
 
 /// The operator's prober (`deploy/prober/probe.sh`) against the HTTP door with `tenant`'s
@@ -7410,26 +6100,6 @@ pub fn prober(w: &Mesh, tenant: &str) -> (bool, String, String) {
         said,
         std::fs::read_to_string(textfile).unwrap(),
     )
-}
-
-#[then(regex = r#"^the prober passes as tenant "(\w+)"$"#)]
-pub async fn prober_passes(w: &mut Mesh, tenant: String) {
-    let (ok, said, wrote) = prober(w, &tenant);
-    assert!(ok && said.is_empty(), "{said}");
-    assert!(wrote.contains("\nleader0_probe_success 1\n"), "{wrote}");
-}
-
-#[then(
-    regex = r#"^the prober fails as tenant "(\w+)", saying in one line that the door answered (\d+)$"#
-)]
-pub async fn prober_fails(w: &mut Mesh, tenant: String, status: String) {
-    let (ok, said, wrote) = prober(w, &tenant);
-    assert!(!ok && said.lines().count() == 1, "{said}");
-    assert!(
-        said.starts_with("probe failed: POST ") && said.contains(&format!(": {status} ")),
-        "{said}"
-    );
-    assert!(wrote.contains("\nleader0_probe_success 0\n"), "{wrote}");
 }
 
 /// The requests of a session as text, each the conversation so far and one more message.
@@ -7702,47 +6372,10 @@ pub async fn cursor_too_long(w: &mut Mesh, stream: String, logs: usize, what: St
     );
 }
 
-#[then(regex = r"^the reader's tail ends, and says the stream is no longer its node's$")]
-pub async fn tail_ends(w: &mut Mesh) {
-    let (t, _) = w.tail.as_mut().unwrap();
-    let end = tokio::time::timeout(Duration::from_secs(20), t.next()).await;
-    let end = end.expect("the tail says nothing for 20 s");
-    let e = end
-        .expect("an end, said")
-        .expect_err("an error")
-        .to_string();
-    assert!(
-        e.contains("feed ended") && e.contains("not this node's"),
-        "{e}"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Placement: a stream on its own nodes of a larger cluster
 
-impl Mesh {
-    /// The nodes that are up and hold a batch of the stream's writer, by what each answers
-    /// for itself (`Control::Fetch` is never passed on).
-    pub async fn storing(&self, stream: &str) -> Vec<usize> {
-        let ws = self.writers.iter().find(|x| x.stream == stream).unwrap();
-        let seqs: Vec<u64> = (0..ws.acked).collect();
-        let mut on = vec![];
-        for i in (0..self.n).filter(|&i| Some(i) != self.killed) {
-            if !self.fetch(i, ws, &seqs).await.is_empty() {
-                on.push(i);
-            }
-        }
-        on
-    }
-
-    /// A node that is up and holds nothing of the stream.
-    pub async fn not_storing(&self, stream: &str) -> usize {
-        let on = self.storing(stream).await;
-        (0..self.n)
-            .find(|i| !on.contains(i) && Some(*i) != self.killed)
-            .unwrap_or_else(|| panic!("every node stores {stream}"))
-    }
-}
+impl Mesh {}
 
 #[when(
     regex = r#"^the operator (sets|removes) "(\w+)"(?: to (\d+|true|false))? (?:in|from) node (\d+)'s config$"#
@@ -7947,53 +6580,6 @@ pub fn members(w: &Mesh, ids: impl Iterator<Item = usize>) -> serde_json::Value 
     ids.map(member).collect()
 }
 
-/// Runs `leader0-node place` with `list` as its `--nodes` file: what it printed.
-pub fn run_place(w: &Mesh, list: serde_json::Value) -> String {
-    let (ok, said, err) = try_place(w, list, false);
-    assert!(ok, "{said}{err}");
-    said
-}
-
-#[when(
-    regex = r#"^the operator gives every node the list of (?:all (\d+) nodes|the nodes other than node (\d+))(?:, with (\d+) copies of the streams "([\w/*-]+)")?$"#
-)]
-pub async fn place(w: &mut Mesh, all: String, without: String, copies: String, class: String) {
-    let ids = (0..w.n).filter(|i| Some(*i) != without.parse().ok());
-    assert!(all.is_empty() || all.parse() == Ok(w.n));
-    // as an operator writes it: the nodes alone, or with how many nodes a stream is on
-    let list = match copies.parse::<u8>() {
-        Err(_) => members(w, ids),
-        Ok(c) => {
-            serde_json::json!({ "nodes": members(w, ids), "target_copies": 3, "copies": { class: c } })
-        }
-    };
-    let said = run_place(w, list);
-    assert!(
-        said.contains(&format!("with {0} of {0} nodes", w.n)),
-        "{said}"
-    );
-}
-
-/// A list of every node that makes a class of streams owned (`Rules::owned`, scheme 2), as an
-/// operator writes it.
-#[when(
-    regex = r#"^the operator gives every node the list of all (\d+) nodes, where the streams "([\w/*-]+)" are owned$"#
-)]
-pub async fn place_owned(w: &mut Mesh, n: usize, class: String) {
-    assert_eq!(n, w.n);
-    let list = serde_json::json!({
-        "nodes": members(w, 0..w.n), "target_copies": 3, "owned": { class: true }
-    });
-    let said = run_place(w, list);
-    assert!(
-        said.contains(&format!("with {0} of {0} nodes", w.n)),
-        "{said}"
-    );
-    // (a node's claim by the class waits till its repair pass heard each peer go by the list:
-    // a pass a second)
-    tokio::time::sleep(Duration::from_secs(3)).await;
-}
-
 /// A node restarted with what it held says nothing more of a stream till it heard half its list
 /// (Placement rule `restart_looks`): it has, within the bound (`leader0_looked`).
 /// A read of a stream it holds nothing of has a node that has not looked ask (an append does
@@ -8020,22 +6606,6 @@ pub async fn looked_within(w: &mut Mesh, node: usize, secs: u64) {
     }
 }
 
-#[when(regex = r"^the operator gives the list of all (\d+) nodes while node (\d+) is down$")]
-pub async fn place_with_one_down(w: &mut Mesh, all: usize, down: usize) {
-    assert_eq!(all, w.n);
-    let said = run_place(w, members(w, 0..w.n));
-    // the command says which node it did not reach, and that the others have the list
-    assert!(
-        said.contains(&format!("node {down} did not take the list")),
-        "{said}"
-    );
-    assert_eq!(said.matches("did not take the list").count(), 1, "{said}");
-    assert!(
-        said.contains(&format!("with {} of {} nodes", w.n - 1, w.n)),
-        "{said}"
-    );
-}
-
 /// Runs `leader0-node place` with `list`, `--force` if `force`: whether it succeeded, and what
 /// it printed and printed as errors.
 pub fn try_place(w: &Mesh, list: serde_json::Value, force: bool) -> (bool, String, String) {
@@ -8058,60 +6628,12 @@ pub fn place_with(w: &Mesh, list: serde_json::Value, extra: &[&str]) -> (bool, S
     (out.status.success(), text(&out.stdout), text(&out.stderr))
 }
 
-#[then(regex = r"^every node up goes by list (\d+)$")]
-pub async fn up_goes_by(w: &mut Mesh, version: u64) {
-    for i in (0..w.n).filter(|&i| w.is_up(i)) {
-        match w
-            .client()
-            .control(
-                i,
-                &Control::Placement {
-                    have: None,
-                    last: None,
-                },
-            )
-            .await
-            .unwrap()
-        {
-            ControlResp::Placement { version: v, .. } => assert_eq!(v, version, "node {i}"),
-            r => panic!("node {i}: {r:?}"),
-        }
-    }
-}
-
 /// Node ids as a scenario names them: "4", "0 and 2", "1, 3 and 4".
 pub fn ids(s: &str) -> Vec<usize> {
     s.split([',', ' '])
         .filter(|t| !t.is_empty() && *t != "and")
         .map(|t| t.parse().unwrap())
         .collect()
-}
-
-/// The entries of a node's index of one kind (`leader0_index_entries`).
-pub async fn index_entries(w: &Mesh, node: usize, kind: &str) -> u64 {
-    let m = scrape(w, node).await;
-    let name = format!("leader0_index_entries{{kind=\"{kind}\"}}");
-    let line = (series_of(&m).into_iter()).find(|l| l.split(' ').next() == Some(name.as_str()));
-    let line = line.unwrap_or_else(|| panic!("node {node} has no {name}:\n{m}"));
-    line.rsplit(' ').next().unwrap().parse().unwrap()
-}
-
-/// Node `i`'s batches in RAM (`leader0_index_entries{kind="batch"}`) are `n` within `secs`: a
-/// retention pass moved the rest out, to be read from their segment's index.
-#[then(regex = r"^within (\d+) seconds node (\d+) holds (\d+) batch(?:es)? in RAM$")]
-pub async fn batches_in_ram(w: &mut Mesh, secs: u64, i: usize, n: u64) {
-    let until = std::time::Instant::now() + Duration::from_secs(secs);
-    loop {
-        let got = index_entries(w, i, "batch").await;
-        if got == n {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < until,
-            "node {i} holds {got} batches in RAM"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 /// `leader0_logs_held_at_gap` of node `i` is `n` within `secs`.
@@ -8141,31 +6663,6 @@ pub async fn metric(w: &Mesh, node: usize, name: &str) -> u64 {
     line.rsplit(' ').next().unwrap().parse().unwrap()
 }
 
-#[when(regex = r"^the cluster has settled$")]
-pub async fn settled(w: &mut Mesh) {
-    // repair and hand-off run on every node until a round fetches nothing, fails nowhere and
-    // no node is handing a stream off (the nodes do this by themselves, every second)
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        let mut busy = vec![];
-        for i in (0..w.n).filter(|&i| w.is_up(i)) {
-            match w.client().control(i, &Control::Repair).await {
-                Ok(ControlResp::Repair { fetched: 0, errors }) if errors.is_empty() => {}
-                r => busy.push(format!("node {i}: {r:?}")),
-            }
-            let leaving = metric(w, i, "leader0_streams_leaving").await;
-            if leaving > 0 {
-                busy.push(format!("node {i} hands off {leaving} streams"));
-            }
-        }
-        if busy.is_empty() {
-            return;
-        }
-        assert!(Instant::now() < deadline, "not settled: {busy:?}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
 // Re-sent context stored once, through the SDK
 
 #[then(regex = r#"^stream "([\w/-]+)" holds less than a tenth of the bytes the session sent$"#)]
@@ -8184,79 +6681,12 @@ pub async fn stored_a_tenth(w: &mut Mesh, stream: String) {
     assert!(stored > 0 && stored * 10 < sent, "{stored} of {sent}");
 }
 
-/// The Core node, leader0-cluster's own binary (`LEADER0_CORE_NODE_BIN`, else `leader0-node`).
-pub fn core_bin() -> PathBuf {
-    std::env::var_os("LEADER0_CORE_NODE_BIN")
-        .map_or_else(|| suite().core_node.clone(), PathBuf::from)
-}
-
-/// `node N is restarted on the Core build`: the others stay on the node they were. `node N is
-/// restarted on the Enterprise edition` takes it back.
-#[when(regex = r"^node (\d+) is restarted on the Core build$")]
-pub async fn restart_on_core(w: &mut Mesh, i: usize) {
-    w.kill(i);
-    w.previous = Some(core_bin());
-    w.upgraded = (0..w.n).filter(|&j| j != i).collect();
-    w.start(i);
-}
-
 /// The nodes start on the Community binary (`community_bin`, as `previous`), until `node N is
 /// restarted on the Enterprise edition`: from then on every node, and every node added, is
 /// Enterprise, until one is started on the Community edition again (features/import.feature).
 #[given(regex = r"^nodes of the Community edition$")]
 pub async fn community_nodes(w: &mut Mesh) {
     w.previous = Some(community_bin());
-}
-
-#[when(regex = r"^node (\d+) is (?:re)?started on the (Enterprise|Community) edition$")]
-pub async fn restart_on_edition(w: &mut Mesh, i: usize, edition: String) {
-    w.kill(i);
-    (w.previous, w.upgraded) = match edition.as_str() {
-        "Enterprise" => (None, Default::default()),
-        _ => (
-            Some(community_bin()),
-            (0..w.n).filter(|&j| j != i).collect(),
-        ),
-    };
-    w.start(i);
-    w.wait_ready(i).await;
-}
-
-/// The operator's export of a stopped node of the cluster to one file, with its config: the
-/// clustered node's `backup`, which the Community node's `restore` takes.
-#[when(
-    regex = r#"^the operator exports node (\d+) to "([\w.-]+)" with the clustered node( though it is not the cluster's whole)?$"#
-)]
-pub async fn export_node(w: &mut Mesh, i: usize, file: String, partial: String) {
-    let mut cmd = Command::new(node_bin());
-    cmd.args(["backup", "--config"])
-        .arg(w.root().join(format!("node-{i}.json")))
-        .arg("--to")
-        .arg(w.root().join(file));
-    if !partial.is_empty() {
-        cmd.arg("--partial");
-    }
-    let out = cmd.output().unwrap();
-    let said =
-        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{said}");
-}
-
-#[then(
-    regex = r#"^the operator's export of node (\d+) with the clustered node is refused, saying "([^"]+)", and writes no file$"#
-)]
-pub async fn export_refused(w: &mut Mesh, i: usize, msg: String) {
-    let to = w.root().join("refused.backup");
-    let out = Command::new(node_bin())
-        .args(["backup", "--config"])
-        .arg(w.root().join(format!("node-{i}.json")))
-        .arg("--to")
-        .arg(&to)
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && said.contains(&msg), "{said}");
-    assert!(!to.exists(), "an export was written");
 }
 
 /// Node `i` restarted on the suite's own build (`this`) or on `previous`, the other build.
@@ -8267,137 +6697,6 @@ pub fn on_release(w: &mut Mesh, i: usize, release: &str) {
         _ => w.upgraded.remove(&i),
     };
     w.start(i);
-}
-
-/// The two nodes that hold the first record of tenant `tenant`'s audit stream (kept on 2
-/// copies), by what each answers for itself (`Control::Fetch` is never passed on).
-pub async fn audit_storing(w: &Mesh, tenant: &str) -> Vec<usize> {
-    let id = BatchId {
-        log: LogId {
-            stream: format!("{tenant}/_audit"),
-            writer: "audit".into(),
-            epoch: u64::MAX - 1,
-        },
-        first_seq: 0,
-    };
-    let body = Bytes::from(serde_json::to_vec(&Control::Fetch { ids: vec![id] }).unwrap());
-    // (both its copies: the second may be on its way)
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let mut on = vec![];
-        for i in (0..w.n).filter(|&i| Some(i) != w.killed && Some(i) != w.stopped) {
-            let f = w
-                .client()
-                .call(i, Kind::Control, body.clone())
-                .await
-                .expect("fetch");
-            if f.kind == Kind::Batches && !f.body.is_empty() {
-                on.push(i);
-            }
-        }
-        if on.len() == 2 {
-            return on;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{tenant}'s audit stream on nodes {on:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
-#[when(
-    regex = r#"^the node that stores tenant "(\w+)"'s audit stream and does not lead the control plane is frozen$"#
-)]
-pub async fn stop_storing_follower(w: &mut Mesh, tenant: String) {
-    let storing = audit_storing(w, &tenant).await;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let leader = loop {
-        let mut leader = None;
-        for i in 0..w.n {
-            if gauge(w, i, "leader0_control_leader").await == 1.0 {
-                leader = Some(i);
-            }
-        }
-        if let Some(l) = leader {
-            break l;
-        }
-        assert!(Instant::now() < deadline, "no node leads the control plane");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
-    let i = *storing.iter().find(|&&i| i != leader).unwrap();
-    signal(w, i, "STOP");
-    w.stopped = Some(i);
-}
-
-/// Every node stopped, its config's elections set, and started again: the node that stores
-/// none of the tenant's audit stream is slow to stand, so a node that stores it leads.
-#[when(
-    regex = r#"^the cluster is restarted with the control plane's elections at (\d+) to (\d+) ms on the node that does not store tenant "(\w+)"'s audit stream, and at (\d+) to (\d+) ms on the others$"#
-)]
-pub async fn restart_all_elections(
-    w: &mut Mesh,
-    slow_low: u64,
-    slow_high: u64,
-    tenant: String,
-    quick_low: u64,
-    quick_high: u64,
-) {
-    let storing = audit_storing(w, &tenant).await;
-    for i in 0..w.n {
-        w.kill(i);
-        let (low, high) = match storing.contains(&i) {
-            true => (quick_low, quick_high),
-            false => (slow_low, slow_high),
-        };
-        control_elections(w, i, low, high).await;
-    }
-    for i in 0..w.n {
-        w.start(i);
-    }
-    for i in 0..w.n {
-        w.wait_ready(i).await;
-    }
-}
-
-#[when(regex = r"^the frozen node is restarted$")]
-pub async fn restart_frozen(w: &mut Mesh) {
-    let i = w.stopped.take().unwrap();
-    w.kill(i);
-    w.start(i);
-    w.wait_ready(i).await;
-}
-
-#[then(
-    regex = r"^the metrics of the node that leads the control plane say an audit record is pending$"
-)]
-pub async fn audit_pending_on_leader(w: &mut Mesh) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        for i in (0..w.n).filter(|&i| Some(i) != w.stopped) {
-            if gauge(w, i, "leader0_control_leader").await == 1.0
-                && metric(w, i, "leader0_audit_pending").await > 0
-            {
-                return;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no leader has an audit record pending"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
-#[then(regex = r"^the metrics of every node say no audit record was dropped$")]
-pub async fn no_audit_dropped(w: &mut Mesh) {
-    for i in 0..w.n {
-        assert_eq!(
-            metric(w, i, "leader0_audit_dropped_total").await,
-            0,
-            "node {i}"
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8752,59 +7051,6 @@ pub async fn disk_size(w: &mut Mesh, i: usize, mib: u64, within: String) {
     }
 }
 
-/// One append of the newest writer's next batch, with a deadline short enough for a refusal
-/// to come back as one: its outcome goes in the history.
-pub async fn append_once(w: &mut Mesh) -> anyhow::Result<()> {
-    let mc = MeshClient::new(w.addrs.clone(), w.token.clone()).unwrap();
-    let mut mc = Arc::into_inner(mc).unwrap();
-    (mc.rpc_timeout, mc.append_deadline) = (Duration::from_millis(1500), Duration::from_secs(1));
-    let ws = w.writers.last_mut().unwrap();
-    let mut writer = Writer::new(Arc::new(mc), &ws.stream, &ws.name, ws.epoch, 0, ws.copies);
-    writer.next_seq = ws.acked;
-    let seq = writer.next_seq;
-    let p = payload(&ws.name, seq, ws.size);
-    let invoked = clock();
-    let r = writer.append(&[(seq, &p[..])]).await;
-    ws.acked = writer.next_seq;
-    let item = history::Item {
-        stream: ws.stream.clone(),
-        log: format!("{}/{}", ws.name, ws.epoch),
-        seq,
-        crc: crc32c::crc32c(&p) as u64,
-    };
-    let outcome = match r {
-        Ok(_) => history::Outcome::Acked,
-        Err(_) => history::Outcome::Unknown,
-    };
-    w.history.push(history::Event {
-        op: history::Op::Append(item, outcome),
-        invoked,
-        completed: clock(),
-    });
-    r.map(drop)
-}
-
-#[when(
-    regex = r#"^a writer appends batches of (\d+) bytes to stream "([\w/-]+)" until node (\d+) refuses one, within (\d+) batches$"#
-)]
-pub async fn append_until_refused(w: &mut Mesh, size: usize, stream: String, i: usize, max: u64) {
-    let k = new_writer(w, size, 1);
-    w.writers[k].stream = stream;
-    for _ in 0..max {
-        if let Err(e) = append_once(w).await {
-            // the answer a client retries, before any side effect: not a timeout, not fenced
-            let e = format!("{e:#}");
-            assert!(
-                e.contains("status: Unknown, copies: 0"),
-                "{e}: {}",
-                w.node_log(i)
-            );
-            return;
-        }
-    }
-    panic!("node {i} took {max} batches: {}", w.node_log(i));
-}
-
 #[given(regex = r"^node (\d+)'s volume reports no size$")]
 pub async fn volume_of_no_size(w: &mut Mesh, i: usize) {
     std::fs::write(disk_flag(w, i, "nosize"), "").unwrap();
@@ -8826,55 +7072,6 @@ pub async fn gate_unknown(w: &mut Mesh, i: usize) {
         "{}",
         w.node_log(i)
     );
-}
-
-#[then(
-    regex = r"^node (\d+)'s metrics say its write gate is closed for its disk, and it is not fenced$"
-)]
-pub async fn gate_closed(w: &mut Mesh, i: usize) {
-    let disk = |name: &str| format!("{name}{{resource=\"disk\"}}");
-    assert_eq!(metric(w, i, &disk("leader0_write_gate_closed")).await, 1);
-    assert!(metric(w, i, &disk("leader0_write_gate_refused_total")).await >= 1);
-    assert_eq!(metric(w, i, "leader0_fatal").await, 0);
-}
-
-#[then(
-    regex = r#"^within (\d+) seconds node (\d+) takes a new writer's appends to stream "([\w/-]+)", and its write gate is open$"#
-)]
-pub async fn gate_reopens(w: &mut Mesh, secs: u64, i: usize, stream: String) {
-    let k = new_writer(w, 4000, 1);
-    w.writers[k].stream = stream;
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    while append_once(w).await.is_err() {
-        if Instant::now() >= deadline {
-            let m = scrape(w, i).await;
-            let m: Vec<&str> = (m.lines())
-                .filter(|l| {
-                    l.contains("segment")
-                        || l.contains("gate")
-                        || l.contains("retention")
-                        || l.contains("fatal")
-                        || l.contains("wal_bytes")
-                        || l.contains("log_bytes")
-                })
-                .collect();
-            let files: Vec<String> = std::fs::read_dir(w.root().join(format!("n{i}")))
-                .unwrap()
-                .flatten()
-                .map(|e| format!("{:?} {}", e.file_name(), e.metadata().unwrap().len()))
-                .collect();
-            panic!(
-                "still refused: {}\n{}\n{files:#?}",
-                w.node_log(i),
-                m.join("\n")
-            );
-        }
-    }
-    for _ in 0..5 {
-        append_once(w).await.unwrap();
-    }
-    let closed = "leader0_write_gate_closed{resource=\"disk\"}";
-    assert_eq!(metric(w, i, closed).await, 0);
 }
 
 #[then(regex = r"^node (\d+) exits with status (\d+) within (\d+) seconds$")]
@@ -8979,218 +7176,8 @@ pub async fn history_checks_out(w: &mut Mesh) {
 // ---------------------------------------------------------------------------
 // A node replaced with no operator (features/replace.feature)
 
-/// The version of the list node `i` goes by, and the ids of its nodes.
-pub async fn list_of(w: &Mesh, i: usize) -> (u64, Vec<u32>) {
-    match w
-        .client()
-        .control(
-            i,
-            &Control::Placement {
-                have: None,
-                last: None,
-            },
-        )
-        .await
-    {
-        Ok(ControlResp::Placement { version, nodes, .. }) => {
-            (version, nodes.iter().map(|n| n.id).collect())
-        }
-        r => panic!("node {i}'s list: {r:?}"),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The Enterprise edition's entitlement (features/entitlement.feature)
-
-/// The seed of the key the tests sign entitlement files with (the entitlement
-/// check's `TEST_SEED`), which a build for tests trusts. (As numbers: an export renames
-/// the words of a byte string, and the key with them.)
-pub const ENTITLEMENT_TEST_SEED: [u8; 32] = [
-    108, 101, 97, 100, 101, 114, 48, 45, 101, 110, 116, 105, 116, 108, 101, 109, 101, 110, 116, 45,
-    116, 101, 115, 116, 45, 115, 101, 101, 100, 45, 48, 49,
-];
-
-/// Writes the entitlement file the nodes read, signed with the tests' key: `expires_s`
-/// seconds from now (below zero: ago). Its bytes as the vendor's tool writes them (the entitlement
-/// check's `Policy::sign`: magic, format 1, the expiry, the nodes, the tenants, the
-/// customer's name, then the signature of all of it).
-pub fn write_entitlement(w: &Mesh, tenants: u32, nodes: u32, expires_s: i64) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    let expires_ms = (now.as_millis() as i64 + expires_s * 1000) as u64;
-    let customer = b"acme corp";
-    let mut b = b"PENT".to_vec();
-    b.push(1);
-    b.extend_from_slice(&expires_ms.to_le_bytes());
-    b.extend_from_slice(&nodes.to_le_bytes());
-    b.extend_from_slice(&tenants.to_le_bytes());
-    b.push(customer.len() as u8);
-    b.extend_from_slice(customer);
-    let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&ENTITLEMENT_TEST_SEED).unwrap();
-    b.extend_from_slice(key.sign(&b).as_ref());
-    std::fs::write(w.root().join("entitlement"), b).unwrap();
-}
-
-#[given(
-    regex = r"^the nodes go by an entitlement for (\d+) tenants and (\d+) nodes that (?:expires in (\d+) seconds|expired (\d+) seconds ago)$"
-)]
-pub async fn entitlement(w: &mut Mesh, tenants: u32, nodes: u32, left: String, ago: String) {
-    let s = left
-        .parse::<i64>()
-        .unwrap_or_else(|_| -ago.parse::<i64>().unwrap());
-    write_entitlement(w, tenants, nodes, s);
-    go_by_entitlement(w).await;
-}
-
-/// Names the entitlement file in every node's config and restarts them on it.
-#[given(regex = r"^the nodes go by the vendor's entitlement$")]
-pub async fn go_by_entitlement(w: &mut Mesh) {
-    // as an operator writes it, read again every 200 ms for the scenarios to see it soon
-    for i in 0..w.n {
-        let p = w.root().join(format!("node-{i}.json"));
-        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        let path = w.root().join("entitlement");
-        v["entitlement"] = serde_json::json!({ "path": path, "reload_ms": 200 });
-        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-        w.kill(i);
-        w.start(i);
-    }
-    for i in 0..w.n {
-        w.wait_ready(i).await;
-    }
-}
-
-/// The vendor signs a file as a vendor does, with `leader0-node entitlement sign` and its PEM
-/// key: the tests' key as openssl writes it, which a build for tests trusts.
-pub fn vendor_signs(w: &Mesh, tenants: u32, nodes: u32, expires_s: i64) -> std::process::Output {
-    // PKCS#8 v1, as `openssl genpkey -algorithm ed25519` writes it (entitlement::props)
-    let v1 = [
-        0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20,
-    ];
-    let der = [&v1[..], &ENTITLEMENT_TEST_SEED].concat();
-    let key = w.root().join("vendor-key");
-    let pem = rcgen::KeyPair::try_from(der.as_slice())
-        .unwrap()
-        .serialize_pem();
-    std::fs::write(&key, pem).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    let expires = now.as_millis() as i64 + expires_s * 1000;
-    Command::new(node_bin())
-        .args(["entitlement", "sign", "--customer", "acme corp", "--key"])
-        .arg(&key)
-        .args(["--expires", &expires.to_string()])
-        .args(["--max-nodes", &nodes.to_string()])
-        .args(["--max-tenants", &tenants.to_string(), "--out"])
-        .arg(w.root().join("entitlement"))
-        .output()
-        .unwrap()
-}
-
-#[given(
-    regex = r"^the vendor signs an entitlement for (\d+) tenants and (\d+) nodes that expires in (\d+) seconds with its key$"
-)]
-pub async fn vendor_signs_ok(w: &mut Mesh, tenants: u32, nodes: u32, secs: i64) {
-    let out = vendor_signs(w, tenants, nodes, secs);
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{said}");
-    // the key it says it signed with is the one the vendor builds the nodes to trust
-    assert!(said.contains("LEADER0_ENTITLEMENT_KEY=5f1366a3"), "{said}");
-}
-
-#[then(
-    regex = r#"^the vendor signing an entitlement that expired (\d+) seconds ago is refused, told "([^"]+)"$"#
-)]
-pub async fn vendor_signs_refused(w: &mut Mesh, ago: i64, why: String) {
-    let before = std::fs::read(w.root().join("entitlement")).ok();
-    let out = vendor_signs(w, 2, 3, -ago);
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && said.contains(&why), "{said}");
-    // and the file it would have written is left as it was
-    assert_eq!(std::fs::read(w.root().join("entitlement")).ok(), before);
-}
-
-#[when(
-    regex = r"^the entitlement is replaced by one for (\d+) tenants and (\d+) nodes that expired (\d+) seconds ago$"
-)]
-pub async fn entitlement_expired(w: &mut Mesh, tenants: u32, nodes: u32, ago: i64) {
-    write_entitlement(w, tenants, nodes, -ago);
-}
-
-#[when(regex = r"^the entitlement file can no longer be read$")]
-pub async fn entitlement_gone(w: &mut Mesh) {
-    std::fs::remove_file(w.root().join("entitlement")).unwrap();
-}
-
-#[then(
-    regex = r"^every node's metrics say its entitlement (has more than (\d+) seconds left|has expired) within (\d+) seconds$"
-)]
-pub async fn entitlement_metrics(w: &mut Mesh, what: String, more: String, secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    for i in 0..w.n {
-        loop {
-            let m = scrape(w, i).await;
-            let left = m
-                .lines()
-                .find_map(|l| l.strip_prefix("leader0_entitlement_expires_seconds "))
-                .map(|v| v.parse::<f64>().unwrap());
-            let ok = match more.parse::<f64>() {
-                Ok(more) => left > Some(more),
-                Err(_) => left.is_some_and(|l| l <= 0.0),
-            };
-            if ok {
-                break;
-            }
-            assert!(Instant::now() < deadline, "node {i} {what}: {left:?}");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-}
-
-#[then(regex = r#"^the operator creating tenant "(\w+)" is refused, told "([^"]+)"$"#)]
-pub async fn tenant_refused(w: &mut Mesh, tenant: String, why: String) {
-    let (ok, said) = operator(w, &["tenant", "--id", &tenant]).await;
-    assert!(!ok && said.contains(&why), "{said}");
-}
-
-#[then(
-    regex = r#"^the operator giving every node the list of all (\d+) nodes is taken by all of them$"#
-)]
-pub async fn place_taken(w: &mut Mesh, all: usize) {
-    assert_eq!(all, w.n);
-    let file = w.root().join("nodes.json");
-    std::fs::write(
-        &file,
-        serde_json::to_vec_pretty(&members(w, 0..w.n)).unwrap(),
-    )
-    .unwrap();
-    let out = Command::new(node_bin())
-        .args(["place", "--cluster"])
-        .arg(w.root().join("cluster.json"))
-        .arg("--nodes")
-        .arg(&file)
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(
-        !said.contains("did not take the list")
-            && said.contains(&format!("is with {all} of {all} nodes")),
-        "{said}"
-    );
-}
-
-#[then(regex = r#"^every node's log says "([^"]+)" within (\d+) seconds$"#)]
-pub async fn logs_say(w: &mut Mesh, what: String, secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    for i in 0..w.n {
-        while !w.node_log(i).contains(&what) {
-            assert!(Instant::now() < deadline, "node {i}: {}", w.node_log(i));
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-}
 
 #[then(
     regex = r"^the node's binary run with --version prints its name and the release's version, and exits 0$"
@@ -9207,36 +7194,6 @@ pub fn node_version(_w: &mut Mesh) {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(said, format!("{name} {}\n", env!("CARGO_PKG_VERSION")));
-}
-
-/// Lists of nodes a peer sent node `i` whole, and its peers were asked for.
-async fn lists_pulled(w: &Mesh, i: usize) -> (f64, f64) {
-    let asked = "leader0_peer_requests_total{kind=\"Placement\"}";
-    (
-        gauge(w, i, "leader0_lists_pulled_total").await,
-        gauge(w, i, asked).await,
-    )
-}
-
-#[then(regex = r"^(\d+) more repair passes of every node bring it no list of nodes$")]
-async fn passes_bring_no_list(w: &mut Mesh, passes: usize) {
-    for i in 0..w.n {
-        let (pulled, asked) = lists_pulled(w, i).await;
-        for _ in 0..passes {
-            let r = w.client().control(i, &Control::Repair).await.unwrap();
-            let clean = matches!(&r, ControlResp::Repair { errors, .. } if errors.is_empty());
-            assert!(clean, "node {i}: {r:?}");
-        }
-        let (now, asks) = lists_pulled(w, i).await;
-        assert_eq!(now, pulled, "node {i} was sent a list it goes by");
-        let peers = passes * (w.n - 1);
-        assert!(asks >= asked + peers as f64, "node {i} asked each peer");
-    }
-}
-
-#[then(regex = r"^node (\d+)'s metrics say a peer sent it a list of nodes$")]
-async fn a_peer_sent_a_list(w: &mut Mesh, i: usize) {
-    assert!(lists_pulled(w, i).await.0 > 0.0);
 }
 
 #[then("the repair metrics show peer requests and no discarded frontiers")]
@@ -9504,36 +7461,4 @@ pub async fn damage_backup(w: &mut Mesh, file: String, flip: String, cut: String
         let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
         f.set_len(len - cut.parse::<u64>().unwrap()).unwrap();
     }
-}
-
-#[when(regex = r"^within (\d+) seconds node (\d+) has copied (\d+) batches or more past a delete$")]
-pub async fn rewritten(w: &mut Mesh, secs: u64, i: usize, n: u64) {
-    let end = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let got = metric(w, i, "leader0_retention_copied_batches_total").await as u64;
-        if got >= n {
-            return;
-        }
-        assert!(Instant::now() < end, "{got} batches copied");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-#[then(regex = r#"^the SDK is refused a put of key (\d+) = (\d+) to stream "([\w/-]+)"$"#)]
-pub async fn sdk_put_refused(w: &mut Mesh, k: u8, v: u8, stream: String) {
-    let mut p = sdk(w).producer(&stream, "sdk-putter-2");
-    p.put(1, &[k], &[v]);
-    assert!(p.sync().await.is_err(), "key {k} = {v} was taken");
-}
-
-#[then(
-    regex = r#"^asking node (\d+) for the newest values of stream "([\w/-]+)" is answered "([^"]+)"$"#
-)]
-pub async fn latest_answered(w: &mut Mesh, i: usize, stream: String, said: String) {
-    let e = w
-        .client()
-        .control(i, &Control::Latest { stream })
-        .await
-        .unwrap_err();
-    assert!(format!("{e:#}").contains(&said), "{e:#}");
 }

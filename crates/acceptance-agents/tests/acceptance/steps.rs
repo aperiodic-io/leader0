@@ -18,14 +18,19 @@ pub struct MessageParts(pub Vec<Vec<u8>>);
 
 /// The agents' build's settings of a stream class (`Suite::class`): an extents class, for one a
 /// step named (`stream S is to be an extents class`), for sessions and for the gateway's spans, which the
-/// gateway stores encoded; kept an hour unless the step said how long.
+/// gateway stores encoded; on the old engine kept an hour unless the step said how long.
 pub fn extents_class(ext: &Ext, class: &str, named: &str, settings: &mut serde_json::Value) {
     let listed = ext
         .peek::<ExtentsClasses>()
         .is_some_and(|c| c.0.iter().any(|x| x == class));
     if listed || named == "sessions under" || named == "spans" {
         settings["extents"] = true.into();
-        if settings["retention_ms"].is_null() {
+        // (the old engine's extents class is kept for an age, an hour unless the step said how
+        // long; a cell keeps one whole and refuses an age: its node is `leader0-node`)
+        let old = node_bin()
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("leader0-node-single"));
+        if old && settings["retention_ms"].is_null() {
             settings["retention_ms"] = 3_600_000.into();
         }
     }

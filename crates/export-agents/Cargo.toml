@@ -11,7 +11,6 @@ publish = false
 [dependencies]
 leader0-export = { path = "../export", features = ["export"] }
 leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
-leader0-wire-agents = { path = "../wire-agents" }
 anyhow = "1"
 bytes = "1"
 tracing = "0.1"

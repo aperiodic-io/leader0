@@ -133,7 +133,7 @@ pub fn post_encoded(w: &Mesh, stream: &str, tenant: &str) {
 )]
 pub async fn http_posts_encoded(w: &mut Mesh, calls: usize, stream: String, tenant: String) {
     w.session = text_session(calls);
-    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut enc = leader0_wire::extents::Encoder::new(Default::default());
     // (one writer log of the client's; an event this small is one chunk, one sequence)
     w.ext.get::<Encoded>().0 = (w.session.iter().enumerate())
         .map(|(seq, e)| {
@@ -189,11 +189,11 @@ pub async fn http_refuses(
         "append" => &["-X", "POST", "--data-binary", "x"],
         // one key, first with one event's bytes and then with another's
         "conflicting append" => {
-            let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+            let mut enc = leader0_wire::extents::Encoder::new(Default::default());
             std::fs::write(&file, enc.encode(0, b"first").unwrap()).unwrap();
             let (got, said) = curl(w, &tenant, &encoded, &path);
             assert_eq!(got, 200, "{said}");
-            let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+            let mut enc = leader0_wire::extents::Encoder::new(Default::default());
             std::fs::write(&file, enc.encode(0, b"other").unwrap()).unwrap();
             &encoded
         }
@@ -209,21 +209,6 @@ pub async fn http_refuses(
             "{said}"
         );
     }
-}
-
-/// A node the gateway does not ask first: it is one the node that takes a request asks.
-#[when(regex = r#"^a node the gateway does not ask first about stream "([\w/-]+)" is frozen$"#)]
-pub async fn freeze_another(w: &mut Mesh, stream: String) {
-    let first = leader0_gateway::frames::preferred(&stream, w.n);
-    signal(w, (first + 1) % w.n, "STOP");
-}
-
-/// Sent once: `the tenant deletes` sends it again until it is answered.
-#[when(regex = r#"^the tenant "(\w+)" deletes stream "([\w/-]+)" with one request$"#)]
-pub async fn delete_once(w: &mut Mesh, tenant: String, stream: String) {
-    let c = Control::Delete { stream };
-    let r = w.tenants[&tenant].control(0, &c).await;
-    assert!(r.expect("the delete's answer").deleted().is_some());
 }
 
 /// The answer of the tenant's append, sent again.
@@ -276,25 +261,6 @@ pub async fn told_stored(w: &mut Mesh) {
 #[when(regex = r#"^the node the gateway asks first about stream "([\w/-]+)" is frozen$"#)]
 pub async fn freeze_gateway_first(w: &mut Mesh, stream: String) {
     signal(w, leader0_gateway::frames::preferred(&stream, w.n), "STOP");
-}
-
-#[when(
-    regex = r#"^node (\d+), the one the gateway asks first about stream "([\w/-]+)", is stopped$"#
-)]
-pub async fn stop_gateway_first(w: &mut Mesh, i: usize, stream: String) {
-    assert_eq!(i, leader0_gateway::frames::preferred(&stream, w.n));
-    w.kill(i);
-}
-
-#[then(
-    regex = r#"^every node but the one the gateway asks first about stream "([\w/-]+)" still serves its (\d+) batches$"#
-)]
-pub async fn others_still_serve(w: &mut Mesh, stream: String, n: usize) {
-    let first = leader0_gateway::frames::preferred(&stream, w.n);
-    for i in (0..w.n).filter(|&i| i != first) {
-        let held = tenant_read(&w.client(), i, &stream).await.unwrap();
-        assert_eq!(held.len(), n, "node {i}");
-    }
 }
 
 #[when(regex = r"^the node the tenant's feed is on is killed$")]

@@ -77,30 +77,16 @@
     (checker/check (w/dd-checker) test h {})))
 
 (deftest a-conflict-read-before-healing-and-settled-after-is-informational
-  (let [r (dd-check {:durability :fsync} :info "14306|71f0")]
+  (let [r (dd-check {} :info "14306|71f0")]
     (is (= true (:valid? r)))
     (is (= [["14306" "71f0" "conflict"]] (:conflict-read-before-heal r)))))
 
 (deftest a-conflict-in-a-final-read-is-invalid
-  (is (= false (:valid? (dd-check {:durability :fsync} :info "14306|71f0|conflict")))))
+  (is (= false (:valid? (dd-check {} :info "14306|71f0|conflict")))))
 
 ;; NoConflictingAcks holds while no node lost a copy: under fsync an acknowledged batch is on
-;; disk on its copies, so a second variant acknowledged is a bug; under write caching a kill
-;; loses copies' unsynced tails (the documented premise), so it is informational, and its
-;; bytes may be the ones that settle
-(deftest an-acknowledged-conflict-is-invalid-under-fsync
-  (is (= false (:valid? (dd-check {:durability :fsync} :ok "14306|71f0")))))
-
-(deftest an-acknowledged-conflict-under-write-caching-is-informational
-  (let [r (dd-check {:durability :cache} :ok "14306|71f0|conflict")]
-    (is (= true (:valid? r)))
-    (is (= 1 (count (:conflict-acked-copy-lost r))))))
-
-;; a move to a node that lacks the identity lets a reused identity's other bytes be acknowledged
-;; too, and settle in place of the original (MC_move_conflict, NoConflictingAcks: a known limit,
-;; spec/README "A stream's nodes"); under the membership nemesis it is informational
-(deftest a-conflict-under-a-membership-change-is-informational
-  (let [r (dd-check {:durability :fsync :faults #{:membership}} :ok "14306|71f0|conflict")]
-    (is (= true (:valid? r)))
-    (is (= [["14306" "71f0" "conflict"]] (:conflict-moved r)))
-    (is (= 1 (count (:conflict-acked-copy-lost r))))))
+;; disk on its copies, so a second variant acknowledged is a bug
+(deftest an-acknowledged-conflict-is-invalid
+  (let [r (dd-check {} :ok "14306|71f0")]
+    (is (= false (:valid? r)))
+    (is (= 1 (count (:conflict-acked r))))))

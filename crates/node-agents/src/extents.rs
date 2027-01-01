@@ -10,7 +10,7 @@ use bytes::Bytes;
 use leader0_node::node::{NodeConfig, fits};
 use leader0_node::proto::{Batch, BatchId, LogId, MAX_FRAME_BYTES};
 use leader0_node::store::{Kept, Store};
-use leader0_wire_agents::extents as codec;
+use leader0_wire::extents as codec;
 use std::collections::{BTreeMap, HashMap};
 
 /// What the object store holds of a log, as one pack for an event's read (`Node::tier_pack`):
