@@ -11,9 +11,11 @@
 //! leads), a follower's some table the log had before (applying is a jump to the newest, so every
 //! earlier table is a follower's view at some time). The leader decides a floor, a pass's op and a
 //! compaction's as an op (`pending`) that is applied later, after other ops, or dropped by a leader
-//! change: what it decided from is not what the op is applied to. A node that no longer leads goes on
-//! with what it began in the bucket (its pass's put, its compaction's rewrite and reap) and proposes
-//! nothing more. A follower may be replaced empty and given the leader's snapshot.
+//! change: what it decided from is not what the op is applied to. A pass reads the table, then puts its
+//! packs and its state, then proposes its op: each a step, and the put may die (the next pass puts it
+//! again) or land after an election, on the node that no longer leads. Such a node goes on with what it
+//! began in the bucket (that put, its compaction's rewrite and reap) and proposes nothing more. A
+//! follower may be replaced empty and given the leader's snapshot.
 //!
 //! The bucket: packs (never one name twice) and runs, each with a state: the marks of the table it was
 //! put from and the packs it names. A restore is `CellBucket`'s: every run's packs, as far as the newest
@@ -57,7 +59,13 @@
 //! state for a restore: a restore reads every run's packs, as `CellBucket`'s does, and a restored cell
 //! archives what it was given again; only the floors and the deletes, in the state already, are needed.
 //!
-//! Not modelled: a torn or lost put (`CellBucket`'s `confirm`, `by_union`); runs an emptied run's state
+//! A late put holds as it is: its state has the marks of an older table, so it is not the newest a
+//! restore takes once a later one is there, and before that a restore is of the table it read, as if
+//! it had landed in time; its op is never proposed. Nor can a run's op roll the index back: ops are
+//! applied in the order they were decided, each run ends at the table its pass read, and the op takes
+//! the most of each and indexes only what is past what is stored.
+//!
+//! Not modelled: a torn put (`CellBucket`'s `confirm`, `by_union`); runs an emptied run's state
 //! is dropped from (none is: a run's state stays, with no packs, or a restore would see a gap); the
 //! store down (a read says try again, a pass and a compaction wait); the disk's room while a restore's
 //! copy is stored again (`CellRoom`'s); a read racing a delete (it may return what it began on, as a
@@ -122,6 +130,8 @@ struct Run {
     floor_a: u8,
     disk_b: u8,
     packs: u8,
+    /// Its state is in the bucket (it is put last).
+    put: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -175,8 +185,8 @@ struct St {
     packs: [Option<Pack>; SLOTS],
     next: u8,
     runs: [Option<Run>; RUNS],
-    /// A pass put, its op to propose: its node and run.
-    pass: Option<(u8, u8)>,
+    /// A pass: its node, its run, and the packs it is to put (none: put, its op to propose).
+    pass: Option<(u8, u8, [u8; 2])>,
     comp: Option<Comp>,
     read: Option<Read>,
     budget: u8,
@@ -409,21 +419,18 @@ impl Tier {
             0
         };
         let mut n = s.clone();
-        let mut packs = 0;
         let groups = match self.split {
             true => [a, b],
             false => [a | b, 0],
         };
-        for m in groups.into_iter().filter(|&m| m != 0) {
-            packs |= bit(Self::put(&mut n, m, r as u8) as usize);
-        }
         n.runs[r] = Some(Run {
             to: (v.a_end, v.b_end),
             floor_a: v.floor_a(),
             disk_b: v.disk_b,
-            packs,
+            packs: 0,
+            put: false,
         });
-        n.pass = Some((l as u8, r as u8));
+        n.pass = Some((l as u8, r as u8, groups));
         out.push(n);
     }
 
@@ -569,11 +576,35 @@ impl Model for Tier {
         }
         // A pass's op: proposed by its node if it still leads, or left (the run in the bucket, never
         // logged as stored).
-        if let Some((node, r)) = s.pass {
-            let mut n = s.clone();
-            n.pass = None;
-            if node != l || Self::push(&mut n, Op::Stored(r)) {
+        if let Some((node, r, groups)) = s.pass {
+            let run = s.runs[r as usize].expect("a pass's run");
+            if !run.put {
+                // Its put, on the node that began it, though another leads by now: its packs, then
+                // its state. Or it dies first (a timeout, a crash): the next pass puts them again.
+                let mut n = s.clone();
+                let mut packs = 0;
+                let room = s.next as usize + groups.iter().filter(|&&m| m != 0).count() <= SLOTS;
+                for m in groups.into_iter().filter(|&m| m != 0) {
+                    packs |= bit(Self::put(&mut n, m, r) as usize);
+                }
+                n.runs[r as usize] = Some(Run {
+                    packs,
+                    put: true,
+                    ..run
+                });
+                if room {
+                    out.push(n);
+                }
+                let mut n = s.clone();
+                n.pass = None;
+                n.runs[r as usize] = None;
                 out.push(n);
+            } else {
+                let mut n = s.clone();
+                n.pass = None;
+                if node != l || Self::push(&mut n, Op::Stored(r)) {
+                    out.push(n);
+                }
             }
         }
         if let Some(c) = s.comp {
@@ -704,7 +735,7 @@ impl Model for Tier {
             }
         }
         // A restore: every run's packs, as far as the newest state says is live.
-        let runs = s.runs.iter().flatten();
+        let runs = s.runs.iter().flatten().filter(|r| r.put);
         if let Some(newest) = runs.clone().max_by_key(|r| (r.to, r.floor_a, r.disk_b)) {
             let mut got = 0;
             for r in runs {
@@ -787,26 +818,26 @@ mod tests {
             })
             .collect();
         let want = [
-            ("cell_tier/MC_tier", None, 1_578_932),
-            ("cell_tier/MC_tier_two_streams", None, 5_577_090),
+            ("cell_tier/MC_tier", None, 1_706_914),
+            ("cell_tier/MC_tier_two_streams", None, 5_998_994),
             ("cell_tier/MC_tier_drops_first", Some("Kept"), 103),
-            ("cell_tier/MC_tier_own_index", Some("Readable"), 13_033),
-            ("cell_tier/MC_tier_no_catch_up", Some("Readable"), 817_969),
-            ("cell_tier/MC_tier_retry_once", Some("Readable"), 1_091_154),
-            ("cell_tier/MC_tier_reaps_early", Some("Kept"), 349_866),
-            ("cell_tier/MC_tier_no_restate", Some("Restores"), 17_139),
-            ("cell_tier/MC_tier_cut_by_log", Some("Restores"), 18_884),
-            ("cell_tier/MC_tier_cut_by_config", Some("Kept"), 21_804),
+            ("cell_tier/MC_tier_own_index", Some("Readable"), 13_763),
+            ("cell_tier/MC_tier_no_catch_up", Some("Readable"), 944_841),
+            ("cell_tier/MC_tier_retry_once", Some("Readable"), 1_283_190),
+            ("cell_tier/MC_tier_reaps_early", Some("Kept"), 456_121),
+            ("cell_tier/MC_tier_no_restate", Some("Restores"), 18_224),
+            ("cell_tier/MC_tier_cut_by_log", Some("Restores"), 19_870),
+            ("cell_tier/MC_tier_cut_by_config", Some("Kept"), 23_204),
             (
                 "cell_tier/MC_tier_no_floors_gate",
                 Some("NoResurrect"),
-                11_884,
+                12_688,
             ),
-            ("cell_tier/MC_tier_start_on_disk", Some("FromStart"), 1367),
+            ("cell_tier/MC_tier_start_on_disk", Some("FromStart"), 1770),
             (
                 "cell_tier/MC_tier_shared_packs",
                 Some("OthersWhole"),
-                60_501,
+                112_247,
             ),
             ("cell_tier/MC_tier_cap_on_appends", Some("AckFree"), 18),
         ];

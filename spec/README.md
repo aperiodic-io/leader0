@@ -523,23 +523,28 @@ Step T of docs/SIMPLIFICATION.md, modelled before it is built: a tiered stream's
 cell's archive past the disk's age limit, until `remote_retention_ms`, and a read below the disk's
 floor is a ranged GET of the pack the table's index names. The old `Tiered` model's promises, on a
 replicated log: a floor, a pass's `Stored` op and a compaction's op are decided by the leader and
-applied later, after other ops, or dropped by a leader change; a node that no longer leads finishes
-in the bucket what it began; a follower is behind by any amount, and may be replaced empty and given
+applied later, after other ops, or dropped by a leader change; a pass reads the table, puts its packs
+and state, and proposes its op in three steps, and its put may die (the next pass puts it again) or
+land after an election; a node that no longer leads finishes in the bucket what it began; a follower is behind by any amount, and may be replaced empty and given
 the leader's snapshot; node 1's config says the tiered stream is not.
 
 | Model | Invariant | Rules (each off fails it) | Bound |
 |---|---|---|---|
-| `CellTier` | `Kept`, `Readable`, `NoResurrect`, `FromStart`, `Restores`, `OthersWhole`, `AckFree` | `stored_first` (`Kept`), `in_table` (`Readable`), `catch_up` (`Readable`), `retry_while` (`Readable`, 3 passes), `reap_after_apply` (`Kept`), `restate` (`Restores`), `cut_as_stored` (`Restores`), `cut_by_table` (`Kept`), `floors_gate` (`NoResurrect`), `start_at_remote` (`FromStart`), `split` (`OthersWhole`), `paced_pass` (`AckFree`) | two nodes, a tiered stream of 3 batches and a delete, 2 passes, 2 compactions, a leader change, a replacement, a cold read (1.6M states, 6 s); with a second stream of a batch and no delete (5.6M, 23 s); nightly: 3 passes (22.3M, 94 s) |
+| `CellTier` | `Kept`, `Readable`, `NoResurrect`, `FromStart`, `Restores`, `OthersWhole`, `AckFree` | `stored_first` (`Kept`), `in_table` (`Readable`), `catch_up` (`Readable`), `retry_while` (`Readable`, 3 passes), `reap_after_apply` (`Kept`), `restate` (`Restores`), `cut_as_stored` (`Restores`), `cut_by_table` (`Kept`), `floors_gate` (`NoResurrect`), `start_at_remote` (`FromStart`), `split` (`OthersWhole`), `paced_pass` (`AckFree`) | two nodes, a tiered stream of 3 batches and a delete, 2 passes, 2 compactions, a leader change, a replacement, a cold read (1.7M states, 6 s); with a second stream of a batch and no delete (6.0M, 24 s); nightly: 3 passes (25.9M, 109 s) |
 
 What the model says the plan's design has more of than it needs: a delete need not ask the store,
 nor be refused while it does not answer (the old engine's node replaced empty knew nothing of a log
-the store held; a cell's table has every batch's place, and a delete is an op of its log); nor need
+the store held; a cell's table has every batch's place, and a delete is an op of its log: reads refuse
+the deleted batches from its place on, whatever the packs still hold, compaction drops them once a
+stored state names the delete, and a restore before that is of the table before it); nor need
 the index be in a run's state (a restore reads every run's packs, as `CellBucket`'s does, and a
 restored cell archives what it was given again). What it says the code needs besides: a pass due for a
 floor's op alone (compaction cuts at what a stored state says, `cut_as_stored`); a read's look again
 after it has applied the log as far as the leader has it (`catch_up`); an old pack deleted only once
 the op naming its rewrite is applied, and its run's state put again first (`reap_after_apply`,
-`restate`). Not verified: a torn or lost put (`CellBucket`'s); an emptied run's state dropped (none
+`restate`). A late put of a node that no longer leads holds as it is (its state's marks are an older table's, and
+its op is never proposed), and no run's op rolls the index back (ops apply in the order decided, and
+take the most of each). Not verified: a torn put (`CellBucket`'s); an emptied run's state dropped (none
 is: a restore would see a gap); the store down; the disk's room while a restore's copy is stored
 again; a read racing a delete; more than one tiered stream.
 
