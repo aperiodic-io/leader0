@@ -843,6 +843,22 @@ describe("reads", () => {
     assert.ok([7n, 9n, 5n].includes(p.get("a", 1n)!));
   });
 
+  // Why: a log a fold left out stays read, and generations past 2^53 are told apart.
+  test("a position's merge keeps what a fold left out, and compares generations as u64", async () => {
+    const ns = await cluster(3);
+    const ask = async (...texts: string[]) => {
+      let i = 0;
+      for (const n of ns) n.handler = () => ({ kind: K.ControlResp, body: enc.encode(texts[i++]) });
+      return (await client(ns).position("s", "g"))?.toJSON();
+    };
+    const old = '{"op":"cursor","cursor":[["w",1,5]],"generation":9007199254740992}';
+    const folded = (g: string) => `{"op":"cursor","cursor":[["w",2,18446744073709551615]],"generation":${g}}`;
+    const want = [["w", "2", "18446744073709551615"]];
+    assert.deepEqual(await ask(old, folded("9007199254740992")), want);
+    assert.deepEqual(await ask(folded("9007199254740992"), old), want);
+    assert.deepEqual(await ask(folded("9007199254740992"), old.replace("992}", "993}")), [["w", "1", "5"]]);
+  });
+
   test("latest merges enough nodes' answers: each key's newest, none below the floor", async () => {
     const ns = await cluster(3);
     const answers = [

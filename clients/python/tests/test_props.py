@@ -354,7 +354,8 @@ def test_a_groups_positions_join_to_the_further_each_reads_per_log(
     g, ab = codec.join_positions(ga, a, gb, b)
     assert g == max(ga, gb)
     assert form(ab) == form(codec.join_positions(gb, b, ga, a)[1])
-    for w, e in {(w, e) for w, e, _ in [*a, *b]}:
+    # (every log they could name, and epochs on either side: one neither names must not turn read)
+    for w, e in [(w, e) for w in "abc" for e in (0, 1, 2, 3, 4, 5, codec.U64)]:
         want = max(reads_at(a, w, e), reads_at(b, w, e)) if ga == gb else reads_at(a if ga > gb else b, w, e)
         assert reads_at(ab, w, e) == want
     assert form(codec.join_positions(g, ab, g, ab)[1]) == form(ab)

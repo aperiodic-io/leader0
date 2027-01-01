@@ -495,7 +495,8 @@ const readsAt = (c: Cursor, w: string, e: bigint): bigint => {
 const smallCursor = fc
   .array(fc.tuple(fc.constantFrom("a", "b"), fc.integer({ min: 1, max: 4 }), fc.constantFrom(0n, 1n, 5n, FOLDED)), { maxLength: 8 })
   .map((es) => new Cursor(es.map(([writer, epoch, seq]) => ({ writer, epoch: BigInt(epoch), seq }))));
-const logsOf = (...cs: Cursor[]) => [...new Set(cs.flatMap((c) => c.entries().map((e) => `${e.writer}/${e.epoch}`)))].map((k) => k.split("/") as [string, string]);
+// (every log the cursors could name, and epochs on either side: one neither names must not turn read)
+const logs = ["a", "b", "c"].flatMap((w) => [0n, 1n, 2n, 3n, 4n, 5n, FOLDED].map((e) => [w, e] as const));
 
 test("props: a group's positions join to the further each reads per log, in the same form whatever the order", () => {
   fc.assert(
@@ -505,7 +506,7 @@ test("props: a group's positions join to the further each reads per log, in the 
       assert.equal(ab.generation, ga > gb ? ga : gb);
       assert.deepEqual(ab.cursor.toJSON().sort(), ba.cursor.toJSON().sort());
       const reads = ga === gb ? (w: string, e: bigint) => { const x = readsAt(a, w, e), y = readsAt(b, w, e); return x > y ? x : y; } : (w: string, e: bigint) => readsAt(ga > gb ? a : b, w, e);
-      for (const [w, e] of logsOf(a, b)) assert.equal(readsAt(ab.cursor, w, BigInt(e)), reads(w, BigInt(e)), `${w}/${e}`);
+      for (const [w, e] of logs) assert.equal(readsAt(ab.cursor, w, e), reads(w, e), `${w}/${e}`);
       // (idempotent, and associative in what it reads)
       const again = joinPositions(ab.generation, ab.cursor, ab.generation, ab.cursor);
       assert.deepEqual(again.cursor.toJSON().sort(), ab.cursor.toJSON().sort());
