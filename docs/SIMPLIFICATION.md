@@ -367,6 +367,86 @@ less the ~20k kept, node-agents less what E3 ports, the old engine's models, and
 steps of `crates/acceptance`. T adds 5 to 6 PRs and an estimated 5,000 to 6,000 lines. W and L
 come later.
 
+### What E7 loses: the coverage audit
+
+Every test, model, proof and scenario that runs only against `crates/node` or `crates/node-agents`,
+sorted by family. Out of scope here, owned elsewhere: the export's model and property tests (#383),
+tiered streams (T), and E5's scenarios still on `leader0-node-single`. Verdicts come from reading
+the cell's assertion, not its name; nothing was run. **EQUIV**: a cell twin holds it. **DROPPED**:
+deliberately, with the section that says so. **GAP**: the cell keeps the behaviour and no cell
+test checks it. S1 can lose or misstate acknowledged data; S2 ordering or availability; S3 what an
+operator reads.
+
+| Family (old engine) | Verdict | Twin, or the doc that drops it |
+|---|---|---|
+| WAL group commit, ack after a failed fsync, roll, spare segment, retention drop (~26) | EQUIV | `model_sim` (`SyncFails`), `model_cell`, `wal.rs`; the log itself is `leader0-storage`'s tests |
+| WAL write caching (8), fair tenant queue (3), commit delay (5), `models::wal` | DROPPED | section 4: W, L, E5's `commit_delay_us` row; AGENTS.md's caching exception has no code after E7 |
+| `dedup.rs` window, cap, squeeze, clock back (~59) | EQUIV | `cell/src/dedup.rs`, `cell_dedup`, `table/model_table`, `dedup.feature` |
+| `store/`: frontiers, gaps, held batches, epochs, fences (~25); cursor, tail, seek by time (~30); trim and retention by age (~25); delete floors and doomed logs (~19) | EQUIV | `table/model_table`, `cell_gap`, `cell_late`, `cell_held`, `read.rs`, `cell_share`, `cell_cut`, `cell_delete_*` |
+| `store/`: dormant streams (~20), cleaner copy-forward (~15), index files, summaries, RAM index (~45) | DROPPED | section 4: idle streams, `copy_ratio`; a cell has no index files |
+| `store`: identity, duplicate against conflict (`duplicate_and_conflict`, `model_late`, `model::the_store_follows_the_identity_rules`) | **GAP S1** | G1 |
+| `node/props_restart`, `props_recovery`, `props_damage`, `props_snapshot` | EQUIV; `streams.redb` fences DROPPED | `model_cell`, `seg.rs`, `recovery.feature`, `formats.feature`; section 4 `diskfull` |
+| `node/props_memory` (hot-stream bound), `props_config` (128 nodes), `model_dropped`, `model_shuttle`, `smallmap`, `timed`, `to_end` | DROPPED | section 4: idle streams, a cell is at most three nodes, async-cancel glue is gone |
+| Owned streams: `owned/`, `owner/`, `ownership`, `model_owned_crash`, models `owned_*` (~9k lines) | EQUIV; the `streams.redb` group commit and its Kani proof DROPPED | a claim is an op of the log: `cell_log`, `model_table`, `model_node` owner ops, `owned.feature`, `owned-one-node.feature` |
+| Feeds of plain streams, `SubscribeMany`, drain, suspend, positions, append-many frames | EQUIV | `model_node` `feed(many)`, `model_sim::feeds`, `drain.feature`, `suspend.feature`, `model_table` positions |
+| Feed of an **owned** stream across a takeover (`model_live_feed::direct_multicast_handles_gaps_folded_epochs_and_owner_logs`, `props_many_feed::owner_log`) | **GAP S2** | G4 |
+| `node/import.rs` and `import`, backup and `restore` models, `sync` | DROPPED; `sync` waits for T | section 4: `copy` into a cell, the one-node backup |
+| `props_edition`, `community.rs`, `props_tokens` (tables), `panics.rs`, `status.rs`, `addon.rs` | EQUIV | `config.feature`, `community.feature`, `cell/tests/node.rs`, `edition.rs`, `cell/src/panics.rs` |
+| `props_metrics`: per-class series, positions, `data_dir_free` | EQUIV | `model_node` metric helpers |
+| `props_metrics`: fsync, append and retention timers, trims and deletes counted, subscriptions by outcome, process CPU, data-dir bytes against `du`; the label round-trip proptest | **GAP S3** | G5 |
+| `model_conns`: scrape cut short holds its slot, admin reads wait apart, cap | partly **GAP S3** | `connections.feature` and `the_metrics_port_is_bounded` hold the cap and idle drop |
+| `props_gate` memory resource | **GAP S3** | the cell gates `disk` and `log` only; say whether memory refusal is meant to return |
+| `model_compacted_cap`, compacted streams | DROPPED | section 4 |
+| Fork node tests, `fork` and `cell_fork` models | EQUIV | `model_node/model_fork.rs` (leader death, epoch fences, parked asks) |
+| Extents: whole events, refusals of `dedup`, `compacted`, `retention_bytes` | EQUIV | `model_node` extents tests |
+| Extents: trim at an arena start, orphan, idle slack (~17), `ExtentsTrim` configs | DROPPED | E3: a class with `extents` is kept whole |
+| Extents event read at the frame bound; a damaged record fails the read, not `gone` | **GAP S2** | G3 |
+| `go_fixtures` (fork event bytes shared with the Go client) | **GAP S3** | G6 |
+| Archive golden corpus (`tests/fixtures.rs`) | **GAP S1** | G2 |
+| Agents on a `compacted` stream (`agents.feature`, `sdk_model` mailbox and checkpoints) | **GAP S2** | G7 |
+| Traces export's node-driven tests (24 in `node-agents/src/export/props.rs`) | **GAP S2** | G8 |
+| `acceptance-agents`: 20 of 29 files run on the cell after E4's harness switch; `no-agents.feature` and extents scenarios 3 and 4 DROPPED (E3); `tiered` is T; `agents.feature` is G7 | mixed | E4 |
+| CI: shuttle (four node models go; `leader0-storage`'s stay), Kani (one proof goes with `streams.redb`), perf-gate (cell already), mutants and acceptance scripts (re-point) | DROPPED or re-point | see E7 checklist below |
+
+**Gaps, most safety-relevant first.** The ported ones are marked with their pull request when open.
+
+- **G1 (S1) Duplicate against conflict.** "A byte-identical retry is a duplicate; any other overlap
+  is a conflict" is decided by `read::same` and `Table::plain`/`retried`; `read::same` has no test
+  of its own and `model_table` compares `Duplicate` with `Taken` but not how `Taken` resolves. Port
+  `store/tests.rs::duplicate_and_conflict` and `model_late` as a property over overlapping ranges
+  (partial overlap, a split retry, a retention-taken original, across a snapshot restart).
+- **G2 (S1) Archive corpus.** `clients/fixtures/archive.json` pins PCAR and PCAP bytes (v3, split,
+  zstd) and the refusals of v2 and v4. The test lives in `crates/node/tests/fixtures.rs`, through a
+  re-export of `crates/export`'s archive. Move it beside `crates/export/tests/compactor.rs`.
+- **G3 (S2) `read::event`.** Port `props_event` (refused past `MAX_FRAME_BYTES - 1024`, served at
+  the byte) and `props_damage` (an unreadable batch is an error).
+- **G4 (S2) A live feed of an owned stream** across a takeover: in sequence, never a superseded
+  owner's batch. Drive `"own"` in `model_node.rs`.
+- **G5 (S3) Metrics.** The timers, counters and the label escaping of `node.rs::label`.
+- **G6 (S3) The fork fixture**, Rust side, into `crates/wire` (`fork_event`).
+- **G7 (S2) Agents' checkpoints and mailbox on a `compacted` stream.** E2 refuses `compacted` and
+  no step says what replaces it. Checkpoints of the cell's streams need a test of their own (a fix
+  is in flight).
+- **G8 (S2) The Traces export** (`node-agents/src/export/props.rs`, 24 node-driven tests: two nodes
+  compacting, a delete racing a merge) is not #383's and not named by E7's "Not before". Port them
+  to the cell's `Host` before `Traces` moves, or the formal-coverage gate loses 1,006 lines.
+- **G9 (S2) The one-node dedup window after a restart** is held by `dedup.feature` alone
+  (`props_restart::the_dedup_window_starts_at_the_oldest_segment_within_it` has no twin). A restart
+  keeps only the log past the last snapshot, by design; port as a model test if the docs promise
+  more.
+- **G10 (deferred on purpose) Physical erasure of deleted bytes** (`model_followed`, `FollowedDisk`):
+  L. `spec/README.md` keeps it under Not verified.
+
+**E7 checklist the audit adds** (no test is lost by these; the PR fails to build without them):
+re-point `crates/cell/fuzz`'s `client` and `client_reqs` targets off `leader0_node::node::NodeConfig`;
+re-point `crates/bench`'s `the_steps_measure_a_node_and_hold_it_to_what_it_acknowledged` at a
+one-node cell; re-point `scripts/mutants.sh` and `mutants-select.py`'s `NIGHTLY`; drop the
+perf-gate path list's `crates/node/**`; delete `no-agents.feature` and extents scenarios 3 and 4;
+move `Traces` with its tests; repoint the comments of the kept models (`suspend`, `livefeed`,
+`start_time`, `append_many`, `latest`, `storage`, `extents`, `fork`) that name `crates/node`
+symbols; strike the write-caching exception from AGENTS.md's first invariant; drop
+`spec/README.md`'s rows for `model_dropped`, `to_end`, the store and dormant models.
+
 ## 5. Wire v2
 
 Do it after E7, so that one server speaks it. Then there is one version bump, and every SDK moves
