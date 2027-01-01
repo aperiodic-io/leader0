@@ -766,11 +766,11 @@ impl Node {
         let class = (r.kind == Op::Append)
             .then(|| Head::of(&r.body).and_then(|h| self.cfg.stream(h.stream)))
             .flatten();
-        match class.map(|c| (c.1.extents, c.1.tier)) {
-            Some(opens) if opens != (false, false) => {
-                (self.core).submit_opening(r.head, r.body, r.req, at, opens)
+        match class {
+            Some(c) => {
+                (self.core).submit_opening(r.head, r.body, r.req, at, (c.1.extents, c.1.tier))
             }
-            _ => (self.core).submit(r.kind, r.head, r.body, r.req, at),
+            None => (self.core).submit(r.kind, r.head, r.body, r.req, at),
         }
     }
 

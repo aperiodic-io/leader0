@@ -157,8 +157,8 @@ pub fn recorded(b: &[u8], o: &Op) -> Option<(std::ops::Range<usize>, Op)> {
         kind: Kind::Delete,
         at,
         len: end - at,
+        // (and tiered neither: a `Recorded` op says neither, `op_at`)
         whole: false,
-        tier: false,
         ..*o
     };
     Some((from..at, delete))
