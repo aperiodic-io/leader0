@@ -291,7 +291,8 @@ func dial(ctx context.Context, addr, token string, tlsCfg *tls.Config) (*conn, e
 	f, err := c.call(ctx, d, kindHello, body)
 	if err != nil {
 		c.fail(err)
-		if !errors.Is(err, context.DeadlineExceeded) { // (else no answer: a slow node, not a refusal)
+		// (else cut off: a slow node or a caller that gave up, not a refusal)
+		if ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded) {
 			err = fmt.Errorf("%w (a token the node does not take closes the connection)", err)
 		}
 		return nil, fmt.Errorf("leader0: hello to %s: %w", addr, err)

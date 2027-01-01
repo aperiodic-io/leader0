@@ -738,3 +738,38 @@ func TestARequestIsNotSentOnlyIfNoNodeTookIt(t *testing.T) {
 		}
 	}
 }
+
+// Why (conformance C22): only a node that closes the hello is said to refuse the token; one that
+// answers nothing in time, or whose dial the caller cancels, is not. The token is in no error.
+func TestOnlyAClosedHelloNamesTheToken(t *testing.T) {
+	for _, how := range []string{"closes", "silent", "cancelled"} {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if how == "silent" {
+			ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+		}
+		defer cancel()
+		go func() {
+			nc, err := l.Accept()
+			if err != nil {
+				return
+			}
+			defer nc.Close()
+			if how == "cancelled" {
+				nc.Read(make([]byte, 1)) // (the hello is under way)
+				cancel()
+			}
+			if how != "closes" {
+				io.Copy(io.Discard, nc) // (until the client gives up)
+			}
+		}()
+		_, err = dial(ctx, "tcp://"+l.Addr().String(), "s3cret", nil)
+		if err == nil || strings.Contains(err.Error(), "a token the node does not take") != (how == "closes") || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("a node that %s: %v", how, err)
+		}
+	}
+}
