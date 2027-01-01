@@ -2958,7 +2958,7 @@ impl<R: Rebuild> Consumer<R> {
         mut body: Bytes,
         times: Option<&[u64]>,
     ) -> anyhow::Result<Option<Vec<Event>>> {
-        if body.remaining() < 4 {
+        if body.is_empty() {
             return Ok(None);
         }
         // (fewer than a length's 4 bytes after the last batch: damage, not an end)
@@ -8069,27 +8069,35 @@ mod props_conformance {
             "C02",
             Ok(&["a_committed_position_resumes_on_another_node_losing_and_repeating_nothing"]),
         ),
-        (
-            "C03",
-            Err("no test opens a reader at the end against a node"),
-        ),
-        (
-            "C04",
-            Err("no test of latest over a compacted stream against a node"),
-        ),
+        ("C03", Ok(&["a_cluster_delivers_every_acked_event_once"])),
+        ("C04", Err("a cell has no compacted streams yet")),
         (
             "C05",
-            Err("no test lists streams or deletes one against a node"),
+            Ok(&["a_deleted_stream_reads_as_empty_and_its_name_works_for_new_producers"]),
         ),
-        ("C06", Err("no test appends a large event against a node")),
+        (
+            "C06",
+            Err(
+                "tests/model.rs reads large events back chunked; none of 9 MiB is refused unchunked",
+            ),
+        ),
         (
             "C07",
-            Ok(&["producers_compress_by_default_and_readers_decompress"]),
+            Err(
+                "producers_compress_by_default_and_readers_decompress runs none and zstd; no test lz4",
+            ),
         ),
-        ("C08", Err("no test dials a node with a refused token")),
+        (
+            "C08",
+            Err(
+                "a producer whose token is refused says StillInFlight, not NotSent; no test against a node",
+            ),
+        ),
         (
             "C09",
-            Ok(&["a_producer_at_a_log_it_names_continues_it_and_its_retry_is_a_duplicate"]),
+            Err(
+                "a retry is held by a_producer_at_a_log_it_names_continues_it_and_its_retry_is_a_duplicate; no test of a conflict against a node",
+            ),
         ),
         (
             "C10",
@@ -8157,7 +8165,7 @@ mod props_conformance {
         assert_eq!(ids, have);
         let sources = [
             std::fs::read_to_string(format!("{dir}/rust/tests/sdk.rs")).unwrap(),
-            std::fs::read_to_string(format!("{dir}/rust/src/lib.rs")).unwrap(),
+            std::fs::read_to_string(format!("{dir}/rust/tests/model.rs")).unwrap(),
         ];
         for (id, how) in SCENARIOS {
             match how {
