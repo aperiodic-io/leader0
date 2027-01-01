@@ -3746,8 +3746,6 @@ fn a_connection_is_what_its_token_makes_it() {
     }
     // what is no request of a client's
     let bad = [
-        (Kind::HashOnly, vec![]),
-        (Kind::ReplicateMany, vec![]),
         (Kind::Push, vec![]),
         (Kind::AppendMany, encode_append_many(&[]).to_vec()),
         (Kind::Control, b"{}".to_vec()),

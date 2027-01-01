@@ -2091,33 +2091,42 @@ pub async fn holds_each_once(w: &mut Mesh, stream: String, from: u64, to: u64, i
 }
 
 /// What an A/B standby collector of a release before peer protocol 4 sent: a frame of kind 15,
-/// `u16 stream_len | stream | n × u64 hash` (its events' dedup hashes alone), on the client's
-/// connection. The node's answer, an error or not, is kept for the next step.
+/// `u16 stream_len | stream | n × u64 hash` (its events' dedup hashes alone), on a connection
+/// of its own past its hello, kept unread for the next step (`w.idle`).
 #[when(
     regex = r#"^an old standby collector sends node (\d+) the hashes of events (\d+) to (\d+) of stream "([\w/-]+)"$"#
 )]
 pub async fn hash_only_sent(w: &mut Mesh, i: usize, from: u64, to: u64, stream: String) {
+    use std::io::Write;
     let mut body = (stream.len() as u16).to_le_bytes().to_vec();
     body.extend_from_slice(stream.as_bytes());
     for e in from..=to {
         body.extend_from_slice(&e.to_le_bytes());
     }
-    let kind = Kind::from_u8(15).unwrap();
-    let answer = w.client().call(i, kind, body.into()).await;
-    w.refused = Some(
-        answer
-            .map(|f| format!("{f:?}"))
-            .map_err(|e| format!("{e:#}")),
-    );
+    let (served, mut s) = conns::connect(w, i).await;
+    assert!(served, "the hello is acknowledged");
+    // (`rpc::encode_header`'s layout: no `Kind` has 15 now)
+    let mut frame = ((1 + 8 + body.len()) as u32).to_le_bytes().to_vec();
+    frame.push(15);
+    frame.extend_from_slice(&7u64.to_le_bytes());
+    frame.extend_from_slice(&body);
+    s.set_nonblocking(false).unwrap();
+    s.write_all(&frame).unwrap();
+    w.idle.push(s);
 }
 
-#[then(regex = r"^the node refuses it as a hash-only append that was removed$")]
-pub async fn hash_only_refused(w: &mut Mesh) {
-    let e = w.refused.take().unwrap().unwrap_err();
-    assert!(
-        e.contains("hash-only append") && e.contains("removed"),
-        "{e}"
-    );
+/// The connection the old standby's frame went on ends, with no answer on it.
+#[then(regex = r"^node (\d+) closes the old standby collector's connection$")]
+pub async fn hash_only_closed(w: &mut Mesh, _i: usize) {
+    use std::io::Read;
+    let mut s = w.idle.pop().expect("the old standby's connection");
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut buf = [0u8; 64];
+    match s.read(&mut buf) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        r => panic!("the connection is still open: {r:?}"),
+    }
 }
 
 #[then(
