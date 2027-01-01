@@ -1609,7 +1609,7 @@ dependencies = [
  "cucumber",
  "futures",
  "leader0-client",
- "leader0-node",
+ "leader0-export",
  "leader0-storage",
  "leader0-wire",
  "leader0-wire-agents",
@@ -1711,8 +1711,8 @@ dependencies = [
  "hashbrown",
  "leader0-client",
  "leader0-export",
+ "leader0-export-agents",
  "leader0-node",
- "leader0-node-agents",
  "leader0-object",
  "leader0-storage",
  "leader0-wire",
@@ -1829,6 +1829,7 @@ dependencies = [
  "anyhow",
  "apache-avro",
  "bytes",
+ "clap",
  "crc32c",
  "futures",
  "leader0-object",
@@ -1846,7 +1847,26 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "xxhash-rust",
+]
+
+[[package]]
+name = "leader0-export-agents"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "bytes",
+ "futures",
+ "leader0-export",
+ "leader0-object",
+ "leader0-wire",
+ "leader0-wire-agents",
+ "parquet",
+ "rand 0.9.5",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -1993,12 +2013,11 @@ name = "leader0-node-agents"
 version = "0.9.0"
 dependencies = [
  "anyhow",
- "blake3",
  "bytes",
  "crc32c",
- "futures",
  "leader0-client",
  "leader0-client-agents",
+ "leader0-export-agents",
  "leader0-node",
  "leader0-object",
  "leader0-storage",
@@ -2006,7 +2025,6 @@ dependencies = [
  "leader0-wire-agents",
  "parquet",
  "proptest",
- "rand 0.9.5",
  "serde_json",
  "tempfile",
  "tokio",

@@ -5,10 +5,8 @@
 #![no_main]
 use arbitrary::Arbitrary;
 use bytes::Bytes;
+use leader0_wire::proto::{Batch, BatchCodec, LogId, decode_append, encode_append};
 use libfuzzer_sys::fuzz_target;
-use leader0_node::proto::{
-    Batch, BatchCodec, LogId, decode_append, encode_append,
-};
 
 #[derive(Arbitrary, Debug)]
 enum Format {

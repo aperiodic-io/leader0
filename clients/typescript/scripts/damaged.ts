@@ -87,6 +87,7 @@ body.set(pcb, 4);
 add("a Batches body cut inside its batch", "batches", "a batch cut short", body.subarray(0, body.length - 3));
 add("a Batches body whose length claims more", "batches", "a claimed length past the bytes", u32(body, 0, pcb.length + 1));
 add("a Batches body with 2 bytes after it", "batches", "bytes after the batches", insert(body, body.length, Uint8Array.of(0, 0)));
+add("a Batches body of 2 bytes alone", "batches", "bytes that are no batch, not an empty answer", Uint8Array.of(0, 0));
 add("a Batches body of a damaged batch", "batches", "checksum", (() => { const v = body.slice(); v[10] ^= 1; return v; })());
 
 const timed = un(wire.timed_batches);

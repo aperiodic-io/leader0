@@ -83,16 +83,17 @@ type Owner struct {
 
 // ownerResp is proto's OwnerResp.
 type ownerResp struct {
-	Is    string  `json:"is"`
-	Epoch uint64  `json:"epoch"`
-	Len   uint64  `json:"len"`
-	Ckpt  *uint64 `json:"ckpt"`
-	Seq   uint64  `json:"seq"`
-	Owns  bool    `json:"owns"`
-	Whole bool    `json:"whole"`
-	Code  string  `json:"code"`
-	At    uint64  `json:"at"`
-	Why   string  `json:"why"`
+	Is    string `json:"is"`
+	Epoch uint64 `json:"epoch"`
+	Len   uint64 `json:"len"`
+	// (claimed: a number; control: a number and its state, controlAnswer)
+	Ckpt  json.RawMessage `json:"ckpt"`
+	Seq   uint64          `json:"seq"`
+	Owns  bool            `json:"owns"`
+	Whole bool            `json:"whole"`
+	Code  string          `json:"code"`
+	At    uint64          `json:"at"`
+	Why   string          `json:"why"`
 	raw   json.RawMessage
 }
 
@@ -234,7 +235,13 @@ func (cl *Client) Takeover(ctx context.Context, stream string, epoch uint64) (*O
 	if r.Is != "claimed" {
 		return nil, fmt.Errorf("leader0: unexpected %s answer", r.Is)
 	}
-	return &Owner{cl: cl, node: node, stream: stream, epoch: epoch, len: r.Len, ckpt: r.Ckpt}, nil
+	o := &Owner{cl: cl, node: node, stream: stream, epoch: epoch, len: r.Len}
+	if len(r.Ckpt) > 0 {
+		if err := json.Unmarshal(r.Ckpt, &o.ckpt); err != nil {
+			return nil, fmt.Errorf("leader0: a claim's checkpoint: %w", err)
+		}
+	}
+	return o, nil
 }
 
 func (o *Owner) Epoch() uint64 { return o.epoch }
