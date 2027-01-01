@@ -118,7 +118,7 @@
 //!   `AtMost`: and no stream shows more than its class lets it have, in the log or past it, nor
 //!   a batch past its age.
 //!   `Pinned`: an owner's newest checkpoint and what came after it outlive the class's limits.
-//!   - `pin_since`: but not once the stream was in no class: what went then stays gone.
+//!   - `pin_any`: of a stream in no class too, which has no limit but the log's own cap.
 //!   - `raised_for_new`: a higher limit is for the entries after it; those before keep theirs.
 //!   - `capped_in_log`: a stream's limit counts what the log still has of it too.
 //!   - `floors_rise`: an age is a time that all before are gone from, and it never goes back,
@@ -1690,7 +1690,7 @@ struct Keep {
     no_time: bool,
     not_ahead: bool,
     pin: bool,
-    pin_since: bool,
+    pin_any: bool,
 }
 
 const KEEPS: Keep = Keep {
@@ -1717,7 +1717,7 @@ const KEEPS: Keep = Keep {
     no_time: true,
     not_ahead: true,
     pin: true,
-    pin_since: true,
+    pin_any: true,
 };
 
 impl Drop {
@@ -1832,7 +1832,7 @@ impl Keep {
                     }
                     for l in &mut limits {
                         (l.1, l.2) = (l.1.min(past), l.2.min(within));
-                        l.3 = d.most > 0 && (l.3 || !self.pin_since);
+                        l.3 &= d.most > 0 || self.pin_any;
                     }
                 }
             }
@@ -2018,26 +2018,21 @@ impl Model for Keep {
             return Err("ReadsKept");
         }
         let has = self.table(s, s.applied).0;
-        // (its last writes since a delete, and from the newest checkpoint on, if the stream was
-        // in a class as that was written, and ever since)
-        let (mut all, mut pinned, mut class, mut ckpt) = (0, 0, true, s.applied + 1);
+        // (its last writes since a delete, and from the newest checkpoint on)
+        let (mut all, mut pinned, mut ckpt) = (0, 0, s.applied + 1);
         for (at, put) in (1..).zip(&s.log[..s.applied as usize]) {
             match put {
                 Put::Write { ckpt: c, .. } => {
                     all |= bit(at);
                     ckpt = if *c { at } else { ckpt };
                     pinned = if *c {
-                        bit(at) * class as u8
+                        bit(at)
                     } else {
                         (pinned != 0) as u8 * (pinned | bit(at))
                     };
                 }
                 Put::Delete => (all, pinned, ckpt) = (0, 0, s.applied + 1),
-                Put::Again => {}
-                Put::Drop(d) => {
-                    class = d.most > 0;
-                    pinned *= class as u8;
-                }
+                Put::Again | Put::Drop(_) => {}
             }
         }
         let mut drops = s.log[..s.applied as usize].iter().filter_map(|p| match p {
@@ -2549,7 +2544,7 @@ pub fn cases() -> Vec<Case> {
         "MC_keep_owned", "CellKeep", None, false, Keep { places: 4, owned: true, ..KEEPS };
         "Nightly_keep_owned", "CellKeep", None, true, Keep { places: 5, owned: true, ..KEEPS };
         "MC_keep_no_pin", "CellKeep", Some("Pinned"), false, Keep { owned: true, pin: false, ..KEEPS };
-        "MC_keep_pin_again", "CellKeep", Some("NoBack"), false, Keep { owned: true, pin_since: false, ..KEEPS };
+        "MC_keep_pin_classed", "CellKeep", Some("Pinned"), false, Keep { owned: true, pin_any: false, ..KEEPS };
         "MC_keep_uncapped", "CellKeep", Some("AtMost"), false, Keep { capped_in_log: false, ..KEEPS };
         "MC_keep_floor_falls", "CellKeep", Some("NoBack"), false, Keep { ages: true, floors_rise: false, ..KEEPS };
         "MC_keep_clock_back", "CellKeep", Some("Shown"), false, Keep { ages: true, never_back: false, ..KEEPS };

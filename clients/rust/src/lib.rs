@@ -8172,7 +8172,7 @@ mod props_conformance {
 
     /// How this client meets each scenario of `scenarios.json`: by the tests of `tests/` that
     /// run it against real `leader0-node` processes (`Ok`), or skipped by name (`Err`: why).
-    const SCENARIOS: [(&str, Result<&[&str], &str>); 21] = [
+    const SCENARIOS: [(&str, Result<&[&str], &str>); 22] = [
         (
             "C01",
             Ok(&["replicas_publish_the_same_events_and_a_reader_sees_each_once_in_writer_order"]),
@@ -8257,6 +8257,10 @@ mod props_conformance {
         (
             "C21",
             Err("a producer behind a clock ahead is held by unit tests, not against a node"),
+        ),
+        (
+            "C22",
+            Ok(&["a_producer_with_a_refused_token_is_still_in_flight_naming_the_refusal"]),
         ),
     ];
 
