@@ -10,12 +10,12 @@ version.workspace = true
 
 [features]
 default = ["export"]
-# The derived Parquet + Delta Log export's scenarios (leader0-node's `export`).
-export = ["leader0-node/export"]
+# The derived Parquet + Delta Log export's scenarios (leader0-export's `export`).
+export = ["leader0-export/export"]
 
 [dependencies]
 leader0-wire = { path = "../wire", default-features = false }
-leader0-node = { path = "../node", default-features = false, features = ["test-util"] }
+leader0-export = { path = "../export", features = ["test-util"] }
 leader0-storage = { path = "../storage" }
 # (an extents stream's events: the encoder a producer of them uses)
 leader0-wire-agents = { path = "../wire-agents" }

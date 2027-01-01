@@ -167,7 +167,7 @@ pub fn held(dir: &Path, markers: &[Vec<u8>]) -> usize {
 /// An archive's pack as its batches, decoded (its chunks are put compressed); any other file
 /// as it is.
 pub fn unpacked(path: &Path, b: Vec<u8>) -> Vec<u8> {
-    use leader0_node::archive::{Entry, decode_chunk, pack_index};
+    use leader0_export::archive::{Entry, decode_chunk, pack_index};
     if !path.components().any(|c| c.as_os_str() == "pack") {
         return b;
     }
