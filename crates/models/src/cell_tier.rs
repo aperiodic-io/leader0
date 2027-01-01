@@ -779,11 +779,42 @@ mod tests {
     use super::*;
 
     /// Why: the PR configs as a test, so a mutant of the model fails under `cargo test` as it does
-    /// under `leader0-models pr`: the design holds, each rule is needed, over the states it has.
+    /// under `leader0-models pr`: the design holds, each rule is needed, and a step that a change
+    /// drops or a bound it moves shows in how many states each goes through.
     #[test]
-    fn the_design_holds_and_each_rule_is_needed() {
-        for c in cases().into_iter().filter(|c| !c.nightly) {
-            assert_eq!((c.run)().violated, c.expect, "{}", c.name);
-        }
+    fn the_design_holds_and_each_rule_is_needed_over_the_states_it_has() {
+        let got: Vec<_> = cases()
+            .iter()
+            .filter(|c| !c.nightly)
+            .map(|c| {
+                let r = (c.run)();
+                (c.name, r.violated, r.distinct)
+            })
+            .collect();
+        let want = [
+            ("cell_tier/MC_tier", None, 1_609_380),
+            ("cell_tier/MC_tier_two_streams", None, 5_577_090),
+            ("cell_tier/MC_tier_drops_first", Some("Kept"), 103),
+            ("cell_tier/MC_tier_own_index", Some("Readable"), 13_033),
+            ("cell_tier/MC_tier_no_catch_up", Some("Readable"), 823_488),
+            ("cell_tier/MC_tier_retry_once", Some("Readable"), 1_100_301),
+            ("cell_tier/MC_tier_reaps_early", Some("Kept"), 350_418),
+            ("cell_tier/MC_tier_no_restate", Some("Restores"), 17_139),
+            ("cell_tier/MC_tier_cut_by_log", Some("Restores"), 18_884),
+            ("cell_tier/MC_tier_cut_by_config", Some("Kept"), 21_804),
+            (
+                "cell_tier/MC_tier_no_floors_gate",
+                Some("NoResurrect"),
+                11_884,
+            ),
+            ("cell_tier/MC_tier_start_on_disk", Some("FromStart"), 1367),
+            (
+                "cell_tier/MC_tier_shared_packs",
+                Some("OthersWhole"),
+                60_501,
+            ),
+            ("cell_tier/MC_tier_cap_on_appends", Some("AckFree"), 18),
+        ];
+        assert_eq!(got, want);
     }
 }
