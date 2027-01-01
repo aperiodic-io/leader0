@@ -28,6 +28,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -290,6 +291,9 @@ func dial(ctx context.Context, addr, token string, tlsCfg *tls.Config) (*conn, e
 	f, err := c.call(ctx, d, kindHello, body)
 	if err != nil {
 		c.fail(err)
+		if !errors.Is(err, context.DeadlineExceeded) { // (else no answer: a slow node, not a refusal)
+			err = fmt.Errorf("%w (a token the node does not take closes the connection)", err)
+		}
 		return nil, fmt.Errorf("leader0: hello to %s: %w", addr, err)
 	}
 	var proto uint32
@@ -1149,7 +1153,10 @@ func (t *tries) settle(f frame, err error) (bool, error) {
 		// a deployment to fix, not a node to fail over from (it was sent nothing)
 		return true, err
 	case err != nil: // (a node that could not be dialled was sent nothing: rule R5)
-		t.last = err
+		// (an attempt cut off by the deadline says nothing of why the ones before it failed)
+		if cut := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded); !cut || t.last == nil {
+			t.last = err
+		}
 		t.unknown = t.unknown || !errors.As(err, new(NotSent))
 	case f.kind != kindAck || ackLen(f.body) != len(f.body):
 		t.unknown = true
