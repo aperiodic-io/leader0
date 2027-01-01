@@ -31,6 +31,8 @@ struct Link {
     conn: parking_lot::Mutex<Option<Arc<RpcClient>>>,
     connecting: tokio::sync::Mutex<()>,
     down_until: parking_lot::Mutex<Option<tokio::time::Instant>>,
+    /// Why its last dial failed, while the node is passed over for it (a request says so).
+    why: parking_lot::Mutex<Option<String>>,
     /// The peer protocol it said at the last dial it answered, if too old (`newly_old`).
     old: parking_lot::Mutex<Option<u32>>,
     /// A dial under way was not answered within `DIALLED` (`slow_to_dial`).
@@ -65,6 +67,7 @@ impl Link {
             conn: Default::default(),
             connecting: Default::default(),
             down_until: Default::default(),
+            why: Default::default(),
             old: Default::default(),
             slow: Default::default(),
             srtt_us: Default::default(),
@@ -162,8 +165,12 @@ impl Link {
             Ok(c) => {
                 *self.conn.lock() = Some(c.clone());
                 *self.down_until.lock() = None;
+                *self.why.lock() = None;
             }
-            Err(_) => *self.down_until.lock() = Some(crate::clock::tokio_now() + DOWN),
+            Err(e) => {
+                *self.down_until.lock() = Some(crate::clock::tokio_now() + DOWN);
+                *self.why.lock() = Some(format!("{e:#}"));
+            }
         }
         dialled
     }
@@ -370,7 +377,17 @@ async fn dial(addr: &Addr, token: &str, timeout: Duration) -> Result<Arc<RpcClie
         protocol: Some(PEER_PROTOCOL),
     };
     let hello = Bytes::from(serde_json::to_vec(&hello)?);
-    let speaks = c.call(Kind::Hello, hello, timeout).await?;
+    // (a node closes the connection of a hello whose token it does not take)
+    let speaks = match c.call(Kind::Hello, hello, timeout).await {
+        Ok(f) => f,
+        // (no answer in time is a slow node, not a refusal)
+        Err(e) if format!("{e:#}").contains("rpc timeout") => return Err(e),
+        Err(e) => {
+            return Err(e.context(format!(
+                "hello to {addr} (a token the node does not take closes the connection)"
+            )));
+        }
+    };
     peer_protocol(&speaks.body).with_context(|| format!("{addr}"))?;
     Ok(Arc::new(c))
 }
@@ -1076,7 +1093,10 @@ impl MeshClient {
                     attempts += 1;
                     let link = self.links.read()[i].clone();
                     if link.passed_over() {
-                        last_err = format!("node {i} marked down");
+                        last_err = match link.why.lock().as_deref() {
+                            Some(why) => format!("node {i} marked down: {why}"),
+                            None => format!("node {i} marked down"),
+                        };
                         continue;
                     }
                     let at = now + hedge_of(&link);
@@ -3347,6 +3367,34 @@ mod model_append_many {
         let (addr, _, _) = node(PEER_PROTOCOL, Fault::None, open, Duration::ZERO).await;
         let mc = MeshClient::new(vec![addr], "t".into()).unwrap();
         assert!(mc.append(0, &batch(0), 1).await.is_ok());
+    }
+
+    /// Why (rules R5, R9; conformance C22): a node that closes a hello it does not take the token
+    /// of is a refusal, and the append's error says so; one that does not answer the hello in
+    /// time is slow, and is not said to refuse.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_append_to_a_node_that_closes_the_hello_names_the_refused_token() {
+        for closes in [true, false] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("tcp://{}", l.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            tokio::spawn(async move {
+                let mut held = vec![];
+                loop {
+                    let (c, _) = l.accept().await.unwrap();
+                    if !closes {
+                        held.push(c); // (never answers, never closes)
+                    }
+                }
+            });
+            let mut mc = MeshClient::new(vec![addr], "t".into()).unwrap();
+            let one = Arc::get_mut(&mut mc).unwrap();
+            one.rpc_timeout = Duration::from_millis(100);
+            one.append_deadline = Duration::from_millis(600);
+            let e = format!("{:#}", mc.append(0, &batch(0), 1).await.unwrap_err());
+            assert_eq!(e.contains("a token the node does not take"), closes, "{e}");
+        }
     }
 
     /// Counts the warnings logged on its thread that name a node's old protocol.
