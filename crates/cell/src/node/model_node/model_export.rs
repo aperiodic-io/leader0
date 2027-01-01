@@ -509,9 +509,8 @@ fn a_cell_exports_spans_as_an_otel_traces_table() {
     let events: Vec<(u64, &[u8])> = stored.iter().map(|e| (e.0, &e.1[..])).collect();
     let b = Batch::encode(&log("acme/traces/t", "w", 1), 0, &events).unwrap();
     assert_eq!(cell.to(leader(&cell, &[0])).store(1, &b), AckStatus::Ok);
-    let x =
-        leader0_export::export::Exporter::<leader0_node_agents::export::Traces>::open_as(&export)
-            .unwrap();
+    let x = leader0_export::export::Exporter::<leader0_export_agents::Traces>::open_as(&export)
+        .unwrap();
     let col = |name: &str| x.cfg().columns.iter().position(|c| c.name == name).unwrap();
     let mut ids = vec![];
     let end = now() + Duration::from_secs(30);
