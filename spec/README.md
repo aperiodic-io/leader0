@@ -40,6 +40,7 @@ export, the SDK's agent features, the gateway and its products) are in
 | A reader's cursor bounded across writer starts: a writer's epochs folded into one entry, older epochs fenced | `leader0-models`; proptest against the store (`store::tests::model_fence`: the fence of a writer beside two others, one of them next to it in order, so its lookup is of its own logs only: an earlier change); a model test of the SDK past `MAX_CURSOR_LOGS` starts | 3 nodes, 2 epochs of a writer sending at any time, 1 batch each (2 nightly); with `ClockAhead`, a producer whose clock is ahead and a restarted one that must be acknowledged (`WriterResumes`, liveness), its re-epoch past the newest a node names (`NewestPlusOne`; SDK tests of rule R18 in every client) | `CursorBound` (`crates/models/src/cursor.rs`) |
 | A reader's cursor bounded across writers that never come back: a log retention took all of on every node, by a round of answers per node and one more, dropped unfenced (`Forget`) | Rust model checker (`crates/models`, `cursor.rs`); proptest of the SDK's `forget` (Rust, and its Go port) | 3 nodes, 2 copies, 2 epochs, 1 batch each, retention on each node; a node starting with nothing on 2 nodes | `crates/models/src/cursor.rs` |
 | Live subscriptions: the start point, per-log order, held batches, per-stream watch and damage stop | `leader0-models` (`LiveFeed`, `TailWatch`) | Batches become durable out of order around the moment a feed starts; per-stream `Store::watch` with interleaved streams and disk damage | `crates/models/src/livefeed.rs` (`LiveFeed` (`crates/models/src/livefeed.rs`)) |
+| A cell's feed: from a cursor or from now on, live while its client reads, from the log while it is behind, the cursor kept where the table may yet be before it | `leader0-models` (`CellFeed`), model test | Groups applied, a client full at any batch, batches not in memory, reads from the log out while more is applied | `crates/models/src/cell_feed.rs`; `crates/cell/src/node/model_node/model_feed.rs` |
 | A compacted stream's map capped at `compacted_stream_bytes_max`, and `Latest` past one frame | model test, acceptance | `node::model_compacted_cap`: client puts, peers' copies and repair (fenced or not), and byte-identical retries in any order, against a reference map of each key's value. A put that would grow the map past the cap is refused; one that does not grow it, a retry and a copy are taken; the map serves what the reference holds, past the cap too (failed first: growth taken; then a retry of a put whose key shrank since was refused, now taken by `restorable`). `latest_past_one_frame_says_to_read_the_stream_from_a_consumer`. Not verified: puts in flight together may pass the check together (it is before the batch is applied), a few over the cap; a value's pinned batch is not counted. | `crates/node/src/node.rs` (`Compact`), `crates/node/src/node/append.rs` (`compacted_full`), `crates/node/src/node/rpc.rs` (`Latest`), `crates/cluster/src/node/replicate.rs` (`append_timed`) |
 | A compacted stream has no dedup window: each put of a key is an event | deterministic tests, cluster test, Go test, acceptance | Each failed first. `node::props_alone::a_node_alone_names_itself_for_every_stream_and_takes_no_key`: `Nodes` says the window of a stream, none of a compacted one. `model_archive::the_archive_holds_every_put_of_a_compacted_stream_s_key`, `model_export::every_put_of_a_compacted_stream_s_key_is_a_row`: the archive and the table hold every put, and `model_ids::a_wiped_node_waits_for_no_log_of_a_compacted_stream`: the export waits for no ids of it. `sdk_model.rs` and `clients/go/integration_test.go`: a Rust and a Go consumer deliver every put. `features/dedup.feature`: consumers of a node with a window, and a restore from the archive that gives back a key's newest value. No protocol model: which streams have a window is each node's config; `DedupRead` is of those that have one. Not verified: nodes whose configs differ on whether a stream is compacted. | `crates/node/src/node/listen.rs` (`dedup_window`), `crates/cluster/src/archive.rs` (`prepare`), `crates/export/src/export.rs` |
 | A feed's batches held behind gaps capped at `max_held_batches_per_feed` | property test, acceptance | `node::props_many_feed::a_feed_ends_past_its_held_batches_and_sends_none_out_of_order`: a writer leaves a gap and writes on while another's batches wake the feed; it holds up to the cap, sends nothing of the gapped log, and past the cap ends with an error naming it (failed first: it held on); opened again while the gap stays, it holds afresh from none and goes on until the cap's worth more, so no loop of opens. `features/feed-gaps.feature`: a cap of 4, the feed ends saying why, and the node logs it. A feed of one stream reads each log in sequence from the store and holds none. No protocol model: one feed's own bound, an end the client already handles. | `crates/node/src/node/feed.rs` (`max_held_batches_per_feed`) |
@@ -571,6 +572,32 @@ second copy of a batch applied is a duplicate (`Table`); that what was acknowled
 is `NoLostAck` of `crates/models/src/cell_log.rs`; what was proposed before its client's time and is committed after it is
 in the log, as before (a slow disk's backlog of rounds, which no rule here bounds); and a commit of
 a group's position goes by no time.
+
+## A cell's feeds: `CellFeed` (`crates/models/src/cell_feed.rs`)
+
+A feed of one stream on a cell's node (`serve.rs`, its feeds section): from a cursor
+(`Kind::Subscribe`) or from now on (`Kind::SubscribeMany`), it sends each batch as the node applies
+its group (`Node::show`) while its client has room, and reads on from the log when the client has
+its fill queued, a batch is not in memory (`unread`) or it began from a cursor (`catch_up`, `fed`).
+It goes back to sending as entries come when a look at the table finds nothing left to read, and
+keeps of its cursor what the table may yet be before (`ahead`). It replaces, for the cell, the old
+engine's `LiveFeed`, `CursorFeed` and `MultiFeed` (`livefeed.rs`, `multifeed.rs`), which name only
+the old engine's `Store` and `Node` and go with it (docs/SIMPLIFICATION.md, N13).
+
+| Model | Invariant | Rules (each off fails it) | Bound |
+|---|---|---|---|
+| `CellFeed` | `NoDup`, `NoGap`, `Whole` | `skips_past`, `keeps_past`, `one_read` (`NoDup`); `skips_behind` (`NoGap`); `from_rest`, `unread_behind`, `ends_all`, `rechecks` (`Whole`) | one feed; three logs (a writer in two epochs, another in one), two batches each, groups of two, pages of one batch, a cursor anywhere up to past the table (`pr`); three batches each, groups of three, pages of two (`nightly`) |
+
+The code's check: `model_node::model_feed::a_feed_sends_what_its_client_lacks_once_and_in_order`
+drives a node through the model's steps (groups applied, a subscribe from a cursor or from now on,
+a client whose fill is queued or not at each turn, a tail cache or none) and checks what its client
+is sent against the same reference: each log's batches past the cursor, once each, in order, and
+all of them. It fails with the cursor's skip left out of `show`, with `from` at each log's end, with
+`ahead` forgetting the cursor, and with a second read let out. Not in it: deletes (a read that a
+delete passes is read again: `got`'s `late`, rule `its_own`), many feeds (each is its own; a
+connection's bounds, `FEEDS_PER_CONN` and `NAMES_PER_CONN`, have unit tests), `FEED_OUT`'s bound on
+what a client has queued (here the client is full or not at any step), a feed ended by the edition
+or by `max_held_batches_per_feed`, and a stream moved or restored under a feed.
 
 ## When a delete is answered: `CellDeleteAck` (`crates/models/src/cell_delete_ack.rs`)
 
