@@ -409,6 +409,15 @@ func (c *conn) expire(timer *time.Timer) {
 	}
 }
 
+// checkFrameLen refuses a frame's length that cannot hold its kind and request id, or is past
+// what a frame may be: checked before any of it is read or sized from it (rule R14).
+func checkFrameLen(n uint32) error {
+	if n < 9 || n > maxFrameBytes {
+		return fmt.Errorf("leader0: bad frame length %d", n)
+	}
+	return nil
+}
+
 func (c *conn) readLoop() {
 	r := bufio.NewReaderSize(c.nc, 64<<10)
 	var hdr [13]byte
@@ -418,8 +427,8 @@ func (c *conn) readLoop() {
 			return
 		}
 		n := binary.LittleEndian.Uint32(hdr[:4])
-		if n < 9 || n > maxFrameBytes {
-			c.fail(fmt.Errorf("leader0: bad frame length %d", n))
+		if err := checkFrameLen(n); err != nil {
+			c.fail(err)
 			return
 		}
 		if _, err := io.ReadFull(r, hdr[4:13]); err != nil {
@@ -2844,6 +2853,9 @@ func (c *Consumer) take(body []byte, times []uint64) ([]Event, int, error) {
 			}
 		}
 		c.cursor[l] = b.end
+	}
+	if len(body) != 0 { // (fewer than a length's 4 bytes after the last batch: damage, not an end)
+		return nil, 0, errors.New("leader0: bytes after the batches")
 	}
 	return out, batches, nil
 }

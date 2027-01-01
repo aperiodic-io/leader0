@@ -7,7 +7,7 @@ of each decoder read it, so a format change has to update these files on purpose
 |---|---|---|---|
 | `batch.json` | batches: PCB4, PCZ6, PCZ7 | `crates/wire/tests/fixtures.rs` | Go (`TestBatchCorpusReads`), TypeScript (`clients/typescript/tests/fixtures.test.ts`), Python (`clients/python/tests/test_wire.py`) |
 | `record.json` | storage records: PCR1 to PCR3 | `crates/storage/src/record.rs` (`props_fixtures`) | |
-| `archive.json` | the archive's chunk (`PCAR`) and pack (`PCAP`), and other versions refused | `crates/node/tests/fixtures.rs` | |
+| `archive.json` | the archive's chunk (`PCAR`) and pack (`PCAP`), and other versions refused | `crates/export/tests/archive_fixtures.rs` | |
 | `wire.json` | frames, control JSON, xxh3, batches as the Go SDK writes them | `crates/wire/tests/go_fixtures.rs` | Go, TypeScript, Python |
 | `journal.json` | what a session journal replays as a recorded step | the Python and TypeScript SDKs' tests | |
 | `codec.json` | the trace codec's encoded events, through its C ABI | `clients/codec/src/abi.rs` | TypeScript (`clients/typescript/tests/gateway/codec.test.js`), Python (`clients/python/tests/gateway/test_extents.py`), both skipped where the codec is not built (`clients/codec/build.sh`) |
@@ -23,7 +23,7 @@ a new name. `LEADER0_WRITE_FIXTURES=1` adds the new entry and fills in the readi
 that has none yet, such as old bytes pasted in from history; it never rewrites an existing
 entry, and the check then names the pin to add. A node reads one archive version, so after an
 archive version bump the last version's entries may read as refused, naming their version
-(`retired` in `crates/node/tests/fixtures.rs`), unchanged; no other file allows that.
+(`retired` in `crates/export/tests/archive_fixtures.rs`), unchanged; no other file allows that.
 `wire.json` is regenerated whole, as its header says.
 
 

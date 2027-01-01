@@ -442,6 +442,8 @@ group() {
   while read -r a; do ta+=("--cargo-test-arg=$a"); done < "$d/groups/$k.args"
   # (only the targets the group's tests are in, built and run)
   while read -r a; do ta+=("--cargo-arg=$a"); done < "$d/groups/$k.targets"
+  # (the package whose tests they are, where it is not the mutants' own)
+  while read -r a; do ta+=("$a"); done < "$d/groups/$k.package"
   mkdir -p "$d/$k"
   # A mutant's killed tests leave their directories in TMPDIR (above), and the group's mutants
   # theirs one after another: an earlier change's group of 8 left ~30 of 1.1 GB in 3 minutes, until the disk
@@ -495,6 +497,8 @@ for p in sorted({m["package"] for m in ms}): print("-p\n" + p)' \
   # (what leader0-node shares with the cell, crates/export, is tested by both: the node's models of
   # the archive and the object store go through it)
   [ "$name" != node ] || pk+=(-p leader0-node -p leader0-export)
+  # (it has no tests of its own: mutants-select.py's TESTED_BY)
+  [[ " ${pk[*]} " != *" leader0-export-agents "* ]] || pk+=(-p leader0-node-agents)
   mapfile -t ps < <(printf '%s\n' "${pk[@]}" | grep -vx -- -p)
   # (the node process that some of their tests start, built before any mutant is: a copy, since a
   # mutant of the node's own crates would be built in its place)
