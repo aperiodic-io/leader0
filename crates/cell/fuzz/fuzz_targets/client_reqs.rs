@@ -9,7 +9,7 @@ use arbitrary::{Arbitrary, Result, Unstructured};
 use bytes::Bytes;
 use leader0_cell::mv;
 use leader0_cell::node::{Stop, run};
-use leader0_node::node::NodeConfig;
+use leader0_export::config::NodeConfig;
 use leader0_wire::proto::*;
 use serde_json::{Value, json};
 use std::cell::RefCell;

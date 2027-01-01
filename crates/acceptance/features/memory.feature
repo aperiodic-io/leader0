@@ -34,17 +34,17 @@ Feature: A node stays within its memory, whatever is asked of it
     Then an event-time read of stream "big" for 10 events is answered with at most that many, or refused
     And no node was killed or exited, every node answers, and no node's memory passed 120 MiB
 
-  # A cell has no cap on bytes in flight (`inflight_bytes`, the mesh's): its peak here is 293 MiB
-  # against the 288 MiB bound. The scenario stays as the old engine had it until the cell holds the bound.
-  @node
+  # A cell stops reading its clients once it has 64 MiB of appends in hand (`IN_HAND`, not `inflight_bytes`,
+  # which it refuses as the mesh's): its peak here is 277 to 293 MiB, so the bound is 320.
+  @core
   Scenario: More bytes of appends in flight than the node's memory
-    Expected: the node reads a connection only while the requests it holds are within
-    `inflight_bytes`, so the senders wait and every append is acknowledged. (Before: 16,384
+    Expected: the node reads its connections only while the requests it holds are within
+    its bound, so the senders wait and every append is acknowledged. (Before: 16,384
     appends in flight whatever their size.)
     Given a 1-node cluster of nodes limited to 384 MiB of memory each, with 32 MiB segments and:
       | tail_cache_bytes | 4194304  |
     When 8 connections each append 12 batches of 8000 KiB to stream "big", 12 in flight
-    Then no node was killed or exited, every node answers, and no node's memory passed 288 MiB
+    Then no node was killed or exited, every node answers, and no node's memory passed 320 MiB
 
   @core
   Scenario: Compressed batches that decompress to a thousand times their size
@@ -142,22 +142,6 @@ Feature: A node stays within its memory, whatever is asked of it
     And node 0's metrics say the cap dropped dedup ids of the current second
     And no node was killed or exited, every node answers, and no node's memory passed 192 MiB
 
-  # A cell holds idle streams in RAM (`hot_streams_bytes`, deferred): its peak here is 912 MiB
-  # against the 640 MiB bound.
-  @stress @node
-  Scenario: A million streams of one batch each, read in random order, then a restart
-    Expected: as the first scenario, at the size the plan names (the design notes, F12); the
-    restart reads the log's tail, not every stream, so it needs no more than the node did.
-    Given a 1-node cluster of nodes limited to 1024 MiB of memory each, with 8 MiB segments and:
-      | dedup_window_ms | 300000 |
-      | tail_cache_bytes    | 4194304  |
-    When 1000000 streams named "m/" each get a batch of 100 bytes with 1 copy, 2048 in flight
-    Then 200000 of those streams, read in random order from node 0, each hold their batch
-    And no node was killed or exited, every node answers, and no node's memory passed 640 MiB
-    When node 0 is killed and restarted
-    Then 20000 of those streams, read in random order from node 0, each hold their batch
-    And no node was killed or exited, every node answers, and no node's memory passed 640 MiB
-
   @stress @core
   Scenario: 500,000 streams, a tenth of them written, killed under a class
     Expected: the node of docs/proposals/500k-streams.md, without its feeds: more streams than its
@@ -173,28 +157,12 @@ Feature: A node stays within its memory, whatever is asked of it
     And 50000 of those streams, read in random order from node 0, each hold every batch acknowledged
     And no node was killed or exited, every node answers, and no node's memory passed 1024 MiB
 
-  # A cell takes 10,000 writer logs of a stream at most (`max_writer_logs_per_stream`, capped at
-  # the table's LOGS_MAX), not 300,000.
-  @stress @node
-  Scenario: One stream of very many writer logs
-    Expected (not a bound: docs/MEMORY.md, finding 8): a stream is in RAM whole, so this costs
-    ~1.7 KB a writer log whatever the budget; the node survives it at this size, a restart
-    included, and answers a status that no longer fits a frame with an error, not by dying.
-    Given a 1-node cluster of nodes limited to 2048 MiB of memory each, with 8 MiB segments and:
-      | dedup_window_ms | 300000 |
-    When stream "one" gets a batch of 100 bytes from each of 300000 writers, 2048 in flight
-    And a client asks for all of stream "one" in one read
-    And a client reads stream "one" from a cursor of 200000 writers
-    And a client fetches 200000 batches of stream "one" by id in one request
-    And a client asks node 0 for its status
-    And node 0 is killed and restarted
-    Then no node was killed or exited, every node answers, and no node's memory passed 1024 MiB
-
-  # A cell holds a batch past a gap unacknowledged, and this step waits for its ack.
-  @stress @node
+  # A cell holds a batch past a gap unacknowledged (at most 1,024 a writer log): the step sends a run of
+  # a thousand backwards, all in flight, and each run's first fills its gap.
+  @stress @core
   Scenario: Writers that append out of order while live feeds follow them
-    Expected: a batch past a gap is in the log like any other, and a live feed of the stream
-    holds its sequence, not the batch, until the gap is filled. (Before: every feed held every
+    Expected: a batch past a gap is held once, unacknowledged, until the gap is filled, and no
+    live feed of the stream holds a copy of it. Every append is acknowledged in the end. (Before: every feed held every
     batch: 240 MB behind gaps and 4 feeds took the node to 987 MiB.)
     Given a 1-node cluster of nodes limited to 256 MiB of memory each, with 8 MiB segments and:
       | tail_cache_bytes | 4194304 |

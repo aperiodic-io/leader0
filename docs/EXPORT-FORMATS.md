@@ -106,7 +106,7 @@ It is a second writer of the table, so use it with a table in an object store: a
 directory has one writer process, and the compactor refuses a `file://` table by name.
 
 ```sh
-cargo build --release -p leader0-node --features export --bin leader0-export-compactor
+cargo build --release -p leader0-export --features export --bin leader0-export-compactor
 leader0-export-compactor --config node.json --compact-files 10
 ```
 

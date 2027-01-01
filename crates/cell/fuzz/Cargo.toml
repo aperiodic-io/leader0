@@ -21,7 +21,7 @@ arbitrary = { version = "1", features = ["derive"] }
 leader0-cell = { path = ".." }
 leader0-storage = { path = "../../storage" }
 bytes = "1"
-leader0-node = { path = "../../node" }
+leader0-export = { path = "../../export" }
 leader0-wire = { path = "../../wire", default-features = false, features = ["serve"] }
 crc32c = "0.6"
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
