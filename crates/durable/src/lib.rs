@@ -447,6 +447,9 @@ struct Ds {
     config: Option<Config>,
     /// Its log does not start with a config: an owned stream of another door's.
     foreign: bool,
+    /// What the log holds begins past its start and no config is in it: retention took what says what
+    /// the stream is, and it was not checkpointed.
+    cut: bool,
     /// Closed, and by which producer's batch if by one.
     closed: Option<Option<(String, u64, u64)>>,
     producers: Producers,
@@ -468,6 +471,7 @@ struct Ds {
 impl Ds {
     /// The log's event `seq` (`load`, and each append): the stream's state as it says.
     fn apply(&mut self, seq: u64, item: Option<Item>) {
+        self.cut |= seq > 0 && self.config.is_none();
         self.numbers.next(matches!(item, Some(Item::Data(_))));
         match item {
             // (a config begins the stream: a fork's, past what it copied, begins it open, with
@@ -503,6 +507,11 @@ impl Ds {
 
     fn exists(&self) -> bool {
         self.config.is_some() && !self.foreign
+    }
+
+    /// Of a stream that does not exist: retention took it, not that it was never written.
+    fn trimmed(&self) -> bool {
+        self.config.is_none() && self.cut
     }
 
     /// Reads the log from `from` on, which the state says up to there.
@@ -683,6 +692,7 @@ async fn load(http: &Http, nodes: &Client, stream: &str) -> anyhow::Result<Ds> {
         since,
         config: None,
         foreign: false,
+        cut: false,
         closed: None,
         producers: Producers::default(),
         stream_seq: None,
@@ -915,6 +925,17 @@ fn not_found() -> Response<Body> {
 fn gone() -> Response<Body> {
     let why = "that part of the stream is gone: its retention let it go";
     refused(StatusCode::GONE, why, &[])
+}
+
+/// What a stream that is not there answers: 410 if retention took it (what it held may have been
+/// written, and is not known), else 404, never written.
+fn missing(ds: &Ds) -> Response<Body> {
+    if ds.trimmed() {
+        let why = "the stream's start was let go by retention before it had a checkpoint: what it \
+                   was is not known";
+        return refused(StatusCode::GONE, why, &[]);
+    }
+    not_found()
 }
 
 fn bad(why: &str) -> Response<Body> {
@@ -1836,7 +1857,7 @@ async fn head(http: &Http, nodes: &Client, held: &Held, stream: &str) -> Respons
     }
     match ready(http, nodes, held, stream, &mut g, request_time()).await {
         Err(r) => r,
-        Ok((ds, _)) if !ds.exists() => not_found(),
+        Ok((ds, _)) if !ds.exists() => missing(ds),
         Ok((ds, _)) => {
             let mut h = meta(ds);
             h.push(("cache-control", "no-store".into()));
@@ -1997,7 +2018,7 @@ async fn found(
     loop {
         let ds = ready_unless(http, nodes, held, stream, &mut g, past, take_over, t).await?;
         if !ds.exists() {
-            return Err(not_found());
+            return Err(missing(ds));
         }
         // (a takeover, and what it brought, are there for the reads waiting here)
         let len = ds.owner.len();
@@ -5729,7 +5750,10 @@ mod model {
         let mut log = h.client.consumer_at("acme/unmarked", Default::default());
         if let Some(e) = log.poll(1).await.unwrap().first() {
             assert!(!e.payload.starts_with(b"c{\"Config"), "nothing was trimmed");
-            assert_eq!(ask(at, "GET", plain, "", "").await.status, 404);
+            // (said gone, not 404: a reader that takes the stream for never written starts from
+            // nothing, and what it wrote is lost to it)
+            assert_eq!(ask(at, "GET", plain, "", "").await.status, 410);
+            assert_eq!(ask(at, "HEAD", plain, "", "").await.status, 410);
             assert_eq!(ask(at, "PUT", plain, json, "").await.status, 409);
         }
     }
