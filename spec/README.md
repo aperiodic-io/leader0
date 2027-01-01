@@ -1275,6 +1275,9 @@ tests found in the code: the live feed's own filter of absorbed records served a
 a stream out of RAM, and floors held beside the summaries were applied twice after a restart
 from a checkpoint that already had them (so the floor moved into the summary).
 
+An invariant named `Converged` was removed: its premise assumed what it concluded, so it held
+of any model. Convergence of what nodes hold is repair's (`Replication`).
+
 Not in the model:
 - the floor's value (`delete_floor`, a property test);
 - the record's own replication (it is a batch: `Replication`), and its retention: here a
@@ -1291,6 +1294,22 @@ Not in the model:
 node from a client or a peer, is reserved, then durable and confirmed; the node that accepted
 it acknowledges at `Copies` confirmations from the stream's nodes, its own among them; nodes
 crash (what was reserved may or may not have reached the log) and lose disks.
+
+| Config | Bounds | Checks |
+|---|---|---|
+| `MC_placement` | 5 nodes, 3 placed, 2 batches, copies 2, one disk lost | `AckedOnItsNodes` (an acknowledged batch is on `Copies` of the stream's nodes, less the disks lost), `Confined` (no other node stores anything of it) |
+| `MC_placement_anywhere` | every node stores what a client hands it | expects `AckedOnItsNodes` to fail: a batch acknowledged with its copies on nodes no reader of the stream is served from |
+
+The static model has one rule (`Confine`), and it is three checks in the code, one per path a
+batch arrives by: `serve` passes a client's append to one of the stream's nodes (and `append`
+takes nothing of a stream that is not the node's, whoever calls it), `replicate` refuses a
+peer's batch, `fetch_missing` skips the log in repair.
+
+The list of nodes changes (`max_version` > 0): a placement has a version (`P0`, `P1`, `P2`), an
+operator issues the next, and each node learns of a newer one in its own time (`Node::adopt`).
+A node that is no longer one of the stream's nodes by its own version collects a vouch from
+each of the stream's nodes (`Control::Lacks` answered with nothing) and then gives the stream
+up (`Store::release`).
 
 | Config | Bounds | Checks |
 |---|---|---|
@@ -1341,10 +1360,32 @@ crash (what was reserved may or may not have reached the log) and lose disks.
 | `MC_move_norecompare` | a node gives up whatever it holds once it has its vouches | expects it to fail: a batch whose write was in flight when the node left the stream, durable and confirmed after the vouches |
 | `MC_move_noquiesce` | a node gives the stream up with a write of it in flight | expects it to fail: the write completes into a stream that is gone, and is confirmed |
 
+`own_copy` off (`MC_any_move*`):
+[EarlyAck](#an-acknowledgement-ahead-of-the-accepting-nodes-write-earlyack-cratesmodelssrcearly_ackrs).
+
+What the model settled before any code: a vouch needs no version in it. The first rule tried
+was "only a node on the leaving node's version vouches"; the rule the code has is weaker and
+enough: only a node that holds the stream by its own version does, whatever that version is
+(`MC_move_back` holds with it, `MC_move_notown` is what it prevents). And the two checks at
+the release are separate: one for what was taken since the vouches, one for what is still
+being written.
+
+The end of a stream through nodes that pass a question on (`End` (`crates/models/src/mesh_b.rs`), which extends
+the model with a client that was given some of the addresses): a node that is not one of the
+stream's answers with the end of one that is, so two addresses' answers can be one node's.
+
 | Config | Bounds | Checks |
 |---|---|---|
 | `MC_end_its_nodes` | 5 nodes, 3 placed, copies 2, a client given one of them and the other two nodes; it asks where the stream is (`MeshClient::nodes_of`) | `EndCoversAcked`: the ends of two of the stream's nodes hold every acknowledged batch |
 | `MC_end_passed_on` | the client merges the ends of two of the addresses it was given | expects it to fail: both pass the question to the node of the stream that lacks a batch acknowledged on the other two. Found by reading `Client::end`, then by `props_nodes` in `crates/cluster/tests/sdk.rs`; the config keeps it |
+
+What the list says of how it places streams (`proto::Rules`), and a node refusing a list of
+a scheme it does not know, change no rule of the model: `Placed(v)` is any set per version,
+and a node that refuses a list is a node that has not learned it (`Learn` is never forced).
+A node that keeps its place in its peers' logs after a list that can have given it nothing
+(`gains_none`) cannot be seen in the model either: it has no cursors (a batch reaches a node
+from any peer that holds it, in one step). `node::props_lists` checks the judgement against
+the placement, and `props_move` runs the code against `AckedDurable` and `Settled`.
 
 Not in the model:
 - which nodes are a stream's (`placement::props`), and that every node computes the same
@@ -1423,6 +1464,11 @@ each is in the code:
   config names no peers: one that does asks them too, before its first acknowledgement
   (OwnedWriter's `MC_owned_writer_class_wiped`; `_class_wiped_fresh`, with an empty node taken
   as looked, fails `ExclusiveMode`).
+
+Liveness, checked as `QuiesceSettles` in every state rather than under fairness: once faults
+stop, every up node settles. It assumes every node is eventually up or forgotten: a node only
+temporarily down during a move holds every settle up till it returns (reads say "behind", and
+writes to a stream whose old and new nodes share fewer than `copies` wait).
 
 Not verified:
 - that a node hands off again a stream a fanned-out batch gave it after its hand-off: the
@@ -1538,6 +1584,18 @@ What the model settled before the code:
   three nodes with one dead, which Floor rightly does not cut (`MC_replace_heals` found it with
   a cut-off allowed); ARCHITECTURE's Limits say so.
 
+At the code: `node::model_replace` runs `replacement` and `control::State` on a simulated
+cluster of 4 to 6 nodes that stop, start, pass their lists in repair and settle in any order,
+any node deciding as if it led and its command applied to one log; after every step each change
+of a list keeps `VersionUp`, `NoReAdd`, `OneAtATime` and `FloorKept`, `replacement` agrees with
+the Replace model's Look written as the spec has it, a node taken out had not answered for the grace,
+and a command is refused exactly when Commit says. `tenants::model` checks `Replace` against a
+reference of the commands applied, through snapshots. `props_control` in the tenant suite's
+`tests/control.rs` runs `Node::replace` itself: four nodes in process, one switched off, the leader's list of
+three, and the stream back on them. `features/replace.feature` runs real
+nodes: a node of four killed, its stream back on three and readable from each, the node back
+out of the list and holding nothing; a node of three killed and not replaced.
+
 Not in the model:
 - time: the grace is the leader's judgement of "gone", and any node not up or cut off may be
   judged so. So the model could not see what a review found in the first code: the answers
@@ -1555,6 +1613,10 @@ Not in the model:
   alone; the rules are about the list).
 
 ## Placement groups: `GroupPlace`, `GroupMove`, `GroupReplace`, `LeaderProbe` (`crates/models/src/groups.rs`)
+
+Modelled before the code: no node has groups yet. Nodes are laid out in groups and a stream is on
+nodes of one of them, chosen from the groups' ids and weights alone. A node then shares streams
+with its group and not with the whole cluster, and the models say which waits may shrink with it.
 
 **`GroupPlace`**: every layout of 6 nodes, in 3 failure domains, into two groups, every pair of
 nodes a hash could choose in a group, then a domain lost. **`GroupMove`**: one stream, one batch, 5
@@ -1603,6 +1665,23 @@ control plane's log; a node dies while its own group is calm, whatever the other
 | `MC_leader_probe_stale` | the leader alone probes and keeps what it heard when it led before | expects `NotEarly` to fail |
 | `Nightly_group_replace` | `MC_group_replace` with two cut-offs | the same invariants (the nightly job's): 115,759,325 distinct states |
 
+What the models settled before the code:
+- **A list waits for the one before to settle, on every node but one, groups or not.** A node that
+  comes from another group knows nothing of the lists its new group has not settled under, and its
+  own settle does not wait for the nodes on them. That is `place`'s gate as long as every
+  node answers it; `--force` goes without it. The controller's gate is another, checked for a
+  replacement (`GroupReplace`) and not with a settle by group.
+- **A node that starts must hear its own group.** Nothing waited for a node of another group, so it
+  may still go by the old list. In the models it hears one of its group that has looked, or more
+  than half of its group, and it counts every list up to the one it goes to; both are the design's,
+  with no config that leaves them out. A list that takes out half of a group or more, all of it
+  down, is past this.
+- **Only a change of who is in the groups, or of their weights, is settled by group.** Any other
+  change of the list's rules has every node wait for every node, as today. Of those, copies raised
+  from two to three, with no node added or taken out, is what is checked (`_raised`).
+- **A leader that alone probes starts counting when it is elected.** What it heard the last time it
+  led is as old as that.
+
 Not in the models: owned streams (their nodes' own majorities, `OwnedSettle` and `OwnedConfig`, are to be
 checked against the scope when it is built), the nodes' own streams (`__positions`, `__floors`),
 which are on every node whatever its group, a node cut off from some peers and not others, how a
@@ -1613,6 +1692,36 @@ node learns of the lists it skipped (`Learn` gives it them all), and a settle th
 
 Modelled before the code: a node hands off one stream at a time (`Node::hand_off`), and follows one
 peer after another, one log a request (`Node::follow_peers`, `Node::fetch_missing`).
+
+**`Rebalance`**: a list takes three streams from a node, each to another node, at most two at a
+time; a newer list gives one back; each node learns a list in its own time; a client writes
+meanwhile, two hand-offs fail, and the node crashes once, what it gave up since its checkpoint back
+on it. **`Rebuild`**: an empty node and two peers with the same two logs of up to two batches, each
+peer holding them as far as it does; one request a peer under way, a batch an answer, in any
+order; a peer dies for good, a peer restarts without its unsynced tail (write caching), the node
+crashes, each once (one that loses its positions as well adds no state).
+
+| Config | Checks |
+|---|---|
+| `MC_rebalance` | `StreamKept` (a batch the node took is on it or on the node that takes the stream), `WithinBudget`, `SettledHandedOff` (a node that settled holds nothing of a stream not its own), `Moves` (`<>[]` settled under the newest list): 1,472,338 distinct states |
+| `MC_rebalance_any_list` | `under_list` off: a stream is given up under a newer list than its hand-off began under. Expects `StreamKept` to fail: the list gave the stream back, and each node gives it up for the other's copy |
+| `MC_rebalance_not_as_found` | `as_found` off. Expects `StreamKept` to fail: a batch taken during the hand-off was vouched for by no one |
+| `MC_rebalance_vouches_early` | `own_list` off: a node vouches for a stream its own list does not give it yet. Expects `StreamKept` to fail: it gives the stream up by that list, and the other node does for its vouch |
+| `MC_rebalance_unbudgeted` | `budgeted` off. Expects `WithinBudget` to fail |
+| `MC_rebalance_room_kept` | `returns` off: a hand-off that fails keeps its room. Expects `Moves` to fail: two failures use the budget up |
+| `MC_rebalance_settles_early` | `all_gone` off: the node settles without a look at what it still holds. Expects `SettledHandedOff` to fail |
+| `MC_rebalance_uncheckpointed` | `checkpointed` off: the node settles before a checkpoint covers what it gave up. Expects `SettledHandedOff` to fail: a crash brings the streams back on a node that no longer looks for them |
+| `MC_rebuild` | `FollowedHeld` (every batch a peer named to a node that followed it is on that node's disk), `Rebuilt` (`<>[]` every peer that is up is followed): 799,243 distinct states |
+| `MC_rebuild_by_answer` | `by_held` off: a peer is followed once a part of each log it named was answered. Expects `FollowedHeld` to fail: the part was not the whole |
+| `MC_rebuild_hole` | `no_hole` off: once the last batch of each log is held. Expects `FollowedHeld` to fail: the last part came first |
+| `MC_rebuild_before_disk` | `durable_first` off. Expects `FollowedHeld` to fail: the position covers a batch that is not on disk, which a crash then loses |
+| `MC_rebuild_one_source` | `reassign` off: a batch is fetched from one peer alone. Expects `Rebuilt` to fail: that peer died |
+| `MC_rebuild_claim_kept` | `released` off: the request to a peer that died keeps its claim. Expects `Rebuilt` to fail: the batch is asked of no other peer |
+| `MC_rebuild_same_incarnation` | `reincarnated` off: what a peer named before it restarted still counts. Expects `Rebuilt` to fail: the node waits for a batch that peer lost and no other has |
+
+With both rules on, `Follow` checks what `FollowedHeld` says, so `MC_rebuild` alone proves that the
+rebuild ends under these faults; what each part of that check is for is what the configs without
+it show.
 
 Not in the models: the budget's bytes a second (a room of so many streams stands for it); the
 hand-off's vouches one peer at a time, and a settle that waits for the other nodes (`Placement`);
@@ -1904,6 +2013,18 @@ reply, or by holding the batch when the node's repair pass reads the peer's log,
 from a cursor: each record once. One peer (each peer's bit is cleared on its own, the same way);
 a replicate or its reply may be lost; the peer repairs what it lacks.
 
+| Config | Bounds | Checks |
+|---|---|---|
+| `MC_under` | 3 batches | `NoStuck` (a counted batch the peer holds is one repair has yet to read: the count falls), `CountsMissing` (a batch whose attempts are over and that the peer lacks is counted) |
+| `Nightly_under` | 4 batches | the same |
+| `MC_under_late` | 2 batches, tracked once the attempts end without a reply | expects `NoStuck` to fail: the peer stores a batch, its reply is lost, repair reads the copy before the attempts end, and the batch stays counted for good. The first version of the gauge did this; found in review, the model keeps it |
+
+At the code: `model_metrics` in `crates/cluster/tests/cluster.rs` (a peer down, its repair, the
+origin's pass; a retry that reaches every peer; batches a delete took). Not in the model: a
+retry (it only clears what is tracked) and retention (`forget_gone`, tested at the code). No
+test reproduces the lost reply at the code: it needs a reply lost after the peer stored the
+batch and a repair pass between the two, which no in-process fault injects deterministically.
+
 ## Repair by following a peer's log: `Inventory` (`crates/models/src/mesh_a.rs`)
 
 **Models.** `Node::repair_peer` asking a peer for what it logged from a cursor
@@ -1917,6 +2038,33 @@ give it the stream it follows on and takes nothing, and hands off what it held. 
 have given it nothing (`gains_none`) leaves its cursors where they are; any other puts it back at
 the start of its peers' logs, and so does a restart before it has followed and handed off under
 its list (`Node::open_with`).
+
+**Invariants.** `Covered`: a follower caught up with the boot and log of a peer of its list
+holds every record the peer holds of a stream its list gives it: a stream settles on every node
+it is placed on. `InLog`: its cursor never points past the peer's log.
+
+**Bounds.** `MC_inventory`: 4 records, 3 crashes, 59,861 distinct states. `MC_inventory_norejoin`
+(expect `Covered`): the peer answers from the cursor whatever boot it is in.
+`MC_inventory_lastboot` (expect `Covered`): the peer goes back to its own boot's open only.
+`MC_inventory_lists`: the lists {f, p}, {p}, {f, x}, {f, p, x}, 3 records, 2 crashes, 38,032
+distinct states; `Nightly_inventory_lists`: 4 records, 3 crashes, 476,527.
+`MC_inventory_lists_listed` (expect `Covered`): a list puts the follower back at the start of
+the logs of that list's peers only.
+
+**Found.** Two crashes of the peer between a follower's requests: the boot in between logged
+records below the second boot's open, which "back to where this boot opened" skips
+(`MC_inventory_lastboot`). Fixed: a node keeps its boots (incarnation, where its log ended at
+the open) in its checkpoint, written at the open, and answers a follower of an older boot from
+the lowest open since (from the start for a boot it no longer knows). Test:
+`a_peer_is_followed_again_from_the_first_open_after_the_boot_it_followed`, `store::props_rejoin`.
+
+an earlier change (the nightly's `props_move`): a node left out of a list followed a peer on past a
+batch of a stream it did not hold; the next list left the peer out, and put the node back at the
+start of the logs of its own peers only; the list after it had both and gained nothing over the
+one before, so the node kept the peer's old cursor and never fetched the batch: the stream
+settled on two of its three nodes (`MC_inventory_lists_listed`). Fixed: such a list, and a
+restart before the node has followed and handed off under its list, put it back at the start of
+every peer's log (`Store::forget_peers`). Test: `props_move::nightly_2026_11_26_minimal_input`.
 
 ## Replication and dedup: `Replication` (`crates/models/src/mesh_a.rs`)
 
@@ -2245,7 +2393,33 @@ A peer's connection that drops does not widen it: each request is served in a ta
 own (`Node::serve_frames`), which outlives its connection, and `replicate` awaits nothing
 between its copy and the record (read in the code, stage 14's review; no test).
 
+**Found and fixed.** Repair stored a batch without recording its dedup keys (replication and
+a restart's rebuild both record them), so a node that got a batch only by repair (it was down,
+or lost its disk) accepted a later duplicate of its events: a producer replica's copy, or a
+resend, landing on it once it was back as the stream's preferred node. Found by the cluster
+model (`crates/cluster/tests/sdk_model.rs`: node 1 down, `e13` sent, node 1 joins and repairs, `e13`
+sent again, read twice); `MC_repair_unfixed` keeps it. Test:
+`a_node_that_got_a_batch_by_repair_drops_a_later_duplicate_of_its_events` (failed first: both
+copies stored).
+
+Also visible, not a bug: after a lost disk `Client::end` can be short until repair (a reader at
+the end re-reads a little).
+
 ### An acknowledgement ahead of the accepting node's write: `EarlyAck` (`crates/models/src/early_ack.rs`)
+
+**Modelled, not built.** `Fanout::try_quorum` acknowledges only with the accepting node's own
+copy durable (`mine`), so a stalled disk there stalls every append it accepts, though two peers
+hold them. The rule modelled: any `copies` of the stream's nodes, in as many failure domains, by
+each list of nodes in force. An acknowledgement still means `copies` nodes hold the batch on
+stable storage. Three models have it:
+
+- `Replication` with `Own::Any` (`mesh/MC_any_*`): the copies, dedup, conflicts, and the crash of
+  the accepting node between its peers' copies and its own write.
+- `Placement` with `own_copy` off (`mesh/MC_any_move*`): the list of nodes changing while the
+  batch is written. Any node that goes by the lists may acknowledge there, one that took the batch
+  or not, which is more than an append does.
+- `EarlyAck`: what the accepting node (the origin) owes for what it acknowledged and has not
+  written: its reads, its restart, its fence, its memory.
 
 **Rules of `EarlyAck`**, each a switch with a config that fails without it:
 
@@ -2715,6 +2889,7 @@ by itself: the streams in RAM are looked at before the summaries, a stream leave
 after its summary is written, and one that wakes keeps its summary (`model_list`'s evictions
 between every step).
 
+
 ## Consumers and positions: `Positions` (`crates/models/src/consumers.rs`)
 
 **Models.** A reader committing positions 1, 2, ... through any node (`commit_position`: a
@@ -2997,6 +3172,11 @@ are refused, and that is checked by sending each kind.
 Not verified: the gateway under Kani (it decodes a hello and a control request with
 serde_json, which Kani does not finish, as the mesh's codecs); the feed relay's memory
 beyond the connection's meter (`rpc::props`).
+
+
+
+
+
 
 ## Reads from a time over HTTP: `http::props`, `model` in `private:tenant-suite/tests/gateway_model.rs`
 
@@ -3608,6 +3788,30 @@ directory comes back is `WipedVoter` (below), and what a proposal is answered is
 
 ### A proposal and its answer: `Propose` (`crates/models/src/control.rs`)
 
+**Models.** One command proposed once through one node (`Consensus::propose`, `ask`,
+`write_local`): each ask is refused before an append (`ForwardToLeader`: nothing done, asked
+again), applied (the asker gets its answer), discarded (`LogEntryDiscarded`: asked again once by
+the node that asked, which knows it was; asked again on the leader that discarded it, the ask
+outlived the asker's and appended after later commands, which
+`three_nodes_agree_with_what_was_answered` found), or not answered in time (`PATIENCE`); an entry discarded or not
+answered may be committed by a later leader, or dropped everywhere, at any step after.
+
+**Abstracts away.** Raft (the library's: what an ask can come to is all that is kept), other
+commands, other askers, and the client's own retries after an outcome unknown (the command
+line and the tests' `commit` take a refusal of a command done before as done).
+
+**Checks.** `NoFalseRefusal`: the asker is never told its command was refused (it is proposed
+once and nothing else does it: a refusal is of its own first time). `DoneIsDone`: an asker told
+done was applied. `AnsweredWhenKnown`: an asker is told the outcome is unknown only after no
+answer in time, a refusal that may be of its own doing, or a second discard (the ceiling of
+asking again once); an ask applied after a discard is done.
+
+| Config | What | Result |
+|---|---|---|
+| `MC_propose` | the rule as built: a discarded entry is asked again once, on the node that asked; done is done, a refusal (or a second discard) is an outcome unknown | holds, 70 states |
+| `MC_propose_reask` (expect) | the code before: a discarded entry read as "not the leader", asked again, and its answer taken | `NoFalseRefusal` fails: the entry is committed elsewhere, the second ask is refused as done |
+| `MC_propose_unknown` (expect) | this rule's first version: a discarded entry an outcome unknown at once | `AnsweredWhenKnown` fails: an entry discarded and never committed, whose next ask would be applied, is not answered |
+
 Not verified:
 
 - **A real crash.** A stop in these tests is a shutdown or a dropped value in a process that
@@ -3770,6 +3974,13 @@ begins. **Invariants** `Still` (from the read to the lift nobody else changes th
 | `under`: a run's command is taken under a suspension only | `Own` | `Command::Under` in `StateOf::thawed` |
 | `by_token`: under its own run's | `Own` | the same |
 
+**The code against it.** `control::props_core`
+(`a_suspended_tenant_changes_by_its_run_s_commands_alone`: random suspensions, prefixes that hold
+several tenants, commands and runs, against an edition's part that is asked only what the rules let
+through). Core has no tenant, so no scenario of its suite can see it.
+
+Not verified: that a reader of the tenant asks after its suspension is committed (whoever copies does).
+
 ## The control plane's voters: `Voters` (`crates/models/src/voters.rs`)
 
 **Models.** Raft's log with a voter set in its entries, as openraft 0.10.1 runs it for
@@ -3800,6 +4011,62 @@ ones under `cargo test`):
 | `one_at_a_time`: a change only once the newest is committed | `change_local` waits for each step's commit before the next (`--replace` is a promotion, then a demotion); the library refuses a change while one is under way | `MC_voters_two_at_once`: `OneLeaderPerTerm` (two learners added at once: majorities of three and of five that do not meet) |
 | `own_term`: a change only once an entry of the leader's own term is committed | `change_local` asks `ensure_linearizable` first; the library refuses a change before (`UncommittedLeaderLog`) | `MC_voters_no_own_term`, from four voters (from three the majorities of any two sets one step apart meet, and the bug is out of reach: `MC_voters_no_own_term_three` passes): `OneLeaderPerTerm`, the single-server bug (Ongaro, raft-dev, 2015) |
 
+With every rule: `MC_voters` (from three voters), 6,954,379 states, 74 s; `MC_voters_four`
+(from four), 5,218,213 states, 78 s, both in `pr`; `MC_voters_no_own_term_three` 13,844,585, 137
+s. Bounds: terms up to 3, four entries a log (a change, a leader change and a second change by
+the new leader: a `--replace` split across a leader change), two changes in all. `cargo test`
+(`voters::tests`) runs smaller bounds and pins their state counts, for the mutants (two terms
+and one change: 40,071 and 30,583; two changes from four voters: 278,257), and the counts to each
+quick counterexample (37 to `LearnerCounted`, 144,605 to `OneLeaderPerTerm`).
+
+**The code against it** (`consensus::model`, real `state.redb` stores under tokio's paused
+clock, `consensus::props`): five nodes of which three vote commit with a voter and both learners
+down, and do not with two voters down and the learners up, which never lead
+(`of_five_nodes_three_vote_and_the_learners_count_toward_no_commit`, failed first: no learner,
+every node a voter); a dead voter replaced and then removed with the list
+(`a_dead_voter_is_replaced_by_a_learner_and_then_leaves_with_the_list`); refusals of changes
+that would weaken the voters (`a_change_that_would_weaken_the_voters_is_refused`, failed first:
+a learner down that had held the log was promoted, which `heard` now refuses); a cluster where
+every node votes keeps them with configs naming three
+(`a_cluster_where_every_node_votes_keeps_them_until_an_operator_demotes`); a wiped learner
+rejoins a learner and a wiped voter a voter
+(`a_wiped_learner_rejoins_a_learner_and_a_wiped_voter_a_voter`); a rejoin's majority of the voters
+the answers name, and a first start that waits while two configs name other voters
+(`a_learner_s_answer_counts_toward_no_half`); the leader's changes of the membership one at a
+time (`Consensus::changing`, a rejoin, an operator's change and `reconcile`:
+`a_demotion_during_a_rejoin_is_not_undone_by_it`, failed without it; and
+`two_demotions_asked_at_once_leave_no_fewer_than_three_voters`, which the library's
+`InProgress` refusal with the re-read already passed: the window the lock closes, a check before
+another's commit and a submit after it, is one a test of the paused clock does not schedule);
+`voter_set` is the nodes' alone, whatever order,
+of the count asked and as many domains as it can
+(`the_voters_are_the_nodes_alone_spread_across_their_domains`, proptest); format 4 once a log
+made a learner, format 2 where every node votes, and the N-1 formats 2 and 3 read, 1 and 5
+refused (`a_store_whose_log_made_a_learner_is_format_4_and_one_where_every_node_votes_is_not`).
+A rejoin's demotion marks the node in the membership (`Rejoins`), so that a leader after one
+whose answer was lost promotes it too:
+`a_wiped_node_helps_elect_no_leader_that_lacks_what_it_answered_for` failed on the first
+version without the mark (the node, demoted by an attempt whose answer was lost, came back a
+learner). The review of this change found, each test first: a change asked again after leadership went
+between its steps was refused though the log held it
+(`a_change_asked_again_or_of_the_leader_is_answered_done`); `reconcile` removed a voter its
+rejoin had demoted, and could wait for good on a leader cut off
+(`reconcile_keeps_a_rejoining_voter_and_waits_no_longer_than_its_patience`); a node a newer list
+added was refused its rejoin (`a_learner_no_older_config_names_rejoins`); a rejoin's mark with no
+learner was format 2 (`a_membership_with_a_mark_and_no_learner_is_format_4`); `voter_set` looped
+for good on an id named twice (`a_node_named_twice_is_one_voter_and_the_set_ends`, which hung).
+On real nodes: `features/control-voters.feature`.
+
+**Not verified, and why.**
+- The library's own membership code (joint configs, which a change of one voter never needs,
+  and its refusals) is openraft's, tested there; the model takes the refusals as its rules.
+- A wiped voter's floor across a change of the voters: `WipedVoter` models a fixed set; `Voters`
+  checks the floor across changes (the next section).
+- Liveness: a promotion needs the learner up and caught up (`heard` within the election range's
+  end, a lease); a learner killed within a lease of the promotion is promoted and is a dead voter
+  until replaced (`VoterSwap`, below, or an operator). A first start waits for every node of the list, learners too, as before.
+- A release before is not read: no rollback to it is kept (docs/ARCHITECTURE.md, "Upgrading").
+
 ## A voter replaced with no operator: `VoterSwap` (`crates/models/src/voter_swap.rs`)
 
 `Consensus::replace_voter` and `voter_to_replace` (`crates/cluster/src/consensus.rs`): which change
@@ -3828,6 +4095,33 @@ took the vote as well).
 | `finish`: of an even set the voter gone is demoted alone | `voter_to_replace` | `MC_voter_swap_unfinished`: `Fixed` |
 | `listed`: a voter the list leaves out is replaced, up or not | `voter_to_replace` | `MC_voter_swap_unlisted`: `Heals` |
 | `rejoin_first`: one that died while it rejoined goes before a voter | `voter_to_replace` | `MC_voter_swap_rejoin_last`: `Heals` (the code before review) |
+
+`MC_voter_swap` (five nodes, three voters), 65,832 states; `MC_voter_swap_five` (seven, five),
+607,106: two crashes, one return, one node dropped from the list, two leaders deposed, one
+directory lost. At the code:
+`consensus::props::a_voter_gone_is_replaced_by_the_rules` (the choice, over any sets, and the
+domain it takes a learner of), `a_voter_silent_for_the_grace_is_replaced_and_the_log_goes_on_without_another`,
+`a_swap_half_made_is_finished_and_a_voter_the_list_leaves_out_is_replaced` (each failed first:
+nothing was replaced), `a_node_dead_while_it_rejoined_holds_up_no_replacement` (failed first: no
+change was ever made), `a_learner_that_is_down_is_passed_over_for_one_that_answers`,
+`an_operator_s_demotion_counts_no_voter_that_rejoins_and_the_leader_s_does` (two that rejoin at once, which the model's one
+wipe does not reach; failed first: an operator's demotion was let leave two voters),
+`a_leader_that_the_list_leaves_out_gives_its_vote_though_it_is_up` (`listed` at the node: only the leader itself can be left
+out and not silent, as the list is also whom it can reach), `a_voter_is_replaced_once_the_grace_is_passed_and_not_as_it_is_reached`,
+`the_leader_gives_up_on_no_rejoining_voter_that_leaves_two` (each fails under mutants the earlier tests let live), and on real
+nodes the last five scenarios of `features/control-voters.feature`.
+
+**Not verified, and why.**
+- A voter cut off from the leader alone is a crash and a return here: its vote counts for less than
+  it does.
+- One list for all: that a leader's own may be older than the one its peers go by is not modelled. It
+  acts on a list only once it has led for the grace, three probes of its peers at least
+  (`a_new_leader_waits_the_grace_before_its_list_takes_a_vote`), so one that reaches no peer with the
+  newer list for that long may still replace a voter that list has: a vote moved, nothing lost.
+- That a change is given up after `PATIENCE` when no majority answers: no test reaches it.
+- A crash that leaves no majority up is not taken: no change of the voters can be committed then.
+  From the promotion to the demotion (milliseconds, in one call) four voters with one dead go on
+  only with the other three up, as three with one dead do only with both.
 
 ## The control plane's voters: a wiped voter's floor, and the list a leader reconciles
 
@@ -4003,6 +4297,47 @@ the entry that made it a learner, `change_membership` to add it), asked by the n
 `consensus::model::a_wiped_node_helps_elect_no_leader_that_lacks_what_it_answered_for` takes
 `MC_wiped_voter`'s steps on the code, then the rule's with the leader stopped while the node
 is a learner; the history test wipes nodes among its faults.
+
+The lost vote, which this model abstracts, is `Voters`' (`tell`, above): a gated node takes
+entries only from a leader no older than the newest vote among the answers of a majority of each
+voter set its peers name, or of every other node, itself not counted, and nodes gated themselves
+not counted either (their votes are
+ones they do not remember; `consensus::props::a_gated_peer_s_answer_makes_no_floor`) (`Gate::Floor`: the leader that clears it is of at least that
+vote). Every leader it helped elect was elected by a
+majority, which meets every such majority in a node other than it, whose vote is at least that
+leader's; so no leader deposed before the wipe counts its answers, and it gives no vote until
+it holds a leader's log. A first start keeps the same floor (`Gate::Fresh`: it votes and
+takes entries at the floor and above) until its own vote reaches it, so a vote it forgot is
+not given again lower. **Not model-checked**: the first start's floor (`Gate::Fresh`), and two
+directories lost at once (`Voters` loses one). No test in the code sets up a leader deposed by the wiped node's lost vote.
+
+A rejoin's membership changes are made only under the leader that read the membership
+(`Consensus::rejoin_at`, openraft's `Precondition::CommittedLeaderId`): a handler that
+outlived its leadership would otherwise make a node promoted since a learner again, for good
+(`consensus::model::a_rejoin_read_under_an_earlier_leader_changes_no_membership`, which fails
+without the precondition).
+
+**Costs and limits: a late node of a first start.** A node of the cluster's first start whose
+probe round ends after the others have formed and committed sees a log, and rejoins as a wiped
+node would: nothing tells the two apart (both have an empty store and are in the first
+membership), and telling them apart is the hole the rule closes. Until a leader clears and
+promotes it, the cluster tolerates one failure fewer: `MC_wiped_late` (the leader out of reach
+with the late node gated is an `Electable` violation), while `MC_wiped_late_durable` shows that
+no answered entry is lost. With a majority gated or learners (two of five late, say) and the
+leader lost, no leader is elected until the gated nodes are cleared, which needs a leader: the
+nodes wait for the old one, or for an operator. The window, measured in process (real clock,
+real `fdatasync`, 40 first starts each, the late node's requests held back 700 ms): from its
+decision to rejoin to its promotion, a median of 15 ms, at most 21 ms of three nodes and 221 ms
+of five. It was 0.9 s (at most 1.3 s), the leader's replication waiting out the backoff it had
+taken from the node while the node refused appends, gated; `Consensus::clear_local` resets that
+backoff as it clears the node (`a_late_node_of_a_first_start_is_promoted_at_once_once_cleared`,
+which failed at 1.7 s on the test's clock, and at 0.7 s without the reset). Clearing late nodes
+unasked, at the leader's first commit, was rejected: it is a new step of the protocol, to be
+modelled with its own rules, for a second once at a first start.
+
+Not verified: two directories lost before the first is back beyond the unit test of `told`
+(of three, the two wait for each other for good); a first start needs every node to answer once, by design, and is
+checked by every test that starts a cluster, not by the model (it checks safety only).
 
 **A tenant's quota (service plan, stage 10).** `Class::stored_bytes` is one more field of the
 replicated state (the control model test's commands carry it, and the state's file
@@ -4963,6 +5298,7 @@ file (any file: a node with a key starts whatever it says), and fails on a node 
 as built without a key. A release tag fails the job; main warns and publishes (a repository
 variable sets the key). Checked to fail on a release build without the key and pass with one.
 
+
 ## A client's link to a node that failed: `client::props`
 
 `MeshClient` (`crates/wire/src/client.rs`) keeps one link per node, dialled by one request at a
@@ -5448,6 +5784,7 @@ client's `MeshClient` drops its link on the same rule, below.) Tests that failed
 (which asserted the old rule) and seed 0, kept in the test's `REGRESSIONS`; and
 `rpc::props::every_frame_read_is_heard_and_a_timed_out_request_is_not` for the count it reads.
 
+
 **Found with crashes.** A fenced log's WAL thread spun: a failed data sync left its group
 counted as unsynced, so `Log::flush_due` stayed in the past, and the thread woke at once, had
 the flush refused, logged "storage flush failed" and woke again until the node exited (a core
@@ -5516,6 +5853,8 @@ no committed tenant was lost, on 1,000 seeds with crashes.
 - **Dependencies**: `cargo deny check advisories bans licenses sources` (`deny.toml`) on every
   PR: no RustSec advisory, crates.io only; duplicate versions warn. Not verified: the fuzz
   workspaces (`fuzz`, `private:tenant-suite/fuzz`), outside the workspace.
+
+
 
 ## The public SDKs against the Community node (OPEN-CORE-PLAN H2)
 
@@ -5691,13 +6030,24 @@ and librdkafka (`bench/kafka`).
 | A node asks its peers for their lists naming its own, and a peer that goes by the same says so; lists given meanwhile, one of the same nodes, one with a node's address changed; peers of the release before, which always send theirs; a list given with the one before it, or without | `leader0-models` (`ListPull`, `pr`) | `Missed`: once a peer has answered, the asker goes by no list older than the one the peer had then. `Overheard`: a node counts a peer as going by a list only if it went by it. `Unlearned`: an asker given its list without the one before it learns that one from a peer on the same list. `Mislaid`: a node says no older list was before its own than the one it left for it. Rules off that fail: `version` (the hash alone), `addrs` (a key without addresses), `asked` ("the same" read as the list the node goes by when the answer comes), `before` ("the same" without the list before), `newest` (the list before as it came, though the node left a newer) | `crates/models/src/list_pull.rs` |
 | The same, in the code | cluster tests against scripted and real peers | A settled cluster's pass brings no list; a peer of the release before is answered as before; "the same" is the list asked with; it brings the list before to a node that has not settled and went by another, and the settle under way does not go on; a node says the newest list before its own; the ask reads alike with and without the field | `node::lists::model_list_pull`, `proto` tests, `features/metrics.feature` |
 
+Not modelled: a collision of the 64-bit hash (two lists of one version); a config's list (version 0),
+which is named without its addresses, and which no node takes from another.
+
 ## Repair of several peers at once: `ParallelRepair` (`crates/models/src/parallel_repair.rs`)
 
 | Part | Tool | What it holds | Where |
 |---|---|---|---|
 | The same, in the code | cluster tests against scripted and real peers, proptest | A peer that hangs holds up its own follow alone, and no more than 8 are followed at once; a log another follow fetches is waited for, after the page's others; whatever each of three peers holds and whether one is down, a pass brings every batch one that is up holds and asks for a log once for each length of it at most; a log held by a follow that hangs is fetched all the same, and of several waited for the first let go of goes first | `node::follow::model_follow`, `features/mesh.feature` |
 
+Not modelled: two logs whose hashes share a lock (a follow holds one at a time, so none waits in a
+circle); more than two peers, and the bound of 8 on those followed at once; how long a wait is, and
+in which order a follow takes the logs it waited for (the code's tests have these).
+
+
 ## An owned stream's nodes as the list changes: `OwnedConfig` (`crates/models/src/owned_config.rs`)
+
+`spec/OWNED-CONFIG.md` has the sources (Matchmaker Paxos, Delos and its 2025 erratum), each
+config's verdict and states, and what the code has of the design.
 
 | Part | Tool | What it holds | Where |
 |---|---|---|---|
@@ -5780,6 +6130,11 @@ none gives them none (`LocalNode::has_all`; `end` asks so, `Control::CursorAt`'s
 the release before does not know the question, and answers), and one that does not hold the stream
 passes on neither, as one node's answer would count twice.
 Reproduced on real nodes as the others.
+
+Not verified: asks and reads are one step in the model, so not a list that changes the stream's nodes
+and settles between a read's ask and its answers; two nodes that both stop after a list took both out ("Not verified", below); sequences
+of lists other than the configs'; copies acknowledged on one node, or by a producer that asked for
+other than two; partitions (`MC_move_end_cut`, above).
 
 ## Not verified, and why
 
