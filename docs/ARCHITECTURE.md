@@ -1135,6 +1135,150 @@ nodes' clocks do not move the bound; what does is that clock's drift over one le
 machine suspended and thawed (the clock stands still: it takes keys for the rest of its lease).
 A key's expiry (`expires_ms`) is a date, by each node's wall clock.
 
+### The control plane's voters
+
+A fixed set of nodes votes (`consensus::voter_set`; the Voters model,
+`crates/models/src/voters.rs`); every other node of the list is a **learner**: it holds and
+applies the committed log and answers reads from its copy as a voter does, and it never votes,
+stands for election or counts toward a commit. A command waits on a majority of the voters
+alone, so a cluster grows without every node joining every vote, and a learner down changes
+nothing.
+
+- **The first start names them**: `control_voters` in every node's config, 3 (the default)
+  or 5; a cluster of fewer nodes has every node vote, and an even count above two is one
+  less. One node of each failure domain in turn (the domains by name, their nodes by id), so
+  a domain lost takes as few voters as it can; the same set whatever order a config lists the
+  nodes in. The set is the log's first entry, which must be the same on every node: a node's
+  probe answer names its voters, and a first start waits, logging "a peer's config names
+  other voters", while two configs disagree. Any other count is refused at the start.
+- **Then the log says who votes, not the config.** Changing `control_voters` later changes
+  nothing. The leader adds every node of the list that the log lacks as a learner, and removes
+  a learner the list leaves out (`Consensus::reconcile`, after each confirmation that succeeded, in a task of its own so that
+  a change waiting on the voters holds up no confirmation); a voter
+  the list leaves out stays a voter until an operator changes it, or, with `replace_voters_after_ms`,
+  the leader does (below).
+- **An operator changes the voters one at a time**, through any node (`leader0-node voters
+  --cluster cluster.json [--promote ID | --demote ID | --replace DEAD --with ID]`,
+  `Control::Voters`, the cluster's token; it prints the leader's voters, learners and leader once the log holds the
+  change). A promoted learner must answer the leader and hold its log; a demotion that would
+  leave fewer than three voters in a cluster of three nodes or more is refused (promote a
+  learner first, or replace). `--replace` promotes, then demotes, each committed before the
+  next, and the leader makes one change of the membership at a time (a rejoin, an operator's
+  change, `reconcile`: `Consensus::changing`); the dead node is then a learner, and goes once the list leaves it out (`leader0-node
+  place`, or `replace_after_ms`). A leader changes the voters only once it has committed an
+  entry of its own term, and one change at a time (the library refuses another under way):
+  each rule's absence is a failing config of the model. A refusal says "refused:". A change
+  is what the log ends up holding: a step the log already holds is skipped, so a change asked
+  again after an error, or the leader's own demotion (it steps down once the log holds it), is
+  answered done; a leader deposed between two steps, or one with another change under way
+  (the leader's own `reconcile`), leaves the rest to whoever leads next. A learner marked as a
+  rejoining voter is not removed with the list: `voters` names it (`"rejoining"`), and a
+  `--demote` gives the rejoin up. A replacement names a voter as `DEAD`, or is refused; the
+  fewest voters a demotion may leave are counted of the membership's nodes. A wiped voter
+  probes the voters the answers name as well as its config's nodes (a voter a newer list
+  added).
+- **With `replace_voters_after_ms` set the leader replaces a voter by itself** (`Consensus::replace_voter`,
+  after each confirmation; the VoterSwap model, `crates/models/src/voter_swap.rs`): one it has not
+  heard from for that long (since it leads, if it never did), one that was rejoining first; else
+  one that the operator's list leaves out, up or not, the leader itself too, once it has led for as
+  long (its own list may be older than its peers' when it starts). It makes the operator's `--replace`: a learner of
+  the list that answers and holds the log is promoted, then the voter demoted. The learner is
+  one of the failure domain with the fewest of the voters that stay, the lowest id of those. A
+  leader lost between the two leaves an even set, and the next one demotes the voter gone and
+  promotes no other learner; so an operator who adds voters by hand (`--promote`, twice) while one
+  is gone sees that one demoted in between. With no learner to promote, an odd set stays as it is (a
+  cluster of three, or of five where all vote), and of an even one, as four nodes that all vote, the
+  one gone is demoted. While a voter rejoins, no other is replaced if that would leave fewer than
+  three that hold the log: it waits for the rejoin, or for that node's own silence. Fewer than three voters are left to the operator, as
+  one lost of two leaves no majority to make a change. A voter cut off from the leader and not
+  dead is replaced too, and is a learner when it is back: no stream moves for it. Unset (the
+  default), only an operator changes the voters, whatever `replace_after_ms` says of the list: that
+  one takes a dead node out of the list, this one takes its vote, and either is set without the other.
+  It is turned on, changed or off by a rolling restart, and what counts is the setting of the node that
+  leads: with some nodes on and some off voters are replaced or not as one or the other leads, and
+  nothing worse. Turned off in the middle of a swap it may leave one voter too many
+  (`leader0-node voters` shows it; `--demote` the one gone). Every node must know the voter set's
+  learners (message version 5) first.
+- **A cluster upgraded from a release where every node voted keeps every node a voter**: its
+  log says so. The operator shrinks it with `--demote`, one voter at a time, when it suits;
+  nothing changes the voters by itself during a rolling upgrade, but for one gone, with
+  `replace_voters_after_ms` set (above). (The alternative, a shrink at
+  the first start of the new release, would be a membership change made by whichever node
+  leads in the middle of the rollout.)
+- **Formats.** Control-plane messages are version 5 (`consensus::WIRE`: `Change`, and a
+  probe's answer names the answerer's voters). The streams' data path serves nodes of two
+  releases together during a rollout; the control plane does not: a node of version 5 refuses a
+  message of version 4 and the other way round, as at every `WIRE` bump before, so the control
+  plane commits nothing while a majority of its voters is not on one version, and goes on once
+  the rollout is past half of them. Roll the voters last and in quick succession. A store whose log made a learner is format 4 (`consensus::FORMAT`), which a node of
+  the release before refuses loudly rather than take every node of its config for a voter; a
+  cluster where every node votes stays format 2, and can be rolled back. A rejoin's demotion
+  makes a learner too: a node that has rejoined is format 4.
+- `/metrics`: `leader0_control_voter` (1 on a voter), `leader0_control_voters`,
+  `leader0_control_learners`, as the node's copy of the log has them.
+
+**A node that lost its `control/` directory rejoins as a learner** (a disk replaced, a data
+directory emptied; `WipedVoter` (`crates/models/src/control.rs`)). A node that opens an empty `control/` is
+gated before it takes anything in: it neither votes nor stands, and asks every other node for
+its vote and how far its log goes (`Consensus::settle`). If none of them ever heard from a
+leader (no entry past its log's first, no committed vote), the cluster starts
+for the first time and the node initializes the log; this needs every node up once. If one
+did, and a majority of each voter set the answers name (itself not counted, a learner's answer
+counting for none), or every other node, answered, its directory was lost: it takes entries only
+from a leader no older than the newest vote among the answers (it forgot its own), logs "the
+control plane's directory is empty and the cluster has a log: rejoining as a learner", and
+asks the leader to rejoin it. The leader marks it, makes it a learner (`change_membership`,
+`add_learner`), waits until it holds the log, promotes it, and answers (a node that was a
+learner is answered once it holds the log, and stays one; the mark in the membership is what
+a leader after a lost answer promotes by); the node votes again, and once its own log names
+it, logs "rejoined the control plane as a voter" (or "as a learner", a learner's rejoin) and
+counts itself rejoined (`leader0_control_rejoining` 0). A leader that changes on the way does
+it all again, and so does a node stopped on the way (`meta["rejoin"]` in `state.redb`).
+While it is a learner, the other voters must all be up to commit (two of a cluster of three).
+
+During a cluster's first start, a node whose probe round ends after the others have formed
+(a slow start, a late network) is taken for a lost directory, as it must be (the two look the
+same), and rejoins the same way. Until a leader clears and promotes it, a few tens of
+milliseconds (median 15 ms from its decision, at most 221 ms of five nodes, measured in
+process; spec/README.md), the cluster tolerates one failure fewer: lose the leader then, with a majority gated, and no leader is
+elected until it comes back or an operator steps in.
+
+Two directories lost at once, before the first is back: a node that is itself rejoining
+answers with a vote it does not remember, so its answer gives no floor and counts for none
+(`consensus::told`). Of five voters, each finds a majority of them in the three others and
+rejoins. Of three voters, each has one such answer, the other's, and waits for good (learners'
+answers count for none): safe, but the
+control plane is down until an operator restores one of the two directories (or the third
+node's, copied while it is stopped).
+
+Other limits. The state is at most 12 MiB as a snapshot (`control::MAX_STATE_BYTES`: at least
+25,000 tenants of one key each, about twice that as ids and numbers come): a node far behind
+is sent it in one message, a frame, so a command that would grow it further is refused ("the
+state is full") until a tenant is deleted; sending it in parts is not built. Key digests are compared for every key of the tenant at each request (64 at most).
+A tenant's class (`class`) is
+applied by every node from its copy, as a class `<tenant>/*` of the config file would be (its
+age limit and its other rules; `Node::class`); its rate is held by the gateways, one counter
+for the cluster (Fair shares), and not by a node that a key reaches directly. A
+gateway asks the nodes about every string shaped as a key that is presented to it, at most
+once a second a string, with one question in flight for a key (its other requests wait for
+that answer) and 256 over all keys (`gateway::Asked`: keys that share one of the 256 gates wait
+for each other's questions, each as long as the nodes take to answer). A node
+that has confirmed no copy since it started does not know the classes: until it has (a moment
+with a leader in reach; for as long as there is none), it answers "ask again" to a client's
+append or read of a stream that may be a tenant's (`<id>/...` with no class in the config
+file) and trims nothing of it, where taking it for a stream with no class would store what a
+class refuses and serve what an age limit has ended (`Node::class_unknown`). A peer's
+repair is answered meanwhile (it trims by no class the node has not learnt), so the copies of
+such a stream are completed with no leader in reach. Unlike a
+key, a class does not lapse with the lease: a node cut off keeps the last class it learnt, as
+it keeps a class of its config file. A class changed meanwhile (an age limit raised is the
+one that matters: the node still trims by the shorter) takes effect there when the node is
+back; refusing a tenant's appends on every node that lost the leader would be the outage. Clocks: a node counts its lease on its own monotonic
+clock, from its own question, so a wall clock that is stepped and the difference between two
+nodes' clocks do not move the bound; what does is that clock's drift over one lease, and a
+machine suspended and thawed (the clock stands still: it takes keys for the rest of its lease).
+A key's expiry (`expires_ms`) is a date, by each node's wall clock.
+
 ### Suspending a prefix's writes
 
 An operator who copies a prefix's streams, or compares or repairs them, needs them to stand still.
@@ -2211,6 +2355,8 @@ Limits.
 
 ## Placement and membership: what was considered and left
 
+Left as they are, each for a reason:
+
 - **Rendezvous hashing.** Against a ring of 64 or 256 virtual nodes it spreads streams more
   evenly at every size measured (max/mean 1.02 against 1.16 and 1.09 at 32 nodes) and moves
   the ideal share when a node is added. It costs a hash per node per lookup: 0.8 µs at 32
@@ -2234,6 +2380,8 @@ Limits.
   holds of it.
 - **Delete records on every node.** Deletes are rare, and a delete that travelled with its
   stream could be handed back by a node that missed it.
+
+Not built, in the order they are worth building:
 
 0. **A controller that replaces a node**: built, off by default ("Replacing a node that
    stays unreachable", above).

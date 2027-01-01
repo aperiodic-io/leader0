@@ -1556,6 +1556,15 @@ Not in the model:
 
 ## Placement groups: `GroupPlace`, `GroupMove`, `GroupReplace`, `LeaderProbe` (`crates/models/src/groups.rs`)
 
+**`GroupPlace`**: every layout of 6 nodes, in 3 failure domains, into two groups, every pair of
+nodes a hash could choose in a group, then a domain lost. **`GroupMove`**: one stream, one batch, 5
+nodes and up to 4 lists, each given only once every node of the one before but one has settled
+(`leader0-node place`'s gate; in `MC_move_look` the controller's, which takes out one node, down as it does); nodes crash, learn of a list in their own time and may skip one, and
+one that starts hears others before it answers. A list that takes out every holder of an
+acknowledged batch, all of them down, is not explored: they may be down for good.
+**`GroupReplace`**: two groups, a stream in each, any node deciding and committing later through the
+control plane's log; a node dies while its own group is calm, whatever the other is at. **`LeaderProbe`**: two nodes that lead in turn, a peer that answers or not.
+
 | Config | Bounds | Checks |
 |---|---|---|
 | `MC_group_place` | every layout whose groups span as many domains as a stream has copies | `Placed` (a stream has all its copies), `DomainLossKeeps` (a domain lost takes no stream's every copy): 522,360 distinct states |
@@ -1922,6 +1931,12 @@ durable batch a peer lacks, the deferred fsync, power losses (losing what was no
 write caching what was not fsynced; the dedup index rebuilt from the log on restart), and disks
 lost for good (the node comes back empty).
 
+**Abstracts away.** Batch contents (an identity, the dedup keys of its events, a content
+variant for a conflicting reuse), sequence ranges and partial overlaps (the store's overlap
+rules are unit-tested), the dedup window and its cap (keys are remembered for the whole run:
+expiry only weakens dedup, never durability), event payloads, retention, live subscriptions.
+Storing at a replica and replying are one step; a power loss between them is a lost reply.
+
 **Properties.**
 - `AckedSurvive`: with at most `copies - 1` faults (disk losses, and power losses under write
   caching), every acknowledged batch has a durable copy.
@@ -2078,6 +2093,9 @@ lost for good (the node comes back empty).
 - `EndCoversAcked`: the ends of any `EndNeed` nodes, merged per log, cover every acknowledged
   batch, while no node has lost a copy.
 
+**Bounds.** Three nodes in three domains (four for `MC_end4*`), `copies = 2`, two producer
+replicas sending the same key, one attempt per batch plus repair; `MC_one_copy`: one node, two attempts per batch.
+
 | Config | Faults | Checks | Distinct states |
 |---|---|---|---|
 | `MC_append` | 1 power loss, 1 lost disk | `AckedSurvive`, `AckedInCopiesDomains`, `NoConflictingAcks`, `EndCoversAcked`, `IndexCoversHeld` | 791,586 |
@@ -2121,6 +2139,13 @@ lost for good (the node comes back empty).
 | `MC_dedup_lost_disk_durable` (expect) | as `MC_dedup_lost_disk`, a claim counts once synced on the node | `DedupLosesNothing` fails: the claimer's only copy was on the disk lost | |
 | `MC_repair_unfixed` (expect) | 1 power loss; repair not recording keys | `IndexCoversHeld` fails |
 | `MC_dedup_refused` (expect) | 2 power losses; a replica records the keys of a batch it refuses | `DedupLosesNothing` fails | |
+
+**Found and fixed.** `Client::end` merged the ends of `min(n, 2)` nodes. An acked batch is on
+`copies` nodes, so only `n - copies + 1` ends are sure to include one: on four nodes with 2
+copies two ends can both miss an acked batch, and a reader starting at the end reads acked
+events as new (`MC_end4`). Now `n - copies + 1`. Test:
+`the_end_of_a_stream_on_four_nodes_merges_enough_ends_to_meet_every_acked_copy` (failed first:
+`end` was empty).
 
 **Two dedup rewrites of one batch identity.** A client's batch is rewritten by the node that
 accepts it (its duplicate events dropped, `Batch::without`), keeping its identity (`Identity`,
@@ -2222,6 +2247,8 @@ between its copy and the record (read in the code, stage 14's review; no test).
 
 ### An acknowledgement ahead of the accepting node's write: `EarlyAck` (`crates/models/src/early_ack.rs`)
 
+**Rules of `EarlyAck`**, each a switch with a config that fails without it:
+
 - `two_domains`: the copies are in `copies` failure domains.
 - `fences`: a write that failed at the origin fences it, its batch acknowledged or not.
 - `catch_up`: a restarted origin says "nothing more" to no reader till it followed the logs of
@@ -2282,6 +2309,10 @@ majority of the stream's nodes hold it, by each list, the node that runs the own
 not (`owner::decide::enough`; `OwnedStreams`, `crates/models/src/owned.rs`). A claim of a stream a
 plain writer wrote needs a promise of every node (`claim_need`), so it meets any set of nodes an
 append was acknowledged on.
+
+**What it asks of the code when built.** The plain-write gate stays held till the origin's write
+ends, not till the ack (`claim_need` counts on it). A retry of a batch whose write is queued waits
+for that write, as now: a client that lost its ack still meets the stalled disk.
 
 **Not verified.** Failure domains while the list changes: `Placement` has none. Two disks lost, of two
 copies. The origin's own disk lost in `EarlyAck` (`Replication` loses any node's);
@@ -3577,6 +3608,8 @@ directory comes back is `WipedVoter` (below), and what a proposal is answered is
 
 ### A proposal and its answer: `Propose` (`crates/models/src/control.rs`)
 
+Not verified:
+
 - **A real crash.** A stop in these tests is a shutdown or a dropped value in a process that
   lives, so the page cache survives: that every answer follows an `fdatasync` is by reading
   `LogInner::write` and `replace`, and by the test that drops the log without a flush.
@@ -3722,6 +3755,14 @@ under a suspension.
 
 ## A suspended tenant stands still: `Frozen` (`crates/models/src/frozen.rs`)
 
+**Model.** The control plane's log taking commands one at a time: a run suspends a tenant's prefix,
+reads the tenant, gives it commands of its own and lifts the suspension, while somebody else's
+command about the tenant is on its way; the run may die with one of its own on its way, and another
+begins. **Invariants** `Still` (from the read to the lift nobody else changes the tenant) and `Own`
+(a run's command changes it under that run's suspension only). `MC_frozen`: 135 states.
+
+**Rules, each a switch with a config that turns it off and fails:**
+
 | Rule | Fails | Code |
 |---|---|---|
 | `frozen`: a command about a suspended tenant is refused | `Still` | `StateOf::thawed` |
@@ -3730,6 +3771,28 @@ under a suspension.
 | `by_token`: under its own run's | `Own` | the same |
 
 ## The control plane's voters: `Voters` (`crates/models/src/voters.rs`)
+
+**Models.** Raft's log with a voter set in its entries, as openraft 0.10.1 runs it for
+`consensus.rs`: five nodes, the first three the voters of the first entry (`voter_set`'s
+default) and two learners; a node goes by the newest set in its log, committed or not. Steps
+are atomic where the library's are messages, so a message lost is a step not taken: `Elect(c,
+Q)` (a candidate in its own set takes the votes of any `Q` whose logs are no newer than its own,
+each of a lower term, and, won by a majority of its set, appends a blank entry of its term, as
+the library's leader does), `Replicate(l, f, k)` (the first `k` entries of the leader's log to
+any node, a learner too, truncating a conflict), `Commit(l, i)` (an entry of the leader's term
+held by a majority of its set), `Change(l, x)` (a leader adds or removes voter `x`:
+`Consensus::change_local` and `rejoin_at`, the library's `change_membership_if` of one voter),
+and `Crash(n)` (a leader's role is lost; its term and log are on disk). A leader change in the
+middle of a change is any `Elect` while a change is uncommitted. States one under which node of
+each group is which (`canonicalize`).
+
+**Invariants.** `OneLeaderPerTerm`; `NoCommittedLost` (an elected leader's log holds every
+committed entry); `CommittedAgree` (a commit agrees with every one before it);
+`LearnerCounted` (no vote or commit carried only by a learner's answer).
+
+**Rules, each a switch with a config that turns it off and fails** (`cargo run --release
+--locked -p leader0-models -- pr voters`; `voters::tests::each_rule_off_fails` runs the failing
+ones under `cargo test`):
 
 | Rule | Code | Off |
 |---|---|---|
@@ -3743,6 +3806,12 @@ under a suspension.
 the leader makes of its voters, and when. That a change of one voter is safe whoever asks for it
 and whenever its leader is lost is `Voters` (above), so a change here is one step on the committed
 set, made only while a majority of the set as it is now is up.
+
+**Invariants.** `Available` (no change takes a set a majority of which is up to one it is not of);
+`Floor` (nor leaves fewer than three voters that hold the log); `Least` (never fewer voters than at the
+start, those that rejoin counted); `Fixed` (never more than one over). **Liveness.**
+`Heals`, under weak fairness of the leader's two changes, of an election where none leads and of the rejoin of a node that is up: once
+faults stop, no voter is gone while a learner that is up could take its place.
 
 **The setting** (`replace_voters_after_ms`, off by default). Off on every node: `Untouched`, the voters are
 those the operator left, whatever fails, and so nothing heals (`MC_voter_swap_off` fails `Heals`, 3,966
@@ -3819,6 +3888,12 @@ two givers make two lists of one version (`OneList` fails), which the setting is
 one list a version that it numbers its lists by. The configs with it
 off at some node do not ask for `OneList`, only that no list differs from one the log gave (`LogKept`).
 
+**Invariants.** `OneList` (no two lists of one version are ever committed or gone by); `LogKept` (none of a
+version that the log gave); `ToldRight` (a giver told that its list was refused does not have the log's
+last); `GivenKept` (one told that it was given has it in the log); `Overlap` (where the giver waits for the
+nodes, a list is committed only once all but one went by the one it is made from). **Liveness.** `Converge`: every node up
+ends on the log's last list.
+
 | Rule | Code | Off: fails |
 |---|---|---|
 | `from`: a list made from one older than the log's last is refused | `State::apply` | `MC_list_log_any_version`: `LogKept` |
@@ -3865,6 +3940,22 @@ and that of two lists of one version `place` counts the one the cluster ends on
   commit, as only it knows what it holds.
 
 ## A node that lost its control-plane directory: `WipedVoter` (`crates/models/src/control.rs`)
+
+**Models.** One entry of the control plane's log and who holds it; a leader that appends,
+replicates and answers for it once a majority of the membership's voters hold it; an election
+by any majority of the voters, who refuse a candidate that lacks what they hold (out of reach
+is any node left out); who has heard from a leader; one node whose directory is replaced by an
+empty one, which then tells a first start of the cluster from its own directory lost, is
+gated, made a learner, seen to hold the leader's log, promoted, told so, and ungated. Any
+election can fall between those steps, and a leader can promote on a check a former leader
+made.
+
+**Abstracts away.** Terms and the wiped node's lost vote; the probe's answers are read at the
+wipe (each node's answer what its directory holds, `loaded`, or less of the nodes opened again
+as it asks) (what the others know only grows after it, and knowing more only gates); the membership
+change's joint step (each change is one step); more than one entry; more than one wiped node.
+
+**Checks.** `Durable`: an entry that was answered for is in the leader's log, whoever leads.
 
 | Config | What | Result |
 |---|---|---|
@@ -4237,6 +4328,15 @@ bypassing the tail cache (`Reader::read_disk`), and restores each that does not 
 peer holding the bytes this node acknowledged: it logs them under the replacing key in the
 damaged copy's place (`Store::restorable`, `Wal::append_replacing`, `Store::replace`), as
 `yield_to_majority` does for a conflict. On demand only: no background pass.
+
+**Models.** One batch identity on three nodes, two versions of its bytes under that identity
+(a conflict), damage to any copy in a sealed or the active segment, repair of a node that lacks
+it, a scrub, a restore from any peer, a restart. **Checks.** `NoSpread` (a damaged copy is only
+on a node whose own disk took it), `KeepsAcked` (a node holds the bytes it acknowledged),
+`NeverLacks` (a node that acknowledged a batch holds a copy of it), `StaysRestored` (a restore
+survives a restart), `Restarts` (a node starts whose copies all read, or whose copy that does
+not read is in a sealed segment), `CountsOnlyUnread` (a start counts as unread only a record the
+store still serves).
 
 | Config | Rule off | Result |
 |---|---|---|
