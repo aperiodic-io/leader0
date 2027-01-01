@@ -74,7 +74,8 @@
 //! `Kept`: every batch of `A` live in the table and off the disk is in a pack the table's index names.
 //! `Readable`: a cold read of a live batch returns it. `NoResurrect`: none returns one its node's table
 //! says is not live. `FromStart`: a read from the start begins at the first live batch. `Restores`: the
-//! bucket's packs a restore takes are there, and give every batch the newest state says is live.
+//! bucket's packs a restore takes are there, and give every batch of `A` the newest state says is
+//! live (`B`'s is `CellBucket`'s `Lost`).
 //! `OthersWhole`: no compaction copies a batch of a stream it drops nothing of. `AckFree`: no append
 //! waits for the upload cap.
 
@@ -280,8 +281,11 @@ impl Tier {
                     if k < at || k >= to {
                         continue;
                     }
+                    // (the run's pack of the stream, for the range: whether it holds each batch of
+                    // it is `Kept`'s to see)
+                    let of = if b < A as usize { ALL_A } else { BIT_B };
                     let held = (0..SLOTS).find(|&p| {
-                        run.packs & bit(p) != 0 && s.packs[p].is_some_and(|p| p.mask & bit(b) != 0)
+                        run.packs & bit(p) != 0 && s.packs[p].is_some_and(|p| p.mask & of != 0)
                     });
                     t.idx[b] = held.map_or(NONE, |p| p as u8);
                 }
@@ -741,13 +745,9 @@ impl Model for Tier {
                     }
                 }
             }
-            let live_a = (newest.floor_a..newest.to.0).fold(0, |m, k| m | bit(k as usize));
-            let live_b = if newest.to.1 > 0 && newest.disk_b == 0 {
-                BIT_B
-            } else {
-                0
-            };
-            if got & (live_a | live_b) != live_a | live_b {
+            // (of `A`: a stream that is not tiered is `CellBucket`'s)
+            let live = (newest.floor_a..newest.to.0).fold(0, |m, k| m | bit(k as usize));
+            if got & live != live {
                 return Err("Restores");
             }
         }
