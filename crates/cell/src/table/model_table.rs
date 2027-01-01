@@ -282,9 +282,7 @@ impl Ref {
                 (Some(k), false) => k.most >> d.3,
             };
             let most = since.iter().map(most).min().unwrap_or(u64::MAX);
-            let pinned = self.ckpt.is_some_and(|c| h.first >= c)
-                && !since.is_empty()
-                && since.iter().all(|d| d.2.is_some());
+            let pinned = self.ckpt.is_some_and(|c| h.first >= c) && !since.is_empty();
             let safe = h.seen >= oldest && self.safe(h.seen);
             if !pinned && !safe && (newer >= most || h.ms < self.age_floor()) {
                 break;
@@ -1408,6 +1406,42 @@ fn an_owner_s_newest_checkpoint_is_past_no_age() {
     assert_eq!(has, [false, true, true]);
 }
 
+/// Why: an owner's newest checkpoint is kept whether or not its class sets a limit of its own: an
+/// owner that started again from nothing, though a checkpoint was written, would do its work twice
+/// and be told nothing. What the log's cap took of it is kept in the file of what was taken.
+#[test]
+fn an_owner_s_newest_checkpoint_is_kept_under_a_class_with_no_limit_too() {
+    let mut t = Table::new(1);
+    let put = |t: &mut Table, idx, kind, body: &[u8]| {
+        let mut b = 5u64.to_le_bytes().to_vec();
+        op::put(&mut b, kind, 1, 1, &[body]);
+        let o = op::op_at(&b, GROUP_HEAD).unwrap();
+        t.apply((idx, 5), &b, &o, idx, &mut |_, _| {})
+    };
+    put(
+        &mut t,
+        1,
+        Kind::Claim,
+        &[&1u64.to_le_bytes()[..], b"o"].concat(),
+    );
+    for n in 0..3u64 {
+        let head = [&u64::MAX.to_le_bytes()[..], &[(n == 1) as u8]].concat();
+        let own = [&head[..], &batch("o", OWNER, 1, n, 1, 0)].concat();
+        assert_eq!(put(&mut t, n + 2, Kind::Own, &own), Done::Stored(n));
+    }
+    // the log's cap took all three entries, and "o" has no limit of its own in the drop
+    let l = Limits {
+        halved: 0,
+        most: [("o".to_string(), None)].into(),
+        taken: None,
+        logs: None,
+    };
+    t.left.drop(10, 5, l);
+    let sees = t.sees(t.get("o").unwrap());
+    let has: Vec<_> = t.fill.recs.iter().map(|r| sees.has(r.born())).collect();
+    assert_eq!(has, [false, true, true]);
+}
+
 /// Why: a log that has shown nothing, as retention took what waited in it, is nothing for a reader:
 /// its stream is not in a list, whatever a limit leaves room for.
 #[test]
@@ -1493,7 +1527,6 @@ fn a_batch_at_the_last_entry_the_limits_took_from_is_held_to_them() {
             from: 0,
             past: 3,
             within: 3,
-            pins: false,
         }],
         back: vec![],
     };
