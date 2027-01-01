@@ -659,10 +659,10 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_encoded_event_that_rebuilds_past_the_door_s_bound_is_refused() {
         let s = service(100).await;
-        // version, a root one back, one zstd frame that says `claim` bytes (an 8-byte length,
+        // version, a root at the event itself, one zstd frame that says `claim` bytes (an 8-byte length,
         // a window, a checksum) and holds an empty last block
         let recipe = |claim: u64| {
-            let mut body = vec![leader0_wire_agents::extents::VERSION, 1];
+            let mut body = vec![leader0_wire_agents::extents::VERSION, 0];
             body.extend([0x28, 0xb5, 0x2f, 0xfd, 0xc4, 0]);
             body.extend(claim.to_le_bytes());
             body.extend([1, 0, 0, 0, 0, 0, 0]);
@@ -671,10 +671,10 @@ mod model {
         let most = leader0_gateway::http::MAX_EVENT as u64;
         // (at the bound it is taken: its readers judge its copy)
         let (status, why) =
-            append_encoded(s.http(), "acme/at-bound", "sdk-3:1:1", 0, &recipe(most)).await;
+            append_encoded(s.http(), "acme/at-bound", "sdk-3:1:0", 0, &recipe(most)).await;
         assert_eq!(status, StatusCode::OK, "{why}");
         let body = recipe(most + 1);
-        let (status, why) = append_encoded(s.http(), "acme/coded", "sdk-3:1:1", 0, &body).await;
+        let (status, why) = append_encoded(s.http(), "acme/coded", "sdk-3:1:0", 0, &body).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
         let (got, _) = s.read("acme/coded", "acme", String::new(), 1 << 20).await;
         assert!(
