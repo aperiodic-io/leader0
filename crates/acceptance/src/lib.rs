@@ -46,8 +46,12 @@ pub mod tiered;
 
 /// What a suite runs its scenarios with (`run`).
 pub struct Suite {
-    /// Its Core node (`LEADER0_CORE_NODE_BIN` overrides it); its clustered node is the
-    /// `leader0-node` beside it.
+    /// The node its scenarios start (`LEADER0_NODE_BIN` overrides it, `node_bin`); the binaries
+    /// of its other processes are beside it.
+    pub node: PathBuf,
+    /// Core's own build, which `node N is restarted on the Core build` takes a node back to
+    /// (`LEADER0_CORE_NODE_BIN` overrides it, `core_bin`): what a suite whose `node` is another
+    /// build's names here too.
     pub core_node: PathBuf,
     /// Its Community node's file name, beside the node's (`community_bin`).
     pub community_node: &'static str,
@@ -122,9 +126,9 @@ pub fn node_bin() -> &'static Path {
     &BIN
 }
 
-/// The node built beside this suite: `Suite::core_node`.
+/// The node built beside this suite: `Suite::node`.
 pub fn built_node() -> PathBuf {
-    suite().core_node.clone()
+    suite().node.clone()
 }
 
 /// The service gateway's binary: `LEADER0_GATEWAY_BIN`, else `leader0-gateway` beside the node's.
@@ -6681,6 +6685,12 @@ pub async fn stored_a_tenth(w: &mut Mesh, stream: String) {
     assert!(stored > 0 && stored * 10 < sent, "{stored} of {sent}");
 }
 
+/// Core's node (`LEADER0_CORE_NODE_BIN`, else `Suite::core_node`).
+pub fn core_bin() -> PathBuf {
+    std::env::var_os("LEADER0_CORE_NODE_BIN")
+        .map_or_else(|| suite().core_node.clone(), PathBuf::from)
+}
+
 /// The nodes start on the Community binary (`community_bin`, as `previous`), until `node N is
 /// restarted on the Enterprise edition`: from then on every node, and every node added, is
 /// Enterprise, until one is started on the Community edition again (features/import.feature).
@@ -7460,5 +7470,27 @@ pub async fn damage_backup(w: &mut Mesh, file: String, flip: String, cut: String
     } else {
         let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
         f.set_len(len - cut.parse::<u64>().unwrap()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod props {
+    use super::*;
+
+    /// Why: a suite whose scenarios start another build's node (a private suite's) names Core's
+    /// build beside it in its `Suite`, not in a variable of every run's environment: the two were
+    /// one field, so a restart "on the Core build" started the suite's own node.
+    #[test]
+    fn a_suite_s_node_and_its_core_build_are_two_binaries() {
+        assert!(std::env::var_os("LEADER0_CORE_NODE_BIN").is_none());
+        let suite = Suite {
+            node: "/bin/other".into(),
+            core_node: "/bin/core".into(),
+            community_node: "one",
+            class: |_, _, _, _| {},
+        };
+        assert!(SUITE.set(suite).is_ok());
+        assert_eq!(built_node(), Path::new("/bin/other"));
+        assert_eq!(core_bin(), Path::new("/bin/core"));
     }
 }

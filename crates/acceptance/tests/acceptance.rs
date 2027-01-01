@@ -16,6 +16,7 @@ async fn main() {
         core_node.display()
     );
     let suite = leader0_acceptance::Suite {
+        node: core_node.clone(),
         core_node,
         community_node: "leader0-node-single",
         class: |_, _, _, _| {},
