@@ -1207,7 +1207,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "leader0-cell",
- "leader0-node",
+ "leader0-export",
  "leader0-storage",
  "leader0-wire",
  "libfuzzer-sys",

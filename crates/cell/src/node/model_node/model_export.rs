@@ -500,7 +500,7 @@ fn a_cell_exports_spans_as_an_otel_traces_table() {
         .map(|i| {
             let s = span(i, 1_000_000_000 * i as u64);
             let e = enc.encode(i as u64 - 1, s.to_string().as_bytes()).unwrap();
-            let first = leader0_node::chunks::chunks(&e, leader0_node::chunks::CHUNK_BYTES)
+            let first = leader0_wire::chunks::chunks(&e, leader0_wire::chunks::CHUNK_BYTES)
                 .next()
                 .unwrap();
             (i as u64 * 1_000_000, first.to_vec())
