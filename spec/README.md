@@ -400,7 +400,7 @@ The golden corpus (`clients/fixtures/`, its README; audit §7.2) pins these form
 in one place every decoder's tests read: `batch.json` (every batch format, by
 `crates/wire/tests/fixtures.rs` and the Go SDK's `TestBatchCorpusReads`), `record.json` (`PCR1`
 to `PCR3`, `record::props_fixtures`; `PCR1` read as no record since format 1 was dropped, `retired`), `archive.json` (`PCAR` 3 raw and zstd, `PCAP` 3, split or not, and the
-versions before refused by name, `crates/node/tests/fixtures.rs`). An entry is never
+versions before refused by name, `crates/export/tests/archive_fixtures.rs`). An entry is never
 changed: each test pins every entry of its file by a digest of its bytes and reading, so one
 gone, edited or unpinned fails (`an_entry_removed_changed_or_unpinned_fails_the_check`); each
 reads as it says, and today's encoders write exactly the bytes under their format's name (a zstd
