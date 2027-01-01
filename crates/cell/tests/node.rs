@@ -1497,3 +1497,12 @@ fn page(port: u16) -> String {
     s.read_to_string(&mut page).unwrap();
     page
 }
+
+/// Why: the cell's build is the Enterprise one (`leader0-export/enterprise`): a stream has three
+/// copies by default. The feature once came with the dependency on `leader0-node`; a build that
+/// lost it would keep one copy of everything and say nothing.
+#[test]
+fn the_cell_s_default_is_three_copies_of_a_stream() {
+    let c = leader0_export::config::NodeConfig::single(0, "d", "/x".into(), "t".into());
+    assert_eq!(c.target_copies, 3);
+}
