@@ -451,13 +451,8 @@ impl Tier {
         }
         let dead = (0..cut_a.min(A)).fold(0, |m, k| m | bit(k as usize))
             | if cut_b > 0 { BIT_B } else { 0 };
-        let named = s.nodes[l].idx.iter().filter(|&&p| p != NONE);
-        let mut seen = 0u8;
-        for &p in named {
-            if seen & bit(p as usize) != 0 {
-                continue;
-            }
-            seen |= bit(p as usize);
+        // (a pack named twice gives the same states twice, which the search takes once)
+        for &p in s.nodes[l].idx.iter().filter(|&&p| p != NONE) {
             let Some(pack) = s.packs[p as usize] else {
                 continue;
             };
@@ -513,7 +508,7 @@ impl Tier {
             n.read = Some(Read {
                 slot: again,
                 last: !self.retry_while,
-                dead: !n.nodes[i].view.live(k),
+                // (as it began: with `floors_gate` it is live still, or was refused above)
                 ..r
             });
         } else if s.log.live(k) {
