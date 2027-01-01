@@ -267,6 +267,17 @@ def undrafted(text, light=()):
     return left
 
 
+def ungated(text, first="lint"):
+    """The jobs of a workflow that can start before its `first` job has passed: one that does not
+    need it, directly or through a job that does. A push that another ends while `first` runs
+    then costs that job alone, not the whole matrix."""
+    jobs = dict(re.findall(r"^  ([\w-]+):\n((?:(?:    .*)?\n|  +#.*\n)*)", text[text.index("\njobs:\n") :] + "\n", re.M))
+    needs = {j: set(re.findall(r"[\w-]+", (re.search(r"^    needs: (.*)", b, re.M) or ["", ""])[1])) for j, b in jobs.items()}
+    def after(j, seen=()):
+        return first in needs[j] or any(after(n, (*seen, j)) for n in needs[j] - set(seen) if n in needs)
+    return [j for j in jobs if j != first and not after(j)]
+
+
 def locked(package, lock):
     """The entries of Cargo.lock that a package resolves to, its own among them."""
     entries = {}
@@ -337,6 +348,7 @@ def main():
     text = {w: open(f".github/workflows/{w}.yml").read() for w in ("ci", "models", "perf-gate", "release", *present())}
     drafts = [(w, j) for w, t in text.items() for j in undrafted(t, {"ci": ["lint"], "apps": ["lint"]}.get(w, ()))]
     idle = [f for f in files if is_docs(f) and runs(ci, f)]
+    eager = ungated(text["ci"])
     if sys.argv[1:] == ["test"]:
         # a filter that leaves the storage crate out, and one with no exception for the pages the
         # config suite runs, are each found; both kinds of file are in the repository
@@ -408,6 +420,9 @@ def main():
         assert undrafted(text["ci"]) == ["lint"] and "gates" in text["ci"]
         assert undrafted(text["models"].replace("if: ${{ !github.event.pull_request.draft }}", "", 1)) == ["tests"]
         assert undrafted(text["perf-gate"].replace(", ready_for_review", "")) == ["types: ready_for_review"]
+        # every job of ci.yml waits for lint (a fmt or clippy failure ends the run at once), through
+        # a job that does or directly; one that does not is found
+        assert ungated(text["ci"]) == [] and ungated("\njobs:\n  lint:\n    x: 1\n  a:\n    needs: lint\n  b:\n    needs: a\n  c:\n    if: y\n") == ["c"]
         # release.yml's dry run builds for what a release ships, not for the gateway's products
         assert all(map(released, ("crates/node/src/lib.rs", "crates/wire/src/lib.rs", "clients/python/ci.sh", "Cargo.lock", "Dockerfile", "scripts/release.sh", ".github/workflows/release.yml", "crates/gateway/Cargo.toml")))
         assert not any(map(released, ("crates/otlp/src/lib.rs", "crates/gateway/src/http.rs", "spec/README.md", "jepsen/run.sh", "scripts/train-check.sh", ".github/workflows/ci.yml", "changelog.d/a-change.md", "AGENTS.md", "CONTRIBUTING.md")))
@@ -425,7 +440,9 @@ def main():
     ended = [w for w in ("ci", "models", *present()) if "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" not in text[w]]
     for w in ended:
         print(f"::error::{w}.yml: a push to main ends the run of the one before it")
-    if left or idle or slow or slow_apps or drafts or ended:
+    for j in eager:
+        print(f"::error::ci.yml: `{j}` can start before lint has passed: `needs: lint`, so a run that fails or is ended there costs lint alone")
+    if left or idle or slow or slow_apps or drafts or ended or eager:
         sys.exit(1)
     print(f"scripts/ci-paths.py: ok ({len(files)} files)")
 

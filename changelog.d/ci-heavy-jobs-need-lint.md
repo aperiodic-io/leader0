@@ -1,0 +1,1 @@
+- ci: every job of `ci.yml` waits for `lint`, so a push that fmt or clippy fails, or that the next push ends while lint runs, costs lint alone, not the whole matrix.

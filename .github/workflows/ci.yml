@@ -35,6 +35,9 @@ permissions: { contents: read }
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+# Every job below waits for `lint` (2 to 14 minutes): a push that the next one ends, or that fmt,
+# clippy or the lock checks fail, costs that one job, not the twenty that start together. Each
+# job runs whole once lint passes; scripts/ci-paths.py `ungated` keeps it so.
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -68,6 +71,7 @@ jobs:
   # test that is not formal and every acceptance scenario keep the disk and its fsync.
   test:
     if: ${{ !github.event.pull_request.draft }}
+    needs: lint
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -218,6 +222,7 @@ jobs:
   # The WAL's and the segment log's real threads under shuttle's scheduler
   shuttle:
     if: ${{ !github.event.pull_request.draft }}
+    needs: lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -234,6 +239,7 @@ jobs:
   # pass is an empty file named by them, kept as models.yml keeps its own
   kani:
     if: ${{ !github.event.pull_request.draft }}
+    needs: lint
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -290,6 +296,7 @@ jobs:
   # spent on pull requests that touched none of them.
   fuzz:
     if: ${{ !github.event.pull_request.draft }}
+    needs: lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env: { FUZZ_SECONDS: 20 }
@@ -339,6 +346,7 @@ jobs:
   #   Python's, the shorter job).
   clients:
     if: ${{ !github.event.pull_request.draft }}
+    needs: lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -402,6 +410,7 @@ jobs:
   # SDK on main had moved past, and with a config the current cell refuses.
   clients-rust:
     if: ${{ !github.event.pull_request.draft }}
+    needs: lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -448,6 +457,7 @@ jobs:
   # `@nightly`.
   acceptance:
     if: ${{ !github.event.pull_request.draft }}
+    needs: lint
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -478,6 +488,7 @@ jobs:
   # what it sent read back.
   config-suite:
     if: ${{ !github.event.pull_request.draft }}
+    needs: lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
