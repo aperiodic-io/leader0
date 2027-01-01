@@ -19,5 +19,5 @@ reused: one changed in substance takes a new id.
 |---|---|---|---|
 | TypeScript | `tests/fixtures.test.ts` | `tests/fixtures.test.ts` | `tests/acceptance.test.ts` (each id, and a test that none is missing) |
 | Python | `tests/test_wire.py` | `tests/test_conformance.py` | `tests/test_acceptance.py` (each id, and a test that none is missing) |
-| Go | `wire_test.go` | not yet (G11) | not yet (G11) |
-| Rust | `crates/wire/tests/fixtures.rs` | not yet (G11) | not yet (G11) |
+| Go | `wire_test.go` | `conformance_test.go` | `conformance_test.go` (each id covered by a named test, or skipped by name) |
+| Rust | `crates/wire/tests/fixtures.rs` | `clients/rust/src/lib.rs` `props_conformance` | `props_conformance` (each id covered by a named test, or skipped by name) |
