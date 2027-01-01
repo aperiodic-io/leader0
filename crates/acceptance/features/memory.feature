@@ -34,12 +34,12 @@ Feature: A node stays within its memory, whatever is asked of it
     Then an event-time read of stream "big" for 10 events is answered with at most that many, or refused
     And no node was killed or exited, every node answers, and no node's memory passed 120 MiB
 
-  # A cell stops reading a connection once it holds 64 MiB of appends (`IN_HAND`, not `inflight_bytes`, which
-  # it refuses as the mesh's): its peak here is 277 to 293 MiB, so the bound is 320.
+  # A cell stops reading its clients once it has 64 MiB of appends in hand (`IN_HAND`, not `inflight_bytes`,
+  # which it refuses as the mesh's): its peak here is 277 to 293 MiB, so the bound is 320.
   @core
   Scenario: More bytes of appends in flight than the node's memory
-    Expected: the node reads a connection only while the requests it holds are within
-    `inflight_bytes`, so the senders wait and every append is acknowledged. (Before: 16,384
+    Expected: the node reads its connections only while the requests it holds are within
+    its bound, so the senders wait and every append is acknowledged. (Before: 16,384
     appends in flight whatever their size.)
     Given a 1-node cluster of nodes limited to 384 MiB of memory each, with 32 MiB segments and:
       | tail_cache_bytes | 4194304  |
@@ -142,8 +142,6 @@ Feature: A node stays within its memory, whatever is asked of it
     And node 0's metrics say the cap dropped dedup ids of the current second
     And no node was killed or exited, every node answers, and no node's memory passed 192 MiB
 
-  # A cell holds idle streams in RAM (`hot_streams_bytes`, deferred): its peak here is 912 MiB
-  # against the 640 MiB bound.
   @stress @core
   Scenario: 500,000 streams, a tenth of them written, killed under a class
     Expected: the node of docs/proposals/500k-streams.md, without its feeds: more streams than its
@@ -163,8 +161,8 @@ Feature: A node stays within its memory, whatever is asked of it
   # a thousand backwards, all in flight, and each run's first fills its gap.
   @stress @core
   Scenario: Writers that append out of order while live feeds follow them
-    Expected: a batch past a gap is in the log like any other, and a live feed of the stream
-    holds its sequence, not the batch, until the gap is filled. (Before: every feed held every
+    Expected: a batch past a gap is held once, unacknowledged, until the gap is filled, and no
+    live feed of the stream holds a copy of it. Every append is acknowledged in the end. (Before: every feed held every
     batch: 240 MB behind gaps and 4 feeds took the node to 987 MiB.)
     Given a 1-node cluster of nodes limited to 256 MiB of memory each, with 8 MiB segments and:
       | tail_cache_bytes | 4194304 |
