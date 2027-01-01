@@ -227,7 +227,8 @@ def fuzzed(files):
 # one-node binary and the gateway are built for them: what those are built from, the wire crate
 # among it, reaches all.
 SDKS = {"typescript": ["clients/typescript/"], "python": ["clients/python/"], "go": ["clients/go/"]}
-SHARED = ["clients/conformance/", "clients/fixtures/"]
+# (clients/codec/: the codec every SDK's ci.sh builds beside itself, clients/codec/build.sh)
+SHARED = ["clients/conformance/", "clients/fixtures/", "clients/codec/"]
 BUILT = ["leader0-cell", "leader0-node-agents", "leader0-gateway-community"]
 
 
@@ -397,6 +398,8 @@ def main():
         assert sdks(["docs/x.md", "crates/models/src/wal.rs"]) == [] and sdks(["clients/python/a.py"]) == ["python"]
         assert sdks(["clients/go/a.go"]) == ["go"] and sdks(["crates/wire/src/lib.rs"]) == ["go", "python", "typescript"]
         assert sdks(["clients/conformance/follow.json"]) == ["go", "python", "typescript"] and sdks(["crates/router/src/lib.rs"]) == []
+        # (the codec both SDKs' ci.sh build: clients/codec/build.sh)
+        assert sdks(["clients/codec/src/lib.rs"]) == ["go", "python", "typescript"]
         assert "pygo=true" in ci_scope(["clients/go/a.go"]) and "typescript=false" in ci_scope(["clients/go/a.go"])
         assert runs(ci, "Cargo.toml") and not runs(ci, "README.md") and not runs(ci, "docs/x/y.png")
         assert unmeasured(perf + ["!crates/wire/**"]) == ["crates/wire/"]
