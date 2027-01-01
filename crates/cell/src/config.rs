@@ -302,11 +302,10 @@ impl CellConfig {
         Ok(c)
     }
 
-    /// The engine's config of the same settings, and the defaults of those left out.
+    /// The engine's config of the same settings, and the defaults of those left out. (`log_shares`
+    /// is the cell's own field, which the engine's config does not know: it reads past it.)
     pub fn node(&self) -> Result<NodeConfig> {
-        let mut v = serde_json::to_value(self)?;
-        v.as_object_mut().map(|m| m.remove("log_shares"));
-        NodeConfig::parse(&serde_json::to_vec(&v)?)
+        NodeConfig::parse(&serde_json::to_vec(self)?)
     }
 }
 

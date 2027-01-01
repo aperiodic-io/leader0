@@ -513,13 +513,35 @@ pub struct Count {
     pub traffic: FxHashMap<Payer, [u64; 2]>,
 }
 
+/// The node's core, held as an `Option` so a reopen (`Node::again`) drops the old one before
+/// opening the new on the same directory: the old holds its lock, which the new takes. (Deref to
+/// the core, which is there but across the reopen itself.)
+pub struct CoreCell(pub Option<Core<Req>>);
+
+impl std::ops::Deref for CoreCell {
+    type Target = Core<Req>;
+    fn deref(&self) -> &Core<Req> {
+        self.0
+            .as_ref()
+            .expect("the core is there but across a reopen")
+    }
+}
+
+impl std::ops::DerefMut for CoreCell {
+    fn deref_mut(&mut self) -> &mut Core<Req> {
+        self.0
+            .as_mut()
+            .expect("the core is there but across a reopen")
+    }
+}
+
 pub struct Node {
     pub cfg: Arc<NodeConfig>,
     /// What it alone has for the edition.
     pub local: Box<dyn crate::edition::Local>,
     tls: Option<Arc<Tls>>,
     core_cfg: Config,
-    pub core: Core<Req>,
+    pub core: CoreCell,
     out: Out<Req>,
     poll: Poll,
     back: (Sender<Back>, Receiver<Back>),
@@ -873,11 +895,6 @@ fn check(cfg: &NodeConfig) -> Result<()> {
     ensure!(
         cfg.entitlement.is_none() || edition,
         "entitlement: an edition's, and this build has none"
-    );
-    // (`run`'s caller takes the archive's settings apart: `bucket::archive`)
-    ensure!(
-        cfg.object_store.is_none(),
-        "object_store: the archive is the caller's"
     );
     // (a class's own age is a shorter one: `keeps`)
     ensure!(
@@ -1293,6 +1310,13 @@ impl Node {
         let tls = cfg.tls.as_ref().map(Tls::open).transpose()?.map(Arc::new);
         let local = crate::edition::open(&cfg)?;
         leader0_wire::serve::private_dir(&cfg.data_dir)?;
+        // (`object_store` is a field of the cell's config: the node reads the archive's settings
+        // from it, and the caller does not take it out. A test gives the archive itself.)
+        let archive = match (archive, &cfg.object_store) {
+            (some @ Some(_), _) => some,
+            (None, Some(s)) => Some((s.interval_ms, crate::bucket::archive(s)?)),
+            (None, None) => None,
+        };
         let mut core_cfg = core_cfg(&cfg, shares)?;
         core_cfg.archive = archive.as_ref().map(|a| a.0);
         // (the directory is held from here on, and no port before it is)
@@ -1416,7 +1440,7 @@ impl Node {
             cfg,
             tls,
             core_cfg,
-            core,
+            core: CoreCell(Some(core)),
             out: Out::default(),
             poll,
             back,
@@ -2082,26 +2106,12 @@ impl Node {
         if let Some(t) = self.sealing.take() {
             let _ = t.join();
         }
-        // (the old core lets go of the log, and what reads it still does soon)
-        let none = self.core_cfg.dir.join("none");
-        std::fs::create_dir_all(&none)?;
-        let blank = Config {
-            log: leader0_storage::Config {
-                dir: none.join(LOG),
-                spares: 0,
-                ..self.core_cfg.log.clone()
-            },
-            dir: none.clone(),
-            nodes: vec![u32::MAX - 1, u32::MAX],
-            node: u32::MAX,
-            ..self.core_cfg.clone()
-        };
-        drop(std::mem::replace(&mut self.core, Core::open(blank, 1)?));
-        self.core = open(&self.core_cfg, Duration::from_secs(20))?;
+        // (the old core lets go of the log and the directory's lock, which the new one takes)
+        drop(self.core.0.take());
+        self.core.0 = Some(open(&self.core_cfg, Duration::from_secs(20))?);
         self.core.mono = self.mono;
         self.core.waits_on(left);
         self.caught = false;
-        std::fs::remove_dir_all(none)?;
         let last = self.core.last();
         for p in self.parked.values_mut() {
             p.at = p.own.then_some(last);
@@ -2118,7 +2128,8 @@ impl Node {
             }
         }
         if !self.copying {
-            self.core.tick(self.times().0);
+            let times = self.times();
+            self.core.tick(times.0);
         }
         let failed = |e: &crate::export::Export| e.fatal.load(Relaxed);
         if self.export.as_ref().is_some_and(failed) {
