@@ -8,7 +8,8 @@
 # into jobs side by side, each building what it runs from the cache. What a pull request does not touch is left out by `paths`, which take no
 # runner: documentation (as scripts/docs-only.sh has it) runs pr.yml alone, the protocol models
 # models.yml, the perf gate's inputs perf-gate.yml.
-# A push to main runs ci.yml and models.yml whole. A draft pull request runs `lint` alone, in every
+# A push to main runs ci.yml and models.yml whole, but for `fuzz` and the SDKs' jobs: those run for what
+# changed since the last green run of ci.yml on main (`scripts/ci-paths.py since`), all where it is unknown. A draft pull request runs `lint` alone, in every
 # workflow but pr.yml, and everything once it is marked ready and on each push after; by hand,
 # whole: `gh workflow run ci.yml --ref <branch>`. (The run's name says which it was: skipped jobs
 # leave a draft's run green.)
@@ -31,7 +32,7 @@ concurrency:
   # head, once it is ready)
   group: ci-${{ github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-permissions: { contents: read }
+permissions: { contents: read, actions: read }
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -296,11 +297,20 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: { fetch-depth: 2 }
+      # (a push to main: what changed since the last green run of this workflow on main, whose own
+      # run held what came before it; all where that is not known, and for a dispatch)
       - id: scope
-        env: { EVENT: "${{ github.event_name }}" }
+        env: { EVENT: "${{ github.event_name }}", GH_TOKEN: "${{ github.token }}" }
         run: |
           if [ "$EVENT" = pull_request ]; then scripts/ci-paths.py ci-scope 'HEAD^1...HEAD' >> "$GITHUB_OUTPUT"
-          else echo fuzz=true >> "$GITHUB_OUTPUT"; fi
+          else
+            base=
+            if [ "$EVENT" = push ]; then
+              base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' || true)
+              [ -z "$base" ] || git fetch -q --no-tags --depth=1 origin "$base" || base=
+            fi
+            scripts/ci-paths.py since "$base" >> "$GITHUB_OUTPUT"
+          fi
           cat "$GITHUB_OUTPUT"
       - if: steps.scope.outputs.fuzz != 'true'
         run: echo "::notice::the change reaches no fuzz target, so there is nothing to fuzz"
@@ -353,9 +363,17 @@ jobs:
       # (a pull request runs an SDK's job only if its diff reaches the SDK's directory, the corpus
       # and fixtures, or what the node and gateway its tests start are built from)
       - id: scope
-        env: { EVENT: "${{ github.event_name }}", SDKS: "${{ matrix.sdks }}" }
+        env: { EVENT: "${{ github.event_name }}", SDKS: "${{ matrix.sdks }}", GH_TOKEN: "${{ github.token }}" }
         run: |
-          if [ "$EVENT" = pull_request ]; then scripts/ci-paths.py ci-scope 'HEAD^1...HEAD' > scope; else printf 'typescript=true\npygo=true\n' > scope; fi
+          if [ "$EVENT" = pull_request ]; then scripts/ci-paths.py ci-scope 'HEAD^1...HEAD' > scope
+          else
+            base=
+            if [ "$EVENT" = push ]; then
+              base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' || true)
+              [ -z "$base" ] || git fetch -q --no-tags --depth=1 origin "$base" || base=
+            fi
+            scripts/ci-paths.py since "$base" > scope
+          fi
           if [ "$SDKS" = TypeScript ]; then k=typescript; else k=pygo; fi
           echo "run=$(sed -n "s/^$k=//p" scope)" >> "$GITHUB_OUTPUT"
           cat scope

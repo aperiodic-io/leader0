@@ -10,6 +10,7 @@ usage: scripts/ci-paths.py                 # checks every tracked file
        scripts/ci-paths.py needs <range>   # the workflows that a change (a...b) must run
        scripts/ci-paths.py packages <range>  # the packages whose build holds a change
        scripts/ci-paths.py ci-scope <range>  # ci.yml's `test` and `fuzz` jobs: what a pull request reaches
+       scripts/ci-paths.py since <sha>      # ci-scope of a push to main, of what changed since the last green run's head
        scripts/ci-paths.py starts-a-node <package>...  # those whose tests start a node process
        scripts/ci-paths.py inputs <package>  # a hash of what decides its proofs' result
        scripts/ci-paths.py released <range>  # true if a change (a...b) can change a release's artifacts
@@ -249,6 +250,24 @@ def ci_scope(files):
             f"typescript={str('typescript' in (k := sdks(files))).lower()}", f"pygo={str('python' in k or 'go' in k).lower()}"]
 
 
+# What runs when nothing says what changed: every package, every fuzz target, every SDK.
+EVERYTHING = ["mode=all", "cargo=--workspace --exclude leader0-models", "packages=", "node=true", "fuzz=true", "typescript=true", "pygo=true"]
+
+
+def since(base):
+    """A push to main runs `fuzz` and the SDKs' jobs for what changed since `base`, the head of the
+    last run of ci.yml on main that passed (whose own run held what changed before it, so nothing
+    a run skipped is left unrun); everything where that head is unknown or not in the checkout."""
+    known = base and subprocess.run(["git", "cat-file", "-e", f"{base}^{{commit}}"], capture_output=True).returncode == 0
+    return ci_scope(changed(f"{base}..HEAD")) if known else EVERYTHING
+
+
+def always_on_main(text):
+    """The jobs of a workflow that run every target on a push to main, without asking what
+    changed since the last green run."""
+    return [j for j in ("fuzz", "clients") if re.search(rf"^  {j}:\n(?:(?:    .*)?\n)*?.*(?:echo fuzz=true|printf 'typescript=true)", text, re.M)]
+
+
 def undrafted(text, light=()):
     """What a workflow runs for a draft that it should not: its jobs that neither ask whether the
     pull request is one nor need a job that does (but the `light` ones); and what it lacks to run
@@ -311,6 +330,9 @@ def main():
     if sys.argv[1:2] == ["ci-scope"]:
         print(*ci_scope(changed(sys.argv[2])), sep="\n")
         return
+    if sys.argv[1:2] == ["since"]:
+        print(*since(sys.argv[2] if len(sys.argv) > 2 else ""), sep="\n")
+        return
     if sys.argv[1:2] == ["starts-a-node"]:
         print(*starts_a_node(sys.argv[2:]), sep="\n")
         return
@@ -337,6 +359,7 @@ def main():
     text = {w: open(f".github/workflows/{w}.yml").read() for w in ("ci", "models", "perf-gate", "release", *present())}
     drafts = [(w, j) for w, t in text.items() for j in undrafted(t, {"ci": ["lint"], "apps": ["lint"]}.get(w, ()))]
     idle = [f for f in files if is_docs(f) and runs(ci, f)]
+    every = always_on_main(text["ci"])
     if sys.argv[1:] == ["test"]:
         # a filter that leaves the storage crate out, and one with no exception for the pages the
         # config suite runs, are each found; both kinds of file are in the repository
@@ -408,6 +431,9 @@ def main():
         assert undrafted(text["ci"]) == ["lint"] and "gates" in text["ci"]
         assert undrafted(text["models"].replace("if: ${{ !github.event.pull_request.draft }}", "", 1)) == ["tests"]
         assert undrafted(text["perf-gate"].replace(", ready_for_review", "")) == ["types: ready_for_review"]
+        # a push to main runs what changed since the last green run, and all where that is not known
+        assert since("") == EVERYTHING and since("0" * 40) == EVERYTHING and since("HEAD")[0] == "mode=none" and "fuzz=false" in since("HEAD")
+        assert always_on_main("  fuzz:\n    x: 1\n          else echo fuzz=true >> o\n") == ["fuzz"] and always_on_main("  fuzz:\n    x: 1\n  clients:\n          printf 'typescript=true\\n'") == ["clients"]
         # release.yml's dry run builds for what a release ships, not for the gateway's products
         assert all(map(released, ("crates/node/src/lib.rs", "crates/wire/src/lib.rs", "clients/python/ci.sh", "Cargo.lock", "Dockerfile", "scripts/release.sh", ".github/workflows/release.yml", "crates/gateway/Cargo.toml")))
         assert not any(map(released, ("crates/otlp/src/lib.rs", "crates/gateway/src/http.rs", "spec/README.md", "jepsen/run.sh", "scripts/train-check.sh", ".github/workflows/ci.yml", "changelog.d/a-change.md", "AGENTS.md", "CONTRIBUTING.md")))
@@ -425,7 +451,9 @@ def main():
     ended = [w for w in ("ci", "models", *present()) if "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" not in text[w]]
     for w in ended:
         print(f"::error::{w}.yml: a push to main ends the run of the one before it")
-    if left or idle or slow or slow_apps or drafts or ended:
+    for j in every:
+        print(f"::error::ci.yml: `{j}` runs every target on a push to main: `scripts/ci-paths.py since <the last green head>`, and all only where that is unknown")
+    if left or idle or slow or slow_apps or drafts or ended or every:
         sys.exit(1)
     print(f"scripts/ci-paths.py: ok ({len(files)} files)")
 
