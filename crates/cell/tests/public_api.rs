@@ -19,3 +19,17 @@ fn an_edition_applies_the_cells_own_suspend_rules() {
     assert_eq!(s.of("a/b"), None);
     assert_eq!(Suspensions::load(&s.encode()), Ok(s));
 }
+
+/// A binary of another build reads a cluster file as the node's own CLI does: `client_from` is
+/// public, and says which file it could not read.
+#[test]
+fn a_cluster_file_is_read_into_a_client_from_outside_the_crate() {
+    let at = std::path::Path::new("/nonexistent/cluster.json");
+    let e = leader0_cell::cli::client_from(at)
+        .err()
+        .expect("no such file");
+    assert!(
+        format!("{e:#}").contains("/nonexistent/cluster.json"),
+        "{e:#}"
+    );
+}
