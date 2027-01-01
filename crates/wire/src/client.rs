@@ -926,14 +926,12 @@ impl MeshClient {
     }
 
     /// One round of `append` for a caller that waits no longer for this client than this client
-    /// for a node, and sends the batch again itself (the gateway, for a tenant's SDK): where no
-    /// node names a leader, every node sent it once from `start`, hedged after a third of
-    /// `rpc_timeout` at most, and the outcome unknown once none is left or an `rpc_timeout` has
-    /// passed. Where the nodes name a leader, an append is not hedged (a twin that another node
-    /// takes reaches that leader too, and a slow one would log the batch twice); it moves off a
-    /// home that fails or is silent as the Follow model has it. Asked one after another, a node
-    /// that takes the request and answers nothing (frozen) used up the caller's wait before the
-    /// next was asked.
+    /// for a node, and sends the batch again itself (the gateway, for a tenant's SDK): every
+    /// node sent it once from `start`, and the outcome unknown once none is left or an
+    /// `rpc_timeout` has passed. Where no node names a leader it is hedged after a third of
+    /// `rpc_timeout` at most: asked one after another, a node that takes the request and answers
+    /// nothing (frozen) used up the caller's wait before the next was asked. Where they name one
+    /// it is not hedged, and leaves a silent home as `append` does (`append_within`).
     /// With it, whether a node says `Ok`, of this answer and those still to come (`settled`).
     pub async fn append_round(
         &self,
@@ -941,12 +939,19 @@ impl MeshClient {
         batch: &Bytes,
         copies: u8,
     ) -> (Result<Receipt>, impl Future<Output = bool> + Send + 'static) {
+        let began = crate::clock::tokio_now();
         let n = self.node_count();
         let order: Vec<usize> = (0..n).map(|i| turn(start, i, n)).collect();
         // (queued before anything waits: a writer's batches leave in the order they came)
         let home = self.home(start);
         let first = self.try_start_append(&home, batch, copies);
         let deadline = crate::rpc::deadline(self.rpc_timeout, batch.len());
+        // (this caller asks nowhere where a stream is before it appends, as a producer does: till
+        // a node has said whether it follows a leader, its first slow append would be hedged)
+        self.follower()
+            .learn(&order, batch, self.rpc_timeout / 3)
+            .await;
+        let deadline = deadline.saturating_sub(crate::clock::tokio_now() - began);
         let mut flying = Flying::new();
         let r = self
             .append_within(
@@ -956,7 +961,7 @@ impl MeshClient {
                 copies,
                 first,
                 deadline,
-                !self.leads(),
+                true,
                 &mut flying,
             )
             .await;
@@ -994,10 +999,10 @@ impl MeshClient {
         // one is known to be)
         let third = crate::rpc::deadline(self.rpc_timeout / 3, body.len());
         let most = if once_each { third } else { Duration::MAX };
-        // (where the nodes name a leader a producer's append is not hedged: a twin that another
+        // (where the nodes name a leader an append is not hedged, a round's neither: a twin that another
         // node takes reaches that leader too, and a slow one would log the batch twice. It moves
         // off a home that fails or is silent, `Follower::watch`)
-        let hedges = once_each || !self.leads();
+        let hedges = !self.leads();
         let hedge_of = |link: &Link| match hedges {
             true => link.hedge(self.hedge_after, body.len()).min(most),
             false => deadline,

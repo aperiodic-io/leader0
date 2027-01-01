@@ -645,7 +645,7 @@ impl Follower {
                 && let Some(body) = body
             {
                 let other = a.ask(ms(now), self.links.read().len());
-                let question = question(&body);
+                let question = question(&body[1..]);
                 for i in [node, other] {
                     let me = self.clone();
                     let (asked, question) = (ms(now), question.clone());
@@ -681,6 +681,19 @@ impl Follower {
                 Some(Some((None, 0)))
             }
         }
+    }
+
+    /// Asks `nodes` whom they follow if none has said lately whether it follows a leader, until
+    /// one answers or `within` has passed.
+    pub(super) async fn learn(&self, nodes: &[usize], batch: &Bytes, within: Duration) {
+        if nodes.len() < 2 || self.follow.leads() || self.follow.leaderless() {
+            return;
+        }
+        let q = question(batch);
+        let asks = nodes.iter().map(|&i| self.ask(i, q.clone()));
+        let mut asks: futures::stream::FuturesUnordered<_> = asks.collect();
+        let said = async { while let Some(None) = asks.next().await {} };
+        let _ = tokio::time::timeout(within, said).await;
     }
 
     /// Whom node `i` follows, as its answer to `Control::Nodes` says; the leader by its index.
@@ -726,9 +739,9 @@ impl Follower {
     }
 }
 
-/// The question where the stream of append `body` is: one the append's token may ask.
-fn question(body: &Bytes) -> Bytes {
-    let stream = Batch::stream_of(&body[1..]).and_then(|s| std::str::from_utf8(s).ok());
+/// The question where the stream of `batch` is: one the append's token may ask.
+fn question(batch: &[u8]) -> Bytes {
+    let stream = Batch::stream_of(batch).and_then(|s| std::str::from_utf8(s).ok());
     let stream = stream.unwrap_or_default().into();
     let q = serde_json::to_vec(&Control::Nodes { stream });
     q.expect("a question encodes").into()
@@ -1355,37 +1368,91 @@ mod model_follow {
         });
     }
 
-    /// Why: the gateway's door appends with `append_round`, which passed `once_each` and so
-    /// hedged even where the nodes name a leader: the hedged copy reached the same leader and
-    /// was logged again. Where they do, a round sends an append once while the node answers,
-    /// and moves off a silent one as the Follow model has it.
+    /// A client as the gateway's door has it: it hedges, and has asked no node where a stream is.
+    async fn door(k: &Cluster) -> Arc<MeshClient> {
+        let c = MeshClient::new(k.addrs.clone(), String::new()).unwrap();
+        for i in 0..k.nodes.len() {
+            let _ = c.link(i).await;
+        }
+        c
+    }
+
+    /// Why: the gateway's door appends with `append_round`, which hedged even where the nodes
+    /// name a leader: the hedged copy reached the same leader and was logged again. The door's
+    /// first append is hedged no more than the next, though no node has said whom it follows.
     #[test]
     fn a_round_against_a_cell_sends_a_slow_leader_s_batch_to_it_alone() {
         paused().block_on(async {
             let k = Cluster::start(3).await;
-            let c = k.client_hedging(Duration::from_millis(25)).await;
+            let c = door(&k).await;
             k.nodes[0].slow.store(400, Ordering::Relaxed);
-            let b = batch(0, 0);
-            let (r, _stored) = c.append_round(0, &b, 1).await;
-            assert_eq!(r.unwrap().node, 0);
+            for seq in 0..2 {
+                let (r, _stored) = c.append_round(0, &batch(0, seq), 1).await;
+                assert_eq!(r.unwrap().node, 0);
+            }
+            assert_eq!(k.sent(0), vec![(0, 0), (0, 1)]);
             assert_eq!((k.sent(1), k.sent(2)), (vec![], vec![]), "hedged");
         });
     }
 
-    /// Why: stopping the hedge must not stop the move off a silent node: where the nodes name a
-    /// leader, a round whose first node is frozen is answered by another, as `append` is.
+    /// Why: stopping the hedge must not stop the move off a silent node: a round whose first
+    /// node is frozen, before the door met it or after, is answered by the leader the others
+    /// name, within the wait of the tenant's SDK.
     #[test]
     fn a_round_against_a_cell_moves_off_a_silent_node() {
+        for met in [false, true] {
+            paused().block_on(async {
+                let k = Cluster::start(3).await;
+                let c = door(&k).await;
+                if met {
+                    let r = c.append_round(0, &batch(0, 0), 1).await.0;
+                    assert_eq!(r.unwrap().node, 0);
+                }
+                set(&k.nodes[0].frozen);
+                k.elect(&[1, 2], 1, 2);
+                let from = crate::clock::tokio_now();
+                let (r, _stored) = c.append_round(0, &batch(0, 1), 1).await;
+                assert_eq!(r.unwrap().node, 1, "met {met}");
+                let took = crate::clock::tokio_now() - from;
+                assert!(took < c.rpc_timeout / 3, "met {met}: {took:?}");
+            });
+        }
+    }
+
+    /// Why: where no node names a leader (a mesh) a round hedges as before, and asks whom they
+    /// follow once, not before every append.
+    #[test]
+    fn a_round_against_a_mesh_hedges_and_asks_once() {
         paused().block_on(async {
             let k = Cluster::start(3).await;
-            let c = k.client().await;
-            set(&k.nodes[0].frozen);
-            k.elect(&[1, 2], 1, 2);
-            let b = batch(0, 0);
-            let (r, _stored) = c.append_round(0, &b, 1).await;
-            let r = r.unwrap();
-            assert_ne!(r.node, 0, "answered by the silent node");
-            assert_eq!(k.sent(0), vec![], "the silent node was sent the batch");
+            k.elect(&[0, 1, 2], 0, 0);
+            let c = door(&k).await;
+            k.nodes[0].slow.store(400, Ordering::Relaxed);
+            for seq in 0..3 {
+                let r = c.append_round(0, &batch(0, seq), 1).await.0;
+                assert_eq!(r.unwrap().node, 1);
+            }
+            assert_eq!(k.asked(), 3);
+        });
+    }
+
+    /// Why: a round is for a caller that sends the batch again itself: where the nodes name a
+    /// leader too, each is sent it once, and it ends once all said they do not know.
+    #[test]
+    fn a_round_against_a_cell_asks_each_node_once() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = door(&k).await;
+            for n in &k.nodes {
+                *n.says.lock() = Some(AckStatus::Unknown);
+            }
+            let from = crate::clock::tokio_now();
+            let (r, _stored) = c.append_round(0, &batch(0, 0), 1).await;
+            assert!(r.unwrap_err().to_string().contains("after 3 attempts"));
+            assert!(crate::clock::tokio_now() - from < c.rpc_timeout);
+            for i in 0..3 {
+                assert_eq!(k.sent(i), vec![(0, 0)], "node {i}");
+            }
         });
     }
 
@@ -2105,7 +2172,7 @@ mod model_follow {
     /// stream alone: one of another stream, or of none, is refused, and names no leader.
     #[test]
     fn the_nodes_are_asked_of_the_appends_own_stream() {
-        let q = question(&encode_append(1, &batch(0, 0)));
+        let q = question(&batch(0, 0));
         let q: Control = serde_json::from_slice(&q).unwrap();
         assert!(matches!(q, Control::Nodes { stream } if stream == "s"));
     }
