@@ -1436,6 +1436,27 @@ mod model_follow {
         });
     }
 
+    /// Why: the door asks for a leader only where there is another node to hedge to, and nodes that
+    /// say nothing do not hold a round past the wait of the tenant's SDK.
+    #[test]
+    fn a_round_asks_where_it_could_hedge_and_ends_in_time_at_silent_nodes() {
+        paused().block_on(async {
+            for (n, asks) in [(1, 0), (2, 2)] {
+                let k = Cluster::start(n).await;
+                let c = door(&k).await;
+                let r = c.append_round(0, &batch(0, 0), 1).await.0;
+                assert_eq!((r.unwrap().node, k.asked()), (0, asks), "{n} nodes");
+            }
+            let k = Cluster::start(3).await;
+            let c = door(&k).await;
+            k.nodes.iter().for_each(|n| set(&n.frozen));
+            let from = crate::clock::tokio_now();
+            assert!(c.append_round(0, &batch(0, 0), 1).await.0.is_err());
+            let took = crate::clock::tokio_now() - from;
+            assert!(took < c.rpc_timeout * 5 / 4, "{took:?}");
+        });
+    }
+
     /// Why: a round is for a caller that sends the batch again itself: where the nodes name a
     /// leader too, each is sent it once, and it ends once all said they do not know.
     #[test]
