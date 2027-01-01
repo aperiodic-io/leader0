@@ -9,12 +9,10 @@
     pause       SIGSTOP/SIGCONT, held for the interval (longer than every timeout)
     clock       each node's wall clock skewed and jumped (libfaketime), up to :clock-skew-s
     disk        the data volume filled to a few MiB free (the write gate) or to none
-    membership  the list of nodes shrunk and grown (leader0-node place): streams move
     restart     the whole cluster killed and restarted at once
     wipe        one node killed, its data directory emptied (a disk lost for good), restarted:
                 one at a time, the next only once it has caught up from its peers"
-  (:require [cheshire.core :as json]
-            [clojure.string :as str]
+  (:require [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen [control :as c]
                     [db]
@@ -25,30 +23,27 @@
             [jepsen.leader0 [db :as ddb]
                               [client :as dc]]))
 
-(def known-faults #{:partition :kill :pause :clock :disk :membership :restart :wipe})
+(def known-faults #{:partition :kill :pause :clock :disk :restart :wipe})
 
 (def all-faults
   "What `--nemesis all` runs: every fault but `wipe`, which a run asks for by name, beside the
-  faults that cannot take its copies (`fault-conflict`). `membership` is in neither: a cell's
-  members do not change yet."
-  (disj known-faults :wipe :membership))
+  faults that cannot take its copies (`fault-conflict`)."
+  (disj known-faults :wipe))
 
 (def wipe-conflicts
   "The faults `wipe` is never composed with. A wipe takes one node's copies for good; kills
-  (with lost tails), whole-cluster restarts and the moves of membership can take more copies
-  with it than a majority leaves, which loses data by construction; a full disk, a partition or
-  a frozen peer hides how far the cell's log goes, which `caught-up?` asks of every node."
-  #{:kill :restart :membership :disk :pause :partition})
+  (with lost tails) and whole-cluster restarts can take more copies with it than a majority
+  leaves, which loses data by construction; a full disk, a partition or a frozen peer hides how
+  far the cell's log goes, which `caught-up?` asks of every node."
+  #{:kill :restart :disk :pause :partition})
 
 (defn fault-conflict
   "A message naming the faults of `faults` that must not run together, or nil."
   [faults]
-  (or (when (contains? faults :wipe)
-        (when-let [with (seq (sort (filter wipe-conflicts faults)))]
-          (str "wipe cannot run with " (str/join ", " (map name with))
-               ": together they can take a majority of a stream's copies")))
-      (when (contains? faults :membership)
-        "membership cannot run: a cell's members do not change yet")))
+  (when (contains? faults :wipe)
+    (when-let [with (seq (sort (filter wipe-conflicts faults)))]
+      (str "wipe cannot run with " (str/join ", " (map name with))
+           ": together they can take a majority of a stream's copies"))))
 
 ;; ---------------------------------------------------------------------------- partitions
 
@@ -94,10 +89,8 @@
 ;; ---------------------------------------------------------------------- kills and restarts
 
 (defn lose-set
-  "Which of the killed nodes lose their un-fsynced writes. :all suits fsync (ack means
-  durable: losing them may cost nothing acknowledged); :one suits write caching, whose acks
-  rest on the replicas until the deferred fsync (AGENTS.md): one node at a time loses what
-  only the others hold; :none keeps them (a process crash)."
+  "Which of the killed nodes lose their un-fsynced writes. :all (ack means durable: losing them
+  may cost nothing acknowledged); :one, one node at a time; :none keeps them (a process crash)."
   [test nodes]
   (case (:lose test)
     :all  (set nodes)
@@ -327,87 +320,6 @@
      :nemesis         (disk-nemesis (:db opts))
      :perf            #{{:name "disk" :start #{:fill-disk} :stop #{:drain-disk} :color "#B0B0B0"}}}))
 
-;; ---------------------------------------------------------------------------- membership
-
-(defn place-on!
-  [test via members]
-  (c/on via
-    (c/su
-      (let [nodes (set members)
-            file  (json/generate-string
-                    (for [n (:nodes test) :when (nodes n)]
-                      {:id (ddb/node-id test n) :domain (str "d" (ddb/node-id test n))
-                       :addr (dc/node-addr n)}))]
-        (c/exec :bash :-c (str "cat > /tmp/place.json <<'EOF'\n" file "\nEOF"))
-        (try (c/exec (str "/usr/local/bin/" (:binary test)) :place
-                     :--cluster "/etc/leader0/cluster.json" :--nodes "/tmp/place.json")
-             (catch Exception e [:failed (.getMessage e)]))))))
-
-(defn place!
-  "Gives every node the list `members` (leader0-node place), run on each member in turn until
-  one succeeds (a node killed or cut off cannot): the results of every try. A list refused
-  because nodes have not settled under the last one is an expected outcome, never
-  forced: it ends the tries as `[:refused ...]`, and the next shrink or grow tries again."
-  [test members]
-  (loop [vias (shuffle members), tries []]
-    (if-let [via (first vias)]
-      (let [r (place-on! test via members)]
-        (if (and (vector? r) (= :failed (first r))
-                 (not (re-find #"have not settled" (str (second r)))))
-          (recur (rest vias) (conj tries [via r]))
-          (conj tries [via (if (vector? r) [:refused (second r)] r)])))
-      (conj tries :every-node-failed))))
-
-(def settle-interval-ms
-  "How long the final heal waits before it gives its list again."
-  2000)
-
-(def settle-tries
-  "How often the final heal gives its list (3 minutes)."
-  90)
-
-(defn settle!
-  "`place!` until a list is taken: the final heal, after which the final reads come, gives its
-  list again while the nodes have not settled under the last one, never forcing it. The
-  results of every try. A cluster that never settles fails the test, loudly, after `settle-tries`."
-  [test members]
-  (loop [tries [], n 1]
-    (let [r     (place! test members)
-          tries (into tries r)]
-      (cond
-        (not-any? #(and (vector? %) (vector? (second %)) (= :refused (first (second %)))) r) tries
-        (< n settle-tries) (do (Thread/sleep (long settle-interval-ms)) (recur tries (inc n)))
-        :else (throw (ex-info "the cluster never settled under a list: the final reads would come during a move"
-                              {:tries tries}))))))
-
-(defn membership-nemesis []
-  (reify n/Reflection
-    (fs [_] #{:shrink :grow})
-    n/Nemesis
-    (setup! [this test] this)
-    (invoke! [_ test op]
-      (let [nodes   (vec (:nodes test))
-            members (case (:f op)
-                      :grow   nodes
-                      :shrink (remove (set (:value op)) nodes))]
-        (assoc op :result (if (= :settle (:value op))
-                            (settle! test members)
-                            (place! test members)))))
-    (teardown! [_ test])))
-
-(defn membership-package [opts]
-  (let [shrink (fn [test _]
-                 ;; (never below target_copies: a list of fewer nodes holds no stream whole)
-                 (let [nodes (vec (:nodes test))
-                       spare (- (count nodes) (:target-copies test))]
-                   (when (pos? spare)
-                     {:type :info :f :shrink :value (vec (take (inc (rand-int spare)) (shuffle nodes)))})))]
-    {:generator       (->> (gen/flip-flop shrink (gen/repeat {:type :info :f :grow}))
-                           (gen/stagger (* 2 (:interval opts))))
-     :final-generator {:type :info :f :grow :value :settle}
-     :nemesis         (membership-nemesis)
-     :perf            #{{:name "membership" :start #{:shrink} :stop #{:grow} :color "#E0C080"}}}))
-
 ;; --------------------------------------------------------------------------------- compose
 
 (defn package
@@ -422,7 +334,6 @@
                  (faults :pause)      (conj (pause-package opts))
                  (faults :clock)      (conj (clock-package opts))
                  (faults :disk)       (conj (disk-package opts))
-                 (faults :membership) (conj (membership-package opts))
                  ;; (last: the final heals run in this order, and the wiped node's catch-up
                  ;; waits for the partitions and the pauses to be healed first)
                  (faults :wipe)       (conj (wipe-package opts)))
