@@ -712,7 +712,10 @@ async fn ours(nodes: &Client, stream: &str) -> anyhow::Result<Option<bool>> {
             // acknowledged, just after its answer; one that died before that never does, and
             // only a claim reads them)
             let (names, _) = nodes.streams_page(stream, "", 1).await?;
-            if names.first().is_none_or(|n| n != stream) {
+            // (a cell lists a stream that is claimed and holds nothing, since its owner is about to write
+            // it: its owner's copy says whether there is an event, told or not yet. None: it is no door's,
+            // and a claim of it here would fence its owner)
+            if names.first().is_none_or(|n| n != stream) || held(nodes, stream).await? == 0 {
                 return Ok(None);
             }
             if waits.next().is_none() {
@@ -729,6 +732,17 @@ async fn ours(nodes: &Client, stream: &str) -> anyhow::Result<Option<bool>> {
                 }
             }
         }
+    }
+}
+
+/// How many events the owner of `stream` has written, as the node asked says (`Control::Owned`).
+async fn held(nodes: &Client, stream: &str) -> anyhow::Result<u64> {
+    let c = leader0_wire::proto::Control::Owned {
+        stream: stream.into(),
+    };
+    match nodes.mesh().control(0, &c).await? {
+        leader0_wire::proto::ControlResp::Copy { held, .. } => Ok(held),
+        r => anyhow::bail!("{r:?} for the owner's copy"),
     }
 }
 
@@ -2760,7 +2774,7 @@ mod model {
 
     /// A node alone, and where it listens.
     async fn node() -> (SocketAddr, Node) {
-        node_of(1 << 20).await
+        node_of(8 << 20).await
     }
 
     /// As `node`, with segments of `segment` bytes (a batch at the door's most needs 4 MiB).
@@ -5665,6 +5679,7 @@ mod model {
     #[tokio::test]
     async fn a_stream_that_retention_trimmed_is_served_from_what_is_kept() {
         let n = (one_node().set("retention_bytes", 1 << 20))
+            .set("segment_size", 1 << 20)
             .set("retention_interval_ms", 50)
             .start()
             .await;
@@ -5744,7 +5759,7 @@ mod model {
         let many = format!("[{}1]", "1,".repeat(most as usize - 1));
         // (its producers' table: 60 KB in a checkpoint)
         let full = format!("[\"{}\"]", "x".repeat((1 << 20) - (20 << 10)));
-        for (i, (segment, body)) in [(4 << 20, many), (1 << 20, full)].iter().enumerate() {
+        for (i, (segment, body)) in [(4 << 20, many), (2 << 20, full)].iter().enumerate() {
             let (node, _n) = node_of(*segment).await;
             let (h, at) = door(node, |h| h.part_mut::<Durable>().checkpoint_every = 1).await;
             let s = &format!("/v1/stream/full-{i}");

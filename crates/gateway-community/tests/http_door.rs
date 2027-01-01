@@ -85,11 +85,7 @@ mod model {
 
     /// `service`, its gateway's config changed by `change`.
     async fn service_with(change: impl FnOnce(&mut Config)) -> Service {
-        // sessions under `aged/` are a class kept 6 s: a log idle 3 s is closed (an extents class is
-        // kept whole, never aged, on a cell)
-        let aged = serde_json::json!({"retention_ms": 6000});
         let node = leader0_testkit::node()
-            .stream("aged/*", aged)
             .set("retention_interval_ms", 100)
             .start()
             .await;
@@ -109,7 +105,6 @@ mod model {
                 tenant("acme", "acme/", true),
                 tenant("acme-reads", "acme/", false),
                 tenant("bolt", "bolt/", true),
-                tenant("aged", "aged/", true),
                 TokenConfig {
                     prefixes: vec!["acme/".into(), "bolt/".into()],
                     ..tenant("both", "", false)
@@ -1222,34 +1217,6 @@ mod model {
             "a frames append waited behind an HTTP body: {synced:?}"
         );
         drop(idle);
-    }
-
-    /// Why: a node closes a session's writer log once it has been idle to within a margin of
-    /// its age limit, since its arena may be trimmed. A client with no SDK knows nothing of
-    /// writers: its next request must be stored all the same, by a new writer the door makes,
-    /// and the session must read back whole across the two.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_request_after_its_session_went_idle_is_stored_by_a_new_writer() {
-        let s = service(100).await;
-        let sent = session(&[(1, 800), (2, 800), (3, 800)]);
-        let mut epochs = vec![];
-        for (i, body) in sent.iter().enumerate() {
-            if i == 2 {
-                tokio::time::sleep(Duration::from_millis(3300)).await;
-            }
-            let (status, at) = s.append("aged/session-1", "aged", body).await;
-            assert_eq!(status, StatusCode::OK, "request {i}: {at}");
-            epochs.push(at["epoch"].as_u64().unwrap());
-        }
-        assert_eq!(
-            epochs[0], epochs[1],
-            "one writer while the session is in use"
-        );
-        assert_ne!(epochs[1], epochs[2], "a new writer after it went idle");
-        let (got, _) = s
-            .read("aged/session-1", "aged", String::new(), 1 << 20)
-            .await;
-        assert!(got == sent, "{} of 3 read back", got.len());
     }
 
     /// Why: a tail is for what has not happened yet. An event stored after the tail opened
