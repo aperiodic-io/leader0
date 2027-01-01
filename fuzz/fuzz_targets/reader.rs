@@ -2,10 +2,10 @@
 //! comes to an end, and every event it yields starts at or after where it was told to go
 //! back to.
 #![no_main]
-use libfuzzer_sys::fuzz_target;
 use leader0_client::Event;
+use leader0_wire::proto::LogId;
 use leader0_wire_agents::extents::Readers;
-use leader0_node::proto::LogId;
+use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let log = LogId {
