@@ -2544,3 +2544,26 @@ async fn a_node_on_its_own_refuses_a_plain_writer_of_an_owned_class_in_its_confi
     );
     assert_eq!(node.append(1, plain("p/x")).await.status, AckStatus::Ok);
 }
+
+#[test]
+fn a_replicate_to_a_node_on_its_own_is_refused_and_counted_as_one() {
+    // Why: an operator reads a peer sent to the wrong node in `leader0_requests_total`: its
+    // refused replicates count under `replicate`, not among the control requests that failed.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(community(d.path())).await.unwrap();
+        for kind in [Kind::Replicate, Kind::ReplicateTimed] {
+            let e = node
+                .handle(Frame::new(kind, 1, Bytes::new()), Ident::Client)
+                .await;
+            assert!(e.is_err(), "{kind:?}");
+        }
+        let k = KINDS.iter().position(|k| *k == "replicate").unwrap();
+        assert_eq!(node.requests[k][1].load(Ordering::Relaxed), 2);
+    });
+}
