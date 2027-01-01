@@ -10,40 +10,10 @@
 // (it runs on the real clock)
 #![allow(clippy::disallowed_methods)]
 
-use bytes::Bytes;
-use cucumber::{given, then, when};
 use leader0_acceptance::*;
-use leader0_client::Producer;
-use leader0_client_agents::messages::{Appendable, Deltas};
-use leader0_client_agents::{ClientExt, ConsumerExt, ExtentsReader, ExtentsWriter, ProducerExt};
+use leader0_acceptance_agents::extents_class;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-mod a2a;
-mod agents;
-mod agui;
-mod clients;
-mod dev;
-mod digest;
-mod durable_streams;
-mod gateway;
-mod kafka;
-mod kafka_listener;
-mod mcp;
-mod otlp;
-mod owned_http;
-mod proxy;
-mod router;
-mod steps;
-mod traces;
-mod viewer;
-
-use gateway::*;
-use steps::*;
+use std::process::Command;
 
 #[tokio::main]
 async fn main() {
