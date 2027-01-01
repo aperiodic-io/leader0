@@ -2062,6 +2062,45 @@ async fn a_partition_is_claimed_at_its_first_produce_not_at_topic_creation() {
     assert!(st.epochs.load(Ordering::Relaxed) >= high + 2);
 }
 
+/// Why (issue #408): two listeners whose first produces to a partition run at once both claim
+/// it. Whoever is fenced appends again above the other or is refused: no append answered is
+/// lost, stored twice or given another's offset, and none refused as fenced is stored (one cut
+/// off by the other's claim may say that its outcome is unknown).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_listeners_racing_for_a_partition_s_first_produce_are_fenced() {
+    let n = node().await;
+    let (a, _, _) = door(n.addr(), |_| {}).await;
+    let (b, _, _) = door(n.addr(), |_| {}).await;
+    let (a, b) = (
+        a.tenant("acme/").await.unwrap(),
+        b.tenant("acme/").await.unwrap(),
+    );
+    assert_eq!(a.set_topic("t", 16).await.unwrap(), 0);
+    for p in 0..16 {
+        let stream = a.part_stream("t", p);
+        let (x, y) = tokio::join!(
+            a.append(&stream, &[(1, b"of a")]),
+            b.append(&stream, &[(1, b"of b")])
+        );
+        a.evict(&stream).await; // (its claim may be the one fenced)
+        let held = read_all(&a, &stream).await;
+        for (r, data) in [(x, "of a"), (y, "of b")] {
+            let at: Vec<u64> = (held.iter().filter(|(_, d)| d == data).map(|h| h.0)).collect();
+            match r {
+                Ok(seq) => assert_eq!(at, [seq], "{p}: {data}"),
+                Err(e) if format!("{e:#}").contains("outcome is unknown") => {
+                    assert!(at.len() <= 1, "{p}: {data} stored twice")
+                }
+                Err(e) => {
+                    assert!(format!("{e:#}").contains("fenced"), "{p}: {e:#}");
+                    assert!(at.is_empty(), "{p}: {data} refused and stored");
+                }
+            }
+        }
+        assert!(!held.is_empty(), "{p}: neither got the partition");
+    }
+}
+
 /// Why: the listener's claims are bounded (`open_streams`): an idle one goes and its
 /// partition's next request takes the stream over again, reading what it holds; an owner that
 /// another took over is fenced, and the listener takes the stream over again above it, once;
