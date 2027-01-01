@@ -619,8 +619,11 @@ questions (its ReadIndex asks, by number, of its run) each is over, answered or 
 (`Core::asked_of`), for Raft names that or more in the answer, until the member says it is over or it
 is a lease and more old; and counts a member as through the least of what it may show and of what
 those questions name (`Core::shows_of`), if it said so in this term. A member that takes no entry asks
-no lease of its own, and lets go of answers that name what its log lacks (`Core::pass`): it would pass
-none of them. And a ReadIndex's answer is no longer refused for want of room: its question is an entry
+no lease of its own, drops the one it has, and lets go of every answer that could give it one back
+(`Core::pass`): kept till it ran out, a lease begun just before its disk filled held the next delete up
+for the rest of it, longer than a client waits (`features/delete.feature` failed so;
+`core::model_cell::a_node_that_takes_no_entry_holds_no_lease`, failed first). In the model this is a
+lease that ends early, which shows less. And a ReadIndex's answer is no longer refused for want of room: its question is an entry
 of the message, on no disk, and a node with no room dropped every answer, so none of its questions
 ended.
 

@@ -1407,11 +1407,12 @@ impl<R> Core<R> {
 
     /// Lets go of the answers that this node passed, and of those that are too old to give a lease.
     fn pass(&mut self) {
-        // (one that takes no entry passes none of what its log lacks: it lets go of them, and shows a
-        // reader nothing by them, rule `pending` of `CellDeleteQuiet`)
+        // (one that takes no entry is behind the next delete, and asks for no lease: it drops the one it
+        // has, and every answer that could give it one back, so that no delete waits its lease out, rules
+        // `quiet`, `pending` of `CellDeleteQuiet`)
         if self.floor() {
-            let last = self.last();
-            self.named.retain(|n| n.1 <= last);
+            self.lease = None;
+            self.named.clear();
         }
         self.lease = self.passed();
         while (self.named.front()).is_some_and(|n| self.may_end(n.1) || n.0 + LEASE <= self.mono) {

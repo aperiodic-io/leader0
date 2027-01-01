@@ -2449,6 +2449,27 @@ fn a_member_that_applies_nothing_holds_up_what_all_applied_only_while_it_may_sho
     assert_eq!(c.done_by_all(), c.applied, "the full one holds it up still");
 }
 
+/// Why: a node that takes no entry is behind the next delete, and a lease it began before it filled
+/// would have that delete's answer wait it out, longer than a client waits. It drops the lease at
+/// once (rule `quiet` of `CellDeleteQuiet`), and none comes back with room.
+#[test]
+fn a_node_that_takes_no_entry_holds_no_lease() {
+    let mut s = Sim::new(3);
+    let lead = s.settle();
+    let n = (lead + 1) % N;
+    while !s.core(n).fresh() {
+        s.turn(&[]);
+        clocks(&mut s);
+    }
+    let c = s.core(n);
+    c.has(None, 0, 0);
+    c.pass();
+    assert!(!c.fresh());
+    assert_eq!(c.shows(), u64::MAX);
+    c.has(None, u64::MAX, 0);
+    assert!(!c.floor() && !c.fresh(), "the lease it dropped came back");
+}
+
 /// Why: a node that takes no entry passes no answer that names what its log lacks: kept, it would
 /// say it may show that (`Core::shows`), and hold every delete up while it waits for it (rule
 /// `pending` of `CellDeleteQuiet`). What its log has it may still pass.
