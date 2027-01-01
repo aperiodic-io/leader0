@@ -397,6 +397,24 @@ def test_c08_a_refused_token(cluster: Cluster) -> None:
     run(go)
 
 
+def test_c22_a_refused_token_a_producer(cluster: Cluster) -> None:
+    """R5, R9: a producer with a token the nodes do not take: its sync is StillInFlight at the
+    append deadline (the batch is kept and sent again, so it is not NotSent), its message naming
+    the token or the refusal; a client with the right token reads nothing of it."""
+
+    async def go() -> None:
+        async with cluster.client("not-the-token", rpc_timeout=0.5, append_deadline=1.5) as bad:
+            p = bad.producer("py.c22", "w")
+            send_numbered(p, 0, 1)
+            await p.flush()
+            with pytest.raises(errors.StillInFlight, match=r"token|refused"):
+                await p.sync()
+        async with cluster.client() as cl:
+            assert await drain(cl, "py.c22") == []
+
+    run(go)
+
+
 def test_c09_dedup_on_retry(cluster: Cluster) -> None:
     """R1, R16: two writers of one stream send the same events with the same dedup ids: each is
     read once. A batch's byte-identical retry is acked; another batch of its identity is Refused

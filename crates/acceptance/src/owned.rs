@@ -15,12 +15,6 @@ pub struct Owned {
     pub sent: u64,
     /// Each stream's latest checkpoint acknowledged: its sequence number and state (F1-4).
     pub ckpts: HashMap<String, (u64, serde_json::Value)>,
-    /// The one node of its stream a list kept, the others moved, and the two it moved it to
-    ///.
-    pub kept: Option<usize>,
-    pub moved_to: Vec<usize>,
-    /// The three nodes a list of 3 copies keeps of a stream on more.
-    pub stay: Vec<usize>,
 }
 
 impl std::fmt::Debug for Owned {
@@ -410,21 +404,6 @@ pub async fn owner_shows(
         }
         assert!(Instant::now() < deadline, "{report}");
         tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
-/// Every node holds the stream fenced at the owner's epoch and nothing of its log: a promise
-/// taken, no batch.
-#[then(
-    regex = r#"^the operator's owner command shows every node of stream "([\w/-]+)" fenced at owner "(\w+)", holding nothing$"#
-)]
-pub async fn owner_fenced(w: &mut Mesh, stream: String, holder: String) {
-    let epoch = w.owned.owners[&holder].epoch();
-    let (report, _) = owner_command(w, &stream);
-    let nodes = report["nodes"].as_array().expect("a node a copy");
-    assert_eq!(nodes.len(), w.n, "{report}");
-    for n in nodes {
-        assert!(n["fence"] == epoch && n["held"] == 0, "{report}");
     }
 }
 

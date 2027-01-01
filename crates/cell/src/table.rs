@@ -453,7 +453,6 @@ impl Left {
                 from: *from,
                 past: k.map_or(0, past),
                 within: k.map_or(u64::MAX, |k| k.most),
-                pins: k.is_some(),
             }
         };
         let mut most: Vec<_> = self.limits.iter().map(of).collect();
@@ -463,7 +462,6 @@ impl Left {
                 from: l.from,
                 past: l.past.min(next.past),
                 within: l.within.min(next.within),
-                pins: l.pins && next.pins,
             };
         }
         Sees {
@@ -494,8 +492,6 @@ struct Most {
     /// Bytes, past the log and in it.
     past: u64,
     within: u64,
-    /// An owner's checkpoint stays.
-    pins: bool,
 }
 
 /// Which batches of a stream readers see: of those that retention left the entries of, and of the
@@ -548,7 +544,7 @@ impl Sees {
         };
         // (entry 0: a log that has shown nothing yet)
         m.idx > 0
-            && ((l.pins && pinned)
+            && (pinned
                 || (self.bytes - m.upto < most && self.counted(m.idx, m.accept_ms) >= self.from_ms))
     }
 }

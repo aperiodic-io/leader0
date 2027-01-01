@@ -16,13 +16,28 @@ const bin = (name) => {
   if (!existsSync(p)) throw new Error(`${p} is not there (LEADER0_BIN_DIR)`);
   return p;
 };
-const port = () =>
+/** Ports in a block of each process's own (by its pid), below those the system hands out: the tests
+ *  of several files run at once, and one that asked the system for a free port, closed it and went to
+ *  start its node could be given the same by another's ask, so that its gateway spoke to the other's node
+ *  and was refused its token (502, "waits for a node that says its dedup window"). */
+export const PORT_BLOCK = 100;
+const BLOCKS = 120;
+export const portBlock = (pid) => {
+  const from = 20000 + (pid % BLOCKS) * PORT_BLOCK;
+  return [from, from + PORT_BLOCK];
+};
+let taken = 0;
+const free = (p) =>
   new Promise((ok) => {
-    const s = createServer().listen(0, '127.0.0.1', () => {
-      const { port } = s.address();
-      s.close(() => ok(port));
-    });
+    const s = createServer().on('error', () => ok(false)).listen(p, '127.0.0.1', () => s.close(() => ok(true)));
   });
+const port = async () => {
+  const [from] = portBlock(process.pid);
+  for (;;) {
+    const p = from + (taken++ % PORT_BLOCK);
+    if (await free(p)) return p;
+  }
+};
 const listening = async (p, child) => {
   for (const deadline = Date.now() + 30_000; ; ) {
     const up = await new Promise((ok) => connect(p, '127.0.0.1').on('connect', function () { this.destroy(); ok(true); }).on('error', () => ok(false)));

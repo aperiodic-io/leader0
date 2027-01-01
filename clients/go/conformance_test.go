@@ -102,6 +102,7 @@ var scenarios = map[string]struct {
 	"C19": {covers: []string{"TestAFollowOfSeveralStreamsGoesOnWhenItsNodeIsKilled"}},
 	"C20": {covers: []string{"TestAClusterOverTLSIsWrittenAndRead"}},
 	"C21": {covers: []string{"TestAProducerBehindAClockAheadIsRefusedOnceThenGoesOnPastIt"}},
+	"C22": {covers: []string{"TestAProducerWithARefusedTokenIsStillInFlightNamingTheRefusal"}},
 }
 
 // TestConformanceScenariosAreEnumerated holds scenarios to ../conformance/scenarios.json: each id
@@ -149,7 +150,7 @@ func TestConformanceScenariosAreEnumerated(t *testing.T) {
 			t.Errorf("%s is no scenario of scenarios.json", id)
 		}
 	}
-	if len(f.Scenarios) != 21 {
-		t.Errorf("%d scenarios: the table above holds 21", len(f.Scenarios))
+	if len(f.Scenarios) != 22 {
+		t.Errorf("%d scenarios: the table above holds 22", len(f.Scenarios))
 	}
 }

@@ -14,9 +14,6 @@ on:
       time_limit:
         description: seconds of operations
         default: "300"
-      durability:
-        description: "fsync (a cell has no write caching yet)"
-        default: fsync
 permissions: { contents: read }
 jobs:
   jepsen:
@@ -28,8 +25,8 @@ jobs:
       - run: jepsen/run.sh build
       - run: jepsen/run.sh up 3
       - run: jepsen/run.sh check
-      - env: { W: "${{ inputs.workload }}", N: "${{ inputs.nemesis }}", T: "${{ inputs.time_limit }}", D: "${{ inputs.durability }}" }
-        run: jepsen/run.sh test --workload "$W" --nemesis "$N" --durability "$D" --time-limit "$T" --concurrency 10
+      - env: { W: "${{ inputs.workload }}", N: "${{ inputs.nemesis }}", T: "${{ inputs.time_limit }}" }
+        run: jepsen/run.sh test --workload "$W" --nemesis "$N" --time-limit "$T" --concurrency 10
       - if: always()
         run: |
           jepsen/run.sh report /jepsen/target/report.md /jepsen/store || true

@@ -2788,20 +2788,18 @@ async fn an_owner_reads_its_claim_s_log() {
     }
     // a door that does not hold the claim's owner
     drop(door);
-    let (door, at) = door_to(node_at, |_| {}).await;
+    let (_door, at) = door_to(node_at, |_| {}).await;
     let (status, r) = read(at, epoch(&c2), "").await;
     assert_eq!((status, r["code"].as_str()), (409, Some("reclaim")), "{r}");
-    // a node that restarted holds no owner it held: the claim is to be made again, by a read's
-    // answer and by an append's
+    // a cell keeps its owners in its log: a node that restarted still holds the claim, and reads and
+    // appends under it as before (the old engine held no owner across a restart, and said "reclaim")
     let (_, c3) = ask(at, "POST", &format!("{s}/claim"), "acme", b"").await;
     node.restart().await;
     let (status, r) = read(at, epoch(&c3), "").await;
-    assert_eq!((status, r["code"].as_str()), (409, Some("reclaim")), "{r}");
-    // (let go of: A2A's writes go on as the owner held, and tried this one again to the last)
-    assert_eq!(door.held_epoch("acme/j"), None);
+    assert_eq!((status, r["code"].as_str()), (200, None), "{r}");
     let events = format!("{s}/events");
     let (status, a) = ask_with(at, "POST", &events, "acme", &epoch(&c3), b"one").await;
-    assert_eq!((status, a["code"].as_str()), (409, Some("reclaim")), "{a}");
+    assert_eq!(status, 200, "{a}");
     // the nodes not answering: 503, the outcome of a read being nothing to lose
     let (_, c3) = ask(at, "POST", &format!("{s}/claim"), "acme", b"").await;
     let (status, a) = ask_with(at, "POST", &events, "acme", &epoch(&c3), b"one").await;

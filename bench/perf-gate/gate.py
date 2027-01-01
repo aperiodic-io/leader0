@@ -84,16 +84,6 @@ def storage_rolls(bindir, work):
         shutil.rmtree(d, ignore_errors=True)
 
 
-def has_rolls(bindir, work):
-    """Whether `bindir`'s throughput example has the `rolls` mode (a merge base from before it
-    reads `rolls` as its producers and fails)."""
-    d = tempfile.mkdtemp(dir=work)
-    try:
-        return subprocess.run([f"{bindir}/throughput", d, "rolls", "0"], capture_output=True).returncode == 0
-    finally:
-        shutil.rmtree(d, ignore_errors=True)
-
-
 def wait_port(port, timeout=120):
     end = time.time() + timeout
     while time.time() < end:
@@ -162,8 +152,7 @@ def mesh(bindir, work, port, producers=6, single=False, bench=None, burst=0, fol
 def owned(bindir, work, port, bench=None, producers=12, takeovers=5):
     """An owned stream's healthy appends through owners on 3 nodes, and cold takeovers (ms):
     the owners' `Control::Own` path (`LocalNode::owned_control`), each stream's owner on its
-    preferred node. `bench` is the head's driver when the base has no owned target; the nodes
-    run `bindir`'s always."""
+    preferred node. `bench`: the driver's directory (default `bindir`'s)."""
     d = tempfile.mkdtemp(dir=work)
     procs = []
     bench = bench or bindir
@@ -189,8 +178,7 @@ def owned(bindir, work, port, bench=None, producers=12, takeovers=5):
 
 
 def owned_row(b, bench, work, k):
-    """One owned-row call: the nodes of `b`, the driver `bench` (base's, or the head's when
-    the base predates the owned target)."""
+    """One owned-row call: the nodes of `b`, the driver `bench`."""
     return owned(b, work, 18000 + 10 * k, bench=bench)
 
 
@@ -229,19 +217,9 @@ def many_streams(bindir, work, port, bench):
         shutil.rmtree(d, ignore_errors=True)
 
 
-def pipelines(bindir, flag="--pipelined"):
-    """Whether `bindir`'s leader0-bench has `flag` (`--pipelined`: drives the SDK's producer;
-    `--burst`): a merge base from before it has none, and its runs that need it take the head's
-    bench (comparing the nodes alone)."""
-    if not os.path.exists(f"{bindir}/leader0-bench"):
-        return False
-    out = subprocess.run([f"{bindir}/leader0-bench", "--help"], capture_output=True, text=True).stdout
-    return flag in out
-
-
 def go_mb_per_s(out):
     """The best MB/s of a `go-sdk.test` run's BenchmarkProducerAndSubscriberPath lines, or None
-    when it ran none (a merge base from before the benchmark)."""
+    when it ran none."""
     rates = [float(m) for m in re.findall(r"^BenchmarkProducerAndSubscriberPath\S*\s.*?([\d.]+) MB/s", out, re.M)]
     return max(rates) if rates else None
 
@@ -252,7 +230,10 @@ def go_sdk(bindir, work):
     saturated producer's CPU). The best of 3 one-second runs: a CPU-bound loop's noise is the GC's."""
     out = run([f"{bindir}/go-sdk.test", "-test.run=^$", "-test.bench=^BenchmarkProducerAndSubscriberPath$",
                "-test.benchtime=1s", "-test.count=3"], 120, work).stdout
-    return go_mb_per_s(out)
+    r = go_mb_per_s(out)
+    if r is None:
+        raise RuntimeError(f"{bindir}/go-sdk.test ran no BenchmarkProducerAndSubscriberPath:\n{out[-2000:]}")
+    return r
 
 
 def cpu_secs(pid):
@@ -309,38 +290,8 @@ def main():
     global HEAD
     HEAD = a.head
     work = tempfile.mkdtemp(prefix="perf-gate-")
-    single_bench = {d: (d if pipelines(d) else a.head) for d in (a.base, a.head)}
-    if single_bench[a.base] != a.base:
-        print("the base's leader0-bench has no --pipelined: its single-record runs use the head's", flush=True)
-    burst_bench = {d: (d if pipelines(d, "--burst") else a.head) for d in (a.base, a.head)}
-    if burst_bench[a.base] != a.base:
-        print("the base's leader0-bench has no --burst: its burst runs use the head's", flush=True)
-    follow_bench = {d: (d if pipelines(d, "--follow") else a.head) for d in (a.base, a.head)}
-    catchup_bench = {d: (d if pipelines(d, "--catchup") else a.head) for d in (a.base, a.head)}
-    if catchup_bench[a.base] != a.base:
-        print("the base's leader0-bench has no --catchup: its catch-up runs use the head's", flush=True)
-    owned_bench = {d: (d if pipelines(d, "--takeovers") else a.head) for d in (a.base, a.head)}
-    if owned_bench[a.base] != a.base:
-        print("the base's leader0-bench has no owned target: its runs use the head's", flush=True)
-    latency_bench = {d: (d if pipelines(d, "--latency") else a.head) for d in (a.base, a.head)}
-    if latency_bench[a.base] != a.base:
-        print("the base's leader0-bench has no --latency: its single-stream runs use the head's", flush=True)
-    streams_bench = {d: (d if pipelines(d, "--steps") else a.head) for d in (a.base, a.head)}
-    if streams_bench[a.base] != a.base:
-        print("the base's leader0-bench has no streams target: its many-streams runs use the head's", flush=True)
-    if follow_bench[a.base] != a.base:
-        print("the base's leader0-bench has no --follow: its follow runs use the head's", flush=True)
-    # (a merge base whose Go SDK has no benchmark, or no test binary: its row is the head's)
-    has_go = lambda d: os.path.exists(f"{d}/go-sdk.test") and go_sdk(d, work) is not None
-    go_dir = {d: (d if has_go(d) else a.head) for d in (a.base, a.head)}
-    if go_dir[a.base] != a.base:
-        print("the base's Go SDK has no BenchmarkProducerAndSubscriberPath: its row compares the head with itself", flush=True)
-    rolls_dir = {d: (d if has_rolls(d, work) else a.head) for d in (a.base, a.head)}
-    if rolls_dir[a.base] != a.base:
-        print("the base's throughput has no rolls mode: its row compares the head with itself", flush=True)
     def single(b, k, producers):
-        return (mesh(b, work, 18000 + 10 * k, producers=producers, single=True,
-                     bench=single_bench[b])["msgs_per_sec"],)
+        return (mesh(b, work, 18000 + 10 * k, producers=producers, single=True)["msgs_per_sec"],)
     def many_writers(b, k):
         r = mesh(b, work, 18000 + 10 * k, producers=128)
         return r["msgs_per_sec"], max(r["producer_max_stall_ms"]), r["node_cpu_us_per_msg"]
@@ -349,7 +300,7 @@ def main():
         (lambda b, k: (storage(b, work),), [("storage group-commit MB/s (4 producers, 27 KB)", a.threshold, False)]),
         # a segment roll's index write against the log's deferred fsyncs: one slow fsync is one
         # event, noisy as the stall row below is, so it fails at twice worse
-        (lambda b, k: (storage_rolls(rolls_dir[b], work),),
+        (lambda b, k: (storage_rolls(b, work),),
          [("storage write-caching slowest deferred fsync ms across rolls (lower is better)", 0.5, True)]),
         (lambda b, k: (mesh(b, work, 18000 + 10 * k)["msgs_per_sec"],),
          [("mesh durable-2 msg/s (3 nodes, 6 producers)", a.threshold, False)]),
@@ -364,8 +315,7 @@ def main():
         (lambda b, k: single(b, k, 1), [("durable-2 single-record msg/s (1 producer)", a.threshold, False)]),
         (lambda b, k: single(b, k, 16), [("durable-2 single-record msg/s (16 producers)", a.threshold, False)]),
         # a feed handler's bursts with no linger: 1,000 single-record flushes, then a sync
-        (lambda b, k: (mesh(b, work, 18000 + 10 * k, producers=16, single=True, burst=1000,
-                            bench=burst_bench[b])["msgs_per_sec"],),
+        (lambda b, k: (mesh(b, work, 18000 + 10 * k, producers=16, single=True, burst=1000)["msgs_per_sec"],),
          [("durable-2 burst msg/s (16 producers, bursts of 1,000 single-record flushes)", a.threshold, False)]),
         # the nodes' CPU per batch of one record, each its own batch on the wire
         (lambda b, k: (mesh(b, work, 18000 + 10 * k, producers=128, batch=1)["node_cpu_us_per_msg"],),
@@ -373,19 +323,19 @@ def main():
         # a Follow (one feed of several streams) under a flood of one-record batches: what it
         # delivers, and how late
         (lambda b, k: (lambda r: (r["sub_msgs_per_sec_each"], r["e2e_us_p99"] / 1000))(
-            mesh(b, work, 18000 + 10 * k, producers=128, follow=3, bench=follow_bench[b])),
+            mesh(b, work, 18000 + 10 * k, producers=128, follow=3)),
          [("durable-2 follow delivered msg/s (128 producers, one record a batch, 3 streams)", a.threshold, False),
           ("durable-2 follow e2e p99 ms (lower is better)", 0.5, True)]),
         # live feeds beside a reader replaying a backlog from its start, and a slow feed
         (lambda b, k: (lambda r: (r["msgs_per_sec"], r["e2e_us_p99"] / 1000))(
-            mesh(b, work, 18000 + 10 * k, producers=32, catchup=True, bench=catchup_bench[b])),
+            mesh(b, work, 18000 + 10 * k, producers=32, catchup=True)),
          [("durable-2 msg/s beside a reader catching up (32 producers, 10 live feeds)", a.threshold, False),
           ("durable-2 live feed e2e p99 ms beside a reader catching up (lower is better)", 0.5, True)]),
         # an owned stream's healthy appends through an owner (mutation of Control::Own: its
         # copy, mark, checkpoint and batch) and the latency of a cold takeover (promise, sync,
         # own). The owner runs on a node and each append is a majority's durable copy.
         (lambda b, k: (lambda r: (r["msgs_per_sec"], r["takeover_ms"]))(
-            owned_row(b, owned_bench[b], work, k)),
+            owned_row(b, b, work, k)),
          [("owned healthy append msg/s (3 nodes, 12 owners, batches of 100)", a.threshold, False),
           ("owned cold takeover ms (lower is better)", 0.5, True)]),
         # one owned stream against one plain stream at the same shape (one producer, batches of
@@ -393,16 +343,16 @@ def main():
         # ack tail. At a fixed offered rate below capacity (10k msg/s) every run's msg/s was the
         # offered 10,016.7, a row that cannot fail. The p99 is one run's tail, noisier than a
         # rate: it fails at twice worse
-        (lambda b, k: single_stream(b, work, 18000 + 10 * k, latency_bench[b]),
+        (lambda b, k: single_stream(b, work, 18000 + 10 * k, b),
          [("owned single-stream msg/s (3 nodes, 1 owner, batches of 100)", a.threshold, False),
           ("owned single-stream ack p99 us (lower is better)", 0.5, True),
           ("plain single-stream msg/s (3 nodes, 1 writer, batches of 100, durable-2)", a.threshold, False),
           ("plain single-stream ack p99 us (lower is better)", 0.5, True)]),
         # many streams on one node. It fails at a third worse
-        (lambda b, k: (many_streams(b, work, 18000 + 10 * k, streams_bench[b]),),
+        (lambda b, k: (many_streams(b, work, 18000 + 10 * k, b),),
          [("many streams ack p99 ms (1 node, 160,000 streams; lower is better)", 0.25, True)]),
         # the Go SDK's producer and subscriber CPU path, which the Rust leader0-bench above never runs
-        (lambda b, k: (go_sdk(go_dir[b], work),), [("Go SDK batch path MB/s (4,096 events of 200 B)", a.threshold, False)]),
+        (lambda b, k: (go_sdk(b, work),), [("Go SDK batch path MB/s (4,096 events of 200 B)", a.threshold, False)]),
     ]
     rows, failed, k = [], False, 0
     for fn, names in shard(groups, a.shard):

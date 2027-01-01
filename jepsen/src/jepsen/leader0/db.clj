@@ -46,7 +46,7 @@
    :segment_size       (* 16 1024 1024)
    ;; (longer than any run: a resend's dedup is tested against the window, never past it)
    :dedup_window_ms    (* 6 3600 1000)
-   :flush_delay_ms     (:flush-delay-ms test)})
+   :flush_delay_ms     0})
 
 (defn lazyfs-map [] (lazyfs/lazyfs {:dir data-dir :lazyfs-dir (str root "/lazyfs")}))
 
