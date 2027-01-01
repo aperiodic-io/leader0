@@ -108,18 +108,16 @@ impl Tbl {
     fn floor_a(&self) -> u8 {
         self.rem.max(self.del)
     }
-    fn live(&self, b: usize) -> bool {
-        match b < A as usize {
-            true => (b as u8) < self.a_end && b as u8 >= self.floor_a(),
-            false => self.b_end > 0 && self.disk_b == 0,
-        }
+    /// Whether `A`'s batch `k`, acknowledged (each asked of is below `a_end`: under the disk's floor
+    /// or a delete's), is to be served.
+    fn live(&self, k: usize) -> bool {
+        k as u8 >= self.floor_a()
     }
 }
 
-/// A run's state: the marks of the table it was put from, where it began, and the packs it names.
+/// A run's state: the marks of the table it was put from, and the packs it names.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 struct Run {
-    from: (u8, u8),
     to: (u8, u8),
     floor_a: u8,
     disk_b: u8,
@@ -261,10 +259,8 @@ impl Tier {
         match op {
             Op::Stored(r) => {
                 let run = s.runs[r as usize].expect("a run's state is put before its op");
-                // (in turn: one that begins past what is stored is not taken)
-                if run.from.0 > t.a_st || run.from.1 > t.b_st {
-                    return;
-                }
+                // (it begins no later than what is stored, `CellBucket`'s `in_turn`: its pass read the
+                // leader's table, and the ops of passes are applied in the order they were put)
                 for b in 0..NB {
                     let (at, to) = match b < A as usize {
                         true => (t.a_st, run.to.0),
@@ -422,7 +418,6 @@ impl Tier {
             packs |= bit(Self::put(&mut n, m, r as u8) as usize);
         }
         n.runs[r] = Some(Run {
-            from: (v.a_st, v.b_st),
             to: (v.a_end, v.b_end),
             floor_a: v.floor_a(),
             disk_b: v.disk_b,
@@ -792,13 +787,13 @@ mod tests {
             })
             .collect();
         let want = [
-            ("cell_tier/MC_tier", None, 1_609_380),
+            ("cell_tier/MC_tier", None, 1_578_932),
             ("cell_tier/MC_tier_two_streams", None, 5_577_090),
             ("cell_tier/MC_tier_drops_first", Some("Kept"), 103),
             ("cell_tier/MC_tier_own_index", Some("Readable"), 13_033),
-            ("cell_tier/MC_tier_no_catch_up", Some("Readable"), 823_488),
-            ("cell_tier/MC_tier_retry_once", Some("Readable"), 1_100_301),
-            ("cell_tier/MC_tier_reaps_early", Some("Kept"), 350_418),
+            ("cell_tier/MC_tier_no_catch_up", Some("Readable"), 817_969),
+            ("cell_tier/MC_tier_retry_once", Some("Readable"), 1_091_154),
+            ("cell_tier/MC_tier_reaps_early", Some("Kept"), 349_866),
             ("cell_tier/MC_tier_no_restate", Some("Restores"), 17_139),
             ("cell_tier/MC_tier_cut_by_log", Some("Restores"), 18_884),
             ("cell_tier/MC_tier_cut_by_config", Some("Kept"), 21_804),

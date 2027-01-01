@@ -529,7 +529,7 @@ the leader's snapshot; node 1's config says the tiered stream is not.
 
 | Model | Invariant | Rules (each off fails it) | Bound |
 |---|---|---|---|
-| `CellTier` | `Kept`, `Readable`, `NoResurrect`, `FromStart`, `Restores`, `OthersWhole`, `AckFree` | `stored_first` (`Kept`), `in_table` (`Readable`), `catch_up` (`Readable`), `retry_while` (`Readable`, 3 passes), `reap_after_apply` (`Kept`), `restate` (`Restores`), `cut_as_stored` (`Restores`), `cut_by_table` (`Kept`), `floors_gate` (`NoResurrect`), `start_at_remote` (`FromStart`), `split` (`OthersWhole`), `paced_pass` (`AckFree`) | two nodes, a tiered stream of 3 batches and a delete, 2 passes, 2 compactions, a leader change, a replacement, a cold read (1.6M states, 6 s); with a second stream of a batch and no delete (5.6M, 23 s); nightly: 3 passes (23.4M, 101 s) |
+| `CellTier` | `Kept`, `Readable`, `NoResurrect`, `FromStart`, `Restores`, `OthersWhole`, `AckFree` | `stored_first` (`Kept`), `in_table` (`Readable`), `catch_up` (`Readable`), `retry_while` (`Readable`, 3 passes), `reap_after_apply` (`Kept`), `restate` (`Restores`), `cut_as_stored` (`Restores`), `cut_by_table` (`Kept`), `floors_gate` (`NoResurrect`), `start_at_remote` (`FromStart`), `split` (`OthersWhole`), `paced_pass` (`AckFree`) | two nodes, a tiered stream of 3 batches and a delete, 2 passes, 2 compactions, a leader change, a replacement, a cold read (1.6M states, 6 s); with a second stream of a batch and no delete (5.6M, 23 s); nightly: 3 passes (22.3M, 94 s) |
 
 What the model says the plan's design has more of than it needs: a delete need not ask the store,
 nor be refused while it does not answer (the old engine's node replaced empty knew nothing of a log
