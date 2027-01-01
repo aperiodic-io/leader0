@@ -12,7 +12,7 @@ import { epochNow, nextEpoch } from "../src/clock.ts";
 import { fencedAbove } from "../src/owner.ts";
 import { RefusedError } from "../src/errors.ts";
 import { crc32c } from "../src/crc32c.ts";
-import { Cursor } from "../src/cursor.ts";
+import { Cursor, joinPositions } from "../src/cursor.ts";
 import {
   ProtocolError,
   dedupKey,
@@ -481,4 +481,48 @@ test("props: an event that cannot be encoded is refused before anything is sent"
   assert.throws(() => encodeBatch("s", "w", 1n, 0n, Array(65537).fill(ok)), /65537 events/);
   assert.throws(() => encodeBatch("s", "w", -1n, 0n, [ok]), RangeError);
   assert.throws(() => encodeBatch("s", "w", 1n, 0n, [{ timeUs: 1n, payload: new Uint8Array(33 << 20) }], Codec.Zstd), /too large/);
+});
+
+// The join of two of a group's positions (`joinPositions`; the Resume model's rule A, `ResumeLogs`'
+// `LogFloor`, crates/models/src/consumers.rs; crates/wire/src/cursor.rs `join_positions`), against a
+// reference: where a cursor reads a log is its entry, else "for good" below a later epoch's fold mark.
+const FOLDED = 2n ** 64n - 1n;
+const readsAt = (c: Cursor, w: string, e: bigint): bigint => {
+  const named = c.get(w, e);
+  if (named !== undefined) return named;
+  return c.entries().some((x) => x.writer === w && x.epoch > e && x.seq === FOLDED) ? FOLDED : 0n;
+};
+const smallCursor = fc
+  .array(fc.tuple(fc.constantFrom("a", "b"), fc.integer({ min: 1, max: 4 }), fc.constantFrom(0n, 1n, 5n, FOLDED)), { maxLength: 8 })
+  .map((es) => new Cursor(es.map(([writer, epoch, seq]) => ({ writer, epoch: BigInt(epoch), seq }))));
+// (every log the cursors could name, and epochs on either side: one neither names must not turn read)
+const logs = ["a", "b", "c"].flatMap((w) => [0n, 1n, 2n, 3n, 4n, 5n, FOLDED].map((e) => [w, e] as const));
+
+test("props: a group's positions join to the further each reads per log, in the same form whatever the order", () => {
+  fc.assert(
+    fc.property(smallCursor, smallCursor, smallCursor, fc.constantFrom(0n, 1n), fc.constantFrom(0n, 1n), (a, b, c, ga, gb) => {
+      const ab = joinPositions(ga, a, gb, b);
+      const ba = joinPositions(gb, b, ga, a);
+      assert.equal(ab.generation, ga > gb ? ga : gb);
+      assert.deepEqual(ab.cursor.toJSON().sort(), ba.cursor.toJSON().sort());
+      const reads = ga === gb ? (w: string, e: bigint) => { const x = readsAt(a, w, e), y = readsAt(b, w, e); return x > y ? x : y; } : (w: string, e: bigint) => readsAt(ga > gb ? a : b, w, e);
+      for (const [w, e] of logs) assert.equal(readsAt(ab.cursor, w, e), reads(w, e), `${w}/${e}`);
+      // (idempotent, and associative in what it reads)
+      const again = joinPositions(ab.generation, ab.cursor, ab.generation, ab.cursor);
+      assert.deepEqual(again.cursor.toJSON().sort(), ab.cursor.toJSON().sort());
+      const left = joinPositions(0n, joinPositions(0n, a, 0n, b).cursor, 0n, c).cursor;
+      const right = joinPositions(0n, a, 0n, joinPositions(0n, b, 0n, c).cursor).cursor;
+      assert.deepEqual(left.toJSON().sort(), right.toJSON().sort());
+    }),
+    params,
+  );
+});
+
+test("a position that a fold left out does not come back from an answer that names the log", () => {
+  const folded = new Cursor().set("w", 2n, FOLDED);
+  const old = new Cursor().set("w", 1n, 5n);
+  assert.deepEqual(joinPositions(0n, folded, 0n, old).cursor.toJSON(), [["w", "2", FOLDED.toString()]]);
+  // (the higher generation's is its whole, in its normal form: a fold's lower marks are said by the top one)
+  const both = new Cursor().set("w", 1n, FOLDED).set("w", 2n, FOLDED);
+  assert.deepEqual(joinPositions(1n, both, 0n, old), { generation: 1n, cursor: folded });
 });
