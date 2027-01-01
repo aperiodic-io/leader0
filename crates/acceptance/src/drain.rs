@@ -233,18 +233,6 @@ pub async fn stalled_reader(w: &mut Mesh, i: String, stream: String, n: u64) {
     w.idle.push(s);
 }
 
-/// (a retention pass writes the store's checkpoint, which syncs the log first: one between a
-/// scenario's last write and its fault syncs what the fault was for, drain.feature)
-#[given(regex = r"^node (\d+)'s config runs retention every (\d+) ms$")]
-pub async fn retention_every(w: &mut Mesh, i: usize, ms: u64) {
-    w.kill(i);
-    let (p, mut v) = node_config(w, i);
-    v["retention_interval_ms"] = ms.into();
-    std::fs::write(p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-    w.start(i);
-    w.wait_ready(i).await;
-}
-
 #[given(regex = r"^node (\d+)'s config gives a drain at most (\d+) ms$")]
 pub async fn drain_timeout(w: &mut Mesh, i: usize, ms: u64) {
     w.kill(i);
@@ -317,36 +305,6 @@ pub async fn leader(w: &mut Mesh) -> usize {
         }
         assert!(Instant::now() < deadline, "no node leads the control plane");
         tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
-#[given(regex = r"^every node's config gives a drain at most (\d+) ms$")]
-pub async fn every_drain_timeout(w: &mut Mesh, ms: u64) {
-    archive::reconfigure(w, |v| v["drain_timeout_ms"] = ms.into()).await;
-    archive::start_all(w).await;
-}
-
-#[then(
-    regex = r"^the node that leads the control plane sent SIGTERM still runs (\d+) seconds later$"
-)]
-pub async fn leader_still_draining(w: &mut Mesh, secs: u64) {
-    let i = w.drain.leader.expect("the leader, noted");
-    still_draining(w, i, secs).await;
-}
-
-#[then(
-    regex = r#"^key "(\w+)" appends a batch to stream "([\w/-]+)" through each other node, and reads it there$"#
-)]
-pub async fn key_through_others(w: &mut Mesh, key: String, stream: String) {
-    let leader = w.drain.leader.expect("the leader, noted");
-    let mc = key_client(w, &key);
-    for (seq, node) in (0..w.n).filter(|&i| i != leader).enumerate() {
-        let b = tenant_batch(&stream, seq as u64, 500);
-        let took = mc.append(node, &b, 2).await;
-        assert!(took.is_ok(), "node {node} refused the key: {took:?}");
-        let read = tenant_read(&mc, node, &stream).await;
-        let got = read.as_ref().map(|r| r.len());
-        assert_eq!(got.ok(), Some(seq + 1), "node {node}: {read:?}");
     }
 }
 

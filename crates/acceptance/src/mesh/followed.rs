@@ -5,48 +5,6 @@
 
 use crate::*;
 
-#[given(
-    regex = r#"^a 3-node cluster with 1 MiB segments, where tenant sessions under "([\w/*-]+)" keep (\d+) seconds and are tiered in the object store it is archived to every second, that follows deletes within (\d+) seconds$"#
-)]
-pub async fn followed_cluster(w: &mut Mesh, class: String, secs: u64, within: u64) {
-    let none = String::new;
-    let s = secs.to_string();
-    crate::cluster(
-        w,
-        3,
-        1,
-        none(),
-        class.clone(),
-        none(),
-        s,
-        none(),
-        none(),
-        none(),
-        none(),
-        none(),
-        none(),
-        none(),
-        none(),
-    )
-    .await;
-    let store = super::archive::store(w);
-    std::fs::create_dir_all(&store).unwrap();
-    // as an operator writes it: one store, the archive of every stream and the cold tier of
-    // the sessions' class
-    let object_store = serde_json::json!({
-        "url": format!("file://{}", store.display()),
-        "interval_ms": 1000, "timeout_ms": 2000, "takeover_ms": 6000, "compact_grace_ms": 1000,
-    });
-    super::archive::reconfigure(w, |v| {
-        v["object_store"] = object_store.clone();
-        v["streams"][&class]["tier"] = true.into();
-        w.class_hook(&class, "sessions under", &mut v["streams"][&class]);
-        v["delete_within_ms"] = (within * 1000).into();
-    })
-    .await;
-    super::archive::start_all(w).await;
-}
-
 /// The live chunks the object store holds of `stream`'s logs, by log.
 pub fn stored(
     w: &Mesh,
@@ -55,67 +13,6 @@ pub fn stored(
     let mut all = super::archive::chunks_in(&super::archive::store(w));
     all.retain(|log, _| log.stream == stream);
     all
-}
-
-#[then(
-    regex = r#"^within (\d+) seconds the object store holds stream "([\w/-]+)"'s session and no node serves it from disk$"#
-)]
-pub async fn session_tiered(w: &mut Mesh, secs: u64, stream: String) {
-    let began = Instant::now();
-    let epoch = crate::tiered::session_epoch(w, &stream).await;
-    let n = w.session.len() as u64;
-    let ws = WriterState {
-        stream: stream.clone(),
-        name: "session".into(),
-        epoch,
-        acked: n,
-        size: 0,
-        copies: 0,
-        held: vec![],
-    };
-    let log = LogId {
-        stream: stream.clone(),
-        writer: "session".into(),
-        epoch,
-    };
-    let seqs: Vec<u64> = (0..n).collect();
-    loop {
-        // (the store's chunks of the session's log reach its end from its start)
-        let mut reach = 0;
-        for c in stored(w, &stream).remove(&log).unwrap_or_default() {
-            if c.from <= reach {
-                reach = reach.max(c.to);
-            }
-        }
-        let mut left = vec![];
-        for i in 0..w.n {
-            let held = w.fetch(i, &ws, &seqs).await.len();
-            if held > 0 {
-                left.push((i, held));
-            }
-        }
-        if reach >= n && left.is_empty() {
-            return;
-        }
-        assert!(
-            began.elapsed() < Duration::from_secs(secs),
-            "the store holds the session to {reach} of {n}; on disk still (node, batches): {left:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
-#[then(regex = r#"^within (\d+) seconds the object store holds nothing of stream "([\w/-]+)"$"#)]
-pub async fn session_gone(w: &mut Mesh, secs: u64, stream: String) {
-    let began = Instant::now();
-    while !stored(w, &stream).is_empty() {
-        assert!(
-            began.elapsed() < Duration::from_secs(secs),
-            "left: {:?}",
-            stored(w, &stream).keys().collect::<Vec<_>>()
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 }
 
 /// The first bytes of each batch the writers of `stream` appended (its header: the stream,
@@ -199,56 +96,4 @@ pub fn dirs(w: &Mesh, of: &str) -> Vec<(String, PathBuf)> {
             .map(|i| (format!("node {i}"), w.root().join(format!("n{i}"))))
             .collect(),
     }
-}
-
-#[then(
-    regex = r#"^the files of (every node that is up|the archive) hold the batches of stream "([\w/-]+)"$"#
-)]
-pub async fn files_hold(w: &mut Mesh, of: String, stream: String) {
-    let m = markers(w, &stream);
-    for (name, dir) in dirs(w, &of) {
-        assert_eq!(
-            held(&dir, &m),
-            m.len(),
-            "{name} holds only some of {stream:?}"
-        );
-    }
-}
-
-#[then(
-    regex = r#"^within (\d+) seconds the files of (every node that is up|the archive) hold no batch of stream "([\w/-]+)"(, and their metrics say no delete is left to follow)?$"#
-)]
-pub async fn files_hold_none(w: &mut Mesh, secs: u64, of: String, stream: String, gauges: String) {
-    let m = markers(w, &stream);
-    let began = Instant::now();
-    loop {
-        let mut left = vec![];
-        for (name, dir) in dirs(w, &of) {
-            match held(&dir, &m) {
-                0 => {}
-                n => left.push(format!("{name}: {n} batches")),
-            }
-        }
-        for i in super::archive::up(w)
-            .into_iter()
-            .filter(|_| !gauges.is_empty())
-        {
-            let late = super::archive::series(w, i, "leader0_deleted_oldest_seconds").await;
-            if late.values().any(|v| *v > 0.0) {
-                left.push(format!("node {i}'s metrics: {late:?}"));
-            }
-        }
-        if left.is_empty() {
-            break;
-        }
-        assert!(
-            began.elapsed() < Duration::from_secs(secs),
-            "within {secs} s, still: {left:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    println!(
-        "      (gone {:.1} s after the step before)",
-        began.elapsed().as_secs_f64()
-    );
 }
