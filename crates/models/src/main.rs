@@ -274,7 +274,7 @@ mod tests {
                 ("cell_room", cell_room::cases().len(), 14),
                 ("cell_share", cell_share::cases().len(), 12),
                 ("cell_sync", cell_sync::cases().len(), 19),
-                ("cell_tier", cell_tier::cases().len(), 15),
+                ("cell_tier", cell_tier::cases().len(), 16),
                 ("cell_told", cell_told::cases().len(), 17),
                 ("failover", failover::cases().len(), 35),
                 ("store", store::cases().len(), 38),

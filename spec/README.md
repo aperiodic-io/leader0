@@ -525,12 +525,13 @@ floor is a ranged GET of the pack the table's index names. The old `Tiered` mode
 replicated log: a floor, a pass's `Stored` op and a compaction's op are decided by the leader and
 applied later, after other ops, or dropped by a leader change; a pass reads the table, puts its packs
 and state, and proposes its op in three steps, and its put may die (the next pass puts it again) or
-land after an election; a node that no longer leads finishes in the bucket what it began; a follower is behind by any amount, and may be replaced empty and given
+land after an election; a node that no longer leads finishes in the bucket what it began, beside the new leader's own pass
+and compaction; a follower is behind by any amount, and may be replaced empty and given
 the leader's snapshot; node 1's config says the tiered stream is not.
 
 | Model | Invariant | Rules (each off fails it) | Bound |
 |---|---|---|---|
-| `CellTier` | `Kept`, `Readable`, `NoResurrect`, `FromStart`, `Restores`, `OthersWhole`, `AckFree` | `stored_first` (`Kept`), `in_table` (`Readable`), `catch_up` (`Readable`), `retry_while` (`Readable`, 3 passes), `reap_after_apply` (`Kept`), `restate` (`Restores`), `cut_as_stored` (`Restores`), `cut_by_table` (`Kept`), `floors_gate` (`NoResurrect`), `start_at_remote` (`FromStart`), `split` (`OthersWhole`), `paced_pass` (`AckFree`) | two nodes, a tiered stream of 3 batches and a delete, 2 passes, 2 compactions, a leader change, a replacement, a cold read (1.7M states, 6 s); with a second stream of a batch and no delete (6.0M, 24 s); nightly: 3 passes (25.9M, 109 s) |
+| `CellTier` | `Kept`, `Readable`, `NoResurrect`, `FromStart`, `Restores`, `OthersWhole`, `AckFree` | `stored_first` (`Kept`), `in_table` (`Readable`), `catch_up` (`Readable`), `retry_while` (`Readable`, 3 passes), `reap_after_apply` (`Kept`), `restate` (`Restores`), `state_as_read` (`Restores`), `cut_as_stored` (`Restores`), `cut_by_table` (`Kept`), `floors_gate` (`NoResurrect`), `start_at_remote` (`FromStart`), `split` (`OthersWhole`), `paced_pass` (`AckFree`) | two nodes, a tiered stream of 3 batches and a delete, 2 passes, 2 compactions, a leader change, a replacement, a cold read (2.3M states, 10 s); with a second stream of a batch and no delete (8.0M, 35 s); nightly: 3 passes (44.0M, 173 s) |
 
 What the model says the plan's design has more of than it needs: a delete need not ask the store,
 nor be refused while it does not answer (the old engine's node replaced empty knew nothing of a log
@@ -542,11 +543,16 @@ restored cell archives what it was given again). What it says the code needs bes
 floor's op alone (compaction cuts at what a stored state says, `cut_as_stored`); a read's look again
 after it has applied the log as far as the leader has it (`catch_up`); an old pack deleted only once
 the op naming its rewrite is applied, and its run's state put again first (`reap_after_apply`,
-`restate`). A late put of a node that no longer leads holds as it is (its state's marks are an older table's, and
+`restate`), over the state the compaction read or not at all (`state_as_read`: one that led may put it
+after the new leader's compaction of the same run, and name again a pack that one reaped). The floors
+are the leader's config's, by an op, as the cell's retention is today: a leader whose config leaves the
+tier out ends the stream's history for every node. A late put of a run of a node that no longer leads holds as it is (its state's marks are an older table's, and
 its op is never proposed), and no run's op rolls the index back (ops apply in the order decided, and
 take the most of each). Not verified: a torn put (`CellBucket`'s); an emptied run's state dropped (none
 is: a restore would see a gap); the store down; the disk's room while a restore's copy is stored
-again; a read racing a delete; more than one tiered stream.
+again; a read racing a delete; more than one tiered stream; the sweep of what no index names (a late
+run's packs, a rewrite whose op was dropped): without one in the code, deleted batches in them stay in
+the bucket.
 
 ## A node whose disk lost what it synced: `CellRewind`'s `keeps_match` (`crates/models/src/cell_rewind.rs`)
 

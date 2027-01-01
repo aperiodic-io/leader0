@@ -3,7 +3,8 @@
 //! past the disk's age limit, until `remote_retention_ms`, and a cursor read below the disk's floor is
 //! served by a ranged GET of the pack the table's index names. The promises are the old `Tiered`
 //! model's (`tiered.rs`), on a replicated log: what one node decides is an op that every node applies
-//! later, or never if the leader changes first, and no node's config decides what another deletes.
+//! later, or never if the leader changes first. A node's config decides what goes only as the leader, by a
+//! floor in the log: a leader whose config says the stream is not tiered ends its history for every node.
 //!
 //! One cell of two nodes and one log; two streams: `A`, tiered (3 batches), and `B`, not (1). The log
 //! is what is committed (`Tbl`, the table after the last op applied) and each node's view of it: the
@@ -14,7 +15,8 @@
 //! change: what it decided from is not what the op is applied to. A pass reads the table, then puts its
 //! packs and its state, then proposes its op: each a step, and the put may die (the next pass puts it
 //! again) or land after an election, on the node that no longer leads. Such a node goes on with what it
-//! began in the bucket (that put, its compaction's rewrite and reap) and proposes nothing more. A
+//! began in the bucket (that put, its compaction's state and reap), beside the new leader's own pass and
+//! compaction, and proposes nothing more. A
 //! follower may be replaced empty and given the leader's snapshot.
 //!
 //! The bucket: packs (never one name twice) and runs, each with a state: the marks of the table it was
@@ -36,6 +38,10 @@
 //!   `Kept`).
 //! - `restate`: the rewrite is named by a state of its run, put before the old pack goes (off: a restore
 //!   finds a pack its run's state names gone: `Restores`).
+//! - `state_as_read`: and only over the state the compaction read (a conditional put, or the like), or the
+//!   compaction is given up: one that led may put it late, over what the new leader's compaction of the
+//!   same run said (off: it names again a pack the other reaped: `Restores`). Every other put of the
+//!   archive is of a new name (`PutMode::Create`); this is the one that writes over an object.
 //! - `cut_as_stored`: compaction drops only below the floors a stored run's state has, not the table's
 //!   own (off: the newest state in the bucket says live what was dropped, and a restore has a hole:
 //!   `Restores`). So a pass is due for a floor's op alone, with no batch to store (`bucket::upload`'s
@@ -68,7 +74,9 @@
 //! Not modelled: a torn put (`CellBucket`'s `confirm`, `by_union`); runs an emptied run's state
 //! is dropped from (none is: a run's state stays, with no packs, or a restore would see a gap); the
 //! store down (a read says try again, a pass and a compaction wait); the disk's room while a restore's
-//! copy is stored again (`CellRoom`'s); a read racing a delete (it may return what it began on, as a
+//! copy is stored again (`CellRoom`'s); what no index names (a late run's packs, a rewrite whose op was
+//! dropped), which compaction never looks at, so the code must sweep it or deleted batches stay in the
+//! bucket; a death within a reap (its state is put without the old pack's name before the pack goes); a read racing a delete (it may return what it began on, as a
 //! node behind shows what its view has); more than one tiered stream (`split` stands for them).
 //!
 //! `Kept`: every batch of `A` live in the table and off the disk is in a pack the table's index names.
@@ -149,13 +157,16 @@ enum Op {
     Delete,
 }
 
-/// A compaction: its rewrite put (`new`, `NONE`: dropped whole); its op proposed, and applied.
+/// A compaction: its rewrite put (`new`, `NONE`: dropped whole), the packs its run's state named then
+/// (`base`); that state put again naming the rewrite (`stated`); its op proposed, and applied.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 struct Comp {
     node: u8,
     old: u8,
     new: u8,
     drop: u8,
+    base: u8,
+    stated: bool,
     proposed: bool,
     applied: bool,
 }
@@ -186,9 +197,9 @@ struct St {
     packs: [Option<Pack>; SLOTS],
     next: u8,
     runs: [Option<Run>; RUNS],
-    /// A pass: its node, its run, and the packs it is to put (none: put, its op to propose).
-    pass: Option<(u8, u8, [u8; 2])>,
-    comp: Option<Comp>,
+    /// Each node's pass (two may be at it: the leader, and one that led): its node, its run, and the packs it is to put (none: put, its op to propose).
+    pass: [Option<(u8, u8, [u8; 2])>; 2],
+    comp: [Option<Comp>; 2],
     read: Option<Read>,
     budget: u8,
     terms: u8,
@@ -218,6 +229,7 @@ struct Tier {
     retry_while: bool,
     reap_after_apply: bool,
     restate: bool,
+    state_as_read: bool,
     cut_as_stored: bool,
     cut_by_table: bool,
     floors_gate: bool,
@@ -241,6 +253,7 @@ const TIER: Tier = Tier {
     retry_while: true,
     reap_after_apply: true,
     restate: true,
+    state_as_read: true,
     cut_as_stored: true,
     cut_by_table: true,
     floors_gate: true,
@@ -309,7 +322,12 @@ impl Tier {
                         t.idx[b] = if drop & bit(b) != 0 { NONE } else { new };
                     }
                 }
-                if let Some(c) = s.comp.as_mut().filter(|c| c.old == old && c.new == new) {
+                for c in s
+                    .comp
+                    .iter_mut()
+                    .flatten()
+                    .filter(|c| c.old == old && c.new == new)
+                {
                     c.applied = true;
                 }
             }
@@ -412,7 +430,7 @@ impl Tier {
         };
         // (due for what the log has past the last stored run: a floor's op too)
         let marks = (v.floor_a(), v.disk_b) != (v.cut_a, v.cut_b);
-        if s.pass.is_some() || (v.a_st == v.a_end && v.b_st == v.b_end && !marks) {
+        if s.pass[l].is_some() || (v.a_st == v.a_end && v.b_st == v.b_end && !marks) {
             return;
         }
         // (what its disk has of them: past `stored_first`, not all)
@@ -434,7 +452,7 @@ impl Tier {
             packs: 0,
             put: false,
         });
-        n.pass = Some((l as u8, r as u8, groups));
+        n.pass[l] = Some((l as u8, r as u8, groups));
         out.push(n);
     }
 
@@ -443,7 +461,7 @@ impl Tier {
     fn compact(&self, s: &St, out: &mut Vec<St>) {
         let l = s.leader as usize;
         let v = s.nodes[l].view;
-        if s.comp.is_some() || s.comps == 0 || s.next as usize >= SLOTS {
+        if s.comp[l].is_some() || s.comps == 0 || s.next as usize >= SLOTS {
             return;
         }
         let (mut cut_a, cut_b) = match self.cut_as_stored {
@@ -471,14 +489,13 @@ impl Tier {
                 0 => NONE,
                 _ => Self::put(&mut n, keep, pack.run),
             };
-            if new != NONE && self.restate {
-                let run = n.runs[pack.run as usize].as_mut().expect("a pack's run");
-                run.packs |= bit(new as usize);
-            }
+            let base = s.runs[pack.run as usize].expect("a pack's run").packs;
             let copies_a = keep & ALL_A != 0 && drop & ALL_A == 0;
             let copies_b = keep & BIT_B != 0 && drop & BIT_B == 0;
             n.others_copied |= copies_a || copies_b;
-            n.comp = Some(Comp {
+            n.comp[l] = Some(Comp {
+                base,
+                stated: new == NONE || !self.restate,
                 node: l as u8,
                 old: p,
                 new,
@@ -542,8 +559,8 @@ impl Model for Tier {
             packs: [None; SLOTS],
             next: 0,
             runs: [None; RUNS],
-            pass: None,
-            comp: None,
+            pass: [None; 2],
+            comp: [None; 2],
             read: None,
             budget: 1,
             terms: self.terms,
@@ -575,7 +592,7 @@ impl Model for Tier {
         }
         // A pass's op: proposed by its node if it still leads, or left (the run in the bucket, never
         // logged as stored).
-        if let Some((node, r, groups)) = s.pass {
+        for (node, r, groups) in s.pass.into_iter().flatten() {
             let run = s.runs[r as usize].expect("a pass's run");
             if !run.put {
                 // Its put, on the node that began it, though another leads by now: its packs, then
@@ -595,20 +612,31 @@ impl Model for Tier {
                     out.push(n);
                 }
                 let mut n = s.clone();
-                n.pass = None;
+                n.pass[node as usize] = None;
                 n.runs[r as usize] = None;
                 out.push(n);
             } else {
                 let mut n = s.clone();
-                n.pass = None;
+                n.pass[node as usize] = None;
                 if node != l || Self::push(&mut n, Op::Stored(r)) {
                     out.push(n);
                 }
             }
         }
-        if let Some(c) = s.comp {
+        for c in s.comp.into_iter().flatten() {
             let mut n = s.clone();
-            if !c.proposed {
+            if !c.stated {
+                // Its run's state put again, on the node that began it, though another leads by now.
+                let w = s.packs[c.new as usize].expect("a rewrite").run as usize;
+                let run = n.runs[w].as_mut().expect("a pack's run");
+                if self.state_as_read && run.packs != c.base {
+                    n.comp[c.node as usize] = None;
+                } else {
+                    run.packs = c.base | bit(c.new as usize);
+                    n.comp[c.node as usize] = Some(Comp { stated: true, ..c });
+                }
+                out.push(n);
+            } else if !c.proposed {
                 // Its op, or it is given up (its node no longer leads).
                 let op = Op::Compacted {
                     old: c.old,
@@ -616,10 +644,10 @@ impl Model for Tier {
                     drop: c.drop,
                 };
                 if c.node != l {
-                    n.comp = None;
+                    n.comp[c.node as usize] = None;
                     out.push(n);
                 } else if Self::push(&mut n, op) {
-                    n.comp = Some(Comp {
+                    n.comp[c.node as usize] = Some(Comp {
                         proposed: true,
                         ..c
                     });
@@ -631,8 +659,12 @@ impl Model for Tier {
                 || (c.applied && !s.nodes[c.node as usize].view.idx.contains(&c.old))
             {
                 // Reap (`Packer::reap`): the old pack, and its name from its run's state.
-                n.comp = None;
-                let run = s.packs[c.old as usize].expect("reaped once").run;
+                n.comp[c.node as usize] = None;
+                // (another node's compaction of the same pack may have reaped it)
+                let Some(run) = s.packs[c.old as usize].map(|p| p.run) else {
+                    out.push(n);
+                    continue;
+                };
                 n.packs[c.old as usize] = None;
                 if self.restate {
                     let run = n.runs[run as usize].as_mut().expect("a pack's run");
@@ -693,7 +725,7 @@ impl Model for Tier {
                     n.pending = [None; 2];
                     // (a compaction whose op is gone reaps nothing: its node is told so)
                     if self.reap_after_apply {
-                        n.comp = n.comp.filter(|c| !c.proposed || c.applied);
+                        n.comp = n.comp.map(|c| c.filter(|c| !c.proposed || c.applied));
                     }
                 }
                 out.push(n);
@@ -779,6 +811,7 @@ pub fn cases() -> Vec<Case> {
     cases! {
         "MC_tier", None, false, TIER;
         "MC_tier_two_streams", None, false, Tier { b: 1, delete: false, ..TIER };
+        "MC_tier_blind_restate", Some("Restores"), false, Tier { state_as_read: false, ..TIER };
         "Nightly_tier", None, true, Tier { passes: RUNS, ..TIER };
         "MC_tier_drops_first", Some("Kept"), false, Tier { stored_first: false, ..TIER };
         "MC_tier_own_index", Some("Readable"), false, Tier { in_table: false, ..TIER };
@@ -813,26 +846,27 @@ mod tests {
             })
             .collect();
         let want = [
-            ("cell_tier/MC_tier", None, 1_706_914),
-            ("cell_tier/MC_tier_two_streams", None, 5_998_994),
+            ("cell_tier/MC_tier", None, 2_290_184),
+            ("cell_tier/MC_tier_two_streams", None, 8_022_548),
+            ("cell_tier/MC_tier_blind_restate", Some("Restores"), 916_694),
             ("cell_tier/MC_tier_drops_first", Some("Kept"), 103),
-            ("cell_tier/MC_tier_own_index", Some("Readable"), 13_763),
-            ("cell_tier/MC_tier_no_catch_up", Some("Readable"), 944_841),
-            ("cell_tier/MC_tier_retry_once", Some("Readable"), 1_283_190),
-            ("cell_tier/MC_tier_reaps_early", Some("Kept"), 456_121),
-            ("cell_tier/MC_tier_no_restate", Some("Restores"), 18_224),
-            ("cell_tier/MC_tier_cut_by_log", Some("Restores"), 19_870),
-            ("cell_tier/MC_tier_cut_by_config", Some("Kept"), 23_204),
+            ("cell_tier/MC_tier_own_index", Some("Readable"), 16_757),
+            ("cell_tier/MC_tier_no_catch_up", Some("Readable"), 1_261_730),
+            ("cell_tier/MC_tier_retry_once", Some("Readable"), 1_391_030),
+            ("cell_tier/MC_tier_reaps_early", Some("Kept"), 651_921),
+            ("cell_tier/MC_tier_no_restate", Some("Restores"), 22_762),
+            ("cell_tier/MC_tier_cut_by_log", Some("Restores"), 24_157),
+            ("cell_tier/MC_tier_cut_by_config", Some("Kept"), 28_017),
             (
                 "cell_tier/MC_tier_no_floors_gate",
                 Some("NoResurrect"),
-                12_688,
+                15_655,
             ),
-            ("cell_tier/MC_tier_start_on_disk", Some("FromStart"), 1770),
+            ("cell_tier/MC_tier_start_on_disk", Some("FromStart"), 2222),
             (
                 "cell_tier/MC_tier_shared_packs",
                 Some("OthersWhole"),
-                112_247,
+                132_160,
             ),
             ("cell_tier/MC_tier_cap_on_appends", Some("AckFree"), 18),
         ];

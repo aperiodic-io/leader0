@@ -280,9 +280,10 @@ keeps past the disk's age limit, until `remote_retention_ms`:
    streams' packs whole. The upload cap never holds an append past its ack. Each rule gets a
    switch and a config that fails without it. About 600 lines. Done: `crates/models/src/cell_tier.rs`
    (spec/README.md's `CellTier`). It finds two parts of this design not needed (a delete that asks
-   the store, the index in a run's state) and four the code needs (a pass for a floor's op alone, a
+   the store, the index in a run's state) and six the code needs (a pass for a floor's op alone, a
    read that catches up before it looks again, the old pack reaped only once the op naming its
-   rewrite is applied, and its run's state put again first).
+   rewrite is applied, and its run's state put again first, only over the state the compaction
+   read, and a sweep of the packs no index names, which the model leaves out).
 2. **An index of what the archive holds of a tiered stream** (stream → run, pack, range). It is
    kept in the table, so a node given a snapshot has it (`CellTier`'s `in_table`); a run's `State`
    need not carry it, for a restore reads every run's packs. About 1 PR.
