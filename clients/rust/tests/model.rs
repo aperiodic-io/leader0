@@ -341,6 +341,77 @@ mod model {
         Ok(())
     }
 
+    /// Why: a node keeps the copy of a dedup id that reaches it first, and batches in flight
+    /// reach it in any order, so a retry sent beside its first copy could be the one kept and
+    /// the event read out of order (the Retry model in crates/models/src/client.rs). A batch that repeats an id of one
+    /// in flight is sent only once nothing is; one that repeats none, or carries a
+    /// compaction key (`put`), goes beside the others as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retry_of_an_event_in_flight_waits_for_its_first_copy() {
+        let c = Cluster::new(None).await;
+        let client = Client::connect(&c.addrs, "tok").unwrap();
+        let mut p = client.producer("retry", "w");
+        p.send(0, b"a", b"first");
+        p.flush().await.unwrap();
+        p.send(1, b"b", b"another");
+        p.flush().await.unwrap();
+        assert_eq!(p.in_flight(), 2, "no id repeated: both in flight");
+        p.send(2, b"a", b"again");
+        p.flush().await.unwrap();
+        assert_eq!(
+            p.in_flight(),
+            1,
+            "the retry went once nothing was in flight"
+        );
+        p.send(3, b"c", b"new");
+        p.flush().await.unwrap();
+        assert_eq!(p.in_flight(), 2, "what was acknowledged holds nothing back");
+        p.sync().await.unwrap();
+        let mut k = client.producer("keys", "w");
+        for _ in 0..2 {
+            k.put(0, b"8 bytes.", b"v");
+            k.flush().await.unwrap();
+        }
+        assert_eq!(k.in_flight(), 2, "a compaction key is not a dedup id");
+        k.sync().await.unwrap();
+    }
+
+    /// Why: a chunked reader pointed at a stream that is not chunked, or at an event it cannot
+    /// hold, must say so and go on: the events it can read still come, the error is the next
+    /// poll's (the events of this one are not lost to it), and it is reported once. A `put`
+    /// on a chunked producer is a whole event, tagged like any other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_chunked_reader_reports_what_it_passes_over_once_and_reads_on() {
+        let c = Cluster::new(None).await;
+        let client = Client::connect(&c.addrs, "tok").unwrap();
+        // an event with no tag at all, from a producer that is not chunked
+        let mut plain = client.producer("mixed", "plain");
+        plain.send(0, &[], &[]);
+        plain.sync().await.unwrap();
+        let mut chunked = client.producer("mixed", "chunked");
+        chunked.set_chunked(true);
+        chunked.set_compression(false); // (as sent: the chunks are the same events either way)
+        chunked.put(1, b"key", b"a value");
+        chunked.send(2, &[], b"an event");
+        chunked.sync().await.unwrap();
+        let mut r = client.consumer_at("mixed", Default::default());
+        r.set_chunked(true);
+        let mut got: Vec<Vec<u8>> = vec![];
+        let mut errors = 0;
+        for _ in 0..6 {
+            match r.poll(1 << 20).await {
+                Ok(evs) => got.extend(evs.into_iter().map(|e| e.payload.to_vec())),
+                Err(e) => {
+                    assert!(e.to_string().contains("without a chunk tag"), "{e}");
+                    errors += 1;
+                }
+            }
+        }
+        got.sort();
+        assert_eq!(got, [b"a value".to_vec(), b"an event".to_vec()]);
+        assert_eq!(errors, 1, "reported once");
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(6))]
 

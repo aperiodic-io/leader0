@@ -225,11 +225,11 @@ impl Cluster {
     }
 
     /// Waits until node `i` serves (`/health` 200), 60 s at most.
-    pub fn wait(&self, i: usize) -> crate::Result<()> {
+    pub fn wait(&mut self, i: usize) -> crate::Result<()> {
         self.wait_(i).map_err(Error)
     }
 
-    fn wait_(&self, i: usize) -> Result<()> {
+    fn wait_(&mut self, i: usize) -> Result<()> {
         let at = format!("127.0.0.1:{}", self.ports[i].1);
         let until = crate::clock::now() + Duration::from_secs(60);
         let mut last = String::new();
@@ -239,13 +239,27 @@ impl Cluster {
                 Ok(false) => last = "not serving yet".into(),
                 Err(e) => last = e.to_string(),
             }
+            // a node that exited (a config it refuses, a port taken): why, at once
+            if let Some(child) = &mut self.children[i]
+                && let Some(status) = child.try_wait()?
+            {
+                self.children[i] = None;
+                bail!(
+                    "node {i} exited before it served ({status}); its log:\n{}",
+                    self.log(i)
+                );
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
-        let log = std::fs::read_to_string(self.dir.path().join(format!("node-{i}.log")))
-            .unwrap_or_default();
+        let log = self.log(i);
         Err(anyhow!(
             "node {i} did not serve within 60 s ({last}); its last lines:\n{log}"
         ))
+    }
+
+    /// What node `i` wrote to stdout and stderr, over all its starts.
+    fn log(&self, i: usize) -> String {
+        std::fs::read_to_string(self.dir.path().join(format!("node-{i}.log"))).unwrap_or_default()
     }
 
     /// Starts node `i` (one not started yet, or stopped) and waits until it serves.
@@ -258,20 +272,25 @@ impl Cluster {
         self.wait_(i)
     }
 
-    /// Stops node `i`; its data stays for its next start.
+    /// Stops node `i` (SIGTERM, then SIGKILL after 10 s); its data stays for its next start.
     pub fn stop(&mut self, i: usize) -> crate::Result<()> {
         self.stop_(i).map_err(Error)
     }
 
     fn stop_(&mut self, i: usize) -> Result<()> {
-        if let Some(mut child) = self.children[i].take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = &mut self.children[i] {
+            // (std sends no signal but SIGKILL)
+            let pid = child.id().to_string();
+            Command::new("kill").args(["-TERM", &pid]).status()?;
+            let until = crate::clock::now() + Duration::from_secs(10);
+            while child.try_wait()?.is_none() && crate::clock::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
-        Ok(())
+        self.kill_(i)
     }
 
-    /// Kills node `i` at once; its data stays for its next start.
+    /// Kills node `i` at once (SIGKILL); its data stays for its next start.
     pub fn kill(&mut self, i: usize) -> crate::Result<()> {
         self.kill_(i).map_err(Error)
     }

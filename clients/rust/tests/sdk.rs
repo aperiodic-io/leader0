@@ -15,7 +15,8 @@ async fn cluster(up: &[u32]) -> Cluster {
     cluster_of(3, up).await
 }
 
-/// Nodes `up` of `n`, each in its own failure domain. A node started later (`start`) is empty.
+/// Nodes `up` of `n`, each in its own failure domain. A node started later (`start`)
+/// has what it held when the cell formed, and catches up.
 async fn cluster_of(n: usize, up: &[u32]) -> Cluster {
     try_cluster(n, up).await
 }
@@ -27,11 +28,10 @@ async fn any_cluster() -> Cluster {
 
 /// A cluster of `n` nodes, those in `up` started.
 async fn try_cluster(n: usize, up: &[u32]) -> Cluster {
-    let o = Options::nodes(n)
+    let mut o = Options::nodes(n)
         .up(&up.iter().map(|&i| i as usize).collect::<Vec<_>>())
         .set("rpc_timeout_ms", json!(1000))
         .set("segment_size", json!(1 << 20));
-    let mut o = o;
     o.token = "tok".into();
     tokio::task::spawn_blocking(move || Cluster::new(o))
         .await
@@ -350,9 +350,28 @@ async fn producers_compress_by_default_and_readers_decompress() {
             .count(),
         200
     );
-    // (the cell's `leader0_wal_bytes` counts the WAL's framing beside the payloads, where the old
-    // engine's `leader0_bytes` counted the payloads alone: the stored-bytes comparison the old
-    // engine's metric allowed is not made here)
+    // the compressed writer's batch is the smaller of the two: what a node that holds both stores
+    let a: u64 = evs
+        .iter()
+        .filter(|e| e.writer == "producer-a")
+        .map(|e| e.payload.len() as u64)
+        .sum();
+    use leader0_wire::proto::{Control, ControlResp};
+    let addrs = c.nodes.iter().map(|n| n.parse().unwrap()).collect();
+    let mc = leader0_wire::client::MeshClient::new(addrs, "tok".into()).unwrap();
+    let mut held = None;
+    for i in 0..c.nodes.len() {
+        match mc.control(i, &Control::Status).await.unwrap() {
+            ControlResp::Status(s) if s.events == 200 => held = Some(s.bytes),
+            ControlResp::Status(_) => {}
+            r => panic!("{r:?}"),
+        }
+    }
+    let bytes = held.expect("an acknowledged batch is on two nodes: one holds both");
+    assert!(
+        bytes < 2 * a,
+        "stored {bytes} bytes for {a} + {a} payload bytes"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -375,7 +394,7 @@ async fn the_end_of_a_stream_is_every_acked_event_even_when_one_node_is_behind()
         }
     }
     p.sync().await.unwrap();
-    start(&mut c, 0).await; // empty, and no repair within the test
+    start(&mut c, 0).await; // behind: it catches up from its peers
 
     let end = client.end(&stream).await.unwrap();
     assert_eq!(end.values().sum::<u64>(), 40, "every acked event: {end:?}");
@@ -404,7 +423,7 @@ async fn a_reader_is_caught_up_only_when_no_node_holds_more_even_when_its_node_i
         p.send(i, format!("id{i}").as_bytes(), format!("e{i}").as_bytes());
     }
     p.sync().await.unwrap();
-    start(&mut c, 0).await; // empty, and no repair within the test
+    start(&mut c, 0).await; // behind: it catches up from its peers
     let mut r = client
         .consumer(&stream, "all", Start::Beginning)
         .await
