@@ -123,7 +123,7 @@ fn run(seed: u64) {
         rest = &rest[k..];
     }
     let want: [u64; 3] = std::array::from_fn(|l| has[l].max(next[l]));
-    until("the client has all that is applied", || {
+    let take = |n: &mut Node, has: &mut [u64; 3]| {
         n.turn().unwrap();
         while let Ok(f) = rx.try_recv() {
             assert!(f.kind != Kind::Error, "seed {seed}: {:?}", f.body);
@@ -137,8 +137,16 @@ fn run(seed: u64) {
             assert!(seq == has[l], "seed {seed}: NoGap: {l} {seq} {has:?}");
             has[l] += 1;
         }
+    };
+    until("the client has all that is applied", || {
+        take(&mut n, &mut has);
         has == want
     });
+    // (and nothing more comes: a batch sent twice after the last one would be missed)
+    for _ in 0..20 {
+        take(&mut n, &mut has);
+        std::thread::sleep(Duration::from_millis(1));
+    }
     drop(n);
     reader.join().unwrap();
 }

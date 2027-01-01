@@ -594,7 +594,9 @@ a client whose fill is queued or not at each turn, a tail cache or none) and che
 is sent against the same reference: each log's batches past the cursor, once each, in order, and
 all of them. It fails with the cursor's skip left out of `show`, with `from` at each log's end, with
 `ahead` forgetting the cursor, and with a second read let out. Not in it: deletes (a read that a
-delete passes is read again: `got`'s `late`, rule `its_own`), many feeds (each is its own; a
+delete passes is read again: `got`'s `late`, rule `its_own` of `cell_lease`), pages cut short
+(`ends_all`: the test's batches are small and never fill a `FEED_READ` page of 1 MiB; the model
+holds that rule), many feeds (each is its own; a
 connection's bounds, `FEEDS_PER_CONN` and `NAMES_PER_CONN`, have unit tests), `FEED_OUT`'s bound on
 what a client has queued (here the client is full or not at any step), a feed ended by the edition
 or by `max_held_batches_per_feed`, and a stream moved or restored under a feed.

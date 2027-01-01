@@ -27,7 +27,7 @@
 //!     (`catch_up`; off: as soon as a read had all, though more was applied while it was out).
 //!
 //! Not modelled: deletes (a read that a delete passes is read again: `got`'s `late`, rule `its_own`
-//! in `cell_cut`), many feeds (each is its own; `from` is shared as the same value), and the bounds
+//! in `cell_lease`), many feeds (each is its own; `from` is shared as the same value), and the bounds
 //! on what a client has queued (`FEED_OUT`: here the client is full, or not, at any step).
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
