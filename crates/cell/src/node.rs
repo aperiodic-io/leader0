@@ -1307,16 +1307,17 @@ impl Node {
     }
 
     fn new(cfg: NodeConfig, shares: Shares, room_of: Room, archive: Archived) -> Result<Node> {
-        let tls = cfg.tls.as_ref().map(Tls::open).transpose()?.map(Arc::new);
-        let local = crate::edition::open(&cfg)?;
-        leader0_wire::serve::private_dir(&cfg.data_dir)?;
         // (`object_store` is a field of the cell's config: the node reads the archive's settings
-        // from it, and the caller does not take it out. A test gives the archive itself.)
+        // from it, and the caller does not take it out. A test gives the archive itself. What the
+        // config asks for that this build has not is refused before anything is written.)
         let archive = match (archive, &cfg.object_store) {
             (some @ Some(_), _) => some,
             (None, Some(s)) => Some((s.interval_ms, crate::bucket::archive(s)?)),
             (None, None) => None,
         };
+        let tls = cfg.tls.as_ref().map(Tls::open).transpose()?.map(Arc::new);
+        let local = crate::edition::open(&cfg)?;
+        leader0_wire::serve::private_dir(&cfg.data_dir)?;
         let mut core_cfg = core_cfg(&cfg, shares)?;
         core_cfg.archive = archive.as_ref().map(|a| a.0);
         // (the directory is held from here on, and no port before it is)
