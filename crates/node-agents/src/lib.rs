@@ -16,7 +16,7 @@ use leader0_node::node::{LocalNode, NodeConfig};
 use leader0_node::owner::ForkHost;
 use leader0_node::proto::{Batch, LogId, OwnerCode};
 use leader0_node::store::Store;
-use leader0_wire_agents::fork::ForkRefused;
+use leader0_wire::fork::ForkRefused;
 
 /// The agents' addon: the node of their build is `LocalNode<Agents>` (`Node`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -636,7 +636,7 @@ mod props {
     #[test]
     fn the_node_s_crates_are_those_its_manifests_name() {
         let got = crates_of("crates/cell");
-        for of in ["cell", "node", "storage", "wire", "wire_agents", "object"] {
+        for of in ["cell", "node", "storage", "wire", "object"] {
             assert!(got.contains(&format!("leader0_{of}")), "{of}: {got:?}");
         }
         assert!(!got.contains("leader0_cluster"), "{got:?}");
