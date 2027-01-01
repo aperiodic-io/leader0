@@ -987,7 +987,9 @@ pub fn hello_protocol(hello: &[u8]) -> Result<u32> {
         .ok()
         .and_then(|h| h.cell)
     {
-        bail!("a node of cell {cell}: this node shares no log with another cell's; a peer must be of the same cell");
+        bail!(
+            "a node of cell {cell}: this node shares no log with another cell's; a peer must be of the same cell"
+        );
     }
     let hello = serde_json::from_slice::<Hello>(hello).ok();
     let Some(v) = hello.and_then(|h| h.protocol) else {
@@ -3774,7 +3776,10 @@ mod props {
         .unwrap();
         let e = hello_protocol(&hello).unwrap_err().to_string();
         assert!(e.contains("cell-1"), "{e}");
-        assert!(!e.contains("of a mesh"), "the receiver may be a cell node: {e}");
+        assert!(
+            !e.contains("of a mesh"),
+            "the receiver may be a cell node: {e}"
+        );
         assert!(
             e.contains("same cell"),
             "the error says what the operator should do: {e}"
