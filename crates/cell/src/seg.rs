@@ -1986,6 +1986,40 @@ mod model {
         assert!(t.edition.apply(b"z", (9, 9)).unwrap().is_err());
     }
 
+    /// Why: a delete of a stream that was never written, or that the edition refuses, takes nothing,
+    /// and is no more recorded than a retry of one taken.
+    #[test]
+    fn a_delete_of_a_stream_never_written_records_nothing() {
+        crate::edition::model::of_the_tests();
+        let mut t = Table::new(1);
+        let record = b"x";
+        let body = [
+            &(record.len() as u32).to_le_bytes()[..],
+            record,
+            &[0xff; 8],
+            b"nobody",
+        ]
+        .concat();
+        assert!(!t.takes_delete("nobody", u64::MAX));
+        // (a stream the edition refuses the delete of takes none either, written or not)
+        t.edition.apply(b"shut:nobody", (1, 1)).unwrap().unwrap();
+        assert!(t.edition.refuses("nobody", Kind::Delete, false).is_some());
+        assert!(!t.takes_delete("nobody", u64::MAX));
+        let mut group = 0u64.to_le_bytes().to_vec();
+        op::put(&mut group, Kind::Recorded, 0, 0, &[&body]);
+        let mut done = vec![];
+        apply(
+            &mut t,
+            1,
+            &Bytes::from(group),
+            &mut |_, _| {},
+            |_, _, _, d| done.push(d),
+        )
+        .unwrap();
+        assert!(matches!(done[..], [Done::Deleted(0)]), "{done:?}");
+        assert_eq!(t.edition.apply(b"x", (9, 9)).unwrap(), Ok(()));
+    }
+
     /// Why: a row of the segment being made, read off the one before, is followed into records
     /// that are not there.
     #[test]
