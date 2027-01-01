@@ -6,6 +6,8 @@ mod model_export;
 #[cfg(test)]
 mod model_power;
 #[cfg(test)]
+mod props_bounds;
+#[cfg(test)]
 mod props_ext;
 
 use super::*;
@@ -9953,4 +9955,86 @@ fn a_frame_of_a_payer_past_its_half_does_not_hold_up_the_others_for_the_room_tha
         (16 << 20) + (100 << 10) * 2,
         "C is let in past A's second"
     );
+}
+
+/// Why: a reader that holds no arena (a debugger opening one request) asks for one event of an extents
+/// stream and is given the bytes that were sent, for an event of any size up to a frame: a few bytes, one of
+/// several chunks, one that copies from the events before it. What is not an event is said: a sequence number
+/// inside one is an error, and one past the log's end is no event here, not a gone one (rule `rebuilt`).
+#[test]
+fn a_cell_gives_back_each_event_of_an_extents_stream_as_it_was_sent() {
+    use leader0_wire::chunks::chunks;
+    use leader0_wire_agents::extents::{Encoder, Extents};
+    let cell = Cell::new(1, |c| {
+        c.streams = [(
+            "x/*".to_string(),
+            serde_json::from_str::<StreamConfig>(r#"{"extents": true}"#).unwrap(),
+        )]
+        .into();
+    });
+    let mut to = cell.to(0);
+    let bytes = |len: usize, salt: u64| {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ salt;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect::<Vec<u8>>()
+    };
+    let large = bytes(300_000, 1);
+    let again = [&large[..40_000], b"and what is new"].concat();
+    let events = [bytes(20_000, 0), large, again, b"small".to_vec()];
+    let (mut enc, mut seq, mut firsts) = (Encoder::new(Extents::default()), 0, vec![]);
+    let id = log("x/s", "w", 1);
+    for e in &events {
+        firsts.push(seq);
+        for chunk in chunks(&enc.encode(seq, e).unwrap(), 100_000) {
+            let b = Batch::encode(&id, seq, &[(seq, &chunk)]).unwrap();
+            let a = to.append(1, &b);
+            assert_eq!(a.status, AckStatus::Ok, "{seq} {} {a:?}", chunk.len());
+            seq += 1;
+        }
+    }
+    let ask = |to: &mut To, log: &LogId, seq: u64| {
+        to.control(&Control::ReadEvent {
+            log: log.clone(),
+            seq,
+        })
+    };
+    for (first, event) in firsts.iter().zip(&events) {
+        let f = ask(&mut to, &id, *first).unwrap();
+        assert_eq!(f.kind, Kind::Batches, "the event at {first}");
+        assert_eq!(&f.body[..], &event[..], "the event at {first}");
+    }
+    // (the 300 kB event is several stored events: none but its first is an event's start)
+    assert!(firsts[2] - firsts[1] > 1);
+    let f = ask(&mut to, &id, firsts[1] + 1).unwrap();
+    assert_eq!(f.kind, Kind::Error);
+    assert!(String::from_utf8_lossy(&f.body).contains("not the start of an event"));
+    for (log, seq) in [(&id, firsts[3] + 1), (&log("x/s", "none", 1), 0)] {
+        let f = ask(&mut to, log, seq).unwrap();
+        let r: ControlResp = serde_json::from_slice(&f.body).unwrap();
+        assert!(matches!(r, ControlResp::Event { gone: false }), "{r:?}");
+    }
+}
+
+/// Why: an operator (and a gateway's test) reads how many feeds a node opened from `/metrics`: a node's
+/// subscribe requests are counted by their outcome, as `append` and `control` are, and a feed a node refuses
+/// is an error, not an ok.
+#[test]
+fn a_node_counts_the_feeds_it_opened_and_the_ones_it_refused() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    let ok = "leader0_requests_total{kind=\"subscribe\",outcome=\"ok\"}";
+    let bad = "leader0_requests_total{kind=\"subscribe\",outcome=\"error\"}";
+    assert_eq!((cell.metric(0, ok), cell.metric(0, bad)), (0, 0));
+    to.subscribe("s", vec![]).unwrap();
+    until("it counted the feed", || cell.metric(0, ok) == 1);
+    // (a stream of a name that is none: the feed ends with why, and is counted)
+    to.subscribe("", vec![]).unwrap();
+    until("it counted the refusal", || cell.metric(0, bad) == 1);
+    assert_eq!(cell.metric(0, ok), 1);
 }

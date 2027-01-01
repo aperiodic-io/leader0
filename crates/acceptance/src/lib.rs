@@ -825,6 +825,16 @@ pub async fn cluster(
     }
 }
 
+/// The feeds a node opened, as its `/metrics` count them.
+#[then(regex = r"^node (\d+)'s metrics count (\d+) feeds? opened, and none refused$")]
+pub async fn feeds_opened(w: &mut Mesh, node: usize, n: u64) {
+    let series = |outcome: &str| {
+        format!(r#"leader0_requests_total{{kind="subscribe",outcome="{outcome}"}}"#)
+    };
+    assert_eq!(metric(w, node, &series("ok")).await, n);
+    assert_eq!(metric(w, node, &series("error")).await, 0);
+}
+
 #[given(regex = r"^a subscriber on node (\d+)( that does not read until told to)?$")]
 pub async fn subscriber(w: &mut Mesh, node: usize, waits: String) {
     // (a live feed from now: the stream's end, as the node holds it)
@@ -1637,6 +1647,94 @@ pub async fn append_refused(w: &mut Mesh, stream: String) {
     let batch = Batch::encode(&log, 0, &[(0, &b"e"[..])]).unwrap();
     let e = w.client().append(0, &batch, 1).await.unwrap_err();
     assert!(e.to_string().contains("Rejected"), "{e}");
+}
+
+/// Events of the given sizes as an extents producer stores them (chunks of 100 kB, a chunk a batch): each
+/// event's bytes, the sequence number it starts at, and the batches of the log, in order.
+fn extents_events(lens: &[usize], log: &LogId) -> Vec<(Vec<u8>, u64, Vec<Bytes>)> {
+    use leader0_wire_agents::extents::{Encoder, Extents};
+    let mut enc = Encoder::new(Extents::default());
+    let (mut seq, mut out) = (0, vec![]);
+    for (i, len) in lens.iter().enumerate() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ i as u64;
+        let event: Vec<u8> = (0..*len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let stored = enc.encode(seq, &event).unwrap();
+        let first = seq;
+        let mut batches = vec![];
+        for chunk in leader0_wire::chunks::chunks(&stored, 100_000) {
+            batches.push(Batch::encode(log, seq, &[(seq, &chunk)]).unwrap());
+            seq += 1;
+        }
+        out.push((event, first, batches));
+    }
+    out
+}
+
+fn extents_log(stream: &str) -> LogId {
+    LogId {
+        stream: stream.into(),
+        writer: "w".into(),
+        epoch: 1,
+    }
+}
+
+/// Events written to an extents stream, a chunk a batch.
+#[when(regex = r#"^a writer appends events of ([\d, and]+) bytes to extents stream "([\w/-]+)"$"#)]
+pub async fn append_extents(w: &mut Mesh, lens: String, stream: String) {
+    let lens: Vec<usize> = lens
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    for (_, _, batches) in extents_events(&lens, &extents_log(&stream)) {
+        for b in batches {
+            w.client().append(0, &b, 1).await.unwrap();
+        }
+    }
+}
+
+/// One event asked for from the nodes in turn comes back as it was sent.
+#[then(
+    regex = r#"^a client reading one event of extents stream "([\w/-]+)" at a time gets each of the events of ([\d, and]+) bytes as it was sent, and is told of a place inside one that it is not an event's start$"#
+)]
+pub async fn read_extents(w: &mut Mesh, stream: String, lens: String) {
+    let lens: Vec<usize> = lens
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let log = extents_log(&stream);
+    let ask = |seq: u64| {
+        let c = Control::ReadEvent {
+            log: log.clone(),
+            seq,
+        };
+        Bytes::from(serde_json::to_vec(&c).unwrap())
+    };
+    let wait = std::time::Duration::from_secs(10);
+    let events = extents_events(&lens, &log);
+    for (event, first, _) in &events {
+        let f = w.client().read_event(0, ask(*first), wait).await.unwrap();
+        assert_eq!(f.kind, Kind::Batches, "the event at {first}");
+        assert_eq!(&f.body[..], &event[..], "the event at {first}");
+    }
+    let inside = events
+        .iter()
+        .find(|e| e.2.len() > 1)
+        .expect("an event of several chunks")
+        .1
+        + 1;
+    let f = w.client().read_event(0, ask(inside), wait).await.unwrap();
+    assert_eq!(f.kind, Kind::Error, "{f:?}");
+    assert!(
+        String::from_utf8_lossy(&f.body).contains("not the start of an event"),
+        "{f:?}"
+    );
 }
 
 /// The stream's first, second or third node, as the cluster says where the stream is; while

@@ -210,3 +210,15 @@ Feature: A single node keeps the promises a cluster keeps
     Then every node serves the new certificate to its next connection
     When a writer appends 10 batches of 1000 bytes to stream "session-2" with 1 copy
     Then a cursor reads every batch of stream "session-2" from every node
+
+  @core
+  Scenario: An event of an extents stream is read back as it was sent
+    Given a 1-node cluster with 8 MiB segments, where stream "acme/*" is extents
+    When a writer appends events of 20000, 300000, 5 and 40000 bytes to extents stream "acme/s"
+    Then a client reading one event of extents stream "acme/s" at a time gets each of the events of 20000, 300000, 5 and 40000 bytes as it was sent, and is told of a place inside one that it is not an event's start
+
+  @core
+  Scenario: A node counts the feeds it opened in its metrics
+    Given a 1-node cluster with 1 MiB segments
+    And a subscriber on node 0
+    Then node 0's metrics count 1 feed opened, and none refused
