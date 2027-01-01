@@ -137,7 +137,8 @@ that answers "not now" is not flooded.
 
 ### Testing against a real cluster
 
-Turn on the `testkit` feature to start a real Leader0 cluster in Docker from your tests:
+Turn on the `testkit` feature to start a real Leader0 cluster, one to three `leader0-node`
+processes on loopback, from your tests:
 
 ```toml
 [dev-dependencies]
@@ -150,8 +151,8 @@ use serde_json::json;
 
 let mut c = Cluster::new(
     Options::nodes(3)
-        .up(&[0, 1]) // start nodes 0 and 1 now, node 2 later
-        .stream("state", json!({"compacted": true}))
+        .up(&[0, 1]) // leave nodes 0 and 1 running, start node 2 later
+        .stream("short/*", json!({"retention_bytes": 1 << 20}))
         .set("rpc_timeout_ms", json!(1000)),
 )?;
 let client = Client::connect(&c.nodes, &c.token)?;
@@ -159,12 +160,10 @@ c.start(2)?; // returns once node 2 is answering
 c.stop(0)?;  // node 0 keeps its data for its next start
 ```
 
-The containers are removed when the `Cluster` is dropped. You need `docker` on the `PATH` and a
-Linux host.
-- By default the nodes use the host's network, each on its own port.
-- If your tests run in a container on a docker network, set `LEADER0_TESTKIT_NETWORK=<network>`.
-  The nodes join it and are reached by name.
-- To test against a different node image, set `LEADER0_TESTKIT_IMAGE`.
+The nodes and their data are removed when the `Cluster` is dropped. The node binary is the one
+`LEADER0_NODE_BIN` names, else `leader0-node` in the target directory of the test
+(`cargo build -p leader0-cell --bin leader0-node` in this repository). It must be of the client's
+own version.
 
 ## Go quickstart
 
@@ -196,8 +195,8 @@ Compacted streams work the same way: `p.Put(timeUs, key, value)` to write and
 
 ## Compatibility: move nodes and clients together
 
-Each version of these clients is tested against one Leader0 build: the release's node image,
-`testkit::IMAGE` (`ghcr.io/aperiodic-io/leader0:<version>`). From 0.10.0 a node and a
+Each version of these clients is tested against one Leader0 build: the node of the same
+commit, published as `ghcr.io/aperiodic-io/leader0:<version>`. From 0.10.0 a node and a
 client read one batch format, and each refuses, by name, one that speaks an older protocol.
 **Move your nodes and your clients together.**
 
@@ -210,7 +209,8 @@ requests are welcome here ([CONTRIBUTING.md](https://github.com/aperiodic-io/lea
 Running the tests here:
 
 ```sh
-cargo test --all-features              # unit, property and model tests; clusters need Docker
+cargo build -p leader0-cell --bin leader0-node
+cargo test -p leader0-client --all-features   # unit, property and model tests, and the node's
 cd go && LEADER0_NODE=/path/to/leader0-node go test ./...
 ```
 

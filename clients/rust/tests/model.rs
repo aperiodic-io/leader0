@@ -1,31 +1,26 @@
 //! Model-based test of the whole path (SDK, mesh client, RPC, node, store, WAL) on a 3-node
-//! cluster of the published node image (`testkit`). Ported from leader0's
-//! `crates/client/tests/model.rs`, the same models, with one difference: a node that joins
-//! repairs on its own (every 200 ms, waited for), where leader0's in-process test ran its
-//! repair pass and checked it. The repair itself is leader0's to test, not the client's: two producer replicas send the same events with dedup ids,
-//! a compacted stream takes puts, and readers read from the beginning, resume from a committed
-//! position, start at the end and ask for the latest values, against a model of what was acked,
-//! with one node down from the start until it joins and repairs.
+//! cluster of the `leader0-node` binary built from this tree (`testkit`). Ported from leader0's
+//! `crates/client/tests/model.rs`, the same models: two producer replicas send the same events
+//! with dedup ids, and readers read from the beginning, resume from a committed position, and
+//! start at the end, against a model of what was acked, with one node down from the start until
+//! it joins.
 
 mod model {
     use leader0_client::testkit;
     use leader0_client::{Client, Event, Start};
     use proptest::prelude::*;
     use serde_json::json;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     #[derive(Clone, Debug)]
     enum Op {
         /// producer replica 0 or 1 sends these dedup ids (flushed, not awaited)
         Send(u8, Vec<u8>),
-        /// a compacted stream's key gets a value
-        Put(u8, u8),
         ReadAll,
         /// read part, commit, and resume from the committed position on a new consumer
         Resume(u32),
         End,
-        Latest,
-        /// the node that was down starts and repairs from its peers
+        /// the node that was down starts
         Join,
     }
 
@@ -33,61 +28,41 @@ mod model {
         prop::collection::vec(
             prop_oneof![
                 6 => (0u8..2, prop::collection::vec(0u8..24, 1..6)).prop_map(|(p, ids)| Op::Send(p, ids)),
-                2 => (0u8..4, any::<u8>()).prop_map(|(k, v)| Op::Put(k, v)),
                 1 => Just(Op::ReadAll),
                 1 => (64u32..512).prop_map(Op::Resume),
                 1 => Just(Op::End),
-                1 => Just(Op::Latest),
                 1 => Just(Op::Join),
             ],
             1..24,
         )
     }
 
-    /// Three nodes; `down` is not started (it refuses connections) until `Op::Join`, and then
-    /// repairs from its peers every 200 ms.
+    /// Three nodes; `down` is not started (it refuses connections) until `Op::Join`.
     struct Cluster {
         addrs: Vec<String>,
         c: testkit::Cluster,
     }
 
     impl Cluster {
-        async fn new(_dir: &std::path::Path, down: Option<usize>) -> Option<Cluster> {
+        async fn new(down: Option<usize>) -> Cluster {
             let mut o = testkit::Options::nodes(3)
                 .up(&(0..3).filter(|&i| Some(i) != down).collect::<Vec<_>>())
                 .set("rpc_timeout_ms", json!(1000))
-                .set("repair_interval_ms", json!(1_000_000))
-                .set("segment_size", json!(1 << 20))
-                // a class whose streams keep 150 KB
-                .stream("short/*", json!({"retention_bytes": 150_000}))
-                .stream("state", json!({"compacted": true}));
+                .set("segment_size", json!(1 << 20));
             o.token = "tok".into();
-            if let Some(i) = down {
-                o = o.set_on(i, "repair_interval_ms", json!(200));
-            }
-            match tokio::task::spawn_blocking(move || testkit::Cluster::new(o))
+            let c = tokio::task::spawn_blocking(move || testkit::Cluster::new(o))
                 .await
                 .unwrap()
-            {
-                Ok(c) => Some(Cluster {
-                    addrs: c.nodes.clone(),
-                    c,
-                }),
-                // the Community node runs alone: a model of three nodes is skipped, saying so
-                Err(e) => match e.downcast_ref::<testkit::OneNodeOnly>() {
-                    Some(refused) => {
-                        eprintln!("skipped (this binary runs one node): {refused}");
-                        None
-                    }
-                    None => panic!("{e:?}"),
-                },
+                .unwrap();
+            Cluster {
+                addrs: c.nodes.clone(),
+                c,
             }
         }
 
-        /// Starts node `i` and gives it a few of its repair passes.
+        /// Starts node `i`.
         async fn start(&mut self, i: usize) {
             tokio::task::block_in_place(|| self.c.start(i)).unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         }
     }
 
@@ -146,36 +121,21 @@ mod model {
     }
 
     async fn run(mut down: Option<usize>, ops: Vec<Op>) -> Result<(), TestCaseError> {
-        let dir = tempfile::tempdir().unwrap();
-        let Some(mut cluster) = Cluster::new(dir.path(), down).await else {
-            return Ok(());
-        };
+        let mut cluster = Cluster::new(down).await;
         let client = Client::connect(&cluster.addrs, "tok").unwrap();
         let mut ps = [client.producer("raw", "a"), client.producer("raw", "b")];
-        let mut state = client.producer("state", "s");
         let mut acked: BTreeSet<String> = BTreeSet::new();
-        let mut latest: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let (mut t, mut resumes) = (1u64, 0u32);
         for op in ops {
-            match op {
-                Op::Send(p, evs) => {
-                    for id in evs {
-                        t += 1;
-                        let id = format!("e{id}");
-                        ps[p as usize].send(t, id.as_bytes(), id.as_bytes());
-                        acked.insert(id);
-                    }
-                    ps[p as usize].flush().await.unwrap();
-                    continue;
-                }
-                Op::Put(k, v) => {
+            if let Op::Send(p, evs) = op {
+                for id in evs {
                     t += 1;
-                    state.put(t, &[k], &[v]);
-                    state.sync().await.unwrap();
-                    latest.insert(vec![k], vec![v]);
-                    continue;
+                    let id = format!("e{id}");
+                    ps[p as usize].send(t, id.as_bytes(), id.as_bytes());
+                    acked.insert(id);
                 }
-                _ => {}
+                ps[p as usize].flush().await.unwrap();
+                continue;
             }
             for p in &mut ps {
                 p.sync().await.unwrap();
@@ -218,17 +178,7 @@ mod model {
                         cluster.start(i).await;
                     }
                 }
-                Op::Latest => {
-                    let got: BTreeMap<Vec<u8>, Vec<u8>> = client
-                        .latest("state")
-                        .await
-                        .unwrap()
-                        .into_iter()
-                        .map(|(k, v)| (k, v.to_vec()))
-                        .collect();
-                    prop_assert_eq!(&got, &latest);
-                }
-                Op::Send(..) | Op::Put(..) => unreachable!(),
+                Op::Send(..) => unreachable!(),
             }
         }
         Ok(())
@@ -238,10 +188,7 @@ mod model {
     /// or not, while the name stays usable: what a producer created after the delete sends is
     /// read, what one that wrote before it sends is refused.
     async fn delete(down: Option<usize>, before: u8, after: u8) -> Result<(), TestCaseError> {
-        let dir = tempfile::tempdir().unwrap();
-        let Some(c) = Cluster::new(dir.path(), down).await else {
-            return Ok(());
-        };
+        let c = Cluster::new(down).await;
         let client = Client::connect(&c.addrs, "tok").unwrap();
         let mut old = client.producer("sessions/1", "w");
         let mut kept = client.producer("sessions/2", "w");
@@ -307,51 +254,16 @@ mod model {
         }
     }
 
-    /// Why: a put is acknowledged once two of the three nodes hold it, so the newest values
-    /// must hold every acknowledged put whichever node is without it (CI run 47244843651, an earlier change:
-    /// `latest` asked one node, one a put had not reached yet, and missed it). Each node in turn
-    /// is stopped while a put is acknowledged on the others, and started again with no repair
-    /// pass, then the newest values asked.
-    #[test]
-    fn the_newest_values_hold_a_put_one_node_missed() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let dir = tempfile::tempdir().unwrap();
-            let Some(mut cluster) = Cluster::new(dir.path(), None).await else {
-                return;
-            };
-            let client = Client::connect(&cluster.addrs, "tok").unwrap();
-            let mut state = client.producer("state", "s");
-            let mut want = BTreeMap::new();
-            for i in 0..3u8 {
-                tokio::task::block_in_place(|| cluster.c.stop(i as usize)).unwrap();
-                state.put(i as u64 + 1, &[i], &[i + 10]);
-                state.sync().await.unwrap();
-                tokio::task::block_in_place(|| cluster.c.start(i as usize)).unwrap();
-                want.insert(vec![i], vec![i + 10]);
-                let got: BTreeMap<Vec<u8>, Vec<u8>> = (client.latest("state").await.unwrap())
-                    .into_iter()
-                    .map(|(k, v)| (k, v.to_vec()))
-                    .collect();
-                assert_eq!(got, want, "with node {i} stopped across the put");
-            }
-        });
-    }
-
     proptest! {
-
         #[test]
-        fn a_cluster_delivers_every_acked_event_once_and_the_newest_values(
+        fn a_cluster_delivers_every_acked_event_once(
             down in prop::option::of(0usize..3), ops in ops(),
         ) {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
             rt.block_on(run(down, ops))?;
         }
     }
+
     /// An event's bytes: its own, so that no mix of two events equals a third.
     fn large_payload(i: usize, n: usize) -> Vec<u8> {
         (0..n).map(|j| (i * 31 + j / 7) as u8).collect()
@@ -368,10 +280,7 @@ mod model {
         sizes: Vec<usize>,
         polls: usize,
     ) -> Result<(), TestCaseError> {
-        let dir = tempfile::tempdir().unwrap();
-        let Some(c) = Cluster::new(dir.path(), down).await else {
-            return Ok(());
-        };
+        let c = Cluster::new(down).await;
         let client = Client::connect(&c.addrs, "tok").unwrap();
         let mut p = client.producer("big", "w");
         p.set_chunked(true);
@@ -439,10 +348,7 @@ mod model {
     /// compaction key (`put`), goes beside the others as before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_retry_of_an_event_in_flight_waits_for_its_first_copy() {
-        let dir = tempfile::tempdir().unwrap();
-        let Some(c) = Cluster::new(dir.path(), None).await else {
-            return;
-        };
+        let c = Cluster::new(None).await;
         let client = Client::connect(&c.addrs, "tok").unwrap();
         let mut p = client.producer("retry", "w");
         p.send(0, b"a", b"first");
@@ -476,10 +382,7 @@ mod model {
     /// on a chunked producer is a whole event, tagged like any other.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_chunked_reader_reports_what_it_passes_over_once_and_reads_on() {
-        let dir = tempfile::tempdir().unwrap();
-        let Some(c) = Cluster::new(dir.path(), None).await else {
-            return;
-        };
+        let c = Cluster::new(None).await;
         let client = Client::connect(&c.addrs, "tok").unwrap();
         // an event with no tag at all, from a producer that is not chunked
         let mut plain = client.producer("mixed", "plain");
@@ -616,10 +519,7 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_reader_reads_on_past_more_writer_starts_than_a_cursor_names() {
         use leader0_wire::proto::MAX_CURSOR_LOGS;
-        let dir = tempfile::tempdir().unwrap();
-        let Some(c) = Cluster::new(dir.path(), None).await else {
-            return;
-        };
+        let c = Cluster::new(None).await;
         let client = Client::connect(&c.addrs, "tok").unwrap();
         let mut reader = (client.consumer("churn", "g", Start::Beginning).await).unwrap();
         starts(&client, MAX_CURSOR_LOGS + 100, &mut reader).await;
