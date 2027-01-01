@@ -83,16 +83,17 @@ type Owner struct {
 
 // ownerResp is proto's OwnerResp.
 type ownerResp struct {
-	Is    string  `json:"is"`
-	Epoch uint64  `json:"epoch"`
-	Len   uint64  `json:"len"`
-	Ckpt  *uint64 `json:"ckpt"`
-	Seq   uint64  `json:"seq"`
-	Owns  bool    `json:"owns"`
-	Whole bool    `json:"whole"`
-	Code  string  `json:"code"`
-	At    uint64  `json:"at"`
-	Why   string  `json:"why"`
+	Is    string `json:"is"`
+	Epoch uint64 `json:"epoch"`
+	Len   uint64 `json:"len"`
+	// (claimed: a number; control: a number and its state, controlAnswer)
+	Ckpt  json.RawMessage `json:"ckpt"`
+	Seq   uint64          `json:"seq"`
+	Owns  bool            `json:"owns"`
+	Whole bool            `json:"whole"`
+	Code  string          `json:"code"`
+	At    uint64          `json:"at"`
+	Why   string          `json:"why"`
 	raw   json.RawMessage
 }
 
@@ -155,7 +156,7 @@ func (cl *Client) owner(ctx context.Context, node int, req any, tail []byte) (ow
 	f, err := cl.call(ctx, node, kindOwner, body)
 	// (its node down: the next that takes the dial holds no owner of the claim, and says
 	// whether a newer claim fenced it, or to claim again; nothing is stored)
-	for i := 1; i < len(cl.addrs) && errors.As(err, new(notSent)); i++ {
+	for i := 1; i < len(cl.addrs) && errors.As(err, new(NotSent)); i++ {
 		f, err = cl.call(ctx, (node+i)%len(cl.addrs), kindOwner, body)
 	}
 	if err != nil {
@@ -180,7 +181,7 @@ func (cl *Client) ownerOnce(ctx context.Context, stream string, req any) (int, o
 		node := (start + i) % n
 		var r ownerResp
 		r, _, err = cl.owner(ctx, node, req, nil)
-		if !errors.As(err, new(notSent)) {
+		if !errors.As(err, new(NotSent)) {
 			return node, r, err
 		}
 	}
@@ -198,8 +199,10 @@ func (cl *Client) ownerOnce(ctx context.Context, stream string, req any) (int, o
 func (cl *Client) Own(ctx context.Context, stream string) (*Owner, error) {
 	fenced := false
 	epoch := epochNow()
+	var err error
 	for tries := len(cl.addrs); ; {
-		o, err := cl.Takeover(ctx, stream, epoch)
+		o, e := cl.Takeover(ctx, stream, epoch)
+		err = lastOf(err, e)
 		var r *Refused
 		switch {
 		case err == nil || ctx.Err() != nil || errors.As(err, new(*OwnerAnswer)):
@@ -232,7 +235,13 @@ func (cl *Client) Takeover(ctx context.Context, stream string, epoch uint64) (*O
 	if r.Is != "claimed" {
 		return nil, fmt.Errorf("leader0: unexpected %s answer", r.Is)
 	}
-	return &Owner{cl: cl, node: node, stream: stream, epoch: epoch, len: r.Len, ckpt: r.Ckpt}, nil
+	o := &Owner{cl: cl, node: node, stream: stream, epoch: epoch, len: r.Len}
+	if len(r.Ckpt) > 0 {
+		if err := json.Unmarshal(r.Ckpt, &o.ckpt); err != nil {
+			return nil, fmt.Errorf("leader0: a claim's checkpoint: %w", err)
+		}
+	}
+	return o, nil
 }
 
 func (o *Owner) Epoch() uint64 { return o.epoch }
@@ -242,9 +251,10 @@ func (o *Owner) Len() uint64 { return o.len }
 
 // Append appends events at the next sequence numbers: the first of them, once a majority of
 // the stream's nodes hold the log through it. A refused append (a *Refused: a newer owner, a
-// delete) stores nothing a reader will read. Any other failure (the node lost, an outcome it
-// does not know) is an outcome not known (ErrOutcomeUnknown, as every append of the owner after
-// it), which leaves the owner to take over again (a new Owner), and read.
+// delete) stores nothing a reader will read. One no node could be dialled for was sent nothing,
+// and the owner takes another (rule R8). Any other failure (the node lost, an outcome it does not
+// know) is an outcome not known (ErrOutcomeUnknown, as every append of the owner after it), which
+// leaves the owner to take over again (a new Owner), and read.
 func (o *Owner) Append(ctx context.Context, events []OwnedEvent) (uint64, error) {
 	return o.append(ctx, events, false)
 }
@@ -380,15 +390,16 @@ func (o *Owner) append(ctx context.Context, events []OwnedEvent, ckpt bool) (uin
 	r, _, err := o.cl.owner(ctx, o.node, req, b)
 	var answer *OwnerAnswer
 	switch {
-	case errors.As(err, &answer) && answer.Code != "unknown", errors.As(err, new(*Refused)):
-		// (refused: nothing stored, and the claim is over)
+	case errors.As(err, &answer) && answer.Code != "unknown", errors.As(err, new(*Refused)),
+		errors.As(err, new(NotSent)): // (Client.owner's last: one that took the dial ends it there)
+		// (refused, the claim over, or no node dialled: nothing stored)
 		o.poisoned = false
 		return 0, err
 	case err != nil:
 		// (taken and not answered, or answered unknown: Rust's Error::outcome_unknown)
 		return 0, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
 	case r.Is != "stored":
-		return 0, fmt.Errorf("leader0: unexpected %s answer", r.Is)
+		return 0, fmt.Errorf("%w: unexpected %s answer", ErrOutcomeUnknown, r.Is)
 	}
 	o.len, o.poisoned = r.Seq+uint64(len(events)), false
 	if ckpt {

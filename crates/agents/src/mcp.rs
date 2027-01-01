@@ -940,8 +940,8 @@ impl crate::AgentDoor {
                         return Ok(page(&events, &next));
                     }
                     // (the read after says why, if no node is left)
-                    let from = self.reader(&stream, &next)?;
-                    self.wait_live(&stream, from.cursor(), left, &mut woke)
+                    let from = self.reader(tenant, &stream, &next)?;
+                    self.wait_live(tenant, &stream, from.cursor(), left, &mut woke)
                         .await;
                     cursor = next;
                 }
@@ -1772,7 +1772,7 @@ mod model {
     async fn a_request_holds_its_room_until_it_is_answered() {
         let meter = leader0_wire::rpc::Meter::new(1 << 20);
         let own = meter.clone();
-        let (at, _node, _dir) = door(move |d| {
+        let (at, _node) = door(move |d| {
             (d.admitted, d.budget) = (own, 1 << 20);
             d.body_timeout = Duration::from_millis(300);
         })
@@ -1827,7 +1827,7 @@ mod model {
     /// and what it refuses, is what the route answers for the same request.
     #[tokio::test]
     async fn each_tool_answers_what_its_route_answers() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let route = |m: &'static str,
                      p: String,
                      t: &'static str,
@@ -2046,7 +2046,7 @@ mod model {
     /// from, and an event appended meanwhile ends it at once with the event.
     #[tokio::test]
     async fn a_wait_ends_at_its_bound_or_when_an_event_comes() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let started = leader0_gateway::clock::now();
         let (bad, page) = tool(
             at,
@@ -2088,7 +2088,7 @@ mod model {
     /// place freed lets the next through. A token cannot crowd out every tenant's tails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_wait_takes_a_tail_s_place_while_it_waits() {
-        let (at, _node, _dir) =
+        let (at, _node) =
             door(|h| h.tails = std::sync::Arc::new(tokio::sync::Semaphore::new(1))).await;
         let holding = tokio::spawn(async move {
             let args = json!({"stream": "acme/p", "timeout_ms": 20_000});
@@ -2126,8 +2126,8 @@ mod model {
     /// fails and the tool says so, as a tail ends with its error (`Waited::NoNode`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_wait_whose_node_goes_ends_with_the_read_s_error() {
-        let (_at, node, _dir) = door(|_| {}).await;
-        let (via, relay) = relay(node.cfg.listen_tcp.unwrap()).await;
+        let (_at, node) = door(|_| {}).await;
+        let (via, relay) = relay(node.addr()).await;
         let (_door, at) = door_to(via, |_| {}).await;
         let (bad, page) = tool(at, "acme", "read", json!({"stream": "acme/gone"})).await;
         assert!(!bad, "{page}");
@@ -2152,7 +2152,7 @@ mod model {
     #[tokio::test]
     async fn the_endpoint_answers_what_the_transport_says() {
         let good = "https://agents.example";
-        let (at, _node, _dir) = door(|h| {
+        let (at, _node) = door(|h| {
             h.part_mut::<Mcp>().origins = vec![good.into()];
             h.body_timeout = Duration::from_millis(200);
         })

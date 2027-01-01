@@ -56,8 +56,8 @@ pub async fn epoch_above(w: &mut Mesh, owner: String, other: String) {
 }
 
 /// `op` on owner's owner of `stream`; once more after it claims the stream again if the node
-/// that ran its owner restarted or is down (`Error::reclaim`: nothing was stored), as an owner
-/// does.
+/// that ran its owner restarted (`Error::reclaim`) or is down (`Error::not_sent`), nothing stored
+/// either way, as an owner does.
 pub async fn reclaiming<T>(
     w: &mut Mesh,
     owner: &str,
@@ -66,7 +66,7 @@ pub async fn reclaiming<T>(
 ) -> leader0_client::Result<T> {
     let o = w.owned.owners.get_mut(owner).expect("an owner");
     match op(o).await {
-        Err(e) if e.reclaim() => {
+        Err(e) if e.reclaim() || e.not_sent() => {
             let o = sdk(w).own(stream).await?;
             let o = w
                 .owned
@@ -523,210 +523,6 @@ pub async fn every_node_reads(w: &mut Mesh, secs: u64, stream: String, n: usize)
     }
 }
 
-#[when(
-    regex = r#"^the operator gives every node a list that leaves out two of stream "([\w/-]+)"'s nodes$"#
-)]
-pub async fn place_without_two_of(w: &mut Mesh, stream: String) {
-    // the stream's nodes as a client asks for them, the first of them kept
-    let ask = Control::Nodes {
-        stream: stream.clone(),
-    };
-    let on = match w.client().control(0, &ask).await.unwrap() {
-        ControlResp::Nodes { nodes, .. } => nodes,
-        r => panic!("{r:?}"),
-    };
-    assert_eq!(on.len(), 3, "{stream}'s nodes: {on:?}");
-    let out = [on[1].id as usize, on[2].id as usize];
-    let said = run_place(w, members(w, (0..w.n).filter(|i| !out.contains(i))));
-    assert!(
-        said.contains(&format!("with {0} of {0} nodes", w.n)),
-        "{said}"
-    );
-    w.owned.kept = Some(on[0].id as usize);
-    let was: Vec<usize> = on.iter().map(|m| m.id as usize).collect();
-    let now = match w.client().control(0, &ask).await.unwrap() {
-        ControlResp::Nodes { nodes, .. } => nodes,
-        r => panic!("{r:?}"),
-    };
-    w.owned.moved_to = (now.iter().map(|m| m.id as usize))
-        .filter(|i| !was.contains(i))
-        .collect();
-}
-
-#[when(regex = r"^the one node of the stream that the list kept is (stopped|started)$")]
-pub async fn kept_is(w: &mut Mesh, how: String) {
-    let i = w
-        .owned
-        .kept
-        .expect("a list that kept one node of the stream");
-    match how.as_str() {
-        "stopped" => w.kill(i),
-        _ => {
-            w.start(i);
-            w.wait_ready(i).await;
-        }
-    }
-}
-
-#[then(
-    regex = r#"^owner "(\w+)" taking stream "([\w/-]+)" over is refused, as its new nodes have not settled$"#
-)]
-pub async fn takeover_unsettled(w: &mut Mesh, owner: String, stream: String) {
-    let o = sdk(w).own(&stream).await;
-    assert!(
-        o.is_err(),
-        "{owner} took {stream} over at {:?}",
-        o.map(|o| o.len())
-    );
-}
-
-/// Two of the three nodes that a list with 3 copies will keep of `stream`, now on more: a list
-/// that places it on fewer nodes keeps the first of them.
-#[when(regex = r#"^two of the three nodes that 3 copies of stream "([\w/-]+)" keep are stopped$"#)]
-pub async fn two_that_stay_stopped(w: &mut Mesh, stream: String) {
-    let ask = Control::Nodes {
-        stream: stream.clone(),
-    };
-    let on = match w.client().control(0, &ask).await.unwrap() {
-        ControlResp::Nodes { nodes, .. } => nodes,
-        r => panic!("{r:?}"),
-    };
-    assert_eq!(on.len(), 5, "{stream}'s nodes: {on:?}");
-    w.owned.stay = on[..3].iter().map(|m| m.id as usize).collect();
-    for i in [w.owned.stay[0], w.owned.stay[1]] {
-        w.kill(i);
-    }
-}
-
-/// Every node killed, those down with them, then all started: no owner's background tell
-/// outlives it to bring the two up.
-#[when(regex = r"^the nodes still up are killed, and every node is started$")]
-pub async fn all_started_again(w: &mut Mesh) {
-    for i in (0..w.n).filter(|&i| w.is_up(i)).collect::<Vec<_>>() {
-        w.kill(i);
-    }
-    for i in 0..w.n {
-        w.start(i);
-    }
-    for i in 0..w.n {
-        w.wait_ready(i).await;
-    }
-}
-
-#[when(regex = r"^the third of them is stopped$")]
-pub async fn third_that_stays_stopped(w: &mut Mesh) {
-    w.kill(w.owned.stay[2]);
-}
-
-#[when(regex = r#"^the three nodes the list kept of stream "([\w/-]+)" settle under it$"#)]
-pub async fn stay_settle(w: &mut Mesh, stream: String) {
-    settle_nodes(w, w.owned.stay.clone(), &stream).await;
-}
-
-#[when(regex = r#"^the two nodes the list moved stream "([\w/-]+)" to settle under it$"#)]
-pub async fn moved_to_settle(w: &mut Mesh, stream: String) {
-    settle_nodes(w, w.owned.moved_to.clone(), &stream).await;
-}
-
-/// The stream's nodes by the list the node `ask` goes by, in its order.
-async fn nodes_of(w: &Mesh, ask: usize, stream: &str) -> Vec<usize> {
-    let ask_for = Control::Nodes {
-        stream: stream.into(),
-    };
-    match w.client().control(ask, &ask_for).await.unwrap() {
-        ControlResp::Nodes { nodes, .. } => nodes.iter().map(|m| m.id as usize).collect(),
-        r => panic!("{r:?}"),
-    }
-}
-
-#[when(regex = r#"^the first of the two nodes of stream "([\w/-]+)" is stopped$"#)]
-pub async fn first_of_two_stopped(w: &mut Mesh, stream: String) {
-    w.owned.stay = nodes_of(w, 0, &stream).await;
-    assert_eq!(w.owned.stay.len(), 2, "{stream}'s nodes");
-    w.kill(w.owned.stay[0]);
-}
-
-/// Given by `leader0-node place` with a node down, which it says it did not reach.
-fn place_one_copy(w: &Mesh, on: Vec<usize>, class: &str) {
-    let list = serde_json::json!({
-        "nodes": members(w, on.into_iter()), "target_copies": 3, "copies": { class: 1 }
-    });
-    let said = run_place(w, list);
-    assert!(
-        said.contains(&format!("with {} of {} nodes", w.n - 1, w.n)),
-        "{said}"
-    );
-}
-
-#[when(
-    regex = r#"^the operator gives the list of the nodes other than the one stopped, with 1 copy of the streams "([\w/*-]+)"$"#
-)]
-pub async fn place_other_than_the_stopped(w: &mut Mesh, class: String) {
-    let on = (0..w.n).filter(|&i| i != w.owned.stay[0]).collect();
-    place_one_copy(w, on, &class);
-}
-
-#[when(
-    regex = r#"^the operator gives the list of the nodes other than those two, with 1 copy of the streams "([\w/*-]+)"$"#
-)]
-pub async fn place_other_than_two(w: &mut Mesh, class: String) {
-    let on = (0..w.n).filter(|i| !w.owned.stay.contains(i)).collect();
-    place_one_copy(w, on, &class);
-}
-
-#[when(
-    regex = r#"^the operator gives the list of all the nodes, which moves stream "([\w/-]+)" to the one stopped, with 1 copy of the streams "([\w/*-]+)"$"#
-)]
-pub async fn place_back_on_the_stopped(w: &mut Mesh, stream: String, class: String) {
-    let up = (0..w.n).find(|&i| w.is_up(i)).unwrap();
-    w.owned.moved_to = nodes_of(w, up, &stream).await;
-    place_one_copy(w, (0..w.n).collect(), &class);
-    assert_eq!(nodes_of(w, up, &stream).await, w.owned.stay[..1]);
-}
-
-#[when(
-    regex = r#"^the one stopped is started, and settles before stream "([\w/-]+)" is handed off$"#
-)]
-pub async fn stopped_settles(w: &mut Mesh, stream: String) {
-    let node = w.owned.stay[0];
-    w.start(node);
-    w.wait_ready(node).await;
-    settle_nodes(w, vec![node], &stream).await;
-}
-
-#[when(regex = r"^the node that had it meanwhile is stopped$")]
-pub async fn meanwhile_stopped(w: &mut Mesh) {
-    assert_eq!(w.owned.moved_to.len(), 1);
-    w.kill(w.owned.moved_to[0]);
-}
-
-async fn settle_nodes(w: &mut Mesh, nodes: Vec<usize>, stream: &str) {
-    // (a repair pass each, as the operator's `leader0-node repair` runs it, till every peer is
-    // followed: the nodes the list left out still hold the stream, and hand nothing off)
-    let deadline = Instant::now() + Duration::from_secs(60);
-    for i in nodes {
-        loop {
-            match w.client().control(i, &Control::Repair).await {
-                Ok(ControlResp::Repair { errors, .. }) if errors.is_empty() => break,
-                r => assert!(Instant::now() < deadline, "node {i} of {stream}: {r:?}"),
-            }
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-    }
-}
-
-#[when(regex = r#"^owner "(\w+)" is done with stream "([\w/-]+)"$"#)]
-pub async fn done_with(w: &mut Mesh, owner: String, stream: String) {
-    // (its tells finished, as an owner's last append's; then nothing of it writes again)
-    let o = w
-        .owned
-        .owners
-        .remove(&owner)
-        .expect("an owner that took it over");
-    o.told().await;
-    drop((o, stream));
-}
-
 #[then(
     regex = r#"^owner "(\w+)" taking stream "([\w/-]+)" over through node (\d+) is refused, as a writer wrote it$"#
 )]
@@ -742,47 +538,27 @@ pub async fn refused_written(w: &mut Mesh, owner: String, stream: String, node: 
     assert!(said.contains("a writer's stream"), "{said}");
 }
 
-#[then(
-    regex = r#"^owner "(\w+)" taking stream "([\w/-]+)" over through node (\d+) cannot complete, as it needs all (\d+) nodes' promises$"#
-)]
-pub async fn needs_every_node(w: &mut Mesh, owner: String, stream: String, node: usize, n: usize) {
-    let (mc, epoch) = (sdk(w).mesh().clone(), leader0_client::epoch_nanos());
-    let e = Owner::takeover_on(mc, node, &stream, epoch).await.err();
-    let e = e.unwrap_or_else(|| panic!("{owner} took {stream} over with a node down"));
-    let said = format!("{e:#}");
-    let why = format!("a claim needs all {n} of its nodes' promises");
-    assert!(said.contains(&why), "{said}");
-}
-
-#[when(
-    regex = r#"^the operator (gives|forces) the list of nodes? ([\d, and]+?)(?: alone)?, where the streams "([\w/*-]+)" are owned$"#
-)]
-pub async fn place_owning(w: &mut Mesh, how: String, list: String, class: String) {
-    let nodes = members(w, ids(&list).into_iter());
-    let list = serde_json::json!({
-        "nodes": nodes, "target_copies": 3, "owned": { class: true }
-    });
-    let (ok, said, err) = try_place(w, list, how == "forces");
-    assert!(ok, "{said}{err}");
-}
-
-#[then(
-    regex = r#"^owner "(\w+)" taking stream "([\w/-]+)" over through node (\d+) cannot complete, as node \d+ promises no claim of it$"#
-)]
-pub async fn promises_none(w: &mut Mesh, owner: String, stream: String, node: usize) {
-    let (mc, epoch) = (sdk(w).mesh().clone(), leader0_client::epoch_nanos());
-    let e = Owner::takeover_on(mc, node, &stream, epoch).await.err();
-    let e = e.unwrap_or_else(|| panic!("{owner} took {stream} over without its events"));
-    let said = format!("{e:#}");
-    assert!(said.contains("nodes needed answered"), "{said}");
-}
-
 #[when(regex = r#"^owner "(\w+)" takes stream "([\w/-]+)" over through node (\d+)$"#)]
 pub async fn takes_over_on(w: &mut Mesh, owner: String, stream: String, node: usize) {
-    let (mc, epoch) = (sdk(w).mesh().clone(), leader0_client::epoch_nanos());
-    let o = Owner::takeover_on(mc, node, &stream, epoch).await;
-    let o = o.unwrap_or_else(|e| panic!("{owner} taking {stream} over: {e:#}"));
+    let mc = sdk(w).mesh().clone();
+    // (a node just stopped may have led the cell: the claim that came to no majority in time is
+    // "may be done or not", and goes again, at a later epoch, through the election)
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let o = loop {
+        let epoch = leader0_client::epoch_nanos();
+        match Owner::takeover_on(mc.clone(), node, &stream, epoch).await {
+            Err(e) if undecided(&e) && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            r => break r.unwrap_or_else(|e| panic!("{owner} taking {stream} over: {e:#}")),
+        }
+    };
     w.owned.owners.insert(owner, o);
+}
+
+/// A claim the cell did not answer in time: it may be done or not.
+fn undecided(e: &leader0_client::Error) -> bool {
+    format!("{e:#}").contains("it may be done or not")
 }
 
 /// A few milliseconds, then node `node` killed: while what runs beside it is mid-flight.
@@ -797,6 +573,7 @@ pub async fn kill_soon(w: &Mesh, node: usize, ms: u64) {
 pub async fn killed_mid_append(w: &mut Mesh, node: usize, owner: String, n: u64, stream: String) {
     let mut o = w.owned.owners.remove(&owner).expect("an owner");
     let mut acked = w.owned.acked.remove(&stream).unwrap_or_default();
+    // (every node of a cell has the owner: one asked through a node gone may go on with no claim)
     let (mut killed, mut claims) = (false, 0);
     for i in 0..n {
         w.owned.sent += 1;
@@ -840,7 +617,6 @@ pub async fn killed_mid_append(w: &mut Mesh, node: usize, owner: String, n: u64,
             }
         }
     }
-    assert!(claims > 0, "{owner} went on through node {node} killed");
     w.owned.owners.insert(owner, o);
     w.owned.acked.insert(stream, acked);
 }
@@ -931,4 +707,127 @@ pub async fn killed_mid_claims(
     eprintln!(
         "{owner}: {kept} of {times} promises outlived their answer, {answered} claims answered"
     );
+}
+
+/// `OwnerReq::Fork` of `from` at `at` to `to` at `epoch`, run by node `node`: its answer.
+async fn fork_on(
+    w: &Mesh,
+    node: usize,
+    (from, at, to): (&str, u64, &str),
+    epoch: u64,
+) -> anyhow::Result<OwnerResp> {
+    use leader0_wire::proto::{OwnerReq, decode_owner, encode_owner};
+    let req = OwnerReq::Fork {
+        from: from.into(),
+        at,
+        to: to.into(),
+        epoch,
+    };
+    let mc = sdk(w).mesh().clone();
+    let (_, f) = mc.once(node, Kind::Owner, encode_owner(&req, &[])).await?;
+    let f = leader0_wire::rpc::RpcClient::answer(f)?;
+    anyhow::ensure!(f.kind == Kind::Owner, "unexpected {:?}", f.kind);
+    Ok(decode_owner::<OwnerResp>(&f.body)?.0)
+}
+
+/// The node that leads the cell (its metrics say so).
+async fn leads(w: &Mesh) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        for i in (0..w.n).filter(|&i| w.is_up(i)) {
+            if metric(w, i, "leader0_leads").await == 1 {
+                return i;
+            }
+        }
+        assert!(Instant::now() < deadline, "no node leads");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Killed once the copy has begun: once a reader reads the fork's first event.
+#[when(
+    regex = r#"^the node that leads is killed while a client forks stream "([\w/-]+)" at (\d+) to stream "([\w/-]+)" through it$"#
+)]
+pub async fn leader_killed_mid_fork(w: &mut Mesh, from: String, at: u64, to: String) {
+    let l = leads(w).await;
+    let fork = fork_on(w, l, (&from, at, &to), leader0_client::epoch_nanos());
+    let watch = async {
+        let (c, deadline) = (sdk(w), Instant::now() + Duration::from_secs(20));
+        while Instant::now() < deadline {
+            let mut r = c.consumer_at(&to, leader0_client::Cursor::new());
+            if r.poll(1 << 20).await.is_ok_and(|e| !e.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        w.kill(l);
+    };
+    let (r, _) = tokio::join!(fork, watch);
+    w.killed = Some(l);
+    // (cut short, or done just before: whichever, the fork asked again gives the same stream)
+    let known = matches!(
+        r,
+        Err(_)
+            | Ok(OwnerResp::Forked { .. }
+                | OwnerResp::Refused {
+                    code: OwnerCode::Unknown,
+                    ..
+                })
+    );
+    assert!(known, "the fork through node {l}: {r:?}");
+}
+
+/// Asked again of node 0 until it is known (an ask its leader died in is told it is not), each
+/// time at a new epoch; the fork's owner is `owner`'s, which a whole fork's claim gives.
+#[when(
+    regex = r#"^client "(\w+)" forks stream "([\w/-]+)" at (\d+) to stream "([\w/-]+)", owning it$"#
+)]
+pub async fn forks_owning(w: &mut Mesh, owner: String, from: String, at: u64, to: String) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let o = loop {
+        let epoch = leader0_client::epoch_nanos();
+        match fork_on(w, 0, (&from, at, &to), epoch).await {
+            Ok(OwnerResp::Forked {
+                whole: false,
+                epoch,
+                len,
+                ..
+            }) => {
+                assert_eq!(len, at + 1, "the fork's next number");
+                break Owner::held(sdk(w).mesh().clone(), 0, &to, epoch, len, None);
+            }
+            // (the attempt that died finished it)
+            Ok(OwnerResp::Forked { whole: true, .. }) => break sdk(w).own(&to).await.unwrap(),
+            r => assert!(Instant::now() < deadline, "the fork asked again: {r:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    w.owned.owners.insert(owner, o);
+    let mut acked: BTreeMap<u64, Vec<u8>> = (w.owned.acked[&from].range(..at))
+        .map(|(k, p)| (*k, p.clone()))
+        .collect();
+    let fork = leader0_client::owned::ControlEvent::Fork { from, at };
+    acked.insert(at, fork.encode());
+    w.owned.acked.insert(to, acked);
+}
+
+#[then(
+    regex = r#"^forking stream "([\w/-]+)" at (\d+) to stream "([\w/-]+)" (finds it whole|is refused as a conflict)$"#
+)]
+pub async fn forking_is(w: &mut Mesh, from: String, at: u64, to: String, is: String) {
+    let r = fork_on(w, 0, (&from, at, &to), leader0_client::epoch_nanos()).await;
+    let r = r.unwrap_or_else(|e| panic!("{e:#}"));
+    match is.as_str() {
+        "finds it whole" => assert!(matches!(r, OwnerResp::Forked { whole: true, .. }), "{r:?}"),
+        _ => assert!(
+            matches!(
+                r,
+                OwnerResp::Refused {
+                    code: OwnerCode::Conflict,
+                    ..
+                }
+            ),
+            "{r:?}"
+        ),
+    }
 }

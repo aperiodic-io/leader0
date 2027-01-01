@@ -1,6 +1,5 @@
-"""Fuzz-style tests of every decoder of bytes from a node (as clients/c/fuzz has them): random bytes
-and mutations of the golden corpus never raise anything but this client's errors, and what
-reads re-encodes to what it read."""
+"""Fuzz-style tests of every decoder of bytes from a node: random bytes and mutations of the golden
+corpus never raise anything but this client's errors, and what reads re-encodes to what it read."""
 
 from __future__ import annotations
 

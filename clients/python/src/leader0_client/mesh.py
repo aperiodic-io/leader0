@@ -4,8 +4,8 @@ over to the next node with its very bytes, backing off after each round, till it
 R2, R4); a request that reached no node is NotSent and never makes an outcome unknown (R5); a
 refusal after an attempt that may have stored it is OutcomeUnknown (R3); quorums of
 n - min(n, 2) + 1 (R11); an owner's request whose node cannot be dialled goes to the next (R8).
-What each call does mirrors the C SDK's (clients/c/src/client.c) and the Go SDK's: the comments
-name the function."""
+What each call does mirrors the Go SDK's (clients/go/client.go), which mirrors the Rust SDK's: the
+comments name the function."""
 
 from __future__ import annotations
 
@@ -14,13 +14,14 @@ import contextlib
 import random
 import socket
 import ssl
-from collections.abc import Sequence
+import weakref
+from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 from . import codec
 from .codec import Cursor
-from .connection import Link, close_writer, read_frame, split_addr, text
+from .connection import Addr, Link, close_writer, read_frame, split_addr, text, within
 from .errors import (
     Closed,
     InvalidArgument,
@@ -37,6 +38,7 @@ from .errors import (
     Timeout,
     TransportError,
 )
+from .follow import Following, follows
 
 RPC_TIMEOUT = 1.5
 
@@ -53,13 +55,15 @@ def need_of(n: int) -> int:
 
 @dataclass
 class Tries:
-    """An append's attempts so far: whether one may have stored it, why the last did not settle
-    it, and whether its deadline passed unsettled."""
+    """An append's attempts so far: whether one may have stored it (only ever set, and after it the
+    append is never told refused, or not sent), why the last did not settle it, whether its
+    deadline passed unsettled, and the node it is tried at by itself, since when."""
 
     attempt: int = 0
     unknown: bool = False
     expired: bool = False
     last: Leader0Error | None = None
+    at: tuple[int, float] | None = None
 
 
 async def backoff(round_: int, deadline: float) -> None:
@@ -69,6 +73,9 @@ async def backoff(round_: int, deadline: float) -> None:
     d = d / 2 + random.uniform(0, d / 2)
     left = deadline - asyncio.get_running_loop().time()
     await asyncio.sleep(max(min(d, left), 0))
+
+
+T = TypeVar("T")
 
 
 class Mesh:
@@ -88,14 +95,18 @@ class Mesh:
         if isinstance(nodes, str) or not nodes:
             raise InvalidArgument("leader0: no nodes")
         self._addrs = [split_addr(a) for a in nodes]
+        self._all: list[Addr] = list(self._addrs)  # those learnt from others' answers after them
         self._token = token
         self.rpc_timeout = rpc_timeout
         self.append_deadline = append_deadline
         self._ca_file, self._server_name, self._ssl = ca_file, server_name, ssl_context
         self._links: list[Link | None] = [None] * len(self._addrs)
+        self._left: weakref.WeakSet[Link] = weakref.WeakSet()  # those kept for what waits on them only
         self._detours: dict[int, tuple[int, float]] = {}  # preferred node -> (node, until)
         self._locks = [asyncio.Lock() for _ in self._addrs]
         self._closed = False
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._follow = Following(self)
 
     @property
     def nodes(self) -> list[str]:
@@ -105,13 +116,22 @@ class Mesh:
         """Closes every connection of the client's: a request after it is :class:`Closed`. A
         producer's, a tail's and a feed's own connections are closed by their own ``close``."""
         self._closed = True
-        tasks = []
-        for i, link in enumerate(self._links):
+        for h in list(self._follow.homes):
+            h.end(Closed("leader0: client closed"))
+        tasks = [t for t in self._tasks if t.cancel()]
+        for link in (*self._links, *self._left):
             if link is not None:
                 link.close()
                 tasks.append(link.task)
-                self._links[i] = None
+        self._links = [None] * len(self._links)
         await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _spawn(self, c: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+        """Runs ``c`` beside the caller, until the client is closed."""
+        t = asyncio.get_running_loop().create_task(c)
+        self._tasks.add(t)
+        t.add_done_callback(self._tasks.discard)
+        return t
 
     def preferred(self, stream: str) -> int:
         """The node a stream's requests try first: xxh3(stream) % nodes, as every SDK picks it."""
@@ -121,8 +141,8 @@ class Mesh:
         if self._ssl is None:
             ctx = ssl.create_default_context(cafile=self._ca_file)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            # (as the C and Go SDKs check a node's chain: Python 3.13's strict X.509 checks also
-            # refuse a CA without a key usage extension, which they take)
+            # (as the Go SDK checks a node's chain: Python 3.13's strict X.509 checks also
+            # refuse a CA without a key usage extension, which it takes)
             ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
             self._ssl = ctx
         return self._ssl
@@ -133,7 +153,7 @@ class Mesh:
         request nothing: NotSent (or OldProtocol)."""
         if self._closed:
             raise Closed("leader0: client closed")
-        a = self._addrs[i]
+        a = self._all[i]
         loop = asyncio.get_running_loop()
         try:
             ctx = self._tls() if a.tls else None
@@ -147,7 +167,7 @@ class Mesh:
             raise NotSent(f"leader0: TLS to {a.text}: {e}") from None
         except asyncio.TimeoutError:
             raise NotSent(f"leader0: cannot connect to {a.text}: no answer in time") from None
-        except OSError as e:
+        except (OSError, UnicodeError) as e:  # (UnicodeError: a name that cannot be looked up)
             raise NotSent(f"leader0: cannot connect to {a.text}: {e}") from None
         sock = w.get_extra_info("socket")
         if sock is not None:
@@ -155,13 +175,16 @@ class Mesh:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
             w.write(codec.encode_frame(codec.K_HELLO, 1, codec.ctl_hello(self._token)))
-            kind, _, body = await asyncio.wait_for(read_frame(r), max(deadline - loop.time(), 0.001))
+            kind, _, body = await within(asyncio.ensure_future(read_frame(r)), max(deadline - loop.time(), 0.001))
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError, ProtocolError) as e:
             close_writer(w)
             why = "no answer in time" if isinstance(e, asyncio.TimeoutError) else "connection closed"
             raise NotSent(
                 f"leader0: hello to {a.text}: {why} (a token the node does not take closes the connection)"
             ) from None
+        except asyncio.CancelledError:
+            close_writer(w)
+            raise
         if kind == codec.K_ERROR:
             close_writer(w)
             raise NotSent(f"leader0: hello to {a.text} refused: {text(body)}")
@@ -174,48 +197,88 @@ class Mesh:
             )
         return r, w
 
-    async def _link(self, i: int, deadline: float) -> Link:
+    def _open(self, i: int) -> Link | None:
+        """Node i's connection, if it has one open."""
         link = self._links[i]
-        if link is not None and link.dead is None:
+        return link if link is not None and link.dead is None else None
+
+    async def _link(self, i: int, deadline: float) -> Link:
+        if (link := self._open(i)) is not None:
             return link
         async with self._locks[i]:
-            link = self._links[i]
-            if link is not None and link.dead is None:
+            if (link := self._open(i)) is not None:
                 return link
             r, w = await self._dial(i, deadline)
-            link = Link(r, w, self._addrs[i].text)
+            link = Link(r, w, self._all[i].text)
             self._links[i] = link
             return link
 
+    def _leave(self, i: int, link: Link) -> None:
+        """Sends no new request on a connection; what waits on it, a home's appends too, still may."""
+        if self._links[i] is link:
+            self._links[i] = None
+        self._left.add(link)
+        link.leave()
+
     def _drop(self, i: int, link: Link) -> None:
+        link.w.transport.abort()  # (a frozen node never reads what waits to be written)
         link.close()
         if self._links[i] is link:
             self._links[i] = None
 
-    async def _call(self, i: int, kind: int, body: bytes) -> tuple[int, bytes]:
+    async def _call(self, i: int, kind: int, body: bytes, t: Tries | None = None) -> tuple[int, bytes]:
         """One request to node i and its answer (``Client.call``); on any failure the link is
-        dropped, so a hung connection is not reused. NotSent: it was sent nothing."""
+        dropped, so a hung connection is not reused; but where nodes name their leader, producers'
+        homes may be on it: one that was heard since, or had not its whole time, is kept, and one
+        that was silent is closed only once nothing waits on it.
+        NotSent: it was sent nothing. ``t``: those of an append, which is told if this is given up
+        on once it was sent."""
         if self._closed:
             raise Closed("leader0: client closed")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.rpc_timeout
         link = await self._link(i, deadline)
-        name = self._addrs[i].text
+        name = self._all[i].text
+        sent, heard, f = loop.time(), link.heard, None
         try:
             f = link.start(kind, body)
-            await asyncio.wait_for(link.w.drain(), max(deadline - loop.time(), 0.001))
-            k, b = await asyncio.wait_for(f, max(deadline - loop.time(), 0.001))
+            k, b = await within(f, max(deadline - loop.time(), 0.001))
         except asyncio.TimeoutError:
-            self._drop(i, link)
+            silent = link.heard == heard and loop.time() - sent > 0.9 * self.rpc_timeout
+            if not self._follow.leads():
+                self._drop(i, link)
+            elif silent:
+                self._leave(i, link)
             raise Timeout(f"leader0: {name}: no answer in time") from None
         except (TransportError, OSError):
             self._drop(i, link)
             if self._closed:
-                raise Closed("leader0: client closed") from None
+                closed = Closed("leader0: client closed")
+                closed.sent = True
+                raise closed from None
             raise TransportError(f"leader0: {name}: connection closed") from None
+        except asyncio.CancelledError:
+            if t is not None:
+                t.unknown = True
+            raise
+        finally:
+            if f is not None and not (f.done() and not f.cancelled()):
+                link.forget(f)
         if k == codec.K_ERROR:
             raise RemoteError(f"leader0: remote error from {name}: {text(b)}")
         return k, b
+
+    async def _ask(self, i: int, req: bytes) -> dict[str, Any]:
+        """A control request to node i, and its answer."""
+        kind, b = await self._call(i, codec.K_CONTROL, req)
+        if kind != codec.K_CONTROL_RESP:
+            raise ProtocolError(f"leader0: {self._all[i].text}: an answer of frame kind {kind}")
+        d = codec.parse_json(b)
+        if not isinstance(d, dict):
+            raise ProtocolError(f"leader0: {self._all[i].text}: an answer that does not read")
+        if d.get("op") == "nodes":
+            self._follow.heard(follows(d) is not None)
+        return d
 
     async def _control(self, start: int, req: bytes) -> tuple[int, dict[str, Any]]:
         """A control request to the first node that answers, from ``start`` round-robin."""
@@ -224,13 +287,7 @@ class Mesh:
         for k in range(n):
             i = (start + k) % n
             try:
-                kind, b = await self._call(i, codec.K_CONTROL, req)
-                if kind != codec.K_CONTROL_RESP:
-                    raise ProtocolError(f"leader0: {self._addrs[i].text}: an answer of frame kind {kind}")
-                d = codec.parse_json(b)
-                if not isinstance(d, dict):
-                    raise ProtocolError(f"leader0: {self._addrs[i].text}: an answer that does not read")
-                return i, d
+                return i, await self._ask(i, req)
             except Closed:
                 raise
             except Leader0Error as e:
@@ -242,12 +299,14 @@ class Mesh:
     ) -> tuple[bool, Leader0Error | None]:
         """Takes an attempt's answer (``settle``): whether it settles the append, and its outcome."""
         if isinstance(err, (OldProtocol, Closed)):  # (a deployment to fix, or the client closed)
-            return True, OutcomeUnknown(f"{err}; an attempt before may have stored it") if t.unknown else err
+            maybe = t.unknown or (isinstance(err, Closed) and err.sent)
+            return True, OutcomeUnknown(f"{err}; an attempt may have stored it") if maybe else err
         if err is not None:
             t.unknown = t.unknown or not isinstance(err, NotSent)
             t.last = err
             return False, None
         if kind != codec.K_ACK or codec.ack_len(ack) != len(ack):
+            t.unknown = True  # (what the node did with it is not known)
             t.last = ProtocolError(f"leader0: bad ack (kind {kind}, {len(ack)} bytes)")
             return False, None
         s = ack[0] & ~codec.ACK_BY_ID
@@ -288,10 +347,15 @@ class Mesh:
         if home is None:
             home = node % n
             node = self._from(home)
+        if t.at is not None:  # (a wait for it was given up: it has the rest of its time there, then goes on)
+            node, since = t.at
+            if loop.time() - since >= self.rpc_timeout:
+                node, t.at = node + 1, None
+        t.at = t.at or (node, loop.time())
         while True:
             t.attempt += 1
             try:
-                kind, resp = await self._call(node % n, codec.K_APPEND, body)
+                kind, resp = await self._call(node % n, codec.K_APPEND, body, t)
                 settled, out = self._settle(t, None, kind, resp)
             except Leader0Error as e:
                 settled, out = self._settle(t, e)
@@ -309,6 +373,7 @@ class Mesh:
                     return OutcomeUnknown(msg)
                 return NotSent(f"leader0: append not sent: no node took it in {t.attempt} attempts: {t.last}")
             node = (node + 1) % n
+            t.at = node, loop.time()
             if t.attempt % n == 0:
                 await backoff(t.attempt // n, deadline)
 
@@ -320,9 +385,6 @@ class Mesh:
         as this client's indexes, the one asked first first; how many the stream has (0: no
         node said); whether they keep a dedup window; whether a node named one this client has. If
         none did, every node from start."""
-        n = len(self._addrs)
-        its: list[int] = []
-        total, dedup = 0, False
         try:
             asked, d = await self._control(start, codec.ctl_stream("nodes", stream))
         except Closed:
@@ -330,6 +392,13 @@ class Mesh:
         except Leader0Error:
             d = {}
             asked = start
+        return self._its(start, asked, d)
+
+    def _its(self, start: int, asked: int, d: dict[str, Any]) -> tuple[list[int], int, bool, bool]:
+        """``_readers``, as node ``asked`` answered ``d``."""
+        n = len(self._addrs)
+        its: list[int] = []
+        total, dedup = 0, False
         ns = d.get("nodes")
         if d.get("op") == "nodes" and isinstance(ns, list):
             total = len(ns)
@@ -424,12 +493,9 @@ class Mesh:
             except ProtocolError as e:
                 bad = e
                 continue
-            if best is None or g > gen:
-                best, gen = x, g
-            elif g == gen:  # (the join of one generation's: per writer log the further)
-                for w, ep, sq in x:
-                    if (w, ep) not in best or sq > best.get(w, ep):
-                        best.set(w, ep, sq)
+            # (the join of two of a group's positions: the higher generation's whole; of one, per
+            # writer log the further, in its normal form: Go's ``newestPosition``)
+            gen, best = codec.join_positions(g, x, g, x) if best is None else codec.join_positions(gen, best, g, x)
         if bad is not None:
             raise bad
         if answered == 0:

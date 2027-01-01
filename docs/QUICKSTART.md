@@ -7,10 +7,12 @@ and followed as it grows: with `curl`, with the `leader0` command, in TypeScript
 
 ## On your machine
 
-One command runs a node and its door in one process, with no config:
+One command runs a node and its door, with no config. The node is a process of its own, built
+beside the gateway, so build both first:
 
 ```sh
-cargo run --release -p leader0-gateway-community -- dev
+cargo build --release -p leader0-node-agents -p leader0-gateway-community
+target/release/leader0-gateway-community dev
 ```
 
 It prints what the rest of this page reads, and the viewer's link:
@@ -26,7 +28,8 @@ The key reaches the streams under dev/. The viewer: http://127.0.0.1:8080/ui
 
 Paste the two `export` lines into another shell. The key reaches the streams whose names start
 with `dev/`, and nothing else. A stream exists once something is appended to it. A restart serves
-the same key and keeps the streams, under `./.leader0`. The door listens on a loopback address
+the same key and keeps the streams, under `./.leader0`, where the node also writes its log
+(`node.log`). Ctrl-C drains the node and then ends. The door listens on a loopback address
 alone; `--http 0.0.0.0:8080 --listen` serves beyond the machine, and whoever reaches it with the
 key reads and writes the streams.
 
@@ -441,6 +444,16 @@ What `exclusive` does, what it keeps and what it does not: [LANGGRAPH.md](LANGGR
 ```sh
 cargo run --release -p leader0-gateway-community -- --config gateway.json
 ```
+
+By default the gateway reaches the nodes with `node_token` for every tenant. With
+`"forward_tokens": true` each tenant's requests reach them with the token or key the tenant
+presented, so the nodes check, count and limit each tenant themselves: give the node's config the
+same token, its prefixes and its `append_bytes_per_s`, and a tenant behind several gateways has one
+rate, through every door but Kafka's (`listen_kafka` is refused beside it). The gateway's own
+writes stay on `node_token`. `"node_tokens"` gives the gateway's jobs a token each (`node_token` if left out):
+`"shares"`, which share links' reads present (scope it in the node's config to read the streams
+tenants share, and a link reads nothing else), and `"redrive"`, which the MCP tasks' re-driver
+takes a task over with (scope it to the tenants' `mcp-tasks/` streams).
 
 The door stores long context a session re-sends once, where the stream's class on the node sets
 `"extents": true` (retention then keeps what a kept event needs). Set it only for streams that

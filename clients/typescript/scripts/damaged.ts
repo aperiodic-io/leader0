@@ -87,6 +87,7 @@ body.set(pcb, 4);
 add("a Batches body cut inside its batch", "batches", "a batch cut short", body.subarray(0, body.length - 3));
 add("a Batches body whose length claims more", "batches", "a claimed length past the bytes", u32(body, 0, pcb.length + 1));
 add("a Batches body with 2 bytes after it", "batches", "bytes after the batches", insert(body, body.length, Uint8Array.of(0, 0)));
+add("a Batches body of 2 bytes alone", "batches", "bytes that are no batch, not an empty answer", Uint8Array.of(0, 0));
 add("a Batches body of a damaged batch", "batches", "checksum", (() => { const v = body.slice(); v[10] ^= 1; return v; })());
 
 const timed = un(wire.timed_batches);
@@ -101,10 +102,10 @@ add("a frame of length 0", "frame_header", "shorter than kind and req_id", heade
 add("a frame of 16 MiB + 1", "frame_header", "longer than a frame may be", header((16 << 20) + 1));
 add("a frame of length 2^32-1", "frame_header", "longer than a frame may be", header(0xffffffff));
 
-const acks = un(wire.append_many_acks_11);
-add("acks of 3 appends for 2", "acks", "not one ack of 10 bytes for each append", acks, 3);
-add("acks cut by a byte", "acks", "not one ack of 10 bytes for each append", acks.subarray(0, 19), 2);
-add("acks with a byte after them", "acks", "not one ack of 10 bytes for each append", insert(acks, acks.length, Uint8Array.of(0)), 2);
+// (the layout before peer protocol 12, a bit for each node below 32: no node of the protocol spoken sends it)
+const old = un("0002050000000700000003010500000009000000");
+add("acks of the layout before peer protocol 12", "acks", "an ack not by id", old, 2);
+add("an ack of the layout before peer protocol 12", "acks", "an ack not by id", old.subarray(0, 10), 1);
 const byId = un(wire.append_many_acks);
 const one = byId.length / 2;
 add("acks by id of 3 appends for 2", "acks", "not one ack for each append", byId, 3);
@@ -116,7 +117,6 @@ add("an ack by id whose count claims a node less", "acks", "bytes after the ack"
 add("an ack by id with its ids out of order", "acks", "ids not in ascending order", u32(byId.subarray(0, one), 12, 41), 1);
 add("an ack by id with an id twice", "acks", "ids not in ascending order", u32(byId.subarray(0, one), 12, 40), 1);
 add("an ack by id of no status", "acks", "no status", (() => { const v = byId.slice(0, one); v[0] = 0x85; return v; })(), 1);
-add("an ack of no status", "acks", "no status", (() => { const v = acks.slice(0, 10); v[0] = 5; return v; })(), 1);
 
 const owner = Uint8Array.of(2, 0, 0, 0, 0x7b, 0x7d);
 add("an owner's answer cut before its head's length", "owner", "cut short", owner.subarray(0, 3));

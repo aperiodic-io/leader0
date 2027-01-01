@@ -151,7 +151,7 @@ func fakeNodeConn(c net.Conn) {
 		w.Write(body)
 		w.Flush()
 	}
-	ack := []byte{0, 1, 0, 0, 0, 0, 0, 0, 0, 0}
+	ack := []byte{ackByID, 1, 0, 0, 0, 0, 0, 0}
 	for {
 		var hdr [13]byte
 		if _, err := io.ReadFull(r, hdr[:]); err != nil {

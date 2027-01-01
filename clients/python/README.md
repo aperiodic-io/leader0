@@ -2,7 +2,7 @@
 
 A pure-Python client for [Leader0](https://github.com/aperiodic-io/leader0)'s native protocol. It
 speaks the nodes' binary wire over TCP or TLS, with the same batches, retry rules and errors as
-the Rust, Go and C SDKs, written natively: no C extension, no HTTP door, no Rust toolchain. It
+the Rust and Go SDKs, written natively: no C extension, no HTTP door, no Rust toolchain. It
 is asyncio first, with a blocking client of the same shape (`leader0_client.sync`). It needs
 Python 3.10 or later and is typed (`mypy --strict` clean).
 
@@ -73,7 +73,7 @@ with sync.Client(nodes, "my-token") as c:
 ## Layers
 
 The package follows [clients/ARCHITECTURE.md](../ARCHITECTURE.md), the one architecture every
-client of the native protocol shares (Rust, Go, C/C++, TypeScript, Python). Each layer is a
+client of the native protocol shares (Rust, Go, TypeScript, Python). Each layer is a
 module, and the rules (R1 to R17) and errors are named the same as in the other clients:
 
 | Module | Layer |
@@ -81,6 +81,7 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
 | `codec` (and `_xxh3`) | frames, batches, control JSON, owner frames, cursors, xxh3, dedup keys (R14, R16) |
 | `connection` | one socket to one node, requests matched to answers by id, a feed's frames queued |
 | `mesh` | routing (R17), a stream's nodes, the dial and its hello (R10), failover with backoff and the same bytes (R1 to R5), quorums (R11), an owner's request to the next node (R8) |
+| `follow` | a producer's home, and its moves to the leader a node names (R21) |
 | `producer` | a writer log's numbering and window, outcomes oldest first (R9) |
 | `reader` | consumers, cursors (R11, R12), tails (R13), follows |
 | `owner` | owned streams (R7, R8) |
@@ -95,22 +96,29 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
   (30 s). Reads ask the stream's nodes in the order a node lists them (`nodes`), starting with
   the one read last. A producer sends to a home node among the stream's nodes and fails over
   the same way.
+- **Following a leader.** Where the nodes say which leader they follow (R21), a producer starts at
+  the node that a node lists first. Its unanswered batches move, in their order and with the same
+  bytes, to the leader another node names once their own has been silent for about 75 ms, follows
+  nobody or is behind; and to the next node at once when the connection closes. This runs in the
+  client's event loop, also between `flush` and `sync`: a loop that is kept busy moves nothing.
 - **Connections.** There is one connection per node, opened on first use. Its requests are
   multiplexed by request id. It is dropped on any failure, so a hung connection is not reused.
   A producer, a tail and a feed each have connections of their own (close them with their own
-  `close`). `rpc_timeout` (1.5 s) bounds a request and a dial.
+  `close`). Where the nodes name a leader, producers share the client's, and one that a node is
+  still heard on is kept when a request on it fails; a silent one closes once nothing waits on it.
+  `rpc_timeout` (1.5 s) bounds a request and a dial.
 - **Errors.** Every error is a `Leader0Error` and follows the other SDKs' classification:
 
-  | Python | Go | C | Means |
-  |---|---|---|---|
-  | `Refused` (`reason`: `conflict`, `rejected`) | `ErrRefused` | `L0_REFUSED` | none of the batch is stored |
-  | `OwnerRefused` (a `Refused`; `reason`: `fenced`, `deleted`, `malformed`; `epoch`) | `*Refused` | `L0_REFUSED` + `l0_owner_refusal` | nothing stored |
-  | `Reclaim` (an `OwnerAnswer`) | `*OwnerAnswer` "reclaim" | `L0_REMOTE` + "reclaim" | the owner's node holds the claim no more: own again |
-  | `OutcomeUnknown` | `ErrOutcomeUnknown` | `L0_OUTCOME_UNKNOWN` | it may be stored; not sent again |
-  | `StillInFlight` (`sent`) | `ErrStillInFlight` | `L0_OUTCOME_UNKNOWN` (kept) | the oldest batch is unsettled at its deadline; kept and sent again by the next `flush` / `sync` |
-  | `NotSent` | `notSent` | `L0_IO`, never sent | no node could be dialled: the request did nothing |
-  | `OldProtocol` | `ErrOldProtocol` | `L0_OLD_PROTOCOL` | the node is older than this client takes |
-  | `Closed` | `ErrClosed` | `L0_CLOSED` | the client or feed is closed |
+  | Python | Go | Means |
+  |---|---|---|
+  | `Refused` (`reason`: `conflict`, `rejected`) | `ErrRefused` | none of the batch is stored |
+  | `OwnerRefused` (a `Refused`; `reason`: `fenced`, `deleted`, `malformed`; `epoch`) | `*Refused` | nothing stored |
+  | `Reclaim` (an `OwnerAnswer`) | `*OwnerAnswer` "reclaim" | the owner's node holds the claim no more: own again |
+  | `OutcomeUnknown` | `ErrOutcomeUnknown` | it may be stored; not sent again |
+  | `StillInFlight` (`sent`) | `ErrStillInFlight` | the oldest batch is unsettled at its deadline; kept and sent again by the next `flush` / `sync` |
+  | `NotSent` | `NotSent` | no node could be dialled: the request did nothing |
+  | `OldProtocol` | `ErrOldProtocol` | the node is older than this client takes |
+  | `Closed` | `ErrClosed` | the client or feed is closed |
 
   `TransportError` (sent, and the connection failed before its answer: it may have been
   applied; `NotSent` and `Timeout` are kinds of it), `ProtocolError` (bytes that do not read),
@@ -149,13 +157,13 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
 - **Threads.** A `Client` lives in one event loop. A `sync.Client` runs its own loop, so it
   belongs to one thread: give each thread its own client.
 - **TLS.** A `tls://host:port` node's certificate is checked against the system's CAs, or
-  `ca_file` / `ssl_context`, for the address's host or `server_name`. As with the C and Go SDKs,
+  `ca_file` / `ssl_context`, for the address's host or `server_name`. As with the Go SDK,
   a CA without a key-usage extension is accepted (Python 3.13's strict X.509 flag is cleared).
   Clients are known by their token, not by a certificate.
 
 ### Not here, compared with the Go SDK
 
-The C SDK does not have these either: a producer coalescing flushes into one batch while acks
+Not ported: a producer coalescing flushes into one batch while acks
 are out, a consumer's dedup window of the ids it delivered, folding a cursor of more than 1024
 writer logs (past 4096, a poll is refused), lz4 for writing (lz4 batches are read), and Go's
 `AppendWindow` of AppendMany frames per node.
@@ -203,6 +211,11 @@ pytest                                     # unit, property, fuzz, fake nodes; a
 LEADER0_NODE=../../target/release/leader0-node pytest   # and the acceptance scenarios
 LEADER0_NODE=../../target/release/leader0-node ./ci.sh  # what CI runs: lint, mypy, tests, coverage floor, wheel
 ```
+
+CI installs the dev dependencies from `ci-requirements-<version>.txt`, pinned per Python version so
+a dependency release cannot break every PR. To bump one, run
+`./ci-requirements.sh --upgrade-package <name>` (or `--upgrade` for all of them) and commit the
+regenerated files.
 
 - `test_conformance.py`: [clients/conformance](../conformance): every entry of `damaged.json`
   refused with `ProtocolError` and nothing else (R14), and the acceptance suite naming every

@@ -1,6 +1,6 @@
 [package]
 name = "leader0-wire"
-description = "Wire protocol, RPC framing, TLS transport, placement, chunking and low-level client shared by leader0-cluster and leader0-client"
+description = "Wire protocol, RPC framing, TLS transport, placement, chunking and low-level client shared by the nodes and leader0-client"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -11,11 +11,13 @@ keywords = ["streaming", "broker", "protocol"]
 categories = ["network-programming", "encoding"]
 
 [features]
-# The simulation's sockets (`transport`) and time (`clock::now`): dev-only, for `crates/cluster/tests/sim.rs`.
+# The simulation's sockets (`transport`) and time (`clock::now`): dev-only.
 sim = ["dep:turmoil"]
 # What a server of the protocol checks (`keys`, `serve`) and its `clock`, shared by the node and the doors in front of it.
 # Not part of the API that a client may build on: it may change in any minor version.
 serve = ["dep:ring"]
+# The sessions the codec's tests write, for the reader tests of crates that build on it.
+codec-sessions = ["dep:proptest"]
 
 [dependencies]
 turmoil = { version = "0.7.2", optional = true }
@@ -27,6 +29,7 @@ lz4_flex = { version = "0.13", default-features = false, features = ["std"] }
 zstd = { version = "0.14.4", default-features = false }
 parking_lot = "0.12"
 ring = { version = "0.17", optional = true }
+proptest = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["net", "io-util", "time", "rt", "sync", "macros"] }
@@ -36,6 +39,8 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
 proptest = "1"
+# (the codec props' hand-made frames carry zstd's checksum: XXH64's low 32 bits)
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 ring = "0.17"
 tempfile = "3"

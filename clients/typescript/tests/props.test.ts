@@ -12,7 +12,7 @@ import { epochNow, nextEpoch } from "../src/clock.ts";
 import { fencedAbove } from "../src/owner.ts";
 import { RefusedError } from "../src/errors.ts";
 import { crc32c } from "../src/crc32c.ts";
-import { Cursor } from "../src/cursor.ts";
+import { Cursor, joinPositions } from "../src/cursor.ts";
 import {
   ProtocolError,
   dedupKey,
@@ -375,7 +375,7 @@ test("props: a start at a time skips nothing logged since and reads nothing olde
   assert.equal(of(startAt([{ at: c(50), gaps: c(0), taken: c() }, { at: c(55), gaps: c(), taken: c() }])), 55);
 });
 
-test("props: frames round-trip their header; acks of both layouts split back, one an append", () => {
+test("props: frames round-trip their header; acks split back, one an append", () => {
   fc.assert(
     fc.property(fc.integer({ min: 0, max: 255 }), fc.integer({ min: 0, max: Number.MAX_SAFE_INTEGER }), bytes(100), (kind, id, body) => {
       const f = encodeFrame(kind, id, body);
@@ -384,13 +384,13 @@ test("props: frames round-trip their header; acks of both layouts split back, on
     params,
   );
   fc.assert(
-    fc.property(fc.array(fc.tuple(fc.nat(4), fc.boolean(), fc.uniqueArray(fc.nat(0xffffffff), { maxLength: 9 })), { maxLength: 9 }), fc.integer({ min: 1, max: 7 }), (acks, more) => {
-      const each = acks.map(([status, byId, ids]) => {
-        const b = new Uint8Array(byId ? 8 + 4 * ids.length : 10);
-        b[0] = byId ? 0x80 | status : status;
+    fc.property(fc.array(fc.tuple(fc.nat(4), fc.uniqueArray(fc.nat(0xffffffff), { maxLength: 9 })), { maxLength: 9 }), fc.integer({ min: 1, max: 7 }), (acks, more) => {
+      const each = acks.map(([status, ids]) => {
+        const b = new Uint8Array(8 + 4 * ids.length);
+        b[0] = 0x80 | status;
         const v = new DataView(b.buffer);
-        if (byId) v.setUint16(6, ids.length, true);
-        if (byId) ids.sort((x, y) => x - y).forEach((id, i) => v.setUint32(8 + 4 * i, id, true));
+        v.setUint16(6, ids.length, true);
+        ids.sort((x, y) => x - y).forEach((id, i) => v.setUint32(8 + 4 * i, id, true));
         return b;
       });
       const all = new Uint8Array(Buffer.concat(each));
@@ -453,7 +453,7 @@ test("props: a dedup id travels as itself up to 1024 bytes, a longer one as its 
   );
 });
 
-test("xxh3-64 and -128 at a length of each of their branches, as the C client's port of the reference", () => {
+test("xxh3-64 and -128 at a length of each of their branches, as the reference computes them", () => {
   const vs = JSON.parse(readFileSync(new URL("./xxh3_vectors.json", import.meta.url), "utf8")) as { len: number; h64: string; lo: string; hi: string }[];
   const buf = new Uint8Array(3000).map((_, i) => (i * 31 + Math.floor(i / 7)) & 0xff);
   for (const v of vs) {
@@ -481,4 +481,48 @@ test("props: an event that cannot be encoded is refused before anything is sent"
   assert.throws(() => encodeBatch("s", "w", 1n, 0n, Array(65537).fill(ok)), /65537 events/);
   assert.throws(() => encodeBatch("s", "w", -1n, 0n, [ok]), RangeError);
   assert.throws(() => encodeBatch("s", "w", 1n, 0n, [{ timeUs: 1n, payload: new Uint8Array(33 << 20) }], Codec.Zstd), /too large/);
+});
+
+// The join of two of a group's positions (`joinPositions`; the Resume model's rule A, `ResumeLogs`'
+// `LogFloor`, crates/models/src/consumers.rs; crates/wire/src/cursor.rs `join_positions`), against a
+// reference: where a cursor reads a log is its entry, else "for good" below a later epoch's fold mark.
+const FOLDED = 2n ** 64n - 1n;
+const readsAt = (c: Cursor, w: string, e: bigint): bigint => {
+  const named = c.get(w, e);
+  if (named !== undefined) return named;
+  return c.entries().some((x) => x.writer === w && x.epoch > e && x.seq === FOLDED) ? FOLDED : 0n;
+};
+const smallCursor = fc
+  .array(fc.tuple(fc.constantFrom("a", "b"), fc.integer({ min: 1, max: 4 }), fc.constantFrom(0n, 1n, 5n, FOLDED)), { maxLength: 8 })
+  .map((es) => new Cursor(es.map(([writer, epoch, seq]) => ({ writer, epoch: BigInt(epoch), seq }))));
+// (every log the cursors could name, and epochs on either side: one neither names must not turn read)
+const logs = ["a", "b", "c"].flatMap((w) => [0n, 1n, 2n, 3n, 4n, 5n, FOLDED].map((e) => [w, e] as const));
+
+test("props: a group's positions join to the further each reads per log, in the same form whatever the order", () => {
+  fc.assert(
+    fc.property(smallCursor, smallCursor, smallCursor, fc.constantFrom(0n, 1n), fc.constantFrom(0n, 1n), (a, b, c, ga, gb) => {
+      const ab = joinPositions(ga, a, gb, b);
+      const ba = joinPositions(gb, b, ga, a);
+      assert.equal(ab.generation, ga > gb ? ga : gb);
+      assert.deepEqual(ab.cursor.toJSON().sort(), ba.cursor.toJSON().sort());
+      const reads = ga === gb ? (w: string, e: bigint) => { const x = readsAt(a, w, e), y = readsAt(b, w, e); return x > y ? x : y; } : (w: string, e: bigint) => readsAt(ga > gb ? a : b, w, e);
+      for (const [w, e] of logs) assert.equal(readsAt(ab.cursor, w, e), reads(w, e), `${w}/${e}`);
+      // (idempotent, and associative in what it reads)
+      const again = joinPositions(ab.generation, ab.cursor, ab.generation, ab.cursor);
+      assert.deepEqual(again.cursor.toJSON().sort(), ab.cursor.toJSON().sort());
+      const left = joinPositions(0n, joinPositions(0n, a, 0n, b).cursor, 0n, c).cursor;
+      const right = joinPositions(0n, a, 0n, joinPositions(0n, b, 0n, c).cursor).cursor;
+      assert.deepEqual(left.toJSON().sort(), right.toJSON().sort());
+    }),
+    params,
+  );
+});
+
+test("a position that a fold left out does not come back from an answer that names the log", () => {
+  const folded = new Cursor().set("w", 2n, FOLDED);
+  const old = new Cursor().set("w", 1n, 5n);
+  assert.deepEqual(joinPositions(0n, folded, 0n, old).cursor.toJSON(), [["w", "2", FOLDED.toString()]]);
+  // (the higher generation's is its whole, in its normal form: a fold's lower marks are said by the top one)
+  const both = new Cursor().set("w", 1n, FOLDED).set("w", 2n, FOLDED);
+  assert.deepEqual(joinPositions(1n, both, 0n, old), { generation: 1n, cursor: folded });
 });

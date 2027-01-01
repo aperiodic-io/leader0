@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc a7cf729c093c8f563772d78c39c1e47db738e1ac7cea61228ba7cbdbaa92911d # shrinks to steps = [Mixed(1, 2), Append(0, 0, [0], false), Drop(0, None), Apply(2), Apply(1), Append(1, 0, [2], false)]
+cc a65bb3104c6499133b532a701aa128ca6225b3394e62da7fcca940ae77f490be # shrinks to steps = [Append(0, 0, [0], false), Append(0, 0, [0], false), Apply(2), Append(1, 0, [2], false), Mixed(1, 1), Apply(2), Append(1, 0, [2], false)]
+cc 20ef5c2b5dd26f3b69bab0e3824b5d09f3f987bdeb295e362d1c192d2bdbf525 # shrinks to steps = [Drop(0, Some(1)), Append(0, 0, [0], No), Append(0, 0, [0], No), Append(1, 0, [1], Leaves), Apply(2), Append(1, 0, [0], Fills), Apply(3), Append(1, 0, [1], No)]

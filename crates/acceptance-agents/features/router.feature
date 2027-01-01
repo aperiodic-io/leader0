@@ -19,3 +19,10 @@ Feature: The trace router delivers a tenant's spans to its destination
     When the trace router delivers tenant "acme"'s spans to a destination that answers 503 to its first 0 sends
     Then the destination takes the 3 spans, in order
     And the destination's dead letters for tenant "acme" are the event that does not decode alone
+
+  Scenario: Spans whose commit goes unanswered are counted as delivered, once
+    Given a 1-node cluster with 1 MiB segments
+    And the route stream of tenant "acme" holds 3 spans
+    When the trace router delivers tenant "acme"'s spans to a destination, and the node is frozen for 3 seconds as it takes them
+    Then the router counts the 3 spans as delivered, once
+    And the destination takes the 3 spans, in order

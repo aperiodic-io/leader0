@@ -80,17 +80,17 @@ answers nothing, and the connection waits for the append. The listener's streams
 give the cluster's list an owned class for them (`"owned": {"acme/kafka/*": true}`,
 docs/ARCHITECTURE.md), and each is claimed by a majority, so a topic is created and produced
 to with a node down. Without one, a stream no owner has held needs every one of its nodes for
-its first claim (the fence-set rule): the listener claims each partition when it creates its
-topic (`Tenant::claim_partitions`), and a partition whose claim failed then, and the offsets
-and producer-id streams at their first use, fail with a node down (`KAFKA_STORAGE_ERROR`)
-until it is back.
+its first claim (the fence-set rule): the listener claims each stream at its first use (a
+partition at its first produce or read, the offsets and producer-id streams at theirs), and a stream
+whose claim fails with a node down fails with `KAFKA_STORAGE_ERROR` until it is back.
 A connection's Produce requests are served together, up to 16 read ahead, and answered in the
 order they came (the listener reads the next while the earlier are stored; any other request
 waits for those before it). A request's partitions are stored together, and the batches that
 arrive for a partition while its append is in flight are stored as one append, in the order
 they came, each answered once that append is acknowledged by a majority: a partition has one
 append in flight at a time, as before. A partition's record set over 4 MiB,
-on the wire or decompressed, is refused (`MESSAGE_TOO_LARGE`); gzip, snappy (raw and xerial),
+on the wire or decompressed, or over what the node takes (a little under half its
+`segment_size`), is refused (`MESSAGE_TOO_LARGE`); gzip, snappy (raw and xerial),
 lz4 and zstd are read. Fetch answers uncompressed batches, and at least one record past a
 partition's `max_bytes` (KIP-74). There are no fetch sessions (KIP-227): every partition is
 answered every time.

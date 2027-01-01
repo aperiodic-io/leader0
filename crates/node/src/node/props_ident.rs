@@ -12,9 +12,9 @@ proptest! {
             (c.audit, c.control) = (true, true);
             let node = LocalNode::open(c).await.unwrap();
             let w = Need::Write("acme/_audit");
-            prop_assert!(node.permit(Ident::Peer(id, inc), w).is_ok());
-            prop_assert!(node.permit(Ident::Client, w).is_err());
-            prop_assert!(node.permit(Ident::Peer(id, inc), Need::Write("acme/x")).is_ok());
+            prop_assert!(node.allow(Ident::Peer(id, inc), w).is_ok());
+            prop_assert!(node.allow(Ident::Client, w).is_err());
+            prop_assert!(node.allow(Ident::Peer(id, inc), Need::Write("acme/x")).is_ok());
             Ok(())
         })?;
     }

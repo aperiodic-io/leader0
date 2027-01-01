@@ -3,72 +3,7 @@
 use super::*;
 use crate::addon::Addon;
 
-/// The metrics port while the node recovers (`Node::start`): a thread of its own, as the
-/// recovery keeps the node's.
-pub struct Recovering {
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: std::thread::JoinHandle<std::net::TcpListener>,
-}
-
-impl Recovering {
-    pub fn listen(addr: SocketAddr, rec: Arc<Recovery>) -> Result<Recovering> {
-        let l =
-            std::net::TcpListener::bind(addr).with_context(|| format!("bind metrics {addr}"))?;
-        l.set_nonblocking(true)?;
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stopped = stop.clone();
-        let thread = std::thread::spawn(move || {
-            while !stopped.load(std::sync::atomic::Ordering::Acquire) {
-                match l.accept() {
-                    Ok((s, _)) => {
-                        if let Err(e) = Recovering::answer(s, &rec) {
-                            tracing::debug!("metrics request: {e}");
-                        }
-                    }
-                    // (nobody asks: look again shortly, and whether the node is open)
-                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
-                }
-            }
-            l
-        });
-        Ok(Recovering { stop, thread })
-    }
-
-    /// `/live`: alive. Anything else (`/health`, `/metrics`): not serving yet. Both say how
-    /// far the recovery is.
-    fn answer(mut s: std::net::TcpStream, rec: &Recovery) -> Result<()> {
-        use std::io::{Read, Write};
-        s.set_nonblocking(false)?;
-        // (a client that sends nothing, or a byte at a time, does not keep the port from the
-        // others: the probes are answered one at a time)
-        let end = crate::clock::now() + Duration::from_millis(500);
-        let mut buf = [0u8; 2048];
-        let mut n = 0;
-        while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-            anyhow::ensure!(n < buf.len(), "request too large");
-            let left = end.saturating_duration_since(crate::clock::now());
-            anyhow::ensure!(!left.is_zero(), "request too slow");
-            s.set_read_timeout(Some(left))?;
-            let k = s.read(&mut buf[n..])?;
-            anyhow::ensure!(k > 0, "closed");
-            n += k;
-        }
-        let path = std::str::from_utf8(&buf[..n])?.split(' ').nth(1);
-        let code = match path {
-            Some("/live") => "200 OK",
-            _ => UNAVAILABLE,
-        };
-        let at = rec.status().unwrap_or_else(|| "starting".into());
-        s.write_all(http_answer(code, &format!("recovering: {at}\n")).as_bytes())?;
-        Ok(())
-    }
-
-    /// Ends the thread: the listener, for the node to answer on.
-    pub fn stop(self) -> std::net::TcpListener {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        self.thread.join().expect("the recovering thread")
-    }
-}
+pub use leader0_export::recovery::Recovering;
 
 /// Core's node (`LocalNode<NoAddon>`): its constructors, each the `*_as` of a build with an
 /// addon (`addon::Addon`), named alike for `LocalNode::open(..)` to infer it.
@@ -119,28 +54,21 @@ impl<A: Addon> LocalNode<A> {
         Ok(node)
     }
 
-    /// A restore's batches (`Archive::restore`): those of this node's streams go to its log
+    /// A restore's batches go to its log
     /// as a repair's do, each under its identity (one of a deleted stream is refused, a
     /// delete's record deletes: `durable`). Of each: whether this node holds it now, or
     /// `Err` of what it holds under the batch's identity with other bytes.
     pub async fn take(&self, batches: &[Batch]) -> Result<Vec<Result<bool, String>>> {
-        let mine = |b: &&Batch| self.holds(&b.id.log.stream);
         // (together: one group commit, not one each)
         // (unfenced, as repair: a restore puts back every epoch of a writer, in any order)
-        let stored = (batches.iter().filter(mine)).map(|b| self.store_unexpired(b, false));
-        let mut stored = futures::future::join_all(stored).await.into_iter();
+        let stored = batches.iter().map(|b| self.store_unexpired(b, false));
         let mut held = vec![];
-        for b in batches {
-            held.push(
-                match mine(&b)
-                    .then(|| stored.next().expect("one each"))
-                    .transpose()?
-                {
-                    Some(Ok(Local::Stored | Local::Duplicate)) => Ok(true),
-                    Some(Ok(Local::Conflict(e))) => Err(e),
-                    Some(Err(_) | Ok(Local::Expired(_) | Local::Closed(_))) | None => Ok(false),
-                },
-            );
+        for stored in futures::future::join_all(stored).await {
+            held.push(match stored? {
+                Ok(Local::Stored | Local::Duplicate) => Ok(true),
+                Ok(Local::Conflict(e)) => Err(e),
+                Err(_) | Ok(Local::Expired(_) | Local::Closed(_)) => Ok(false),
+            });
         }
         Ok(held)
     }
@@ -306,7 +234,7 @@ impl<A: Addon> LocalNode<A> {
             tracing::warn!("{w}");
         }
         #[cfg(feature = "export")]
-        if let Some(w) = crate::export::ids::short_logs(&cfg) {
+        if let Some(w) = crate::export_host::short_logs(&cfg) {
             tracing::warn!("{w}");
         }
         let _ = cfg.spare_fill_warning().inspect(|w| tracing::warn!("{w}"));
@@ -332,19 +260,10 @@ impl<A: Addon> LocalNode<A> {
             cfg.tokens.is_empty() || cfg.peer_token.is_some(),
             "scoped tokens need a peers' token (peer_token): the unscoped token would make a peer"
         );
-        if let Some(k) = &cfg.node_key {
-            crate::node_key::NodeKey::parse(k)?;
-        }
         anyhow::ensure!(
-            !cfg.require_node_keys || cfg.node_key.is_some(),
-            "require_node_keys without a node_key: this node's peers would refuse it"
+            cfg.node_key.is_none() && !cfg.require_node_keys,
+            "node_key and require_node_keys: this node has no peers"
         );
-        if cfg.node_key.is_some() && !cfg.require_node_keys {
-            tracing::warn!(
-                "node_key without require_node_keys: a node with no key in the list of nodes is \
-                 still taken by the peers' token, and none is revoked"
-            );
-        }
         // a scoped token that is also the unscoped or the peer token would not be confined
         let mut all = vec![&cfg.token];
         all.extend(&cfg.peer_token);
@@ -434,13 +353,12 @@ impl<A: Addon> LocalNode<A> {
         }
         let store = Arc::new(Store::open_with(wal.reader.clone(), db, &rec)?);
         // the streams' retention floors of a node before the streams database: no release
-        // kept since writes the file, and a rebuild without it would bring back what they forgot
+        // kept since writes the file, and a start without it would bring back what they forgot
         let p = cfg.data_dir.join("floors");
-        if rebuilt && p.exists() {
+        if p.exists() {
             bail!(
-                "{}: retention floors of format 1 (PCF1), of a node before the streams database: \
-                 this node no longer reads them; remove the file to rebuild from the log, and what \
-                 the streams' retention forgot comes back until it runs again",
+                "{}: retention floors of format 1 (PCF1), of a node before the streams database, \
+                 which this release does not read: start on an empty data directory",
                 p.display()
             );
         }
@@ -576,9 +494,8 @@ impl<A: Addon> LocalNode<A> {
                 }
             }
         }
-        // this boot, on disk before any peer follows it
+        // what recovery found, on disk before any request
         let incarnation = rand::random::<u64>().max(1);
-        store.boot(incarnation, wal.reader.next_lsn());
         let p = store.begin_checkpoint();
         let synced = wal.sync().await.map(|_| ());
         store.end_checkpoint(p, synced)?;
@@ -644,7 +561,6 @@ impl<A: Addon> LocalNode<A> {
             trimmed: Default::default(),
             deletes: AtomicU64::new(0),
             admitted: [(); 2].map(|()| Meter::new(cfg.inflight_bytes)),
-            peer_answers: peer_answers::PeerAnswers::new(cfg.peer_answer_bytes()),
             cfg,
             store,
             wal,
@@ -653,7 +569,6 @@ impl<A: Addon> LocalNode<A> {
             listeners: Default::default(),
             stopped: Default::default(),
             draining: Default::default(),
-            rekeyed: Default::default(),
             inflight: Semaphore::new(16_384),
             admin: Arc::new(Semaphore::new(ADMIN_READS)),
 
@@ -703,13 +618,10 @@ impl<A: Addon> LocalNode<A> {
             append_frames: AtomicU64::new(0),
             connections: Default::default(),
             retention_seconds: Histogram::new(SECONDS),
-            ext: Default::default(),
             cluster,
             owned,
             held: Default::default(),
             committed: parking_lot::Mutex::new(committed),
-            contested: Default::default(),
-            hidden: AtomicUsize::new(0),
             owner_local: Default::default(),
             plain_gates: std::array::from_fn(|_| tokio::sync::RwLock::new(())),
             owned_fences: parking_lot::RwLock::new(owned_fences),

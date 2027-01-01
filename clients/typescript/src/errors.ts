@@ -1,15 +1,15 @@
-// The client's errors. Each has a `code` naming the C client's status for it (L0_REFUSED, ...),
+// The client's errors. Each has a `code`, a stable status name (L0_REFUSED, ...),
 // and its class is the taxonomy's (clients/ARCHITECTURE.md), named as the other clients name it:
 //
-//   RefusedError         Go ErrRefused and *Refused, Rust Error::append_refused() and refused(), C L0_REFUSED
+//   RefusedError         Go ErrRefused and *Refused, Rust Error::append_refused() and refused()
 //   ReclaimError         Go *OwnerAnswer{reclaim}, Rust Error::reclaim()
-//   OutcomeUnknownError  Go ErrOutcomeUnknown, Rust Error::outcome_unknown(), C L0_OUTCOME_UNKNOWN
+//   OutcomeUnknownError  Go ErrOutcomeUnknown, Rust Error::outcome_unknown()
 //   StillInFlightError   Go ErrStillInFlight (a producer's oldest batch, kept and sent again)
-//   NotSentError         Rust leader0_wire NotSent, Go's notSent: the request reached no node
-//   OldProtocolError     Go ErrOldProtocol, C L0_OLD_PROTOCOL
-//   ClosedError          Go ErrClosed, C L0_CLOSED
+//   NotSentError         Rust Error::not_sent(), Go's NotSent: the request reached no node
+//   OldProtocolError     Go ErrOldProtocol
+//   ClosedError          Go ErrClosed
 
-/** A status code as the C client names it. */
+/** A status code: what kind of failure an error is, as a stable name. */
 export type Code =
   | "L0_INVALID"
   | "L0_IO"
@@ -59,6 +59,8 @@ export class NotSentError extends TransportError {}
 
 /** No answer in time (`rpcTimeoutMs`): the request may have been applied. A kind of Transport. */
 export class TimeoutError extends TransportError {
+  /** Whether its node was heard on the connection meanwhile. */
+  heard = false;
   constructor(message: string) {
     super(message, undefined, "L0_TIMEOUT");
   }
@@ -163,12 +165,13 @@ export class UnsupportedError extends Leader0Error {
 
 /** A request after close, or of a tail or a feed after its end. */
 export class ClosedError extends Leader0Error {
-  constructor(message = "leader0: client closed") {
-    super("L0_CLOSED", message);
+  /** `cause`: how a request that was sent ended with the client. */
+  constructor(message = "leader0: client closed", options?: { cause?: unknown }) {
+    super("L0_CLOSED", message, options);
   }
 }
 
 /** Whether a request's failure says it reached no node (sent nothing). */
 export function notSent(e: unknown): boolean {
-  return e instanceof NotSentError || e instanceof OldProtocolError;
+  return e instanceof NotSentError || e instanceof OldProtocolError || (e instanceof ClosedError && e.cause === undefined);
 }

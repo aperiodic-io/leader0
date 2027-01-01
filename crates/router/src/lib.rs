@@ -414,13 +414,17 @@ pub const TIMING: Timing = Timing {
     idle: Duration::from_millis(200),
 };
 
+/// Refusals of one commit after which its worker starts again: some five minutes of them.
+const REFUSALS: u32 = 150;
+
 /// A worker's lease (`lease`): it owns the lease stream, and a task of its own appends a
 /// heartbeat every `renew` for as long as it is held, whatever the worker waits on (a slow
 /// destination, a backoff, a lease renewed between sends lapsed under them).
 // Limitation: a heartbeat an event, kept as long as the route class keeps `_route/`; a
 // compacted lease stream if that grows
 struct Lease {
-    owner: Arc<tokio::sync::Mutex<leader0_client::owned::Owner>>,
+    /// The owner, and whether its heartbeats go on.
+    owner: Arc<tokio::sync::Mutex<(leader0_client::owned::Owner, bool)>>,
     renewing: tokio::task::JoinHandle<()>,
 }
 
@@ -459,15 +463,17 @@ impl Lease {
             owner
                 .append(&[(leader0_client::now_ms() * 1000, b"")])
                 .await?;
-            let owner = Arc::new(tokio::sync::Mutex::new(owner));
-            // (a heartbeat refused ends the task: the lease then lapses, and `held` says so
-            // once another takes it)
+            let owner = Arc::new(tokio::sync::Mutex::new((owner, true)));
+            // (a heartbeat refused or not answered ends the task: the lease then lapses, and
+            // `held` says so)
             let (o, renew) = (owner.clone(), t.renew);
             let renewing = tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(renew).await;
                     let now = leader0_client::now_ms() * 1000;
-                    if o.lock().await.append(&[(now, b"")]).await.is_err() {
+                    let mut o = o.lock().await;
+                    if o.0.append(&[(now, b"")]).await.is_err() {
+                        o.1 = false;
                         return;
                     }
                 }
@@ -476,12 +482,18 @@ impl Lease {
         }
     }
 
-    /// An error if another worker took it: its holder stops before its next send.
+    /// Whether another worker is known to have taken it: not if no node says.
+    async fn lost(&self) -> bool {
+        matches!(self.owner.lock().await.0.current().await, Ok(false))
+    }
+
+    /// An error if another worker took it: its holder stops before its next send. And if its
+    /// heartbeats ended (one was not answered): another takes it soon, maybe in mid-send.
     async fn held(&self) -> Result<()> {
-        ensure!(
-            self.owner.lock().await.current().await?,
-            "the lease was taken over"
-        );
+        // (one on its way holds the lock: its answer is waited for)
+        let owner = self.owner.lock().await;
+        ensure!(owner.1, "the lease is not renewed");
+        ensure!(owner.0.current().await?, "the lease was taken over");
         Ok(())
     }
 }
@@ -560,7 +572,8 @@ pub fn http(allow_private: bool) -> Result<reqwest::Client> {
 
 impl Worker {
     /// Runs until the process ends: takes the lease, delivers, and on any failure (the lease
-    /// lost, a node's) starts again from the group's committed position.
+    /// lost, a node's) starts again from the group's committed position; a commit not answered
+    /// is asked for again first.
     pub async fn run(self) {
         loop {
             if let Err(e) = self.deliver().await {
@@ -636,9 +649,27 @@ impl Worker {
                 p.sync().await.context("a dead letter")?;
             }
             // (`commit_after`)
-            c.commit().await?;
+            // (`ask_again`: one whose answer is lost may have landed, and a worker that started
+            // again would pass by a batch it never counted. The same commit again changes nothing)
+            let mut refused = 0;
+            while let Err(e) = c.commit().await {
+                // (a node's answer may be so for good, whatever is asked. Not silence, nor one that
+                // does not know: its peers are down, and the commit may have landed)
+                refused += (e.downcast_ref::<leader0_wire::rpc::Remote>())
+                    .is_some_and(|e| !e.0.contains("status: Unknown"))
+                    as u32;
+                if refused >= REFUSALS {
+                    return Err(e.into());
+                }
+                let (prefix, dest, shard) = (&self.prefix, &self.dest, self.shard);
+                tracing::warn!("router: {prefix}/{dest}/{shard} commits again: {e:#}");
+                held.behind(oldest);
+                tokio::time::sleep(t.renew).await;
+                ensure!(!lease.lost().await, "the lease was taken over");
+            }
             // (counted once committed past: a batch sent again after a crash before its commit
-            // is counted again, as it was delivered again)
+            // is counted again, as it was delivered again. Not counted: one whose commit landed
+            // and whose worker was gone, lost its lease or gave up before a node said so)
             let bad = bad.len() as u64;
             let count = |outcome, n| self.metrics.count(&self.prefix, &self.dest, outcome, n);
             count("filtered", all.saturating_sub(bad + sent));
@@ -882,7 +913,7 @@ impl Metrics {
         family(
             "leader0_router_lag_seconds",
             "gauge",
-            "Age of the oldest span not yet delivered, of the shards this gateway holds",
+            "Age of the oldest span not yet delivered and committed, of the shards this gateway holds",
             &|l, r, o| {
                 let ms = r.lag_ms.values().max().copied().unwrap_or(0);
                 let _ = writeln!(o, "{l}}} {}", ms as f64 / 1000.0);
@@ -1072,6 +1103,23 @@ mod props {
         let mut own = acme(url("http://127.0.0.1:4318/v1/traces"));
         own["allow_private"] = true.into();
         assert!(Config::of(&own).is_ok());
+    }
+
+    /// Why: an operator writes the keys that docs/TRACE-ROUTER.md names, and a config with a key
+    /// that is not known stops the start.
+    #[test]
+    fn a_destination_s_documented_keys_are_read() {
+        let cfg = Config::of(&acme(serde_json::json!({
+            "otlp_http": "https://c.example/", "headers": {"a": "b"}, "batch": {"max_bytes": 6},
+            "retry": {"max_attempts": 3, "max_backoff_ms": 4, "timeout_ms": 5},
+        })));
+        let d = &cfg.unwrap().prefixes["acme"].destinations["d"];
+        let retry = Retry {
+            max_attempts: 3,
+            max_backoff_ms: 4,
+            timeout_ms: 5,
+        };
+        assert_eq!((d.retry, d.batch.max_bytes), (retry, 6));
     }
 
     /// Why: what an operator leaves out of a destination is what the doc says
@@ -1370,8 +1418,8 @@ mod props {
 #[cfg(test)]
 mod model {
     use super::*;
-    use leader0_gateway::testkit::{Node, one_node};
     use leader0_otlp::Span;
+    use leader0_testkit::Node;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1461,14 +1509,19 @@ mod model {
         idle: Duration::from_millis(20),
     };
 
-    async fn node(dir: &std::path::Path) -> (Arc<Node>, Client) {
-        let (_held, at) = leader0_node::test_util::reserve();
-        let mut cfg = one_node(dir);
-        cfg.listen_tcp = Some(at);
-        let node = Node::open_as(cfg).await.unwrap();
-        node.spawn_listeners().await.unwrap();
-        let client = Client::connect(&[format!("tcp://{at}")], "tok").unwrap();
+    async fn node() -> (Node, Client) {
+        let node = leader0_testkit::node().start().await;
+        let client = node.client();
         (node, client)
+    }
+
+    /// An address of this machine that nothing listens at, while the socket is held.
+    fn reserve() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.set_reuseaddr(true).unwrap();
+        s.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let at = s.local_addr().unwrap();
+        (s, at)
     }
 
     fn worker(client: &Client, dest: &str, url: &str, retry: Retry) -> Worker {
@@ -1554,7 +1607,7 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn each_destination_gets_every_span_and_a_failing_one_holds_only_itself() {
         let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (a, url_a) = destination(&[503, 503]).await;
         let (b, url_b) = destination(&[]).await;
         let secrets = dir.path().join("secrets.json");
@@ -1648,8 +1701,7 @@ mod model {
     /// passed, its position committed, nothing sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn routes_send_each_destination_its_spans_redacted_as_they_say() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (a, url_a) = destination(&[]).await;
         let (b, url_b) = destination(&[]).await;
         let routes: Vec<transform::Route> = serde_json::from_value(serde_json::json!([
@@ -1732,10 +1784,9 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_gateway_s_router_serves_its_metrics_and_bills_what_it_delivers() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
-        let (_held, at) = leader0_node::test_util::reserve();
+        let (_held, at) = reserve();
         let router = serde_json::json!({"shards": 1, "allow_private": true,
             "listen_metrics": at.to_string(),
             "prefixes": {"acme": {"destinations": {"d": {"otlp_http": url}}}}});
@@ -1778,8 +1829,7 @@ mod model {
     /// which a worker that stops holds no more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lag_is_the_oldest_undelivered_span_s_age_and_a_stopped_worker_holds_no_lease() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
         let w = worker(&client, "d", &url, Retry::default());
         let metrics = w.metrics.clone();
@@ -1814,8 +1864,7 @@ mod model {
     /// first send: a destination down for ten minutes showed as fresh.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_lag_grows_while_a_batch_is_retried() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (_d, url) = destination(&[500; 1000]).await;
         let retry = Retry {
             max_attempts: 1000,
@@ -1869,6 +1918,231 @@ mod model {
         assert_eq!(d.spans(), ids(1..=1));
     }
 
+    /// What becomes of a request on its way (`by_way_of`).
+    enum Way {
+        Answered,
+        /// It lands, and its answer is lost.
+        Unanswered,
+        Lost,
+        Refused(String),
+    }
+
+    /// A client of the node that `direct` reaches, by way of one that asks `way` of each request.
+    async fn by_way_of(
+        direct: &Client,
+        way: impl Fn(&leader0_wire::proto::Frame) -> Way + Send + Sync + 'static,
+    ) -> Client {
+        use leader0_wire::proto::{Frame, Kind, PEER_PROTOCOL};
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("tcp://{}", l.local_addr().unwrap());
+        let (mc, way) = (direct.mesh().clone(), Arc::new(way));
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let (mc, way) = (mc.clone(), way.clone());
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut c, &mut buf).await {
+                        let (way, id) = (way(&f), f.req_id);
+                        let ack = PEER_PROTOCOL.to_le_bytes().to_vec();
+                        let mut out = match (f.kind, &way) {
+                            (_, Way::Lost) => continue,
+                            (_, Way::Refused(why)) => {
+                                Frame::new(Kind::Error, 0, why.clone().into())
+                            }
+                            (Kind::Hello, _) => Frame::new(Kind::Ack, 0, ack.into()),
+                            (k, _) => mc.raw(0, k, f.body).await.unwrap(),
+                        };
+                        if matches!(way, Way::Unanswered) {
+                            continue;
+                        }
+                        out.req_id = id;
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        c.write_all(&b).await.unwrap();
+                    }
+                });
+            }
+        });
+        Client::connect(&[at], "tok").unwrap()
+    }
+
+    fn is_commit(f: &leader0_wire::proto::Frame) -> bool {
+        use leader0_wire::proto::Control;
+        matches!(serde_json::from_slice(&f.body), Ok(Control::Commit { .. }))
+    }
+
+    /// Why (`ask_again`): a commit whose answer is lost may have landed. A worker that started again
+    /// then went on past the batch, and what it had delivered was in no count and no ledger.
+    /// It is counted once, whether each lost commit landed or not, and sent once. The lease's
+    /// heartbeats end in such an outage: the worker then takes it anew, or another would take it
+    /// and send what this one sends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_whose_commit_s_answer_is_lost_is_counted_once() {
+        for landed in [vec![true], vec![false], vec![false, true, false]] {
+            let (_node, direct) = node().await;
+            let lost = Arc::new(Mutex::new(landed.clone().into_iter()));
+            // (an outage: from the first commit to the last lost, nothing the lease asks is
+            // answered either)
+            let (left, all) = (lost.clone(), landed.len());
+            let client = by_way_of(&direct, move |f| {
+                let mut left = left.lock().unwrap();
+                match f.kind {
+                    _ if is_commit(f) => match left.next() {
+                        Some(true) => Way::Unanswered,
+                        Some(false) => Way::Lost,
+                        None => Way::Answered,
+                    },
+                    leader0_wire::proto::Kind::Owner if (1..all).contains(&left.len()) => Way::Lost,
+                    _ => Way::Answered,
+                }
+            })
+            .await;
+            let (d, url) = destination(&[]).await;
+            let mut w = worker(&client, "d", &url, Retry::default());
+            let billed = Arc::new(Mutex::new(vec![]));
+            let bill = billed.clone();
+            w.delivered = Arc::new(move |_, spans, _| bill.lock().unwrap().push(spans));
+            ingest(&direct, &[span(1), span(2)]).await;
+            let run = tokio::spawn(w.run());
+            until("the answers lost", || lost.lock().unwrap().len() == 0).await;
+            // (a batch after it: all that is to come of the first has)
+            ingest(&direct, &[span(3)]).await;
+            until("billed", || billed.lock().unwrap().last() == Some(&1)).await;
+            assert_eq!(*billed.lock().unwrap(), [2, 1], "{landed:?}");
+            assert_eq!(d.spans().len(), 3, "{landed:?}");
+            let lease = lease_stream("acme", "d", 0);
+            let before = direct.end_unsettled(&lease).await.unwrap();
+            tokio::time::sleep(FAST.lease_ttl * 5).await;
+            let after = direct.end_unsettled(&lease).await.unwrap();
+            assert_ne!(after, before, "{landed:?}: a lease with no heartbeat");
+            run.abort();
+        }
+    }
+
+    /// Why (`ask_again`): a node short of its peers may have stored the commit, and says that it does
+    /// not know. That is an outage, not a refusal, however long: a worker that gave up in it would
+    /// start again past the batch, in no count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_whose_commit_is_of_unknown_outcome_asks_on() {
+        use leader0_wire::proto::{Ack, AckStatus};
+        let (_node, direct) = node().await;
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let n = asked.clone();
+        let ack = Ack {
+            status: AckStatus::Unknown,
+            copies: 1,
+            nodes: vec![0],
+            crc: 0,
+        };
+        // (as `Node::commit_ranked` says it)
+        let unknown = format!("position commit not acknowledged: {ack:?}");
+        let client = by_way_of(&direct, move |f| {
+            match is_commit(f) && n.fetch_add(1, Ordering::SeqCst) < REFUSALS + 5 {
+                true => Way::Refused(unknown.clone()),
+                false => Way::Answered,
+            }
+        })
+        .await;
+        let (d, url) = destination(&[]).await;
+        let mut w = worker(&client, "d", &url, Retry::default());
+        let billed = Arc::new(AtomicUsize::new(0));
+        let bill = billed.clone();
+        w.delivered = Arc::new(move |_, spans, _| {
+            bill.fetch_add(spans as usize, Ordering::SeqCst);
+        });
+        ingest(&direct, &[span(1)]).await;
+        let run = tokio::spawn(w.run());
+        let all_asked = async {
+            while billed.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(FAST.renew).await;
+            }
+        };
+        let end = tokio::time::timeout(Duration::from_secs(300), all_asked).await;
+        end.expect("it is not counted");
+        assert!(asked.load(Ordering::SeqCst) > REFUSALS + 5);
+        assert_eq!(d.spans(), ids(1..=1), "sent once");
+        run.abort();
+    }
+
+    /// Why (`lease`): a worker that looks at its lease while a heartbeat is on its way waits for
+    /// it, and one that is not answered is the last: the lease lapses under a send begun then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lease_whose_heartbeat_is_lost_is_not_held() {
+        use leader0_wire::proto::{OwnerReq, decode_owner};
+        let (_node, direct) = node().await;
+        let appends = Arc::new(AtomicUsize::new(0));
+        let n = appends.clone();
+        // (the first is the lease's own, as it is taken)
+        let client = by_way_of(&direct, move |f| match decode_owner::<OwnerReq>(&f.body) {
+            Ok((OwnerReq::Append { .. }, _)) if n.fetch_add(1, Ordering::SeqCst) > 0 => Way::Lost,
+            _ => Way::Answered,
+        })
+        .await;
+        let stream = lease_stream("acme", "d", 0);
+        let lease = Lease::take(&client, &stream, &FAST).await.unwrap();
+        until("a heartbeat lost", || appends.load(Ordering::SeqCst) > 1).await;
+        assert!(!lease.renewing.is_finished(), "no longer on its way");
+        let e = lease.held().await.unwrap_err();
+        assert!(e.to_string().contains("not renewed"), "{e:#}");
+    }
+
+    /// Why (`ask_again`): the worker that has the lease now sends the batch again if the commit did
+    /// not land, and counts it. The one before stops asking, and counts nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_whose_commit_is_not_answered_stops_once_its_lease_is_taken() {
+        let (_node, direct) = node().await;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let n = asked.clone();
+        let client = by_way_of(&direct, move |f| match is_commit(f) {
+            true => {
+                n.fetch_add(1, Ordering::SeqCst);
+                Way::Lost
+            }
+            false => Way::Answered,
+        })
+        .await;
+        let (d, url) = destination(&[]).await;
+        let mut w = worker(&client, "d", &url, Retry::default());
+        w.delivered = Arc::new(|_, _, _| panic!("counted"));
+        let metrics = w.metrics.clone();
+        ingest(&direct, &[span(1)]).await;
+        let run = tokio::spawn(async move { w.deliver().await });
+        until("asked again", || asked.load(Ordering::SeqCst) >= 2).await;
+        // (what waits behind the batch is seen to: its lag goes on)
+        let lag = || metrics.row("acme", "d", |r| r.lag_ms.get(&0).copied());
+        let was = lag();
+        until("the lag goes on", || lag() > was).await;
+        let lease = lease_stream("acme", "d", 0);
+        let at = look(&direct, &lease).await.unwrap() + 1;
+        let taken = claim(&direct, &lease, at).await.unwrap();
+        assert!(matches!(taken, Claimed::Owner(_)));
+        let end = tokio::time::timeout(Duration::from_secs(60), run).await;
+        let e = end.expect("it asks on").unwrap().unwrap_err();
+        assert!(e.to_string().contains("taken over"), "{e:#}");
+        assert_eq!(d.spans().len(), 1);
+    }
+
+    /// Why: a commit that the nodes refuse is refused for good (a cursor of too many writer logs),
+    /// and a worker that asked for it for ever would deliver nothing more, and keep the lease. It
+    /// starts again after a while: from what is committed, with a cursor made anew.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_whose_commit_is_refused_for_good_starts_again() {
+        let (_node, direct) = node().await;
+        let client = by_way_of(&direct, |f| match is_commit(f) {
+            true => Way::Refused("refused".into()),
+            false => Way::Answered,
+        })
+        .await;
+        let (_d, url) = destination(&[]).await;
+        let mut w = worker(&client, "d", &url, Retry::default());
+        w.delivered = Arc::new(|_, _, _| panic!("counted"));
+        ingest(&direct, &[span(1)]).await;
+        let end = tokio::time::timeout(Duration::from_secs(300), w.deliver()).await;
+        let e = end.expect("it asks on").unwrap_err();
+        assert!(format!("{e:#}").contains("refused"), "{e:#}");
+    }
+
     /// Why (`lease`): the end tells a holder's heartbeats, and a claim fences: neither needs every
     /// acknowledged batch. A worker that waited for nodes that have not settled under a new list
     /// (`Client::end`) took no lease, and delivered nothing, for as long as one of them was down.
@@ -1876,8 +2150,7 @@ mod model {
     async fn a_lease_is_taken_from_nodes_that_have_not_settled() {
         use leader0_wire::proto::{Control, Frame, Kind, PEER_PROTOCOL};
         use tokio::io::AsyncWriteExt;
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         // before the node, one that answers for it, but for a settled end
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("tcp://{}", l.local_addr().unwrap());
@@ -1920,8 +2193,7 @@ mod model {
     /// stop, and its holder is told so before its next send.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lease_another_took_stops_its_heartbeats_and_is_not_held() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let stream = lease_stream("acme", "d", 0);
         let lease = Lease::take(&client, &stream, &FAST).await.unwrap();
         lease.held().await.unwrap();
@@ -1934,8 +2206,7 @@ mod model {
     /// more until it takes the lease again, once the other's heartbeats stop for `lease_ttl`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_worker_whose_lease_was_taken_sends_nothing_until_it_takes_it_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
         let t = tokio::spawn(worker(&client, "d", &url, Retry::default()).run());
         ingest(&client, &[span(1)]).await;
@@ -1961,8 +2232,7 @@ mod model {
     /// why, and the rest go on: it never holds its destination back for good.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_event_that_does_not_decode_is_dead_lettered_and_the_next_goes_on() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
         let mut w = worker(&client, "d", &url, Retry::default());
         w.routes = Arc::new(serde_json::from_value(serde_json::json!([{"to": ["d"]}])).unwrap());
@@ -1994,8 +2264,7 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_the_event_that_does_not_decode_is_dead_lettered_of_its_batch() {
         for routes in [serde_json::json!([]), serde_json::json!([{"to": ["d"]}])] {
-            let dir = tempfile::tempdir().unwrap();
-            let (_node, client) = node(dir.path()).await;
+            let (_node, client) = node().await;
             let (d, url) = destination(&[]).await;
             // (one batch: all of it stored before the worker first reads)
             let good = |i: u8| leader0_otlp::encode_spans(std::slice::from_ref(&span(i)));
@@ -2054,7 +2323,7 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hash_s_key_is_the_prefix_s_secret_and_a_missing_one_holds() {
         let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
         let secrets = dir.path().join("secrets.json");
         std::fs::write(&secrets, b"{}").unwrap();
@@ -2114,7 +2383,7 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_secret_no_header_carries_holds_the_batch_until_it_is_right() {
         let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
         let secrets = dir.path().join("secrets.json");
         std::fs::write(&secrets, br#"{"acme/k": "key\n"}"#).unwrap();
@@ -2155,8 +2424,7 @@ mod model {
                 count.fetch_add(64 << 10, Ordering::SeqCst);
             }
         });
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let w = worker(&client, "d", &url, Retry::default());
         let t = leader0_client::now_ms();
         assert_eq!(w.post("k", b"", vec![]).await, Some(200));
@@ -2186,8 +2454,7 @@ mod model {
     /// reaching `max_attempts`); it is sent `max_attempts` times, once each, and dead-lettered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_destination_slower_than_the_lease_does_not_lose_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[503, 503, 503, 503]).await;
         let retry = Retry {
             max_attempts: 4,
@@ -2226,8 +2493,7 @@ mod model {
     /// claim would fence the first mid-send, and both send the batch with no fault.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn workers_that_find_a_lease_free_together_do_not_both_take_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         // (a ttl no stalled heartbeat of a loaded runner outlasts: a lapse is another story)
         const SLOW: Timing = Timing {
             lease_ttl: Duration::from_secs(3),
@@ -2272,8 +2538,7 @@ mod model {
     /// holds it since the delete, looked at so, is not fenced.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_lease_whose_stream_was_deleted_is_taken_after_one_ttl() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         // (long, against a loaded machine: one is told from two by a whole ttl)
         const SLOW: Timing = Timing {
             lease_ttl: Duration::from_secs(4),
@@ -2285,9 +2550,9 @@ mod model {
         client.delete_owned(&stream, old.epoch()).await.unwrap();
         // free since the delete; then lapsed under a holder above it
         for case in ["deleted", "held since"] {
-            let start = leader0_gateway::clock::now();
+            let start = leader0_wire::clock::now();
             let lease = Lease::take(&client, &stream, &SLOW).await.unwrap();
-            let took = leader0_gateway::clock::now() - start;
+            let took = leader0_wire::clock::now() - start;
             assert!(took >= SLOW.lease_ttl, "{case}: {took:?}");
             assert!(took < SLOW.lease_ttl * 2, "{case}: {took:?}");
             lease.held().await.unwrap();
@@ -2302,7 +2567,7 @@ mod model {
     /// (the worker starts again) and never an epoch to claim above.
     #[tokio::test]
     async fn a_claim_no_node_answers_is_an_error_not_a_fence() {
-        let (_held, at) = leader0_node::test_util::reserve();
+        let (_held, at) = reserve();
         let client = Client::connect(&[format!("tcp://{at}")], "tok").unwrap();
         let claimed = claim(&client, &lease_stream("acme", "d", 0), 1).await;
         assert!(claimed.is_err());
@@ -2315,8 +2580,7 @@ mod model {
     /// letter is stored.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_or_spent_batch_is_dead_lettered_and_the_next_goes_on() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[400, 500, 500, 200]).await;
         let retry = Retry {
             max_attempts: 2,
@@ -2358,8 +2622,7 @@ mod model {
     /// duplicate) and none is lost.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_worker_killed_mid_send_is_followed_by_another_from_the_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
         let retry = Retry::default();
         let one = tokio::spawn(worker(&client, "d", &url, retry).run());

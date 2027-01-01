@@ -36,7 +36,14 @@ impl Http {
     /// The stream's writer: the one it has, or a new one. Past `open_streams` the writer idle
     /// longest goes (`put_out`); none if every one is busy: the map holds `open_streams`
     /// writers, not one more for each stream appended to at once.
-    pub(super) fn writer(&self, stream: &str) -> Option<Arc<tokio::sync::Mutex<Writer>>> {
+    /// Limitation: a writer is its stream's, of the client that made it: a stream written with
+    /// two tenants' tokens at once goes with the first's while its writer lasts; a writer of
+    /// each token if overlapping tokens' writes must each reach the nodes as their own.
+    pub(super) fn writer(
+        &self,
+        client: &Client,
+        stream: &str,
+    ) -> Option<Arc<tokio::sync::Mutex<Writer>>> {
         let mut writers = self.writers.lock();
         if let Some(w) = writers.get(stream) {
             return Some(w.clone());
@@ -45,7 +52,7 @@ impl Http {
             return None;
         }
         let on = (!raw_stream(stream)).then(Default::default);
-        let producer = self.client.producer(stream, &self.writer);
+        let producer = client.producer(stream, &self.writer);
         let producer = producer.with_hook(ExtentsWriter::new(on));
         let w = Writer {
             producer,
@@ -61,9 +68,13 @@ impl Http {
     /// The stream's writer, once there is room for it: a request to one more stream than
     /// `open_streams` while every writer is busy waits for one to come free, and is not refused.
     // Limitation: polls every 5 ms; a `Notify` on a writer's release if many requests wait at once
-    pub(super) async fn free_writer(&self, stream: &str) -> Arc<tokio::sync::Mutex<Writer>> {
+    pub(super) async fn free_writer(
+        &self,
+        client: &Client,
+        stream: &str,
+    ) -> Arc<tokio::sync::Mutex<Writer>> {
         loop {
-            if let Some(w) = self.writer(stream) {
+            if let Some(w) = self.writer(client, stream) {
                 return w;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -167,7 +178,7 @@ impl Http {
                 // Limitation: the lz4 block is `lz4_flex`'s, one version in the lockfile; a bump
                 // that compressed differently would do the same: compression off here if a
                 // bump ever does
-                let mut p = self.client.producer_at(stream, &writer, epoch, seq);
+                let mut p = tenant.client.producer_at(stream, &writer, epoch, seq);
                 p.set_batch_codec(leader0_wire::proto::BatchCodec::Lz4);
                 p.set_chunked(true);
                 p.send(time_us, &[], &body);
@@ -257,7 +268,7 @@ impl Http {
         body: Bytes,
     ) -> Result<serde_json::Value, Refusal> {
         too_large_in(stream, body.len())?;
-        self.put_unmetered(stream, None, &body).await
+        self.put_unmetered(&self.client, stream, None, &body).await
     }
 
     /// As `append_as`, on `tenant`'s behalf but not within its scope: for a stream the door

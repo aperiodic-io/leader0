@@ -11,15 +11,13 @@ checked before anything is published.
 |---|---|---|
 | Core node image | ghcr.io | `ghcr.io/aperiodic-io/leader0:<version>`, `:<major.minor>`, `:latest` (linux/amd64, linux/arm64) |
 | Binaries (`leader0-node`, `leader0-node-single`) | GitHub release | `leader0-<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` (with `LICENSE`, `NOTICE`, `THIRD-PARTY.txt`) |
-| C client | GitHub release | `leader0-client-c-<version>.tar.gz` (headers, sources, CMake, pkg-config template, examples; library and pkg-config `leader0-client`) |
-| C++ client | GitHub release | `leader0-client-cpp-<version>.tar.gz` (`cpp/` and the C client it builds, `c/`; library and pkg-config `leader0-client++`) |
 | Checksums | GitHub release | `SHA256SUMS` of every tarball |
 | Rust SDK | crates.io | `leader0-client`, and `leader0-wire` (its dependency) |
 | Go SDK | Go module proxy | `github.com/aperiodic-io/leader0/clients/go`, tag `clients/go/v<version>` |
 | TypeScript SDK | npm | `@aperiodic-io/leader0-client` (with provenance), only with the repository variable `NPM_PUBLISH` = `true`: off by default, and off for 0.9.0 |
 | Python SDK | PyPI | `leader0-client` (trusted publishing): the sdist, a pure wheel, and a Linux x86_64 wheel (`manylinux_2_34`) with the trace codec |
 
-The crates `leader0-storage`, `leader0-node`, `leader0-cluster` and `leader0-models` are not
+The crates `leader0-storage`, `leader0-node`, `leader0-cell` and `leader0-models` are not
 published; the node ships as binaries and images.
 
 The images hold the release's own binaries, the ones in its tarballs. The aarch64 binaries are
@@ -44,8 +42,7 @@ workflows
 - `check`: every manifest is at the workspace's version (`scripts/release.sh versions`), runs
   `scripts/release.sh test` (including the README version references) and actionlint, and reports
   which publish secrets are set (whether each is set, never its value).
-- `build`: both binaries for both architectures, `THIRD-PARTY.txt` and their tarballs, the C and C++ tarballs (each
-  one configured, built and installed alone, and an example linked against it), `SHA256SUMS`,
+- `build`: both binaries for both architectures, `THIRD-PARTY.txt` and their tarballs, `SHA256SUMS`,
   and both images for both platforms, each one run with `--version` and checked to hold
   `THIRD-PARTY.txt`.
 - `crates`: `cargo publish --dry-run -p leader0-wire -p leader0-client`, and the testkit's pin.
@@ -135,5 +132,5 @@ Then check that each artifact installs from its registry:
 - the tarballs: `sha256sum -c SHA256SUMS`.
 
 Every step is in `scripts/release.sh` and can be run by hand, without publishing: `versions`,
-`next`, `set-version`, `third-party`, `binaries`, `c-tarballs`, `c-check`, `python-dists`, `notes` and `sums`; `test` is its own
+`next`, `set-version`, `third-party`, `binaries`, `python-dists`, `notes` and `sums`; `test` is its own
 check, which the release's dry run runs with actionlint over both release workflows.

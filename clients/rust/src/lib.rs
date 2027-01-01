@@ -108,12 +108,64 @@ impl Error {
         self.downcast_ref::<StillInFlight>().is_some()
     }
 
-    /// The node that runs an owner's claim holds it no more (it restarted: `reclaim`), or
-    /// cannot be reached (it was sent nothing): nothing of the request was stored, and the
-    /// caller claims again (`Client::own`), which fences the old claim.
+    /// The node that runs an owner's claim holds it no more (it restarted: `reclaim`):
+    /// nothing of the request was stored, and the caller claims again (`Client::own`), which
+    /// fences the old claim. A request no node could be dialled for is `not_sent`, not this:
+    /// a caller that claims again when the claim's node is down asks for both.
     pub fn reclaim(&self) -> bool {
         let code = self.downcast_ref::<owned::OwnerAnswer>().map(|a| a.0);
-        code == Some(proto::OwnerCode::Reclaim) || self.downcast_ref::<mesh::NotSent>().is_some()
+        code == Some(proto::OwnerCode::Reclaim)
+    }
+
+    /// The request reached no node: its node could not be dialled, or its hello was refused
+    /// or unanswered. Nothing was applied, and the caller may send it again.
+    pub fn not_sent(&self) -> bool {
+        self.downcast_ref::<mesh::NotSent>().is_some()
+    }
+}
+
+#[cfg(test)]
+mod props_error_classes {
+    use super::*;
+
+    /// Why: `Reclaim` (the owner's node holds no claim) and `NotSent` (the request reached no
+    /// node) are separate classes in the taxonomy (ARCHITECTURE.md, Errors): `reclaim()` is
+    /// true only for the owner's `reclaim` answer, and `not_sent()` only for a request that
+    /// reached no node. They overlapped (gap G6), so a caller could not tell them apart.
+    #[test]
+    fn reclaim_and_not_sent_are_separate_classes() {
+        let reclaim = Error::from(anyhow::Error::new(owned::OwnerAnswer(
+            proto::OwnerCode::Reclaim,
+            0,
+        )));
+        assert!(reclaim.reclaim(), "reclaim answer: reclaim()");
+        assert!(!reclaim.not_sent(), "reclaim answer: not not_sent()");
+
+        let not_sent = Error::from(anyhow::Error::new(mesh::NotSent(anyhow::anyhow!(
+            "no node took the dial"
+        ))));
+        assert!(!not_sent.reclaim(), "NotSent: not reclaim()");
+        assert!(not_sent.not_sent(), "NotSent: not_sent()");
+
+        let other = Error::from(anyhow::Error::new(owned::OwnerAnswer(
+            proto::OwnerCode::SeqMismatch,
+            5,
+        )));
+        assert!(!other.reclaim(), "seq_mismatch: not reclaim()");
+        assert!(!other.not_sent(), "seq_mismatch: not not_sent()");
+    }
+
+    /// Why: an owner's append no node could be dialled for stored nothing (R8): it is
+    /// `not_sent`, not an outcome unknown, and the owner takes the next one.
+    #[tokio::test]
+    async fn an_owner_s_append_no_node_could_be_dialled_for_is_not_sent() {
+        let mc = MeshClient::new(vec!["tcp://127.0.0.1:1".parse().unwrap()], "t".into()).unwrap();
+        let mut o = owned::Owner::held(mc, 0, "s", 3, 1, None);
+        for _ in 0..2 {
+            let e = o.append(&[(0, b"x")]).await.unwrap_err();
+            assert!(e.not_sent() && !e.outcome_unknown(), "{e:#}");
+            assert!(!e.reclaim() && !o.is_poisoned(), "{e:#}");
+        }
     }
 }
 
@@ -515,6 +567,7 @@ impl Client {
             copies: self.mc.node_count().min(2) as u8,
             home: None,
             tries: Arc::new([]),
+            route: self.mc.new_home(0),
             moved: Default::default(),
             asked: crate::clock::now(),
             in_flight: Default::default(),
@@ -910,7 +963,7 @@ impl Client {
                     return Ok(now);
                 }
                 // (never sent: nothing to be unknown; sent and not answered: it may apply, and
-                // is `outcome_unknown`, as Go's ErrOutcomeUnknown and C's L0_OUTCOME_UNKNOWN)
+                // is `outcome_unknown`, as Go's ErrOutcomeUnknown)
                 if e.downcast_ref::<mesh::NotSent>().is_some() {
                     return Err(e);
                 }
@@ -1253,8 +1306,8 @@ struct Held {
     go: tokio::sync::oneshot::Sender<(Bytes, Option<mesh::Started>)>,
     sealed: Arc<std::sync::OnceLock<Bytes>>,
     /// Where `launch` queues it, on its node's open connection, in its place among the batches
-    /// sent straight (`MeshClient::try_start_append`): the client, the nodes in turn, the copies.
-    start: Option<(Arc<MeshClient>, Arc<[usize]>, u8)>,
+    /// sent straight (`MeshClient::try_start_append`): the client, the home, the copies.
+    start: Option<(Arc<MeshClient>, Arc<mesh::Home>, u8)>,
 }
 
 impl Gate {
@@ -1393,6 +1446,8 @@ pub struct Producer<T: Transform = Plain> {
     /// (`tries`); `moved`: ask again (`TAKEN_ELSEWHERE`, `HOME_PASSED_ON`).
     home: Option<(usize, u32)>,
     tries: Arc<[usize]>,
+    /// Where its appends go: that node, or the leader they moved to (`mesh::Home`).
+    route: Arc<mesh::Home>,
     moved: Arc<std::sync::atomic::AtomicU8>,
     /// When it last asked where its stream is.
     asked: std::time::Instant,
@@ -1491,6 +1546,7 @@ impl<T: Transform> Producer<T> {
             copies: self.copies,
             home: None,
             tries: Arc::new([]),
+            route: self.client.mc.new_home(0),
             moved: Default::default(),
             asked: crate::clock::now(),
             in_flight: Default::default(),
@@ -1951,7 +2007,7 @@ impl<T: Transform> Producer<T> {
                 codec: self.compress,
                 go,
                 sealed: sealed.clone(),
-                start: Some((self.client.mc.clone(), self.tries.clone(), self.copies)),
+                start: Some((self.client.mc.clone(), self.route.clone(), self.copies)),
             });
             drop(g);
             // (not sent: a task that panicked, its outcome unknown; not reached, `launch` encodes
@@ -2019,9 +2075,25 @@ impl<T: Transform> Producer<T> {
                     self.copies = its_nodes.len().min(2) as u8;
                 }
                 let log = &self.log;
-                let to = home(its, hashed, spread.then_some((&log.stream, &log.writer)));
+                let to = match (mc.leads(), self.home) {
+                    // (a home that a node's answer gave is the appends' to move: R21, rule 6)
+                    (true, Some(known)) if known.1 != u32::MAX => known,
+                    // (the first the node lists, unless the home stored one of its own: rules 1
+                    // and 6, `Home::listed`)
+                    (true, _) if !its_nodes.is_empty() => {
+                        let at = self.route.listed(its_nodes[0].0);
+                        let named = its_nodes.iter().find(|m| m.0 == at);
+                        named.copied().unwrap_or((at, u32::MAX))
+                    }
+                    _ => home(its, hashed, spread.then_some((&log.stream, &log.writer))),
+                };
                 // (the first attempt is the home: `append_to` tries in this order)
                 self.tries = tries(&its_nodes, to.0, mc.node_count());
+                // (or the nodes name no leader any more, and its appends had moved)
+                let moves = self.home.map(|h| h.0) != Some(to.0);
+                if moves || (!mc.leads() && self.route.node() != to.0) {
+                    self.route = mc.new_home(to.0);
+                }
                 to
             }
         };
@@ -2035,7 +2107,7 @@ impl<T: Transform> Producer<T> {
             self.gate.lock().expect("the gate").busy += 1;
             return self.attempt(to, async move { Ok((b, None)) });
         }
-        let first = mc.start_append(&self.tries, &b, self.copies).await;
+        let first = mc.start_append(&self.route, &b, self.copies).await;
         self.gate.lock().expect("the gate").busy += 1;
         self.attempt(to, async move { Ok((b, first)) })
     }
@@ -2050,6 +2122,7 @@ impl<T: Transform> Producer<T> {
     ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let (mc, copies, gate) = (self.client.mc.clone(), self.copies, self.gate.clone());
         let (gone, order, stored) = (self.moved.clone(), self.tries.clone(), self.stored.clone());
+        let route = self.route.clone();
         #[cfg(test)]
         let answer = gate.lock().expect("the gate").answer.clone();
         tokio::spawn(async move {
@@ -2059,7 +2132,7 @@ impl<T: Transform> Producer<T> {
                 if let Some(a) = answer {
                     return a(b).await;
                 }
-                let (r, any) = mc.append_started(&order, &b, copies, first).await;
+                let (r, any) = mc.append_started(&route, &order, &b, copies, first).await;
                 match &r {
                     Ok(r) if r.ack.status == proto::AckStatus::Ok => {
                         stored.send_modify(|s| s.0 += 1)
@@ -2074,7 +2147,9 @@ impl<T: Transform> Producer<T> {
                     }
                 }
                 r.map(|r| {
-                    if moved(to, r.node, &r.ack.nodes) {
+                    // (where the nodes name their leader, only its appends' own ends move a home:
+                    // R21, rule 6)
+                    if !mc.leads() && moved(to, r.node, &r.ack.nodes) {
                         let why = match r.node == to.0 {
                             true => HOME_PASSED_ON,
                             false => TAKEN_ELSEWHERE,
@@ -2883,9 +2958,16 @@ impl<R: Rebuild> Consumer<R> {
         mut body: Bytes,
         times: Option<&[u64]>,
     ) -> anyhow::Result<Option<Vec<Event>>> {
-        if body.remaining() < 4 {
+        if body.is_empty() {
             return Ok(None);
         }
+        // (fewer than a length's 4 bytes after the last batch: damage, not an end)
+        let mut rest = &body[..];
+        while rest.len() >= 4 {
+            let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            rest = rest.get(4 + len..).context("truncated batches")?;
+        }
+        anyhow::ensure!(rest.is_empty(), "bytes after the batches");
         let mut out = vec![];
         // writer logs its hook goes back in: the rest of this read is not theirs
         let mut rewound = std::collections::HashSet::new();
@@ -3167,6 +3249,7 @@ mod props {
                                         }],
                                         dedup: None,
                                         earlier: 0,
+                                        follows: None,
                                     },
                                     Control::Commit {
                                         cursor,
@@ -3289,6 +3372,7 @@ mod props {
                         }],
                         dedup: None,
                         earlier: 0,
+                        follows: None,
                     };
                     let (kind, r) = match f.kind {
                         Kind::Hello => (
@@ -3343,6 +3427,7 @@ mod props {
                                 }],
                                 dedup: None,
                                 earlier: 0,
+                                follows: None,
                             },
                             Control::CursorAt { .. } => ControlResp::Cursor {
                                 taken: vec![],
@@ -3564,7 +3649,7 @@ mod props {
             e.contains("outcome unknown") && e.contains("deleted_below"),
             "{e}"
         );
-        // (as the Go and C SDKs say it: ErrOutcomeUnknown, L0_OUTCOME_UNKNOWN)
+        // (as the Go SDK says it: ErrOutcomeUnknown)
         assert!(err.outcome_unknown(), "{e}");
         // nor lower
         let c = sdk(delete_nodes(None, 2, 3, 1).await);
@@ -3791,6 +3876,7 @@ mod props {
                                     }],
                                     dedup: None,
                                     earlier: 0,
+                                    follows: None,
                                 }),
                                 Control::Ends { .. } => json(ControlResp::Ends {
                                     ends: vec![],
@@ -4015,6 +4101,7 @@ mod props {
                                     nodes: vec![m],
                                     dedup: None,
                                     earlier: 0,
+                                    follows: None,
                                 };
                                 let body = serde_json::to_vec(&r).unwrap();
                                 Frame::new(Kind::ControlResp, f.req_id, body.into())
@@ -4130,6 +4217,7 @@ mod props {
                                     nodes,
                                     dedup: None,
                                     earlier: 0,
+                                    follows: None,
                                 });
                                 Frame::new(Kind::ControlResp, f.req_id, body.unwrap().into())
                             }
@@ -4479,6 +4567,7 @@ mod props {
                                         nodes: vec![m],
                                         dedup: None,
                                         earlier: 0,
+                                        follows: None,
                                     })
                                 }
                                 Control::Ends { .. } => {
@@ -5051,6 +5140,7 @@ mod model_rebuild {
                                         nodes: std::iter::once(m(0, "")).chain(others).collect(),
                                         dedup: Some((60_000, cap)),
                                         earlier: 0,
+                                        follows: None,
                                     })
                                 }
                                 Control::CursorAt { time_ms, .. } => {
@@ -6986,20 +7076,43 @@ mod model_send_order {
     /// frame by frame.
     async fn recording(delay: std::time::Duration) -> (String, Arc<parking_lot::Mutex<Vec<u64>>>) {
         let got = Arc::new(parking_lot::Mutex::new(vec![]));
-        (one_of(delay, got.clone(), true).await, got)
+        (
+            one_of(delay, got.clone(), says(&[(0, "")], None)).await,
+            got,
+        )
     }
 
-    /// `recording`'s node, which has what `g` holds of any node; `says` where a stream is, or not.
+    /// A node's answer to where a stream is: the nodes (id, address), and whom it follows.
+    type Says = Arc<parking_lot::Mutex<Bytes>>;
+
+    fn says(nodes: &[(u32, &str)], follows: Option<proto::Follows>) -> Says {
+        let nodes = nodes.iter().map(|&(id, addr)| Member {
+            id,
+            domain: String::new(),
+            addr: addr.into(),
+            group: None,
+        });
+        let r = ControlResp::Nodes {
+            nodes: nodes.collect(),
+            dedup: None,
+            earlier: 0,
+            follows,
+        };
+        let body = serde_json::to_vec(&r).unwrap();
+        Arc::new(parking_lot::Mutex::new(body.into()))
+    }
+
+    /// `recording`'s node, which has what `g` holds of any node; `says` where a stream is.
     async fn one_of(
         delay: std::time::Duration,
         g: Arc<parking_lot::Mutex<Vec<u64>>>,
-        says: bool,
+        says: Says,
     ) -> String {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
         tokio::spawn(async move {
             while let Ok((c, _)) = l.accept().await {
-                let g = g.clone();
+                let (g, says) = (g.clone(), says.clone());
                 tokio::spawn(async move {
                     let (mut r, w) = c.into_split();
                     let w = Arc::new(tokio::sync::Mutex::new(w));
@@ -7046,22 +7159,7 @@ mod model_send_order {
                                 });
                                 continue;
                             }
-                            _ if !says => Frame::new(Kind::ControlResp, f.req_id, "null".into()),
-                            _ => {
-                                let m = Member {
-                                    id: 0,
-                                    domain: String::new(),
-                                    addr: String::new(),
-                                    group: None,
-                                };
-                                let r = ControlResp::Nodes {
-                                    nodes: vec![m],
-                                    dedup: None,
-                                    earlier: 0,
-                                };
-                                let body = serde_json::to_vec(&r).unwrap();
-                                Frame::new(Kind::ControlResp, f.req_id, body.into())
-                            }
+                            _ => Frame::new(Kind::ControlResp, f.req_id, says.lock().clone()),
                         };
                         let mut b = bytes::BytesMut::new();
                         out.encode_into(&mut b);
@@ -7132,14 +7230,118 @@ mod model_send_order {
         tokio::time::timeout(wait, p.stored()).await.expect("told")
     }
 
+    /// Why (R21, rules 1 and 6): where nodes name their leader, a producer starts at the node they
+    /// list first, whatever its writer, and asked again for another reason they do not move it.
+    #[tokio::test]
+    async fn a_producers_home_is_the_node_listed_first_and_no_later_list_moves_it() {
+        let new = || Arc::new(parking_lot::Mutex::new(vec![]));
+        let (at_a, at_b) = (new(), new());
+        let (say_a, say_b) = (says(&[], None), says(&[], None));
+        let zero = std::time::Duration::ZERO;
+        let a = one_of(zero, at_a.clone(), say_a.clone()).await;
+        let b = one_of(zero, at_b.clone(), say_b.clone()).await;
+        let leader = |leader| {
+            Some(proto::Follows {
+                leader: Some(leader),
+                term: 1,
+            })
+        };
+        let lists = |first: u32| {
+            for (say, me) in [(&say_a, 1), (&say_b, 2)] {
+                let mut nodes = [(1, a.as_str()), (2, b.as_str())];
+                nodes[me - 1].1 = "";
+                nodes.sort_by_key(|n| n.0 != first);
+                *say.lock() = says(&nodes, leader(first)).lock().clone();
+            }
+        };
+        lists(2);
+        let client = Client::connect(&[a.as_str(), b.as_str()], "tok").unwrap();
+        for w in 0..16u64 {
+            lists(2);
+            let mut p = client.producer_at("s", &format!("w{w}"), 1, 0);
+            p.send(7, b"", b"x");
+            p.sync().await.unwrap();
+            lists(1);
+            p.moved
+                .store(HOME_PASSED_ON, std::sync::atomic::Ordering::Release);
+            p.send(8, b"", b"y");
+            p.sync().await.unwrap();
+            assert_eq!(
+                (at_a.lock().len(), at_b.lock().len()),
+                (0, 2 * (w as usize + 1))
+            );
+        }
+    }
+
+    /// Why (R21): a producer opened while no node can say where its stream is begins at a node all
+    /// the same, and stays there once they can, if that node stored one of its own appends: it
+    /// works (rule 6). Its appends may have moved since: asked again, it leaves them there while
+    /// the nodes name a leader, and once they name none goes back to its own node, which nothing
+    /// else would then.
+    #[tokio::test]
+    async fn a_producer_asks_again_and_keeps_its_appends_where_they_moved() {
+        let got = Arc::new(parking_lot::Mutex::new(vec![]));
+        let (say_a, say_b) = (says(&[], None), says(&[], None));
+        let zero = std::time::Duration::ZERO;
+        let a = one_of(zero, got.clone(), say_a.clone()).await;
+        let b = one_of(zero, got.clone(), say_b.clone()).await;
+        let lists = |follows: Option<proto::Follows>| {
+            *say_a.lock() = says(&[(2, &b), (1, "")], follows).lock().clone();
+            *say_b.lock() = says(&[(2, ""), (1, &a)], follows).lock().clone();
+        };
+        let leader = Some(2);
+        let named = Some(proto::Follows { leader, term: 1 });
+        lists(named);
+        let client = Client::connect(&[a.as_str(), b.as_str()], "tok").unwrap();
+        let mc = client.mc.clone();
+        mc.nodes_of("s", 0).await.unwrap();
+        async fn send(p: &mut Producer) {
+            p.moved
+                .store(HOME_PASSED_ON, std::sync::atomic::Ordering::Release);
+            p.send(7, b"", b"x");
+            p.sync().await.unwrap();
+        }
+        let mut all = vec![];
+        for s in 0..8 {
+            for say in [&say_a, &say_b] {
+                *say.lock() = "null".into();
+            }
+            let mut p = client.producer_at(&format!("s{s}"), "w", 1, 0);
+            send(&mut p).await;
+            assert_eq!(p.home.unwrap().1, u32::MAX);
+            let guess = p.home.unwrap().0;
+            lists(named);
+            send(&mut p).await;
+            let id = [1, 2][guess];
+            assert_eq!((p.home, p.route.node()), (Some((guess, id)), guess));
+            p.route = mc.new_home(1 - guess); // (its appends moved)
+            send(&mut p).await;
+            assert_eq!((p.home, p.route.node()), (Some((guess, id)), 1 - guess));
+            all.push(p);
+        }
+        lists(None);
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        tokio::time::resume();
+        for p in &mut all {
+            send(p).await;
+            assert!(!mc.leads());
+            let home = p.home.unwrap().0;
+            p.route = mc.new_home(1 - home);
+            send(p).await;
+            assert_eq!((p.home.unwrap().0, p.route.node()), (home, home));
+        }
+    }
+
     /// Why: a batch's second node may say it held the batch before the first, slow, says it
     /// stored it. Its producer goes on at once, and `stored` waits for the first's answer.
     #[tokio::test]
     async fn a_batch_a_slow_node_stored_counts_once_that_node_says_so() {
         let late = std::time::Duration::from_millis(500);
         let got = Arc::new(parking_lot::Mutex::new(vec![]));
-        let slow = one_of(late, got.clone(), false).await;
-        let quick = one_of(std::time::Duration::ZERO, got.clone(), false).await;
+        let none = || Arc::new(parking_lot::Mutex::new("null".into()));
+        let slow = one_of(late, got.clone(), none()).await;
+        let quick = one_of(std::time::Duration::ZERO, got.clone(), none()).await;
         let client = Client::connect(&[slow.as_str(), quick.as_str()], "tok").unwrap();
         let mut streams = (0..).map(|i| i.to_string());
         let s = streams.find(|s| client.preferred(s) == 0).unwrap();
@@ -7797,6 +7999,184 @@ mod model_chunked_read {
             for (i, &n) in got.iter().enumerate() {
                 let any = sent.iter().flatten().any(|&x| x == i);
                 prop_assert_eq!(n, any as usize, "event {}", i);
+            }
+        }
+    }
+}
+
+/// The conformance suite every client runs (clients/conformance, clients/ARCHITECTURE.md): every
+/// entry of `damaged.json` refused by the decoder this client reads that kind of bytes with
+/// (rule R14).
+#[cfg(test)]
+mod props_conformance {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Why: a decoder that reads damage is a client that delivers what no node wrote; the corpus
+    /// is the one every client refuses (`damaged.json`, generated from the golden corpus).
+    #[tokio::test]
+    async fn every_damaged_input_of_the_conformance_corpus_is_refused() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../conformance/damaged.json");
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let entries = json["entries"].as_array().unwrap();
+        let mut kinds = std::collections::BTreeSet::new();
+        for e in entries {
+            let (name, kind) = (e["name"].as_str().unwrap(), e["kind"].as_str().unwrap());
+            kinds.insert(kind);
+            let b = Bytes::from(unhex(e["hex"].as_str().unwrap()));
+            let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+            let mut reader = client.consumer_at("s", Default::default());
+            let refused = match kind {
+                "batch" => Batch::parse(b).and_then(|x| x.keyed()).is_err(),
+                "batches" => reader.take(b, None).is_err(),
+                "timed_batches" => match crate::proto::decode_timed_batches(b) {
+                    Err(_) => true,
+                    Ok((times, rest)) => reader.take(rest, Some(&times)).is_err(),
+                },
+                "frame_header" => {
+                    assert_eq!(b.len(), 13, "{name}");
+                    let mut buf = bytes::BytesMut::new();
+                    rpc::read_frame(&mut &b[..], &mut buf).await.is_err()
+                }
+                "acks" => {
+                    let n = e["n"].as_u64().unwrap() as usize;
+                    crate::proto::decode_acks(b, n).is_err()
+                }
+                "owner" => crate::proto::decode_owner::<serde_json::Value>(&b).is_err(),
+                other => panic!("{name}: a kind of damage this client does not know: {other}"),
+            };
+            assert!(refused, "{name} ({}) read", e["why"]);
+        }
+        assert_eq!(kinds.len(), 6, "{kinds:?}");
+        assert!(entries.len() >= 90);
+    }
+
+    /// How this client meets each scenario of `scenarios.json`: by the tests of `tests/` that
+    /// run it against real `leader0-node` processes (`Ok`), or skipped by name (`Err`: why).
+    const SCENARIOS: [(&str, Result<&[&str], &str>); 21] = [
+        (
+            "C01",
+            Ok(&["replicas_publish_the_same_events_and_a_reader_sees_each_once_in_writer_order"]),
+        ),
+        (
+            "C02",
+            Ok(&["a_committed_position_resumes_on_another_node_losing_and_repeating_nothing"]),
+        ),
+        ("C03", Ok(&["a_cluster_delivers_every_acked_event_once"])),
+        ("C04", Err("a cell has no compacted streams yet")),
+        (
+            "C05",
+            Ok(&["a_deleted_stream_reads_as_empty_and_its_name_works_for_new_producers"]),
+        ),
+        (
+            "C06",
+            Err(
+                "tests/model.rs reads large events back chunked; none of 9 MiB is refused unchunked",
+            ),
+        ),
+        (
+            "C07",
+            Err(
+                "producers_compress_by_default_and_readers_decompress runs none and zstd; no test lz4",
+            ),
+        ),
+        (
+            "C08",
+            Err(
+                "a producer whose token is refused says StillInFlight, not NotSent; no test against a node",
+            ),
+        ),
+        (
+            "C09",
+            Err(
+                "a retry is held by a_producer_at_a_log_it_names_continues_it_and_its_retry_is_a_duplicate; no test of a conflict against a node",
+            ),
+        ),
+        (
+            "C10",
+            Err("no test takes an owned stream over against a node"),
+        ),
+        (
+            "C11",
+            Err("no test kills a node between a producer's appends"),
+        ),
+        (
+            "C12",
+            Err("no test kills a producer's node with its window out"),
+        ),
+        (
+            "C13",
+            Err("a stalled node's unknown batch is held by unit tests, not against a node"),
+        ),
+        (
+            "C14",
+            Err("a delete sent and not answered is held by unit tests, not against a node"),
+        ),
+        (
+            "C15",
+            Err("a delete whose node is down is held by unit tests, not against a node"),
+        ),
+        (
+            "C16",
+            Err(
+                "an owner's append a node took and did not answer is held by unit tests, not against a node",
+            ),
+        ),
+        (
+            "C17",
+            Err("an owner whose node was killed is held by unit tests, not against a node"),
+        ),
+        (
+            "C18",
+            Ok(&["a_tail_reopened_from_its_cursor_loses_and_repeats_nothing"]),
+        ),
+        (
+            "C19",
+            Err("no test follows a set of streams across a kill of a part's node"),
+        ),
+        ("C20", Err("no test runs a cluster over TLS")),
+        (
+            "C21",
+            Err("a producer behind a clock ahead is held by unit tests, not against a node"),
+        ),
+    ];
+
+    /// Why: a scenario no client names is one no client notices when it breaks; the table above
+    /// is held to `scenarios.json`, and each test it names to exist.
+    #[test]
+    fn every_scenario_of_the_conformance_file_is_covered_or_skipped_by_name() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        let file = std::fs::read_to_string(format!("{dir}/conformance/scenarios.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&file).unwrap();
+        let ids: Vec<_> = json["scenarios"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap().to_owned())
+            .collect();
+        let have: Vec<_> = SCENARIOS.iter().map(|(id, _)| id.to_string()).collect();
+        assert_eq!(ids, have);
+        let sources = [
+            std::fs::read_to_string(format!("{dir}/rust/tests/sdk.rs")).unwrap(),
+            std::fs::read_to_string(format!("{dir}/rust/tests/model.rs")).unwrap(),
+        ];
+        for (id, how) in SCENARIOS {
+            match how {
+                Ok(tests) => {
+                    assert!(!tests.is_empty(), "{id}");
+                    for t in tests {
+                        let f = format!("fn {t}(");
+                        assert!(sources.iter().any(|s| s.contains(&f)), "{id}: no test {t}");
+                    }
+                }
+                Err(why) => assert!(!why.is_empty(), "{id}"),
             }
         }
     }

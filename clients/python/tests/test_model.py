@@ -4,7 +4,7 @@ checked against a reference model after every step.
 
 - ModelMesh: appends (new, retried with their bytes, conflicting) while each node is ok, down,
   silent after storing, answering unknown after storing, or rejecting. Each append's outcome is
-  the reference's (``reference_append``: the C SDK's settle over the nodes in turn), every node's
+  the reference's (``reference_append``: the settle over the nodes in turn), every node's
   store is the reference's, a NotSent append reached no node, and every frame of an append
   carries its very bytes.
 - ModelProducer: flushes, syncs and faults on the producer's nodes. The window holds at most 128
@@ -30,7 +30,7 @@ from hypothesis import HealthCheck, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
-from leader0_client import Client, codec, errors
+from leader0_client import Client, codec, errors, mesh
 from leader0_client.codec import Cursor, EventIn
 
 from .fakenode import FakeNode, Reply, ack, ctl
@@ -85,7 +85,7 @@ def reference_append(
     ident: Ident,
     batch: bytes,
 ) -> tuple[str, list[dict[Ident, bytes]]]:
-    """What an append does to the nodes, and its outcome (the C SDK's settle, append_from): the
+    """What an append does to the nodes, and its outcome (the mesh's settle, append_from): the
     nodes tried in turn from the preferred one (``home``), or from the one that took a batch in
     its place (``detours``, which this keeps), round after round till one settles it or the
     deadline, the modes fixed throughout."""
@@ -115,6 +115,9 @@ def reference_append(
 class ModelMesh(RuleBasedStateMachine):
     def __init__(self) -> None:
         super().__init__()
+        # (the reference keeps a detour for good; the client's lasts AWAY_FOR, 10 s, which a slow
+        # run of many hanging appends outlived: the real client went home and the reference not)
+        self.away_for, mesh.AWAY_FOR = mesh.AWAY_FOR, 1e9
         self.lp = _Loop()
         self.modes = ["ok"] * N
         self.stores: list[dict[Ident, bytes]] = [{} for _ in range(N)]  # the reference's
@@ -145,6 +148,7 @@ class ModelMesh(RuleBasedStateMachine):
         return on
 
     def teardown(self) -> None:
+        mesh.AWAY_FOR = self.away_for
         self.lp.run(self.client.close())
         for n in self.nodes:
             self.lp.run(n.stop())

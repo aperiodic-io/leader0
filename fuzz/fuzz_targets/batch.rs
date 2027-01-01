@@ -1,15 +1,12 @@
-//! Any bytes in an append or a replicate body (`proto::decode_append`, `decode_replicate`)
-//! are a batch `Batch::parse` validates or refuses, and what it validates every reader of a
+//! Any bytes in an append body (`proto::decode_append`) are a batch `Batch::parse` validates or refuses, and what it validates every reader of a
 //! batch takes without a panic. The bytes are a well-formed batch of any format, then damaged
 //! (bytes flipped, cut short) and, at the fuzzer's choice, sealed again with a CRC that matches,
 //! so the damage reaches the parser past the checksum; or the fuzzer's own bytes.
 #![no_main]
 use arbitrary::Arbitrary;
 use bytes::Bytes;
+use leader0_wire::proto::{Batch, BatchCodec, LogId, decode_append, encode_append};
 use libfuzzer_sys::fuzz_target;
-use leader0_node::proto::{
-    Batch, BatchCodec, LogId, decode_append, decode_replicate, encode_append, encode_replicate,
-};
 
 #[derive(Arbitrary, Debug)]
 enum Format {
@@ -33,7 +30,7 @@ struct Input {
     damage: Vec<(u16, u8)>,
     cut: Option<u16>,
     reseal: bool,
-    /// 0: an append, 1: a replicate, else the batch alone.
+    /// 0: an append, else the batch alone.
     body: u8,
     drop: Vec<bool>,
 }
@@ -79,12 +76,10 @@ fuzz_target!(|i: Input| {
     let b = Bytes::from(b);
     let batch = match i.body {
         0 => decode_append(encode_append(3, &b)).map(|(_, b)| b),
-        1 => decode_replicate(encode_replicate(7, &b)).map(|(_, b)| b),
         _ => Ok(b.clone()),
     };
     assert_eq!(batch.unwrap(), b);
     let _ = decode_append(b.clone());
-    let _ = decode_replicate(b.clone());
     let Ok(p) = Batch::parse(b) else { return };
     // every reader of a parsed batch: no panic (a damaged lz4 block is an error, not a panic)
     let _ = p.try_events();

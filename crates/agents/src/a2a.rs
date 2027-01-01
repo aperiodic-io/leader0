@@ -642,10 +642,19 @@ impl Follow {
                 self.woke = false;
                 return Some(out);
             }
-            let from = self.door.reader(&self.stream, &self.cursor).ok()?;
+            let from = self
+                .door
+                .reader(&self.tenant, &self.stream, &self.cursor)
+                .ok()?;
             let (door, wait) = (&self.door, self.door.keep_alive);
-            if let Some(comment) =
-                (door.wait_live(&self.stream, from.cursor(), wait, &mut self.woke)).await
+            if let Some(comment) = (door.wait_live(
+                &self.tenant,
+                &self.stream,
+                from.cursor(),
+                wait,
+                &mut self.woke,
+            ))
+            .await
             {
                 return Some(comment);
             }
@@ -848,7 +857,9 @@ impl crate::AgentDoor {
     ) -> Result<(Option<Value>, u64), Refusal> {
         let (mut task, mut from) = (None, 0);
         loop {
-            let (page, bytes) = self.owned_read(stream, epoch, from, READ_BYTES).await?;
+            let (page, bytes) = self
+                .owned_read(tenant, stream, epoch, from, READ_BYTES)
+                .await?;
             tenant.meter(Use::ReadBytes, bytes);
             let next = page["next_seq"].as_u64().unwrap_or_default();
             let events = page["events"].as_array().cloned().unwrap_or_default();
@@ -1737,7 +1748,6 @@ mod props {
 mod model {
     use super::*;
     use crate::{door, door_to};
-    use leader0_gateway::testkit::Node;
     use leader0_gateway::testkit::{ask_with, one_node};
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1832,7 +1842,7 @@ mod model {
     /// as its updates left it; and once it ends it takes nothing more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_task_is_its_stream_from_message_to_end() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let id = task_id("m1");
         let t = ok(at, "SendMessage", send(msg("m1", "hi"))).await;
         assert_eq!(t["task"]["id"], json!(id));
@@ -1951,7 +1961,7 @@ mod model {
     /// context is refused; and a client cancels a task that has not ended.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_message_of_a_task_joins_it_and_a_cancel_ends_it() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let id = task_id("q1");
         ok(at, "SendMessage", send(msg("q1", "book a flight"))).await;
         let asks = ok(at, UPDATE, status(&id, "TASK_STATE_INPUT_REQUIRED")).await;
@@ -1991,7 +2001,7 @@ mod model {
     /// stream ends where the task asks for input, and says it is alive while nothing comes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stream_sends_the_task_then_its_updates_until_it_ends() {
-        let (at, _node, _dir) = door(|d| d.keep_alive = Duration::from_millis(50)).await;
+        let (at, _node) = door(|d| d.keep_alive = Duration::from_millis(50)).await;
         let id = task_id("s1");
         let streaming = tokio::spawn(sse(
             at,
@@ -2054,7 +2064,7 @@ mod model {
     /// for input), as A2A's blocking send does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_blocking_send_answers_when_its_task_ends() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let id = task_id("b1");
         let waiting = tokio::spawn(rpc(
             at,
@@ -2076,12 +2086,8 @@ mod model {
     /// write claims it back and is decided on what the other wrote (model rule `cas`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn another_gateway_serves_and_writes_the_same_task() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let (_a, a) = door_to(node_at, |_| {}).await;
         let (_b, b) = door_to(node_at, |_| {}).await;
         let id = task_id("g1");
@@ -2131,12 +2137,12 @@ mod model {
         let public = |d: &mut Http| {
             d.part_mut::<A2a>().public_url = Some("https://gw.example.com/edge".into())
         };
-        let (at, _node, _dir) = door(public).await;
+        let (at, _node) = door(public).await;
         let (status, c) = ask_with(at, "GET", &card, "acme", "host: evil.example\r\n", b"").await;
         assert_eq!(status, 200, "{c}");
         let url = &c["supportedInterfaces"][0]["url"];
         assert_eq!(url, "https://gw.example.com/edge/a2a/acme/echo");
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         for host in [
             "u@evil.example",
             "h/x",
@@ -2161,7 +2167,7 @@ mod model {
     /// its scope does: the card names the endpoint as the client reached it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_door_refuses_what_it_does_not_serve() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let (status, _) = ask_with(at, "POST", AT, "nobody", "", b"{}").await;
         assert_eq!(status, 401);
         let (status, _) = ask_with(at, "GET", AT, "acme", "", b"").await;
@@ -2235,7 +2241,7 @@ mod model {
     /// its claim fenced by the tenant's, claims again and lands.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_tenant_s_own_events_in_a_task_s_stream_are_passed_over() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let id = task_id("t1");
         ok(at, "SendMessage", send(msg("t1", "go"))).await;
         let subscribed = tokio::spawn(sse(at, "SubscribeToTask", json!({"id": id})));
@@ -2268,7 +2274,7 @@ mod model {
     /// its body is read.
     #[tokio::test]
     async fn an_oversized_request_is_refused_in_a2a_s_words() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let mut s = tokio::net::TcpStream::connect(at).await.unwrap();
         let head = format!(
             "POST {AT} HTTP/1.1\r\nauthorization: Bearer acme\r\ncontent-length: {}\r\n\r\n",
@@ -2291,8 +2297,8 @@ mod model {
     /// read, and ends with the error, the update not sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stream_ends_when_its_key_is_revoked() {
-        let (_at, node, _dir) = door(|_| {}).await;
-        let (http, at) = door_to(node.cfg.listen_tcp.unwrap(), |_| {}).await;
+        let (_at, node) = door(|_| {}).await;
+        let (http, at) = door_to(node.addr(), |_| {}).await;
         let id = task_id("r1");
         ok(at, "SendMessage", send(msg("r1", "go"))).await;
         let tenant = leader0_gateway::testkit::tenant_of(&http, 0);
@@ -2317,8 +2323,8 @@ mod model {
     /// Why: a stream whose nodes go ends with the error, as JSON-RPC's, and does not hang.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stream_whose_nodes_go_ends_with_its_error() {
-        let (_at, node, _dir) = door(|_| {}).await;
-        let (via, relay) = leader0_gateway::testkit::relay(node.cfg.listen_tcp.unwrap()).await;
+        let (_at, node) = door(|_| {}).await;
+        let (via, relay) = leader0_gateway::testkit::relay(node.addr()).await;
         let (_door, at) = door_to(via, |d| d.keep_alive = Duration::from_millis(100)).await;
         let id = task_id("n1");
         ok(at, "SendMessage", send(msg("n1", "go"))).await;
@@ -2349,7 +2355,7 @@ mod model {
     /// refused (503), and a card asked for with no `Host` names none (400).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_door_s_limits_hold() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let id = task_id("l1");
         ok(at, "SendMessage", send(msg("l1", "go"))).await;
         let huge = artifact(&id, &"x".repeat(4 << 20), false);
@@ -2362,7 +2368,7 @@ mod model {
         assert_eq!(said["error"]["data"]["code"], code::TOO_LARGE);
         let (status, _) = ask_with(at, "GET", &format!("{AT}{CARD}"), "acme", "", b"").await;
         assert_eq!(status, 400);
-        let (at, _node, _dir) = door(|d| d.tails = Arc::new(tokio::sync::Semaphore::new(0))).await;
+        let (at, _node) = door(|d| d.tails = Arc::new(tokio::sync::Semaphore::new(0))).await;
         let (status, said) = rpc(
             at,
             "acme",
@@ -2383,12 +2389,8 @@ mod model {
     /// to try again), and does not spin.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_write_that_always_loses_gives_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let (a, at) = door_to(node_at, |_| {}).await;
         let (b, _) = door_to(node_at, |_| {}).await;
         let id = task_id("w1");
@@ -2423,12 +2425,8 @@ mod model {
     /// tenant wrote under `tasks/` itself.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_task_s_writes_go_on_as_one_claim() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let _node = Node::open_as(node).await.unwrap();
-        _node.spawn_listeners().await.unwrap();
+        let _node = one_node().start().await;
+        let node_at = _node.addr();
         let (http, at) = door_to(node_at, |_| {}).await;
         let id = task_id("c1");
         let stream = task_stream("acme/echo", &id);
@@ -2458,7 +2456,7 @@ mod model {
     /// does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_client_s_key_reaches_tasks_and_not_the_worker_s_side() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let id = task_id("k1");
         let (code, said) = rpc(at, "acme-client", "SendMessage", send(msg("k1", "hi"))).await;
         assert_eq!(code, 200, "{said}");
@@ -2502,7 +2500,7 @@ mod model {
     /// then refused only at the write).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn another_tenant_learns_nothing_of_a_task() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let (running, ended) = (task_id("x1"), task_id("x2"));
         ok(at, "SendMessage", send(msg("x1", "hi"))).await;
         ok(at, "SendMessage", send(msg("x2", "hi"))).await;
@@ -2522,7 +2520,7 @@ mod model {
     /// is bounded.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_task_s_events_are_bounded_and_it_can_always_end() {
-        let (at, _node, _dir) = door(|d| d.part_mut::<A2a>().events = 4).await;
+        let (at, _node) = door(|d| d.part_mut::<A2a>().events = 4).await;
         let id = task_id("z1");
         ok(at, "SendMessage", send(msg("z1", "go"))).await;
         ok(at, UPDATE, status(&id, WORKING)).await;
@@ -2544,7 +2542,7 @@ mod model {
     /// refused at once, saying where to name it, not at its first task's claim; the card too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_agent_under_agents_is_refused_and_told_where_to_be() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": send(msg("a1", "x"))});
         let (code, said) = ask_with(
             at,
@@ -2586,12 +2584,8 @@ mod model {
     /// (`MC_door_room_extra_after`); then a wait holds its body's own, and its answer nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_message_holds_its_room_until_its_task_is_stored() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = leader0_gateway::testkit::Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let (via, stall) = leader0_gateway::testkit::stalling(node_at).await;
         let meter = leader0_wire::rpc::Meter::new(1 << 20);
         let own = meter.clone();

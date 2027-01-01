@@ -1,4 +1,4 @@
-//! The export's compactor as a program of its own (`crates/node/src/export/compactor.rs`),
+//! The export's compactor as a program of its own (`crates/export/src/export/compactor.rs`),
 //! beside the nodes that export: it reads a Delta table's log and files, merges small files and
 //! commits. Modelled before it was built. It never asks a node anything: what it must know of deletes, the table's
 //! log says (`publish`), so a commit it makes on a version is made knowing every delete the

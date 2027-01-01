@@ -31,8 +31,9 @@ The fork's own events go on at `at + 1`. It is a copy: the two streams share not
 and deleting one leaves the other. Use it to try a different turn, or to branch a session at any
 point. To fork from a checkpoint at sequence number `n`, pass `at = n + 1`.
 
-The node needs the [agents' build](SESSION-LOG.md#run-a-node-for-sessions)
-(`leader0-node-single-agents`, or `leader0-node-core-agents` on several nodes): `leader0-node` refuses a fork by name.
+A cell of any size forks (`leader0-node`, one to three nodes; `serve::fork` on the node asked,
+crates/models/src/cell_fork.rs), and so does the agents' one-node build
+(`leader0-node-single-agents`).
 
 ```rust
 use leader0_client::Client;

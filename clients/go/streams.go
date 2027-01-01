@@ -68,13 +68,13 @@ func (cl *Client) Delete(ctx context.Context, stream string) (uint64, error) {
 	var f frame
 	var err error
 	for i := range len(cl.addrs) {
-		var ns notSent
+		var ns NotSent
 		if f, err = cl.call(ctx, (node+i)%len(cl.addrs), kindControl, body); !errors.As(err, &ns) {
 			break
 		}
 	}
 	if err != nil {
-		var ns notSent
+		var ns NotSent
 		if berr == nil {
 			if now, err := cl.floorAt(ctx, node+1, stream); err == nil && now > before {
 				return now, nil
@@ -86,7 +86,11 @@ func (cl *Client) Delete(ctx context.Context, stream string) (uint64, error) {
 		return 0, fmt.Errorf("%w: the delete of %s: %v; the stream was deleted below %d before: once DeletedBelow is above that, the delete took effect",
 			ErrOutcomeUnknown, stream, err, before)
 	}
-	return deletedEpoch(f)
+	below, err := deletedEpoch(f)
+	if err != nil {
+		return 0, fmt.Errorf("%w: the delete of %s: %w", ErrOutcomeUnknown, stream, err)
+	}
+	return below, nil
 }
 
 // floorAt is DeletedBelow asked of node `start` first.
@@ -117,8 +121,8 @@ func (cl *Client) controlRaw(ctx context.Context, start int, body []byte) ([]byt
 	n := len(cl.addrs)
 	var err error
 	for i := range n {
-		var f frame
-		if f, err = cl.call(ctx, (start+i)%n, kindControl, body); err == nil {
+		f, e := cl.call(ctx, (start+i)%n, kindControl, body)
+		if err = lastOf(err, e); err == nil {
 			if f.kind != kindControlResp {
 				err = fmt.Errorf("leader0: unexpected frame kind %d", f.kind)
 				continue

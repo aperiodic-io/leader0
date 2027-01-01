@@ -1,5 +1,5 @@
 //! ExportIceberg: the commit protocol of the Iceberg export (`ExportFormat::Iceberg`,
-//! `crates/node/src/export/iceberg.rs`). Modelled before it is trusted, as AGENTS.md asks: each
+//! `crates/export/src/export/iceberg.rs`). Modelled before it is trusted, as AGENTS.md asks: each
 //! rule of the design has a switch, and a config that turns it off must fail.
 //!
 //! One log of `N` events, an Iceberg table that is its metadata versions `v0..v<nv-1>`

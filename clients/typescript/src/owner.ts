@@ -1,4 +1,4 @@
-// Owned streams (the Go SDK's owned.go, the Rust SDK's owned.rs, the C client's l0_owner): one
+// Owned streams (the Go SDK's owned.go, the Rust SDK's owned.rs): one
 // owner a stream numbers its events densely, and one that takes over fences the one before. The
 // owner runs on a node: each operation is one Owner frame (kind 19) to the node that runs it,
 // which runs the owned protocol with the stream's nodes (crates/models/src/owner_rpc.rs).
@@ -6,7 +6,6 @@
 import { utf8 } from "./bytes.ts";
 import type { Client } from "./client.ts";
 import {
-  ClosedError,
   InvalidArgumentError,
   OutcomeUnknownError,
   OwnerAnswerError,
@@ -143,7 +142,7 @@ export class Owner {
       r = await ownerCall(this.#c, this.#node, head, b);
     } catch (e) {
       // refused: nothing stored, and the claim is over; sent nothing: nothing stored
-      if (e instanceof RefusedError || e instanceof OwnerAnswerError || e instanceof ClosedError || notSent(e)) {
+      if (e instanceof RefusedError || e instanceof OwnerAnswerError || notSent(e)) {
         this.#poisoned = false;
         throw e;
       }

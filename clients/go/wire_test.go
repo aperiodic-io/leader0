@@ -16,7 +16,7 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-// golden is ../fixtures/wire.json, written by leader0's crates/cluster/tests/go_fixtures.rs from the Rust
+// golden is ../fixtures/wire.json, written by leader0's crates/wire/tests/go_fixtures.rs from the Rust
 // encoders: the Go client must produce and accept exactly these bytes.
 type golden struct {
 	PCB2         string            `json:"pcb2"`
@@ -30,7 +30,6 @@ type golden struct {
 	AppendFrame  string            `json:"append_frame"`
 	AppendMany   string            `json:"append_many_frame"`
 	AppendAcks   string            `json:"append_many_acks"`
-	AppendAcks11 string            `json:"append_many_acks_11"`
 	TimedBatches string            `json:"timed_batches"`
 	Hello        string            `json:"hello"`
 	Controls     map[string]string `json:"controls"`
@@ -308,21 +307,21 @@ func TestFramesAndControlJSONMatchRust(t *testing.T) {
 	if many := encodeFrame(kindAppendMany, 8, encodeAppendMany(appends)); !bytes.Equal(many, unhex(t, g.AppendMany)) {
 		t.Errorf("append many frame\n got %x\nwant %s", many, g.AppendMany)
 	}
-	// acks: one for each append, else refused, by node id and in the layout before protocol 12
-	for _, l := range []struct {
-		hex  string
-		byID byte
-	}{{g.AppendAcks, ackByID}, {g.AppendAcks11, 0}} {
-		all := unhex(t, l.hex)
-		acks, err := decodeAcks(all, 2)
-		if err != nil || acks[0][0] != l.byID || acks[0][1] != 2 || acks[1][0] != l.byID|3 || acks[1][1] != 1 {
-			t.Errorf("acks: %x %v", acks, err)
+	// acks: one for each append, by node id, else refused
+	all := unhex(t, g.AppendAcks)
+	acks, err := decodeAcks(all, 2)
+	if err != nil || acks[0][0] != ackByID || acks[0][1] != 2 || acks[1][0] != ackByID|3 || acks[1][1] != 1 {
+		t.Errorf("acks: %x %v", acks, err)
+	}
+	for _, n := range []int{0, 1, 3} {
+		if _, err := decodeAcks(all, n); err == nil {
+			t.Errorf("acks for %d appends taken from 2", n)
 		}
-		for _, n := range []int{0, 1, 3} {
-			if _, err := decodeAcks(all, n); err == nil {
-				t.Errorf("acks for %d appends taken from 2", n)
-			}
-		}
+	}
+	// (the layout before peer protocol 12, a bit for each node below 32, which no node of the
+	// protocol spoken sends: a node that did is no node to believe)
+	if old := []byte{0, 2, 5, 0, 0, 0, 7, 0, 0, 0}; ackLen(old) != -1 {
+		t.Errorf("an ack of the layout before peer protocol 12 taken")
 	}
 	// a read's answer with its batches' node times: the times, then the batches whole;
 	// cut short of the times, refused

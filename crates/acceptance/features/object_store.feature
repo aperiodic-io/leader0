@@ -1,51 +1,27 @@
 @community @object_store
-Feature: A Community node puts its streams in an object store as it takes them
-  An operator gives a Community node an object store (`object_store` in its config). Within
-  seconds of an acknowledgement, without an append ever waiting for the store, the node puts
-  each stream's new batches there, a pack of many streams a pass, and records what each pack
-  holds only once it reads it back. Killed, it goes on from what it recorded and what the
-  store holds, putting nothing twice, as it does after a PUT the store tore or did not answer.
-  A busy stream goes to packs of its own (`split_stream_bytes`), so its age limit removes them
-  whole and leaves the other streams' as they were. Uploads keep to `upload_bytes_per_sec`, so
-  a backlog does not slow appends. A delete and retention reach the store as marks, and
-  the packs are rid of a deleted stream's bytes. A backup of the stopped node holds its disk,
-  and says the store is not in it.
+Feature: A node's tiered streams are kept in its object store past the disk's age limit
+  An operator gives a node an object store (`object_store` in its config) and marks a class to
+  be tiered (`tier: true`): what leaves the disk by its age limit is read from the store, a busy
+  stream goes to packs of its own, and uploads may be held to a rate; a backup of the node says
+  the store is not in it. These run on the old engine
+  (`leader0-node-single`) until a cell has tiered streams (docs/SIMPLIFICATION.md, section 4, T):
+  they move to it with the feature. What every stream's batches do in a cell's store is
+  archive.feature's.
 
-  A stream the operator tiers (`tier: true`) stays in the store past its age limit on the node,
-  for good or as long as `remote_retention_ms` says: the node drops from its disk only what the
-  store holds, and serves the rest from the store, byte for byte as it took it. A stream not
-  tiered is mirrored: its retention on the node goes on whether the store answers or not.
-
-  Scenario: Every acknowledged batch reaches the store's packs, byte for byte
+  # (the one-node file backup is dropped: its scenarios go with E7, docs/SIMPLIFICATION.md)
+  Scenario: The operator backs up a stopped node that has an object store: the file holds its disk, and says the store is not in it
     Given nodes of the Community edition
     And a 1-node cluster with 1 MiB segments
     And node 0 puts its streams in an object store every second
     When a writer appends 300 batches of 4000 bytes with 1 copy
-    And a writer appends 200 batches of 1000 bytes to stream "other" with 1 copy
     Then within 30 seconds node 0's metrics say the object store holds all it is to hold
-    And the object store's packs hold every acknowledged batch byte for byte, each once
-
-  Scenario: A node killed while it puts goes on when it restarts, with no batch missing or put twice
-    Given nodes of the Community edition
-    And a 1-node cluster with 1 MiB segments
-    And node 0 puts its streams in an object store every second
-    When a writer appends 600 batches of 4000 bytes with 1 copy while node 0 is killed 3 times
-    Then within 30 seconds node 0's metrics say the object store holds all it is to hold
-    And the object store's packs hold every acknowledged batch byte for byte, each once
-
-  Scenario: A PUT the store tears, and one whose answer it loses, are put again, and the packs hold every batch once
-    Given nodes of the Community edition
-    And a 1-node cluster with 1 MiB segments
-    And node 0 puts its streams in an object store on the S3 stand-in every second
-    When a writer appends 100 batches of 4000 bytes with 1 copy
-    Then within 30 seconds node 0's metrics say the object store holds all it is to hold
-    When the writer appends 100 more batches
-    And the S3 stand-in tears the next PUT of a pack
-    And the writer appends 100 more batches
-    And the S3 stand-in loses the answer to the next PUT of a pack
-    And the writer appends 100 more batches
-    Then within 30 seconds node 0's metrics say the object store holds all it is to hold
-    And the object store's packs hold every acknowledged batch byte for byte, each once
+    When node 0 is stopped
+    Then the operator backing up node 0 to "node-0.backup" is told "the node's object_store is not in this backup"
+    When node 0's data directory is wiped
+    And the operator restores node 0 from "node-0.backup"
+    And node 0 is started
+    Then every acknowledged batch is readable from node 0
+    And node 0 holds exactly the writer's acknowledged batches
 
   Scenario: A busy stream's batches go to packs of its own, so its age limit leaves the other streams' packs as they were, and they read whole
     Given nodes of the Community edition
@@ -80,42 +56,6 @@ Feature: A Community node puts its streams in an object store as it takes them
     And node 0's metrics say its uploads waited for their rate
     And within 60 seconds node 0's metrics say the object store holds all it is to hold
     And the object store's packs hold every acknowledged batch byte for byte, each once
-
-  Scenario: A delete reaches the store as a mark, and the packs are rid of the deleted stream's bytes
-    Given nodes of the Community edition
-    And a 1-node cluster with 1 MiB segments
-    And node 0 puts its streams in an object store every second
-    When a writer appends 50 batches of 1000 bytes to stream "gone" with 1 copy
-    And a writer appends 50 batches of 1000 bytes to stream "kept" with 1 copy
-    Then within 30 seconds node 0's metrics say the object store holds all it is to hold
-    When stream "gone" is deleted through node 0
-    Then within 30 seconds every node's metrics say no delete is left to follow in the archive
-    And within 10 seconds the object store's packs hold no chunk of stream "gone", and a mark of its delete
-    And the object store's packs hold every acknowledged batch byte for byte, each once
-
-  Scenario: Retention reaches the store as a mark, and the packs are rid of what it dropped
-    Given nodes of the Community edition
-    And a 1-node cluster with 1 MiB segments, where stream "aged" keeps 2 seconds
-    And node 0 puts its streams in an object store every second
-    When a writer appends 50 batches of 1000 bytes to stream "aged" with 1 copy
-    Then within 30 seconds node 0's metrics say the object store holds all it is to hold
-    When 3 seconds pass
-    And the writer appends 50 more batches
-    Then within 30 seconds the object store's packs hold a mark of where stream "aged" begins, and no chunk below it
-
-  Scenario: The operator backs up a stopped node that has an object store: the file holds its disk, and says the store is not in it
-    Given nodes of the Community edition
-    And a 1-node cluster with 1 MiB segments
-    And node 0 puts its streams in an object store every second
-    When a writer appends 300 batches of 4000 bytes with 1 copy
-    Then within 30 seconds node 0's metrics say the object store holds all it is to hold
-    When node 0 is stopped
-    Then the operator backing up node 0 to "node-0.backup" is told "the node's object_store is not in this backup"
-    When node 0's data directory is wiped
-    And the operator restores node 0 from "node-0.backup"
-    And node 0 is started
-    Then every acknowledged batch is readable from node 0
-    And node 0 holds exactly the writer's acknowledged batches
 
   Scenario: A tiered stream read from the start after its age limit on the node is served whole from the store, and listed
     Given nodes of the Community edition
@@ -218,22 +158,3 @@ Feature: A Community node puts its streams in an object store as it takes them
     When 4 seconds pass
     And the writer appends 30 more batches
     Then within 20 seconds a cursor from the start reads stream "logs/app" from node 0 beginning past its first batch, every batch from there on
-
-  # The PCPK packs store is gone (the design notes, O3): a config written for it is
-  # refused by name, never started as one without it. The archive, merged into the object store
-  # (U5) and read as it by the release before for one release, is refused by name, in place of
-  # the object store or beside it.
-  Scenario: A node is refused at its start with the packs store of a release before, with its archive beside its object store, with a tiered stream and no store, and with a store's retention for a stream not tiered
-    Given nodes of the Community edition
-    And a 1-node cluster with 1 MiB segments
-    And node 0 puts its streams in an object store every second
-    When node 0's config names the packs store of a release before, in place of its object store
-    Then node 0 refuses to start, saying "packs: the packs store is gone; name the store as object_store and the class tier: true"
-    When node 0's config names the archive of a release before, beside its object store
-    Then node 0 refuses to start, saying "archive: object_store took its place; rename the section object_store"
-    When node 0's config names the archive of a release before, in place of its object store
-    Then node 0 refuses to start, saying "archive: object_store took its place; rename the section object_store"
-    When node 0's config tiers stream "logs/app" with no object store
-    Then node 0 refuses to start, saying "tier: that takes retention_ms and the node's object_store"
-    When node 0's config keeps stream "logs/app" in the object store for a time, and does not tier it
-    Then node 0 refuses to start, saying "remote_retention_ms takes tier"

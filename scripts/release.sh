@@ -6,9 +6,6 @@
 #   scripts/release.sh binaries <version> <target> <out>
 #                                                  leader0-<version>-<target>.tar.gz of target/<target>/release,
 #                                                  with target/THIRD-PARTY.txt (third-party)
-#   scripts/release.sh c-tarballs <version> <out>  leader0-client-{c,cpp}-<version>.tar.gz
-#   scripts/release.sh c-check <version> <out>     each C/C++ tarball configured, built and installed
-#                                                  alone, and an example built against the install
 #   scripts/release.sh python-dists <version> <out>  the Python SDK's sdist, its pure wheel and its
 #                                                  Linux wheel with the trace codec (build, twine and
 #                                                  auditwheel on the PATH)
@@ -38,6 +35,12 @@ lock = toml("Cargo.lock")
 for pkg in lock["package"]:
     if pkg["name"] in ("leader0-wire", "leader0-client") and "source" not in pkg:
         line(f"Cargo.lock {pkg['name']}", pkg["version"])
+# (the adapters' workspace, once it is there)
+if (root / "apps/Cargo.toml").exists():
+    line("apps/Cargo.toml", toml("apps/Cargo.toml")["workspace"]["package"]["version"])
+    for pkg in toml("apps/Cargo.lock")["package"]:
+        if pkg["name"].startswith("leader0-") and "source" not in pkg:
+            line(f"apps/Cargo.lock {pkg['name']}", pkg["version"])
 line("clients/typescript/package.json", json.loads((root / "clients/typescript/package.json").read_text())["version"])
 plock = json.loads((root / "clients/typescript/package-lock.json").read_text())
 line("clients/typescript/package-lock.json", plock["version"])
@@ -49,19 +52,17 @@ if py.exists():
     m = re.search(r'^__version__ = "([^"]+)"', init, re.M)
     if m:
         line("clients/python/src/leader0_client/__init__.py", m.group(1))
-for p in ("clients/c/CMakeLists.txt", "clients/cpp/CMakeLists.txt"):
-    line(p, re.search(r"project\(\S+ VERSION (\S+)", (root / p).read_text()).group(1))
-line("clients/c/include/leader0.h", re.search(r'#define LEADER0_VERSION "([^"]+)"', (root / "clients/c/include/leader0.h").read_text()).group(1))
-line("clients/rust/src/testkit.rs IMAGE", re.search(r'pub const IMAGE: &str = "ghcr.io/aperiodic-io/leader0:([^"]+)"', (root / "clients/rust/src/testkit.rs").read_text()).group(1))
 EOF
 }
 
 versions() {
-  local want=$1 bad=0
+  local want=$1 bad=0 lines
   [[ $want =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "not a version: $want"
+  # (first whole: a manifest that cannot be read stops the list, and must fail the check)
+  lines=$(manifests) || die "a version source cannot be read"
   while IFS= read -r l; do
     if [ "${l##*: }" = "$want" ]; then echo "ok   $l"; else echo "BAD  $l (want $want)"; bad=1; fi
-  done < <(manifests)
+  done <<< "$lines"
   grep -q "^## \[$want\]" "$root/CHANGELOG.md" || { echo "BAD  CHANGELOG.md has no '## [$want]' section"; bad=1; }
   [ -f "$root/docs/releases/$want.md" ] || { echo "BAD  no docs/releases/$want.md (the release's notes)"; bad=1; }
   [ $bad = 0 ] || die "versions differ from $want"
@@ -80,7 +81,7 @@ binaries() {
   cat > "$dir/$name/README.md" <<EOF
 # Leader0 $v ($target)
 
-- \`leader0-node\`: Core, the clustered node and its admin CLI
+- \`leader0-node\`: Core, a node of a cell of one or three, and its admin CLI
 - \`leader0-node-single\`: one node and its admin CLI
 
 Linux only, linked against glibc. Getting started: https://github.com/aperiodic-io/leader0#quickstart-a-three-node-docker-cluster
@@ -96,69 +97,6 @@ third_party() {
   mkdir -p "$(dirname "$out")"
   "$root/scripts/third-party.py" > "$out"
   echo "$out"
-}
-
-# A client's directory as a tarball holds it: headers, sources, the build file, its pkg-config
-# template, examples, the licence; not its tests, fuzz targets or CI script.
-copy_client() {
-  local from=$1 to=$2
-  mkdir -p "$to"
-  (cd "$from" && cp -R CMakeLists.txt ./*.pc.in include src examples LICENSE NOTICE README.md "$to/")
-}
-
-c_tarballs() {
-  local v=$1 out=$2 dir; dir=$(mktemp -d)
-  local c="leader0-client-c-$v" cpp="leader0-client-cpp-$v"
-  mkdir -p "$out"
-  copy_client "$root/clients/c" "$dir/$c"
-  # (libleader0-client++ builds libleader0-client beside it, from ../c: the tarball holds both)
-  copy_client "$root/clients/cpp" "$dir/$cpp/cpp"
-  copy_client "$root/clients/c" "$dir/$cpp/c"
-  cp "$root/LICENSE" "$root/NOTICE" "$dir/$cpp/"
-  cat > "$dir/$cpp/README.md" <<EOF
-# leader0-client for C++ $v (libleader0-client++)
-
-The C++ client (\`cpp/\`, [its README](cpp/README.md)) and the C client it is built on (\`c/\`).
-
-    cmake -S cpp -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && cmake --install build
-EOF
-  for t in "$c" "$cpp"; do
-    tar -C "$dir" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out/$t.tar.gz" "$t"
-    echo "$out/$t.tar.gz"
-  done
-  rm -rf "$dir"
-}
-
-# One install of a tarball's client: its pkg-config module `name` at version `v`, and its library
-# `lib<name>.a` (or `.so`) beside it; prints the directory of its .pc file.
-c_installed() {
-  local prefix=$1 name=$2 v=$3 pc
-  pc=$(find "$prefix" -name "$name.pc" -printf '%h')
-  [ -n "$pc" ] || die "no $name.pc installed"
-  [ "$(PKG_CONFIG_PATH=$pc pkg-config --modversion "$name")" = "$v" ] || die "$name.pc is not $v"
-  [ -e "$(dirname "$pc")/lib$name.a" ] || [ -e "$(dirname "$pc")/lib$name.so" ] || die "no lib$name.a or .so installed"
-  echo "$pc"
-}
-
-c_check() {
-  local v=$1 out=$2 dir; dir=$(mktemp -d)
-  local c="leader0-client-c-$v" cpp="leader0-client-cpp-$v" pc
-  tar -C "$dir" -xzf "$out/$c.tar.gz"
-  tar -C "$dir" -xzf "$out/$cpp.tar.gz"
-  cmake -S "$dir/$c" -B "$dir/c-build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$dir/c-prefix" > /dev/null
-  cmake --build "$dir/c-build" -j > /dev/null
-  cmake --install "$dir/c-build" > /dev/null
-  pc=$(c_installed "$dir/c-prefix" leader0-client "$v")
-  # shellcheck disable=SC2046
-  cc -o "$dir/produce" "$dir/$c/examples/produce.c" $(PKG_CONFIG_PATH=$pc pkg-config --cflags --libs --static leader0-client)
-  cmake -S "$dir/$cpp/cpp" -B "$dir/cpp-build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$dir/cpp-prefix" > /dev/null
-  cmake --build "$dir/cpp-build" -j > /dev/null
-  cmake --install "$dir/cpp-build" > /dev/null
-  pc=$(c_installed "$dir/cpp-prefix" 'leader0-client++' "$v")
-  # shellcheck disable=SC2046
-  c++ -std=c++17 -o "$dir/tail" "$dir/$cpp/cpp/examples/tail.cpp" $(PKG_CONFIG_PATH=$pc pkg-config --cflags --libs --static 'leader0-client++')
-  echo "the C and C++ tarballs build, install and link an example ($v)"
-  rm -rf "$dir"
 }
 
 notes() {
@@ -263,17 +201,14 @@ def lock(t):
         if re.search(r'^name = "leader0-[\w-]+"$', b, re.M) and not re.search(r'^source = ', b, re.M):
             blocks[i] = re.sub(r'^version = "' + q + '"$', 'version = "' + new + '"', b, count=1, flags=re.M)
     return "\n[[package]]\n".join(blocks)
-for l in ("Cargo.lock", "fuzz/Cargo.lock", "jepsen/sidecar/Cargo.lock"):
+edit("apps/Cargo.toml", once(r'(\[workspace\.package\][^\[]*?\nversion = ")' + q + '"', r'\g<1>' + new + '"'))
+for l in ("Cargo.lock", "apps/Cargo.lock", "fuzz/Cargo.lock", "jepsen/sidecar/Cargo.lock"):
     edit(l, lock)
 edit("clients/typescript/package.json", once(r'"version": "' + q + '"', '"version": "' + new + '"'))
 # (the lockfile's own version and its root package's: its first two)
 edit("clients/typescript/package-lock.json", lambda t: re.sub(r'"version": "' + q + '"', '"version": "' + new + '"', t, count=2))
 edit("clients/python/pyproject.toml", once(r'^version = "' + q + '"', 'version = "' + new + '"', re.M))
 edit("clients/python/src/leader0_client/__init__.py", once(r'^__version__ = "' + q + '"', '__version__ = "' + new + '"', re.M))
-for c in ("clients/c/CMakeLists.txt", "clients/cpp/CMakeLists.txt"):
-    edit(c, once(r'(project\(\S+ VERSION )' + q, r'\g<1>' + new))
-edit("clients/c/include/leader0.h", once(r'#define LEADER0_VERSION "' + q + '"', '#define LEADER0_VERSION "' + new + '"'))
-edit("clients/rust/src/testkit.rs", once(r'(ghcr\.io/aperiodic-io/leader0:)' + q + '"', r'\g<1>' + new + '"'))
 edit("clients/go/README.md", lambda t: t.replace("clients/go@v" + old, "clients/go@v" + new))
 # every version reference in the README: the install table and the quickstart's image tags
 def readme(t):
@@ -323,9 +258,9 @@ crates_to_publish() {
 
 # The files a version lives in (`manifests`, `set_version`), as a scratch copy holds them.
 VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock jepsen/sidecar/Cargo.lock clients/rust/Cargo.toml
-  clients/rust/src/testkit.rs clients/typescript/package.json clients/typescript/package-lock.json
-  clients/python/pyproject.toml clients/python/src/leader0_client/__init__.py clients/c/CMakeLists.txt
-  clients/c/include/leader0.h clients/cpp/CMakeLists.txt CHANGELOG.md README.md clients/go/README.md"
+  clients/typescript/package.json clients/typescript/package-lock.json
+  clients/python/pyproject.toml clients/python/src/leader0_client/__init__.py CHANGELOG.md README.md
+  clients/go/README.md"
 
 # A job that can publish (a registry's secret, or a token that may write anything, which is every
 # step's of its job) runs no build, which would run its dependencies' code. The builds are a list
@@ -341,7 +276,7 @@ assert re.search(r"(?m)^permissions: \{ contents: read \}$", head) and not re.se
 jobs = dict(re.findall(r"^  ([\w-]+):[^\n]*\n(.*?)(?=^  [\w-]+:|\Z)", body, re.M | re.S))
 can = {n for n, b in jobs.items() if re.search(credential, b)}
 assert can == {"draft", "images", "crates-publish", "npm-publish", "pypi-publish", "release"}, f"jobs that can publish: {can}"
-builds = (r"\bnpm\b.* (ci|i|install|pack|run|test)\b|\bnpx\b|-m +build\b|\buv +build|python-dists|c-check|\bcmake\b|\bgo +(build|install|run|test|vet)\b|\b(build|ci)\.sh"
+builds = (r"\bnpm\b.* (ci|i|install|pack|run|test)\b|\bnpx\b|-m +build\b|\buv +build|python-dists|\bcmake\b|\bgo +(build|install|run|test|vet)\b|\b(build|ci)\.sh"
           r"|\bpip3? +install +(?!-q --only-binary :all: twine$)|\bcargo +(\+\S+ +)?(b|build|check|rustc|r|run|t|test|nextest|install|package)\b"
           r"|\bcargo +publish(?!.*--no-verify)|\bnpm +publish(?!.*--ignore-scripts)")
 for n in sorted(can):
@@ -378,6 +313,17 @@ self_test() {
   cp "$root/scripts/release.sh" "$t/scripts/"
   cp "$root/docs/releases/$old.md" "$t/docs/releases/"
   for f in $VERSIONED; do mkdir -p "$t/$(dirname "$f")"; cp "$root/$f" "$t/$f"; done
+  # the adapters' workspace (docs/proposals/one-node-binary.md), stood in for until it is there:
+  # its version and its lockfile's are version sources too
+  mkdir -p "$t/apps"
+  printf '[workspace.package]\nversion = "%s"\n' "$old" > "$t/apps/Cargo.toml"
+  printf 'version = 4\n\n[[package]]\nname = "leader0-gateway"\nversion = "0.0.1"\n' > "$t/apps/Cargo.lock"
+  ! "$t/scripts/release.sh" versions "$old" > /dev/null 2>&1 || die "self-test: a stale apps/Cargo.lock passed"
+  # (a manifest that cannot be read fails the check, not only the sources listed after it)
+  mv "$t/apps/Cargo.lock" "$t/apps/lock.away"
+  ! "$t/scripts/release.sh" versions "$old" > /dev/null 2>&1 || die "self-test: no apps/Cargo.lock passed"
+  mv "$t/apps/lock.away" "$t/apps/Cargo.lock"
+  sed -i "s/0\.0\.1/$old/" "$t/apps/Cargo.lock"
   "$t/scripts/release.sh" versions "$old" > /dev/null || die "self-test: the copy is not at $old"
   # (the pull requests' entries, one file each, over the copy's Unreleased section as it is)
   mkdir -p "$t/changelog.d"
@@ -393,6 +339,8 @@ self_test() {
   [ -z "$(ls -A "$t/changelog.d" 2> /dev/null)" ] || die "self-test: set-version left changelog fragments"
   "$t/scripts/release.sh" versions "$new" > /dev/null || die "self-test: after set-version, a source is not at $new"
   ! "$t/scripts/release.sh" versions "$old" > /dev/null 2>&1 || die "self-test: after set-version, versions still passes for $old"
+  grep -q "^version = \"$new\"" "$t/apps/Cargo.lock" && grep -q "^version = \"$new\"" "$t/apps/Cargo.toml" \
+    || die "self-test: set-version left the apps workspace at $old"
   grep -q "^## \[$new\] - 2026-01-02$" "$t/CHANGELOG.md" || die "self-test: no CHANGELOG heading for $new"
   grep -q "^## \[Unreleased\]$" "$t/CHANGELOG.md" || die "self-test: no new Unreleased section"
   grep -q "^\[$new\]: https://github.com/aperiodic-io/leader0/releases/tag/v$new$" "$t/CHANGELOG.md" || die "self-test: no link for $new"
@@ -424,8 +372,6 @@ case $cmd in
   versions) versions "$@" ;;
   third-party) third_party "$@" ;;
   binaries) binaries "$@" ;;
-  c-tarballs) c_tarballs "$@" ;;
-  c-check) c_check "$@" ;;
   python-dists) python_dists "$@" ;;
   notes) notes "$@" ;;
   sums) sums "$@" ;;

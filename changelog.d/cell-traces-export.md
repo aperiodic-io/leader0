@@ -1,0 +1,1 @@
+- A cell exports spans as an `otel_traces` table (`export.kind`), as the agents' one-node build does: its class needs `extents: true`, which the node checks at its start.

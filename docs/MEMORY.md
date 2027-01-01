@@ -45,7 +45,6 @@ How to read the last column:
 | Requests in flight | before: 4,096 a connection and 16,384 appends a node, counted in requests of up to 16 MiB each (64 GiB a connection). Now: `inflight_bytes` (256 MiB) of request bodies for clients, and as much for peers. A client's append is charged its compressed batches' raw lengths too (the node decompresses each once to refuse a block that does not read, `client_refuses`): before, a ~1 KiB block of zeros held 32 MiB on a charge of its frame | `inflight_bytes` | **waits**: the connection is not read until there is room (finding 2) |
 | Connections | clients (a peer's connection gives its place back after its hello) | `max_conns` (16,384) | **refused**: past it a new connection is closed at once. Each costs its tasks, a 64 KiB read buffer, and at most one frame not yet admitted |
 | A connection's answers and pushes queued for its socket | before: 4,096 frames of up to 16 MiB. Now: `CONN_OUT_BYTES` (64 MiB) | `CONN_OUT_BYTES`; `write_timeout_ms` (5 min) | **waits**: a handler or a feed holds nothing while it waits its turn (finding 3). A client that takes none of it for `write_timeout_ms` is dropped, and gives it all back |
-| The batches queued for peers (`LocalNode::peer_answers`): what they asked for by `FetchLog`, `Fetch` and reads passed on (`Latest` among them); not the live feeds relayed to them, each a page ahead within its connection's 64 MiB | before: 64 MiB for each connection of each peer | `inflight_bytes` for all of them, 128 MiB at least; 64 MiB of it for one peer | **waits**: the request, holding of it at most its peer's 64 MiB; acks and the control plane's messages do not wait for another peer |
 | Live feeds | `MAX_FEEDS_PER_CONN` (1,024) a connection | the constant | **refused** (`Kind::Error`) |
 | A live feed's read ahead (`many_feed`: a `tail` of ~1 MiB plus a batch; `cursor_feed`: a chunk) | before: every feed held one, whether its connection was read or not (1 GiB a connection). Now: read only once the connection has room for it | `CONN_OUT_BYTES` a connection | **waits** (finding 3) |
 | A live feed's `next` (the sequence due per log) | the logs of its streams (there is no feed of every stream: refused since `PEER_PROTOCOL` 6) | nothing | **weak**: per member, its stream's logs |
@@ -113,7 +112,7 @@ How to read the last column:
 ## The memory plan
 
 A node under a cgroup memory limit (a pod's, `systemd`'s) reads it at its start (its own
-cgroup's or the lowest above it: v2 `memory.max`, v1 `memory.limit_in_bytes`; `gate::cgroup_limit`)
+cgroup's or the lowest above it: v2 `memory.max`, v1 `memory.limit_in_bytes`; leader0-export's `config::cgroup_limit`)
 and takes each budget the config leaves unset as a part of it, never more than its fixed
 default (the plan shrinks budgets to fit a small limit; it does not grow them past what is
 measured under a large one):
@@ -122,7 +121,6 @@ measured under a large one):
 |---|---|---|
 | `tail_cache_bytes` | a sixteenth | 64 MiB |
 | `inflight_bytes` (clients', as much for peers, and as much for copies after an ack) | a sixteenth each | 256 MiB each |
-| the batches queued for peers (none on a node with no peers) | as `inflight_bytes`, 128 MiB at least | 256 MiB |
 | `dedup_max_total_entries` (~28 bytes an id) | an eighth | 32,000,000 ids |
 | `memory_reserve_bytes` (the write gate's memory half) | a tenth | none |
 
@@ -166,7 +164,8 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
    node accepting it is refused (`Rejected`, logged); a log the stream holds, a retry, a
    peer's copy and repair are never refused, so nothing acknowledged is dropped. Each node
    counts what it accepts, so a node may hold up to the cap from each node a stream's
-   writers append through (`features/writer-logs.feature`).
+   writers append through. On a cell the cap is the cell's (10,000 at most), exact, and the same on
+   every node.
 9. **A gap in a writer log** made every live feed of its stream hold what followed, whole:
    8 writers that wrote 240 MB behind gaps and 4 feeds took a node to 987 MiB. *Fixed*: a feed
    holds the sequences and reads the batches from the log as it sends them. *Bounded*: a feed
@@ -180,7 +179,7 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
     logged); a put that does not grow it, a retry, a peer's copy and repair never are, so a map
     already past it still serves and only shrinks or holds. `Latest` past one frame (about
     4 MiB of keys and values, JSON) says to read the stream from a consumer, before it builds an
-    answer (`features/compacted-cap.feature`). A value pins the batch it came in, which the cap
+    answer. A value pins the batch it came in, which the cap
     does not count.
 11. **Reader groups** are unbounded for streams without an age limit. *Bounded for tenants*
     (Enterprise, `tenants`): a tenant's class may set `position_groups_max`, the reader groups its
@@ -496,7 +495,8 @@ room for fewer than 36 more (past 1,300 segments):
 
 To recover, let retention drop the oldest segments: set `retention_bytes` (or `retention_ms`)
 below what the log holds, and restart the node; it drops them at its first pass
-(`retention_interval_ms`, 10 s, after the start). To keep the batches as well, put them in the
+(`retention_interval_ms`, 10 s, after the start). In a cluster the node that leads decides the
+drops, by its own log and its own settings: set them on every node. To keep the batches as well, put them in the
 object store first (`tier: true` on their streams, docs/ARCHITECTURE.md, "Tiered streams"), then
 set the node's `retention_bytes`: tiering by itself drops no segment.
 

@@ -356,6 +356,7 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LOCATION};
 use hyper::{Method, Request, Response, StatusCode};
+use leader0_client::Client;
 use leader0_client::owned::{ControlEvent, Owner};
 use leader0_client_agents::ForkRefused;
 use leader0_gateway::admit::Use;
@@ -674,9 +675,9 @@ fn normal(ct: &str) -> String {
 }
 
 /// Takes the stream over and builds its state from its log (model rule `rescan`).
-async fn load(http: &Http, stream: &str) -> anyhow::Result<Ds> {
+async fn load(http: &Http, nodes: &Client, stream: &str) -> anyhow::Result<Ds> {
     let since = leader0_gateway::clock::now();
-    let owner = http.client.own(stream).await?;
+    let owner = nodes.own(stream).await?;
     let mut ds = Ds {
         owner,
         since,
@@ -701,8 +702,8 @@ async fn load(http: &Http, stream: &str) -> anyhow::Result<Ds> {
 /// fork's own is a config, or, where retention took that, a batch's or a checkpoint of the door's. None: there is no stream, or a fork's own event is all of it. Read as
 /// any reader reads, with no claim, which would fence the owner of a stream that is another
 /// door's or an agent's.
-async fn ours(http: &Http, stream: &str) -> anyhow::Result<Option<bool>> {
-    let mut log = http.client.consumer_at(stream, Default::default());
+async fn ours(nodes: &Client, stream: &str) -> anyhow::Result<Option<bool>> {
+    let mut log = nodes.consumer_at(stream, Default::default());
     let (mut waits, mut given) = (0..UNREAD_WAITS, false);
     loop {
         let events = log.poll(1).await?;
@@ -710,7 +711,7 @@ async fn ours(http: &Http, stream: &str) -> anyhow::Result<Option<bool>> {
             // (a reader is given an owner's events once the owner told the nodes they are
             // acknowledged, just after its answer; one that died before that never does, and
             // only a claim reads them)
-            let (names, _) = http.client.streams_page(stream, "", 1).await?;
+            let (names, _) = nodes.streams_page(stream, "", 1).await?;
             if names.first().is_none_or(|n| n != stream) {
                 return Ok(None);
             }
@@ -738,16 +739,16 @@ const UNREAD_WAITS: usize = 10;
 
 /// A stream this gateway holds no state of, or a state that says there is none, is looked at
 /// before it is claimed (`ours`): 404 if it is not this door's.
-async fn known(http: &Http, stream: &str, g: &mut Option<Ds>) -> Result<(), Response<Body>> {
-    match look(http, stream, g).await? {
+async fn known(nodes: &Client, stream: &str, g: &mut Option<Ds>) -> Result<(), Response<Body>> {
+    match look(nodes, stream, g).await? {
         Some(true) => Ok(()),
         _ => Err(not_found()),
     }
 }
 
 /// The same look, for a request that may create the stream: 409 if it is another's.
-async fn creatable(http: &Http, stream: &str, g: &mut Option<Ds>) -> Result<(), Response<Body>> {
-    match look(http, stream, g).await? {
+async fn creatable(nodes: &Client, stream: &str, g: &mut Option<Ds>) -> Result<(), Response<Body>> {
+    match look(nodes, stream, g).await? {
         Some(false) => Err(another_s()),
         _ => Ok(()),
     }
@@ -755,7 +756,7 @@ async fn creatable(http: &Http, stream: &str, g: &mut Option<Ds>) -> Result<(), 
 
 /// `ours`, unless the state held says it is.
 async fn look(
-    http: &Http,
+    nodes: &Client,
     stream: &str,
     g: &mut Option<Ds>,
 ) -> Result<Option<bool>, Response<Body>> {
@@ -763,7 +764,7 @@ async fn look(
         return Ok(Some(true));
     }
     *g = None;
-    ours(http, stream).await.map_err(|e| failed(&e))
+    ours(nodes, stream).await.map_err(|e| failed(&e))
 }
 
 /// 409: the name is taken by a stream of another door's, or an agent's.
@@ -799,6 +800,7 @@ fn request_time() -> RequestTime {
 /// (`a_request_judges_a_stream_s_ttl_as_of_when_it_came`).
 async fn ready<'a>(
     http: &Http,
+    nodes: &Client,
     held: &Held,
     stream: &str,
     g: &'a mut Option<Ds>,
@@ -806,7 +808,7 @@ async fn ready<'a>(
 ) -> Result<(&'a mut Ds, bool), Response<Body>> {
     let mut fresh = g.is_none();
     if fresh {
-        *g = Some(load(http, stream).await.map_err(|e| failed(&e))?);
+        *g = Some(load(http, nodes, stream).await.map_err(|e| failed(&e))?);
     }
     let expired = |g: &Option<Ds>| g.as_ref().is_some_and(|ds| ds.expired(t.at, t.now_ms));
     if expired(g) && !fresh {
@@ -822,7 +824,7 @@ async fn ready<'a>(
             let incarnation = ds.config.as_ref().map(|c| c.id);
             (*ds.idle_since.lock(), (ds.owner.len(), incarnation))
         };
-        let ds = load(http, stream).await.map_err(|e| failed(&e))?;
+        let ds = load(http, nodes, stream).await.map_err(|e| failed(&e))?;
         if (ds.owner.len(), ds.config.as_ref().map(|c| c.id)) == old {
             *ds.idle_since.lock() = old_idle;
         }
@@ -833,9 +835,9 @@ async fn ready<'a>(
         // over since, which keeps what that one was acknowledged; model rule `fenced_delete`)
         let epoch = ds.owner.epoch();
         *g = None;
-        (http.client.delete_owned(stream, epoch).await).map_err(|e| failed(&e))?;
+        (nodes.delete_owned(stream, epoch).await).map_err(|e| failed(&e))?;
         held.tail.send_replace(0);
-        *g = Some(load(http, stream).await.map_err(|e| failed(&e))?);
+        *g = Some(load(http, nodes, stream).await.map_err(|e| failed(&e))?);
     }
     Ok((g.as_mut().expect("loaded"), fresh))
 }
@@ -846,8 +848,10 @@ async fn ready<'a>(
 /// promises nothing: `Owner::current`), and only if one did, and `take_over` allows (a
 /// writer's request, not a reader's), is the stream taken over again. A reader's answer, or
 /// one within `REFRESH` of the stream's last, is the cached state's.
+#[allow(clippy::too_many_arguments)] // (`ready`'s, and the two rules)
 async fn ready_unless<'a>(
     http: &Http,
+    nodes: &Client,
     held: &Held,
     stream: &str,
     g: &'a mut Option<Ds>,
@@ -855,11 +859,11 @@ async fn ready_unless<'a>(
     take_over: impl FnOnce() -> bool,
     t: RequestTime,
 ) -> Result<&'a mut Ds, Response<Body>> {
-    let (ds, fresh) = ready(http, held, stream, g, t).await?;
+    let (ds, fresh) = ready(http, nodes, held, stream, g, t).await?;
     if !fresh && stale(ds) && !ds.owner.current().await.unwrap_or(false) && take_over() {
         *g = None;
     }
-    Ok(ready(http, held, stream, g, t).await?.0)
+    Ok(ready(http, nodes, held, stream, g, t).await?.0)
 }
 
 /// A response, with the headers every one of the protocol's carries.
@@ -1042,8 +1046,10 @@ async fn answer(
         Method::PUT => put(http, tenant, &held, &stream, &name, req).await,
         Method::POST => post(http, tenant, &held, &stream, req).await,
         Method::GET => get(http, tenant, held, &stream, req).await,
-        Method::HEAD => head(http, &held, &stream).await,
-        Method::DELETE => delete(http, &held, &stream).await.unwrap_or_else(|r| r),
+        Method::HEAD => head(http, http.client_for(tenant, &stream), &held, &stream).await,
+        Method::DELETE => delete(http, http.client_for(tenant, &stream), &held, &stream)
+            .await
+            .unwrap_or_else(|r| r),
         _ => refused(
             StatusCode::METHOD_NOT_ALLOWED,
             "PUT, POST, GET, HEAD or DELETE",
@@ -1133,6 +1139,7 @@ enum Plan {
 /// The stream's length after the batch.
 async fn store(
     http: &Http,
+    nodes: &Client,
     held: &Held,
     stream: &str,
     g: &mut Option<Ds>,
@@ -1140,12 +1147,18 @@ async fn store(
     mut plan: impl FnMut(&Ds) -> Plan,
 ) -> Result<u64, Response<Body>> {
     let (mut again, mut plain, t) = (false, false, request_time());
+    // (a stream held under another's client, a reader's or another token's, is taken over
+    // again as the writer's: its appends reach the nodes with the writer's token, which they
+    // count and limit, under `forward_tokens`)
+    if g.as_ref().is_some_and(|ds| !ds.owner.is_of(nodes)) {
+        *g = None;
+    }
     loop {
         match create {
-            true => creatable(http, stream, g).await?,
-            false => known(http, stream, g).await?,
+            true => creatable(nodes, stream, g).await?,
+            false => known(nodes, stream, g).await?,
         }
-        let (ds, fresh) = ready(http, held, stream, g, t).await?;
+        let (ds, fresh) = ready(http, nodes, held, stream, g, t).await?;
         let items = match plan(ds) {
             Plan::Whole if ds.whole => return Err(gone()),
             Plan::Whole => {
@@ -1215,7 +1228,7 @@ async fn store(
                     e.downcast_ref(),
                     Some(OwnerRefused::Fenced(_) | OwnerRefused::Deleted(_))
                 );
-                if !(over || e.reclaim()) || again {
+                if !(over || e.reclaim() || e.not_sent()) || again {
                     return Err(failed(&e));
                 }
                 again = true;
@@ -1224,15 +1237,20 @@ async fn store(
     }
 }
 
-async fn delete(http: &Http, held: &Held, stream: &str) -> Result<Response<Body>, Response<Body>> {
+async fn delete(
+    http: &Http,
+    nodes: &Client,
+    held: &Held,
+    stream: &str,
+) -> Result<Response<Body>, Response<Body>> {
     let mut g = held.ds.write().await;
-    known(http, stream, &mut g).await?;
-    let (ds, _) = ready(http, held, stream, &mut g, request_time()).await?;
+    known(nodes, stream, &mut g).await?;
+    let (ds, _) = ready(http, nodes, held, stream, &mut g, request_time()).await?;
     if !ds.exists() {
         return Err(not_found());
     }
     *g = None;
-    http.client.delete(stream).await.map_err(|e| failed(&e))?;
+    nodes.delete(stream).await.map_err(|e| failed(&e))?;
     held.tail.send_replace(0);
     Ok(reply(StatusCode::NO_CONTENT, Bytes::new(), &[]))
 }
@@ -1245,6 +1263,7 @@ async fn put(
     name: &str,
     req: Request<Incoming>,
 ) -> Response<Body> {
+    let nodes = http.client_for(tenant, stream);
     // (the stream's absolute URL, as the client reached this door)
     let scheme = if http.tls.is_some() { "https" } else { "http" };
     let host = header(&req, "host").unwrap_or("localhost");
@@ -1312,7 +1331,7 @@ async fn put(
             }
         }
     };
-    match store(http, held, stream, &mut g, true, plan).await {
+    match store(http, nodes, held, stream, &mut g, true, plan).await {
         Err(r) => r,
         Ok(_) => {
             let ds = g.as_ref().expect("stored");
@@ -1427,19 +1446,25 @@ async fn fork(
     drop(room);
     // the source, as its log says: its config, and where the fork ends
     let from_held = http.part::<Durable>().streams.held(&src, http.open_streams);
+    // (the source's, read as its owner, and the fork's, by the clients of each: `client_for`)
+    let (src_nodes, nodes) = (
+        http.client_for(tenant, &src),
+        http.client_for(tenant, stream),
+    );
     let (source, at, part, telling) = {
         let mut g = from_held.ds.write().await;
-        known(http, &src, &mut g).await?;
         let mut again = false;
         loop {
-            let (ds, fresh) = ready(http, &from_held, &src, &mut g, request_time()).await?;
+            // (a state let go of below is looked at again)
+            known(src_nodes, &src, &mut g).await?;
+            let (ds, fresh) =
+                ready(http, src_nodes, &from_held, &src, &mut g, request_time()).await?;
             // (model rule `fresh_answers`: what another gateway stored since is forked too)
             // Limitation: a fork takes a source another gateway writes from it, a reader's too
             // (that one takes it over again for its next append); ask the nodes for the
             // source's end with no claim if streams are forked often while written
             if !fresh && !ds.owner.current().await.unwrap_or(false) {
                 *g = None;
-                known(http, &src, &mut g).await?;
                 continue;
             }
             if !ds.exists() {
@@ -1458,7 +1483,6 @@ async fn fork(
                 n => match cut(ds, at, n).await {
                     Err(e) if reclaims(&e) && !again => {
                         (*g, again) = (None, true);
-                        known(http, &src, &mut g).await?;
                         continue;
                     }
                     r => r
@@ -1500,8 +1524,8 @@ async fn fork(
     // the stream: another's (or another fork) refused, this fork's the same; a copy not
     // finished, or not begun, goes on (its config, if any, is its source's)
     let mut g = held.ds.write().await;
-    creatable(http, stream, &mut g).await?;
-    let (ds, _) = ready(http, held, stream, &mut g, request_time()).await?;
+    creatable(nodes, stream, &mut g).await?;
+    let (ds, _) = ready(http, nodes, held, stream, &mut g, request_time()).await?;
     if ds.foreign {
         return Err(another_s());
     }
@@ -1524,7 +1548,7 @@ async fn fork(
     }
     *g = None;
     let epoch = leader0_client::epoch_nanos();
-    let (owner, bytes) = (leader0_client_agents::fork(&http.client, &src, at, stream, epoch))
+    let (owner, bytes) = (leader0_client_agents::fork(nodes, &src, at, stream, epoch))
         .await
         .map_err(fork_refused)?;
     // what it copied metered as an append (as `Http::fork_as` meters it)
@@ -1548,7 +1572,7 @@ async fn fork(
     // Limitation: two PUTs of one fork at once, through two gateways, both store their config
     // after the copy, and the later one's is the fork's; compare in `store`'s plan if forks
     // are created that way with other lifetimes
-    store(http, held, stream, &mut g, true, |_| {
+    store(http, nodes, held, stream, &mut g, true, |_| {
         Plan::Store(items.clone())
     })
     .await?;
@@ -1647,6 +1671,7 @@ async fn post(
     stream: &str,
     req: Request<Incoming>,
 ) -> Response<Body> {
+    let nodes = http.client_for(tenant, stream);
     let ct = header(&req, "content-type").map(normal);
     let close = says_true(header(&req, "stream-closed"));
     let stream_seq = header(&req, "stream-seq").map(String::from);
@@ -1765,7 +1790,7 @@ async fn post(
         items.extend(msgs.into_iter().map(Item::Data));
         Plan::Store(items)
     };
-    match store(http, held, stream, &mut g, false, |ds| {
+    match store(http, nodes, held, stream, &mut g, false, |ds| {
         let p = plan(ds);
         if let Plan::Store(items) = &p {
             stored = (items.iter())
@@ -1804,12 +1829,12 @@ async fn post(
     }
 }
 
-async fn head(http: &Http, held: &Held, stream: &str) -> Response<Body> {
+async fn head(http: &Http, nodes: &Client, held: &Held, stream: &str) -> Response<Body> {
     let mut g = held.ds.write().await;
-    if let Err(r) = known(http, stream, &mut g).await {
+    if let Err(r) = known(nodes, stream, &mut g).await {
         return r;
     }
-    match ready(http, held, stream, &mut g, request_time()).await {
+    match ready(http, nodes, held, stream, &mut g, request_time()).await {
         Err(r) => r,
         Ok((ds, _)) if !ds.exists() => not_found(),
         Ok((ds, _)) => {
@@ -1893,8 +1918,8 @@ async fn proven(
     let said = match owns.await {
         Ok(owns) => Some(owns),
         Err(e) => {
-            // (its node holds no owner of the claim: it restarted. `Error::reclaim` is a node
-            // not reached too, which says nothing of who holds the stream)
+            // (its node holds no owner of the claim: it restarted. A node not reached,
+            // `Error::not_sent`, says nothing of who holds the stream)
             let said = e.downcast_ref::<leader0_client::owned::OwnerAnswer>();
             (said.is_some_and(|a| a.0 == OwnerCode::Reclaim)).then_some(false)
         }
@@ -1910,6 +1935,7 @@ async fn proven(
 /// (`proven`), once a `REFRESH` at most.
 async fn found(
     http: &Http,
+    nodes: &Client,
     held: &Held,
     stream: &str,
     at: At,
@@ -1964,12 +1990,12 @@ async fn found(
     if g.as_ref().is_some_and(|ds| Some(ds.owner.epoch()) == lost) {
         *g = None;
     }
-    known(http, stream, &mut g).await?;
+    known(nodes, stream, &mut g).await?;
     let past = |ds: &Ds| ds.at(at).is_some_and(|f| f > ds.owner.len());
     let take_over = || writer && held.may_refresh();
     let mut again = false;
     loop {
-        let ds = ready_unless(http, held, stream, &mut g, past, take_over, t).await?;
+        let ds = ready_unless(http, nodes, held, stream, &mut g, past, take_over, t).await?;
         if !ds.exists() {
             return Err(not_found());
         }
@@ -1991,7 +2017,7 @@ async fn found(
                 Ok(()) => {}
                 Err(e) if reclaims(&e) && !again => {
                     again = true;
-                    known(http, stream, &mut g).await?;
+                    known(nodes, stream, &mut g).await?;
                 }
                 Err(e) => return Err(failed(&e)),
             }
@@ -2000,7 +2026,7 @@ async fn found(
         match read_from(ds, at, first).await {
             Err(e) if reclaims(&e) && !again => {
                 (*g, again) = (None, true);
-                known(http, stream, &mut g).await?;
+                known(nodes, stream, &mut g).await?;
             }
             r => {
                 let mut f = r.map_err(|e| failed(&e))?;
@@ -2023,7 +2049,7 @@ async fn found(
 /// and this gateway's owner then reads on: once a restart of the node.
 fn reclaims(e: &anyhow::Error) -> bool {
     e.downcast_ref::<leader0_client::Error>()
-        .is_some_and(|e| e.reclaim() || e.refused().is_some())
+        .is_some_and(|e| e.reclaim() || e.not_sent() || e.refused().is_some())
 }
 
 /// `found`'s read, of a stream that holds `from`, which is where `at` is; `found` says whether
@@ -2059,6 +2085,7 @@ async fn get(
     stream: &str,
     req: Request<Incoming>,
 ) -> Response<Body> {
+    let nodes = http.client_for(tenant, stream);
     let Some(q) = params(req.uri().query().unwrap_or("")) else {
         return bad("the query does not decode");
     };
@@ -2100,7 +2127,7 @@ async fn get(
     let moves = matches!(at, At::Now | At::Last(_));
     let rx = held.tail.subscribe();
     let writer = tenant.cfg.writes(stream);
-    let f = match found(http, &held, stream, at, writer).await {
+    let f = match found(http, nodes, &held, stream, at, writer).await {
         Ok(f) => f,
         Err(r) => return r,
     };
@@ -2235,6 +2262,7 @@ async fn long_poll(
         }
         f = match found(
             http,
+            http.client_for(tenant, stream),
             held,
             stream,
             At::Seq(f.next),
@@ -2332,6 +2360,7 @@ impl Sse {
                     self.http.still(&self.tenant).await.ok()?;
                     found(
                         &self.http,
+                        self.http.client_for(&self.tenant, &self.stream),
                         &self.held,
                         &self.stream,
                         At::Seq(self.from),
@@ -2723,28 +2752,21 @@ mod model {
 
     /// The door's products in these tests: Durable Streams alone.
     const PRODUCTS: leader0_gateway::http::Products = |_| Ok(vec![Arc::new(Durable::default())]);
-    use leader0_gateway::testkit::Node;
-    use leader0_node::node::NodeConfig;
+    use leader0_gateway::testkit::{Node, one_node};
     use proptest::prelude::*;
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
-    /// A node alone, listening, and its directory.
-    async fn node() -> (SocketAddr, Arc<Node>, tempfile::TempDir) {
+    /// A node alone, and where it listens.
+    async fn node() -> (SocketAddr, Node) {
         node_of(1 << 20).await
     }
 
     /// As `node`, with segments of `segment` bytes (a batch at the door's most needs 4 MiB).
-    async fn node_of(segment: u64) -> (SocketAddr, Arc<Node>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, at) = leader0_node::test_util::reserve();
-        let mut cfg = NodeConfig::single(0, "d0", dir.path().into(), "tok".into());
-        cfg.segment_size = segment;
-        cfg.listen_tcp = Some(at);
-        let node = Node::open_as(cfg).await.unwrap();
-        node.spawn_listeners().await.unwrap();
-        (at, node, dir)
+    async fn node_of(segment: u64) -> (SocketAddr, Node) {
+        let n = one_node().set("segment_size", segment).start().await;
+        (n.addr(), n)
     }
 
     /// A gateway's door to the node at `node`, changed by `change`, and where it listens.
@@ -2906,7 +2928,7 @@ mod model {
     /// was told to come back. Through `Http::body` now.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_head_with_no_body_holds_no_room_a_ready_append_needs() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (http, at) = door(node, |h| {
             h.admitted = leader0_wire::rpc::Meter::new(1 << 20);
             h.body_timeout = std::time::Duration::from_secs(20);
@@ -2934,7 +2956,7 @@ mod model {
     /// door's other routes refuse it (400, `Http::body`), and nothing of it is stored.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_append_whose_body_ends_short_of_its_length_is_refused() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/r";
         assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
@@ -2958,7 +2980,7 @@ mod model {
     /// any offset given, HEAD says the tail, and a delete removes it (its name starts again).
     #[tokio::test]
     async fn a_stream_is_created_appended_read_and_deleted() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/life";
         assert_eq!(ask(at, "GET", s, "", "").await.status, 404);
@@ -3074,7 +3096,7 @@ mod model {
     /// only the batches from it on. A read from inside a batch reads from that offset.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_read_from_an_offset_inside_a_batch_reads_from_there() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let json = "content-type: application/json\r\n";
         let s = "/v1/stream/inside";
@@ -3097,7 +3119,7 @@ mod model {
     /// back before the copy: the body is in memory by then.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fork_whose_body_and_copy_fit_one_at_a_time_is_created() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |h| {
             h.admitted = leader0_wire::rpc::Meter::new(1 << 20);
             h.body_timeout = std::time::Duration::from_secs(1);
@@ -3189,7 +3211,7 @@ mod model {
     /// the answer: asked before, it said an acknowledged end is past the stream's (400).
     #[tokio::test]
     async fn a_stream_is_forked_as_soon_as_its_append_is_answered() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (h, at) = door(told_late(node, false).await, |_| {}).await;
         assert_eq!(
             ask(at, "PUT", "/v1/stream/src", TEXT, "a").await.status,
@@ -3213,7 +3235,7 @@ mod model {
     /// back (503), not that an acknowledged end is not one (400).
     #[tokio::test]
     async fn a_fork_no_node_can_take_yet_is_asked_again() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(told_late(node, true).await, |_| {}).await;
         let made = ask(at, "PUT", "/v1/stream/src", TEXT, "a").await;
         assert_eq!(made.status, 201);
@@ -3227,7 +3249,7 @@ mod model {
     /// refused the offset that one had answered.
     #[tokio::test]
     async fn a_source_written_through_another_gateway_is_forked_whole() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
         assert_eq!(ask(a, "PUT", "/v1/stream/src", TEXT, "a").await.status, 201);
         let from = "stream-forked-from: /v1/stream/src\r\n";
@@ -3259,7 +3281,7 @@ mod model {
     /// stored once there is room.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fork_s_own_append_waits_for_room_in_a_full_door() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let budget = 1 << 20;
         let (http, at) = door(node, |h| {
             h.admitted = leader0_wire::rpc::Meter::new(budget);
@@ -3309,7 +3331,7 @@ mod model {
     /// the same. A fork of a fork reads all three.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fork_reads_its_source_s_prefix_then_its_own() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let (a, b, c, d) = (
             "/v1/stream/a",
@@ -3406,7 +3428,7 @@ mod model {
     /// config, open; and another fork to that name is refused once it has.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fork_cut_short_before_its_config_is_finished_when_asked_again() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (h, at) = door(node, |_| {}).await;
         let (a, f) = ("/v1/stream/a", "/v1/stream/f");
         let closed = format!("{TEXT}stream-closed: true\r\n");
@@ -3445,7 +3467,7 @@ mod model {
     /// and its own TTL is its.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fork_takes_what_its_request_says_and_refuses_what_is_none() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let json = "content-type: application/json\r\n";
         assert_eq!(ask(at, "PUT", "/v1/stream/a", TEXT, "x").await.status, 201);
@@ -3506,7 +3528,7 @@ mod model {
     /// one past the message, apart from an offset or a fork, or not a number, is refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fork_at_a_sub_offset_takes_part_of_a_message() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let (a, j) = ("/v1/stream/a", "/v1/stream/j");
         assert_eq!(ask(at, "PUT", a, TEXT, "hello").await.status, 201);
@@ -3591,7 +3613,7 @@ mod model {
     /// cannot store, both TTL and expiry, a bad TTL or time, and producer headers apart.
     #[tokio::test]
     async fn what_the_door_refuses() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/r";
         assert_eq!(ask_as(at, "reader", "PUT", s, TEXT, "").await.status, 403);
@@ -3689,7 +3711,7 @@ mod model {
     /// rule `rescan`), and nothing is stored twice.
     #[tokio::test]
     async fn a_producer_s_batches_are_stored_once_through_a_gateway_s_restart() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/p";
         assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
@@ -3753,7 +3775,7 @@ mod model {
     /// `redecide`, `MC_durable_no_redecide` without it).
     #[tokio::test]
     async fn a_retry_through_a_gateway_that_was_taken_over_is_a_duplicate() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
         let s = "/v1/stream/two";
         assert_eq!(ask(a, "PUT", s, TEXT, "").await.status, 201);
@@ -3776,7 +3798,7 @@ mod model {
     /// and an empty array creates an empty stream.
     #[tokio::test]
     async fn json_mode_reads_back_an_array_of_the_messages() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at, counted) = door_counted(node, |_| {}).await;
         let (s, json) = ("/v1/stream/j", "content-type: application/json\r\n");
         assert_eq!(ask(at, "PUT", s, json, "[]").await.status, 201);
@@ -3813,7 +3835,7 @@ mod model {
     /// the producer's closing batch retried is a duplicate, and a stream may be created closed.
     #[tokio::test]
     async fn a_closed_stream_says_so_and_takes_no_more() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |h| {
             h.part_mut::<Durable>().long_poll = Duration::from_secs(30)
         })
@@ -3906,7 +3928,7 @@ mod model {
     /// and a cursor when none comes; a cursor sent back that is not behind comes back later.
     #[tokio::test]
     async fn a_long_poll_is_woken_by_an_append_or_answers_204() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |h| {
             h.part_mut::<Durable>().long_poll = Duration::from_millis(500)
         })
@@ -3955,7 +3977,7 @@ mod model {
     /// offset after it, then each append as it comes; binary streams' data is base64.
     #[tokio::test]
     async fn an_sse_read_sends_data_and_control_events_as_they_come() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |h| h.keep_alive = Duration::from_millis(200)).await;
         let s = "/v1/stream/sse";
         assert_eq!(ask(at, "PUT", s, TEXT, "one\ntwo").await.status, 201);
@@ -4012,7 +4034,7 @@ mod model {
     /// request finds no stream, and the name can be created again.
     #[tokio::test]
     async fn a_stream_past_its_ttl_or_expiry_is_deleted() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let (t, e) = ("/v1/stream/ttl", "/v1/stream/exp");
         let made = ask(
@@ -4046,7 +4068,7 @@ mod model {
     /// it is 304, and the tag changes when the stream grows or closes.
     #[tokio::test]
     async fn a_read_with_its_etag_is_not_modified_until_the_stream_changes() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/etag";
         assert_eq!(ask(at, "PUT", s, TEXT, "a").await.status, 201);
@@ -4083,7 +4105,7 @@ mod model {
     /// refuses it too.
     #[tokio::test]
     async fn a_stream_seq_that_does_not_grow_is_refused() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/seq";
         let seq = |v: &str| format!("{TEXT}stream-seq: {v}\r\n");
@@ -4108,7 +4130,7 @@ mod model {
     /// body waited for its own claim, longer than any request waits, however often it was sent.
     #[tokio::test]
     async fn a_put_counts_against_the_tenant_s_rate_as_a_claim() {
-        let (node, _n, _d) = node_of(8 << 20).await;
+        let (node, _n) = node_of(8 << 20).await;
         let (_h, at) = door(node, |_| {}).await;
         let put = async |name: &str, more: &str| {
             let path = format!("/v1/stream/{name}");
@@ -4150,7 +4172,7 @@ mod model {
     /// (429), the most an owner's batch holds (413), and a body that does not come (408).
     #[tokio::test]
     async fn a_request_is_held_to_the_tenant_s_rate_and_the_door_s_limits() {
-        let (node, _n, _d) = node_of(8 << 20).await;
+        let (node, _n) = node_of(8 << 20).await;
         let (_h, at) = door(node, |h| h.body_timeout = Duration::from_millis(300)).await;
         let big = "x".repeat(1000);
         // (the first goes on the burst; the next waits past the longest wait. A request whose
@@ -4270,34 +4292,15 @@ mod model {
     /// (the client tries again), and nothing the gateway held is served past it.
     #[tokio::test]
     async fn a_node_down_is_answered_503() {
-        let (node, n, _d) = node().await;
+        let (node, mut n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/down";
         assert_eq!(ask(at, "PUT", s, TEXT, "a").await.status, 201);
-        n.shutdown().await;
-        drop(n);
+        n.stop().await;
         assert_eq!(ask(at, "POST", s, TEXT, "b").await.status, 503);
         for method in ["HEAD", "GET", "DELETE", "PUT"] {
             assert_eq!(ask(at, method, s, TEXT, "").await.status, 503, "{method}");
         }
-    }
-
-    /// The node `n` at `at` again, from its directory: it holds no owner it held before.
-    async fn restarted(at: SocketAddr, n: Arc<Node>, dir: &std::path::Path) -> Arc<Node> {
-        n.shutdown().await;
-        drop(n);
-        // (on its address again: the old listener's port can take a moment to free)
-        for _ in 0..50 {
-            let mut cfg = NodeConfig::single(0, "d0", dir.into(), "tok".into());
-            cfg.listen_tcp = Some(at);
-            let n = Node::open_as(cfg).await.unwrap();
-            if n.spawn_listeners().await.is_ok() {
-                return n;
-            }
-            n.shutdown().await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("{at} is not free");
     }
 
     /// Why: the node that runs a stream's owner restarted: a read it answers `reclaim` is of an
@@ -4305,15 +4308,15 @@ mod model {
     /// again. The door claims it again for the read, whoever asks, and for a fork's source.
     #[tokio::test]
     async fn a_read_after_the_owner_s_node_restarted_is_served() {
-        let (node, n, d) = node().await;
+        let (node, mut n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/again";
         assert_eq!(ask(at, "PUT", s, TEXT, "a").await.status, 201);
         assert_eq!(ask(at, "POST", s, TEXT, "b").await.status, 204);
-        let n = restarted(node, n, d.path()).await;
+        n.restart().await;
         let got = ask_as(at, "reader", "GET", s, "", "").await;
         assert_eq!((got.status, &got.body[..]), (200, "ab"));
-        let _n = restarted(node, n, d.path()).await;
+        n.restart().await;
         let cut = format!(
             "{TEXT}stream-forked-from: {s}\r\nstream-fork-offset: {}\r\nstream-fork-sub-offset: 1\r\n",
             offset(1)
@@ -4328,12 +4331,12 @@ mod model {
     /// answered 503 until a write here claimed the stream. It is looked at again instead.
     #[tokio::test]
     async fn a_read_after_another_door_s_takeover_or_delete_is_served() {
-        let (node, n, d) = node().await;
+        let (node, mut n) = node().await;
         let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
         let s = "/v1/stream/taken";
         assert_eq!(ask(a, "PUT", s, TEXT, "a").await.status, 201);
         assert_eq!(ask(b, "POST", s, TEXT, "b").await.status, 204);
-        let _n = restarted(node, n, d.path()).await;
+        n.restart().await;
         let got = ask_as(a, "reader", "GET", s, "", "").await;
         assert_eq!((got.status, &got.body[..]), (200, "ab"));
         assert_eq!(ask(b, "DELETE", s, "", "").await.status, 204);
@@ -4345,33 +4348,9 @@ mod model {
 
     /// `events` in `stream`'s owned log at node `n`, which no owner told it are acknowledged.
     async fn untold(n: &Node, stream: &str, events: &[Vec<u8>]) {
-        use leader0_wire::proto;
-        let stream = stream.to_string();
         let events: Vec<(u64, &[u8])> = events.iter().map(|e| (0, &e[..])).collect();
-        let log = proto::LogId {
-            stream: stream.clone(),
-            writer: proto::OWNER.into(),
-            epoch: 1,
-        };
-        let batch = proto::Batch::encode(&log, 0, &events).unwrap();
-        n.owned_control(proto::Control::Promise {
-            stream: stream.clone(),
-            epoch: 1,
-        })
-        .await
-        .unwrap();
-        n.owned_control(proto::Control::Own {
-            stream,
-            epoch: 1,
-            log: vec![(1, 0)],
-            batch: Some(batch.to_vec()),
-            gone: 0,
-            acked: 0,
-            ckpt: None,
-            handed: false,
-        })
-        .await
-        .unwrap();
+        let mut owner = n.client().own(stream).await.unwrap();
+        owner.append(&events).await.unwrap();
     }
 
     /// Why: a door that died between its append's answer and telling the node it is
@@ -4379,7 +4358,7 @@ mod model {
     /// that reads it. It was read as no stream for good.
     #[tokio::test]
     async fn a_stream_whose_door_died_before_it_told_the_node_is_read() {
-        let (node, n, _d) = node().await;
+        let (node, n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let config = Config {
             content_type: "text/plain".into(),
@@ -4413,7 +4392,7 @@ mod model {
     /// HEAD of a stream that needs the node, which is gone, is the node's fault.
     #[tokio::test]
     async fn an_expired_source_is_no_stream_and_a_head_with_no_node_is_unavailable() {
-        let (node, n, _d) = node().await;
+        let (node, mut n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let ttl = "content-type: text/plain\r\nstream-ttl: 1\r\n";
         for s in [
@@ -4435,7 +4414,7 @@ mod model {
             ask(at, "DELETE", "/v1/stream/del", "", "").await.status,
             404
         );
-        n.shutdown().await;
+        n.stop().await;
         let head = ask(at, "HEAD", "/v1/stream/headed", "", "").await;
         assert_eq!(head.status, 503);
     }
@@ -4445,12 +4424,12 @@ mod model {
     /// and stores the append once (as after another gateway's takeover, model rule `redecide`).
     #[tokio::test]
     async fn an_append_after_the_owner_s_node_restarted_is_stored_once() {
-        let (node, n, d) = node().await;
+        let (node, mut n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/restarted";
         assert_eq!(ask(at, "PUT", s, TEXT, "a").await.status, 201);
         assert_eq!(ask(at, "POST", s, TEXT, "b").await.status, 204);
-        let _n = restarted(node, n, d.path()).await;
+        n.restart().await;
         assert_eq!(ask(at, "POST", s, TEXT, "c").await.status, 204);
         assert_eq!(ask(at, "GET", s, "", "").await.body, "abc");
     }
@@ -4490,7 +4469,7 @@ mod model {
     async fn an_append_whose_outcome_is_lost_is_not_sent_again() {
         // (a checkpoint goes with the second: it is no more sent again without it)
         for every in [CHECKPOINT_EVERY, 1] {
-            let (node, _n, _d) = node().await;
+            let (node, _n) = node().await;
             let drop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let via = lossy(node, drop.clone()).await;
             let (h, at) = door(via, |h| h.part_mut::<Durable>().checkpoint_every = every).await;
@@ -4516,7 +4495,7 @@ mod model {
     /// each served again from its log.
     #[tokio::test]
     async fn a_stream_closes_with_no_body_and_live_reads_end() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |h| {
             (h.keep_alive, h.open_streams) = (Duration::from_millis(100), 1);
             h.part_mut::<Durable>().sse_for = Duration::from_millis(400);
@@ -4588,7 +4567,7 @@ mod model {
     /// nodes' fences first, and a read-only token never takes the stream over for it.
     #[tokio::test]
     async fn a_reader_s_answers_do_not_take_the_stream_over_from_its_writer() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let ((a_http, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
         let s = "/v1/stream/watched";
         assert_eq!(ask(a, "PUT", s, TEXT, "a").await.status, 201);
@@ -4629,7 +4608,7 @@ mod model {
     /// stream leave a claim behind, or a fork from either.
     #[tokio::test]
     async fn a_read_of_a_stream_that_is_not_this_door_s_does_not_fence_its_owner() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (http, at) = door(node, |_| {}).await;
         let mut mine = 201;
         // (an agent's stream, one forked at its start, which holds the fork event first, and
@@ -4689,7 +4668,7 @@ mod model {
     /// gateway more often than its TTL, it is kept though nothing is written.
     #[tokio::test]
     async fn a_stream_read_more_often_than_its_ttl_is_kept() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/read";
         let ttl = "content-type: text/plain\r\nstream-ttl: 1\r\n";
@@ -4708,7 +4687,7 @@ mod model {
     /// crowded runner, and it was rightly deleted.)
     #[tokio::test]
     async fn a_stream_written_through_another_gateway_is_not_expired() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
         let s = "/v1/stream/kept";
         let ttl = "content-type: text/plain\r\nstream-ttl: 2\r\n";
@@ -4729,7 +4708,7 @@ mod model {
     /// wait between the looks is the request's own (`stale`), past the TTL.
     #[tokio::test]
     async fn a_request_judges_a_stream_s_ttl_as_of_when_it_came() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (http, a) = door(node, |_| {}).await;
         let ttl = "content-type: text/plain\r\nstream-ttl: 1\r\n";
         assert_eq!(ask(a, "PUT", "/v1/stream/kept", ttl, "a").await.status, 201);
@@ -4740,7 +4719,7 @@ mod model {
             retaken: Default::default(),
             looked: Default::default(),
         };
-        let mut g = Some(load(&http, "acme/kept").await.unwrap());
+        let mut g = Some(load(&http, &http.client, "acme/kept").await.unwrap());
         let slow = |_: &Ds| {
             std::thread::sleep(Duration::from_millis(1_200));
             false
@@ -4748,6 +4727,7 @@ mod model {
         let now = leader0_client::now_ms();
         let ds = ready_unless(
             &http,
+            &http.client,
             &held,
             "acme/kept",
             &mut g,
@@ -4772,7 +4752,7 @@ mod model {
     /// (model rule `own_clock`, `MC_durable_skewed_clock`).
     #[tokio::test]
     async fn a_stream_within_its_ttl_survives_a_gateway_whose_clock_runs_ahead() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (http, a) = door(node, |_| {}).await;
         let ttl = "content-type: text/plain\r\nstream-ttl: 60\r\n";
         assert_eq!(ask(a, "PUT", "/v1/stream/skew", ttl, "a").await.status, 201);
@@ -4790,6 +4770,7 @@ mod model {
         let mut g = None;
         let result = ready(
             &http,
+            &http.client,
             &held,
             "acme/skew",
             &mut g,
@@ -4817,7 +4798,7 @@ mod model {
     /// cached config.
     #[tokio::test]
     async fn a_stream_created_again_after_its_expiry_is_not_deleted_by_the_old_one_s_gateway() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
         let s = "/v1/stream/again";
         let soon = chrono::DateTime::from_timestamp_millis(leader0_client::now_ms() as i64 + 800);
@@ -4841,7 +4822,7 @@ mod model {
     /// `generation` — a delete and a create make another — and the log's length both stand).
     #[tokio::test]
     async fn a_stream_created_again_with_as_many_events_is_not_expired_by_the_old_one_s_timer() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
         let s = "/v1/stream/again-kept";
         let ttl = "content-type: text/plain\r\nstream-ttl: 1\r\n";
@@ -4865,7 +4846,7 @@ mod model {
     /// stream deleted and created again elsewhere has another config.
     #[tokio::test]
     async fn an_answer_that_stores_nothing_is_made_from_the_stream_as_it_is() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
         let s = "/v1/stream/fresh";
         assert_eq!(ask(a, "PUT", s, TEXT, "").await.status, 201);
@@ -4905,7 +4886,7 @@ mod model {
     /// a long poll alike.
     #[tokio::test]
     async fn a_read_up_to_date_holds_what_another_gateway_was_acknowledged() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         for (i, (token, query)) in [
             ("acme", "?offset=-1"),
             ("reader", "?offset=-1"),
@@ -4939,7 +4920,7 @@ mod model {
     /// next keep-alive, or once another read here takes the stream over again.
     #[tokio::test]
     async fn a_live_reader_reads_on_past_another_gateway_s_takeover() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (a_http, a) = door(node, |h| {
             h.keep_alive = Duration::from_millis(100);
             h.part_mut::<Durable>().long_poll = Duration::from_millis(100);
@@ -5002,7 +4983,7 @@ mod model {
     /// not read on in the second from where it was, past events it was never given.
     #[tokio::test]
     async fn a_live_read_ends_with_its_stream() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (http, a) = door(node, |h| h.keep_alive = Duration::from_millis(100)).await;
         let (_b, b) = door(node, |_| {}).await;
         let s = "/v1/stream/again";
@@ -5034,7 +5015,7 @@ mod model {
     /// read is told it is up to date once they say.
     #[tokio::test]
     async fn a_read_the_nodes_do_not_vouch_for_is_not_marked() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (http, at) = door(node, |h| h.keep_alive = Duration::from_millis(100)).await;
         let s = "/v1/stream/unsaid";
         let close = "content-type: text/plain\r\nstream-closed: true\r\n";
@@ -5086,7 +5067,7 @@ mod model {
     /// that nothing came.
     #[tokio::test]
     async fn a_long_poll_the_nodes_stop_vouching_for_is_refused() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (http, at) = door(node, |_| {}).await;
         let s = "/v1/stream/hushed";
         assert_eq!(ask(at, "PUT", s, TEXT, "a").await.status, 201);
@@ -5109,7 +5090,7 @@ mod model {
     /// had to load the stream first knows who holds it, which is not the same.
     #[tokio::test]
     async fn a_first_read_that_stops_short_of_the_tail_is_not_up_to_date() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
         let s = "/v1/stream/long";
         let part = "x".repeat(600 << 10);
@@ -5132,7 +5113,7 @@ mod model {
     /// answers it then, not at its end with nothing.
     #[tokio::test]
     async fn a_long_poll_is_answered_by_what_another_read_loads() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let poll_for = Duration::from_secs(30);
         let (a_http, a) = door(node, |h| h.part_mut::<Durable>().long_poll = poll_for).await;
         let (_b, b) = door(node, |_| {}).await;
@@ -5192,8 +5173,11 @@ mod model {
         let gone = async { Err(anyhow::Error::new(gone).into()) };
         assert_eq!(proven(&held, (3, old), gone, t).await, Some(false));
         let mesh = leader0_client::Client::connect(&["tcp://127.0.0.1:1"], "t");
-        let unreached = mesh.unwrap().own("s").await.err().unwrap();
-        assert!(unreached.reclaim(), "{unreached:#}");
+        let mesh = mesh.unwrap();
+        let unreached = mesh.own("s").await.err().unwrap();
+        assert!(unreached.not_sent(), "{unreached:#}");
+        // (a read that reached no node claims the stream again: its owner's may be down for good)
+        assert!(reclaims(&mesh.own("s").await.err().unwrap().into()));
         assert_eq!(
             proven(&held, (4, old), async { Err(unreached) }, t).await,
             None
@@ -5218,7 +5202,7 @@ mod model {
     /// and a close with no body is 204 with producer headers too, and so is its retry.
     #[tokio::test]
     async fn a_producer_s_retry_is_judged_before_its_stream_seq_and_a_close_is_204() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/retry";
         assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
@@ -5238,7 +5222,7 @@ mod model {
     /// before a line that starts with one (a reader takes one space off); SSE is not cached.
     #[tokio::test]
     async fn an_sse_message_s_lines_end_at_any_line_end_and_keep_their_spaces() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/frames";
         let text = "a\rb\r\nc\n d\revent: forged";
@@ -5261,7 +5245,7 @@ mod model {
     /// answered with no token, and the headers a reader reads let through).
     #[tokio::test]
     async fn answers_carry_an_absolute_location_an_etag_and_cors() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |h| h.cors_origins = vec!["*".into()]).await;
         let (s, app) = ("/v1/stream/cors", "origin: https://app.example\r\n");
         let made = ask(at, "PUT", s, &format!("{TEXT}{app}"), "a").await;
@@ -5314,7 +5298,7 @@ mod model {
     /// SSE response ends and the long poll is refused (401), the append sent to neither.
     #[tokio::test]
     async fn a_revoked_key_reads_live_no_more() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |h| leader0_gateway::testkit::revoke(h, 3)).await;
         let s = "/v1/stream/revoked";
         assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
@@ -5343,7 +5327,7 @@ mod model {
     /// tails, as the tail route does: past them it is refused (503), not served.
     #[tokio::test]
     async fn live_reads_take_a_place_among_the_tails() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |h| h.tails = Arc::new(tokio::sync::Semaphore::new(1))).await;
         let s = "/v1/stream/places";
         assert_eq!(ask(at, "PUT", s, TEXT, "a").await.status, 201);
@@ -5371,7 +5355,7 @@ mod model {
     /// `producer_first`): its own first copy moved the end it expected.
     #[tokio::test]
     async fn an_append_that_expects_an_end_is_stored_only_there() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
         let s = "/v1/stream/expected";
         let end = |g: &Got| g.h("stream-next-offset").unwrap().to_string();
@@ -5404,7 +5388,7 @@ mod model {
     /// from the log, as one refused by a takeover is.
     #[tokio::test]
     async fn an_append_after_another_gateway_s_delete_is_decided_from_the_log() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
         for (s, again, want) in [
             ("/v1/stream/made", true, 204),
@@ -5436,7 +5420,7 @@ mod model {
     /// count, with the first one's number, live reads too, and a HEAD says how many there are.
     #[tokio::test]
     async fn messages_are_read_by_number_and_the_last_n() {
-        let (node, _n, _d) = node().await;
+        let (node, _n) = node().await;
         let (_h, at) = door(node, |_| {}).await;
         let (s, json) = ("/v1/stream/numbered", "content-type: application/json\r\n");
         assert_eq!(ask(at, "PUT", s, json, "[0]").await.status, 201);
@@ -5505,7 +5489,7 @@ mod model {
     /// `checkpoint_every` holds a checkpoint of the door's, which no reader sees.
     #[tokio::test]
     async fn a_long_stream_holds_a_checkpoint_its_readers_do_not_see() {
-        let (node, _n, _d) = node_of(8 << 20).await;
+        let (node, _n) = node_of(8 << 20).await;
         let (h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/long";
         assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
@@ -5562,7 +5546,7 @@ mod model {
     /// stream is gone or stores the batch a second time.
     #[tokio::test]
     async fn what_a_checkpoint_left_out_is_read_after_the_owner_s_node_restarted() {
-        let (node, mut n, d) = node().await;
+        let (node, mut n) = node().await;
         let small = |h: &mut Http| {
             let d = h.part_mut::<Durable>();
             (d.checkpoint_every, d.recent) = (1, 0);
@@ -5586,11 +5570,11 @@ mod model {
             (h, at)
         };
         let (_a, a) = taken(node).await;
-        n = restarted(node, n, d.path()).await;
+        n.restart().await;
         let got = ask(a, "GET", &first, "", "").await;
         assert_eq!((got.status, got.body.len()), (200, 4 * body.len()));
         let (_b, b) = taken(node).await;
-        n = restarted(node, n, d.path()).await;
+        n.restart().await;
         assert_eq!(ask(b, "POST", s, &retry, &body).await.status, 204);
         // (an answer lost says nothing of the owner: 503, and asked again it is read)
         let drop_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5604,8 +5588,7 @@ mod model {
         assert_eq!(ask(b, "POST", s, &retry, &body).await.status, 503);
         assert_eq!(ask(b, "POST", s, &retry, &body).await.status, 204);
         let ((_a, a), (_b, b)) = (taken(node).await, taken(node).await);
-        n.shutdown().await;
-        drop(n);
+        n.stop().await;
         assert_eq!(ask(a, "GET", &first, "", "").await.status, 503);
         assert_eq!(ask(b, "POST", s, &retry, &body).await.status, 503);
     }
@@ -5615,7 +5598,7 @@ mod model {
     /// a closed stream took an append and a producer's batch was stored twice.
     #[tokio::test]
     async fn a_read_of_the_whole_log_cut_short_leaves_no_half_of_the_state() {
-        let (node, _n, _d) = node_of(8 << 20).await;
+        let (node, _n) = node_of(8 << 20).await;
         let small = |h: &mut Http| {
             let d = h.part_mut::<Durable>();
             (d.checkpoint_every, d.recent) = (1, 0);
@@ -5638,7 +5621,14 @@ mod model {
             *held.ds.write().await = None;
             assert_eq!(ask(at, "HEAD", s, "", "").await.status, 200);
             let mut left = most;
-            let mut read = Box::pin(found(&h, &held, "acme/cut", At::Message(0), true));
+            let mut read = Box::pin(found(
+                &h,
+                &h.client,
+                &held,
+                "acme/cut",
+                At::Message(0),
+                true,
+            ));
             let ended = std::future::poll_fn(|cx| match read.as_mut().poll(cx) {
                 std::task::Poll::Ready(r) => std::task::Poll::Ready(Some(r)),
                 std::task::Poll::Pending if left == 0 => std::task::Poll::Ready(None),
@@ -5662,18 +5652,23 @@ mod model {
         assert!(cut > 2, "cut {cut} times");
     }
 
+    /// The payload of `stream`'s first event that the node keeps.
+    async fn first(node: leader0_client::Client, stream: &str) -> Vec<u8> {
+        let mut log = node.consumer_at(stream, Default::default());
+        let got = log.poll(1).await.unwrap();
+        got.first().map(|e| e.payload.to_vec()).unwrap_or_default()
+    }
+
     /// Why: retention keeps a stream from its last checkpoint on. What it kept is still the
     /// door's stream, read, appended to and deleted; what it took is said to be gone, not
     /// skipped in silence nor given another message's number.
     #[tokio::test]
     async fn a_stream_that_retention_trimmed_is_served_from_what_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node) = leader0_node::test_util::reserve();
-        let mut cfg = NodeConfig::single(0, "d0", dir.path().into(), "tok".into());
-        (cfg.segment_size, cfg.listen_tcp) = (1 << 20, Some(node));
-        cfg.retention_bytes = Some(1 << 20);
-        let n = Node::open_as(cfg).await.unwrap();
-        n.spawn_listeners().await.unwrap();
+        let n = (one_node().set("retention_bytes", 1 << 20))
+            .set("retention_interval_ms", 50)
+            .start()
+            .await;
+        let node = n.addr();
         let every = |bytes, recent| {
             move |h: &mut Http| {
                 let d = h.part_mut::<Durable>();
@@ -5694,9 +5689,17 @@ mod model {
             assert_eq!(ask(at, "POST", s, &by(seq), &body).await.status, 200);
         }
         assert_eq!(ask(no, "POST", plain, json, "[2]").await.status, 204);
-        for _ in 0..3 {
-            n.apply_retention().await.unwrap();
-        }
+        // (the node applies it on its own time: until both lost their first events)
+        let trimmed = async {
+            for stream in ["acme/kept", "acme/unmarked"] {
+                while first(n.client(), stream).await.starts_with(b"c{\"Config") {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), trimmed)
+            .await
+            .expect("nothing was trimmed");
         let (h, at) = door(node, every(1, 1)).await;
         let head = ask(at, "HEAD", s, "", "").await;
         let said = (head.status, head.h("stream-messages"));
@@ -5742,7 +5745,7 @@ mod model {
         // (its producers' table: 60 KB in a checkpoint)
         let full = format!("[\"{}\"]", "x".repeat((1 << 20) - (20 << 10)));
         for (i, (segment, body)) in [(4 << 20, many), (1 << 20, full)].iter().enumerate() {
-            let (node, _n, _d) = node_of(*segment).await;
+            let (node, _n) = node_of(*segment).await;
             let (h, at) = door(node, |h| h.part_mut::<Durable>().checkpoint_every = 1).await;
             let s = &format!("/v1/stream/full-{i}");
             assert_eq!(ask(at, "PUT", s, json, "").await.status, 201);
@@ -5784,7 +5787,7 @@ mod model {
     /// beside its message.
     #[tokio::test]
     async fn a_batch_of_exactly_the_most_is_stored() {
-        let (node, _n, _d) = node_of(8 << 20).await;
+        let (node, _n) = node_of(8 << 20).await;
         let (h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/most";
         assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
@@ -5806,7 +5809,7 @@ mod model {
     /// fits no segment of the nodes' would be sent for ever.
     #[tokio::test]
     async fn an_append_no_segment_holds_is_refused() {
-        let (node, _n, _d) = node_of(1 << 20).await;
+        let (node, _n) = node_of(1 << 20).await;
         let (_h, at) = door(node, |_| {}).await;
         let s = "/v1/stream/big";
         assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
@@ -5854,7 +5857,7 @@ mod model {
         ) {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async {
-                let (node, _n, _d) = node().await;
+                let (node, _n) = node().await;
                 let open = || door(node, |h| {
                     let d = h.part_mut::<Durable>();
                     (d.checkpoint_every, d.recent) = (200, recent);
@@ -5977,7 +5980,7 @@ mod model {
         ) {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async {
-                let (node, _n, _d) = node().await;
+                let (node, _n) = node().await;
                 let mut gw = door(node, |_| {}).await;
                 let s = "/v1/stream/model";
                 assert_eq!(ask(gw.1, "PUT", s, TEXT, "").await.status, 201);
@@ -6006,7 +6009,7 @@ mod model {
         ) {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async {
-                let (node, _n, _d) = node().await;
+                let (node, _n) = node().await;
                 let ((a, a_at), (b, b_at)) = (door(node, |_| {}).await, door(node, |_| {}).await);
                 let gws = [a_at, b_at];
                 let held = [a, b].map(|h| h.part::<Durable>().streams.held("acme/fresh", 9));
@@ -6047,5 +6050,100 @@ mod model {
                 }
             });
         }
+    }
+
+    /// Why: with `forward_tokens` a Durable Streams request reaches the nodes with the token its
+    /// client presented, so the nodes hold the tenant to their own scope of it (hostile: a token
+    /// the nodes scope tighter than the gateway does creates nothing outside it), and a reader's
+    /// request, which may take the stream over to answer, is the door's own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forwarded_token_creates_appends_reads_and_deletes_only_where_the_nodes_let_it() {
+        let tokens = serde_json::json!([{"token": "acme", "prefixes": ["acme/a/"]}]);
+        let node = one_node()
+            .set("tokens", tokens)
+            .set("peer_token", "peers")
+            .start()
+            .await;
+        let (nodes, seen) = leader0_gateway::testkit::seen_by(node.addr()).await;
+        let cfg = serde_json::json!({
+            "nodes": [nodes], "node_token": "tok", "forward_tokens": true,
+            "tokens": [{"token": "acme", "prefixes": ["acme/"]},
+                       {"token": "reader", "prefixes": ["acme/"], "write": false}],
+        });
+        let cfg = serde_json::from_value(cfg).unwrap();
+        let open = async || {
+            let (http, _) = leader0_gateway::testkit::open_counted(&cfg, PRODUCTS).unwrap();
+            let at = http.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+            (http, at.unwrap())
+        };
+        let ((_http, at), (_other, fresh)) = (open().await, open().await);
+        let text = "content-type: text/plain\r\n";
+        let ok = |g: &Got| g.status / 100 == 2;
+        let put = ask(at, "PUT", "/v1/stream/a/x", text, "").await;
+        assert!(ok(&put), "{put:?}");
+        let post = ask(at, "POST", "/v1/stream/a/x", text, "one").await;
+        assert!(ok(&post), "{post:?}");
+        // (a door that holds nothing of the stream takes it over to answer: as itself, the
+        // reader's token being none of the nodes')
+        let read = ask_as(fresh, "reader", "GET", "/v1/stream/a/x?offset=-1", "", "").await;
+        assert_eq!((read.status, &*read.body), (200, "one"));
+        let delete = ask(at, "DELETE", "/v1/stream/a/x", "", "").await;
+        assert!(ok(&delete), "{delete:?}");
+        let other = ask(at, "PUT", "/v1/stream/b/x", text, "").await;
+        assert!(
+            !ok(&other),
+            "a stream outside the nodes' scope of the token: {other:?}"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["acme", "tok"].map(String::from).into_iter().collect()
+        );
+    }
+
+    /// Why: a stream a reader's request took over, as the door's own, is the door's until a
+    /// writer's: with `forward_tokens` a tenant's appends to it reach the nodes with the
+    /// tenant's token, so the nodes count and limit the tenant whoever came first, and never
+    /// the door for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_writer_after_a_reader_reaches_the_nodes_with_its_own_token() {
+        let tokens = serde_json::json!([{"token": "acme", "prefixes": ["acme/"]}]);
+        let node = one_node()
+            .set("tokens", tokens)
+            .set("peer_token", "peers")
+            .start()
+            .await;
+        let (nodes, _, sent) = leader0_gateway::testkit::sent_by(node.addr()).await;
+        let cfg = serde_json::json!({
+            "nodes": [nodes], "node_token": "tok", "forward_tokens": true,
+            "tokens": [{"token": "acme", "prefixes": ["acme/"]},
+                       {"token": "reader", "prefixes": ["acme/"], "write": false}],
+        });
+        let cfg = serde_json::from_value(cfg).unwrap();
+        let open = async || {
+            let (http, _) = leader0_gateway::testkit::open_counted(&cfg, PRODUCTS).unwrap();
+            let at = http.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+            (http, at.unwrap())
+        };
+        let ((_http, at), (_other, fresh)) = (open().await, open().await);
+        let text = "content-type: text/plain\r\n";
+        let put = ask(at, "PUT", "/v1/stream/x", text, "").await;
+        assert_eq!(put.status / 100, 2, "{put:?}");
+        let read = ask_as(fresh, "reader", "GET", "/v1/stream/x?offset=-1", "", "").await;
+        assert_eq!(read.status, 200, "{read:?}");
+        let of = |t: &str| sent.lock().unwrap().get(t).copied().unwrap_or(0);
+        let before = (of("acme"), of("tok"));
+        // (bytes that do not compress, as the client may before it sends them)
+        let body: String = (0..1024)
+            .map(|_| format!("{:016x}", rand::random::<u64>()))
+            .collect();
+        let post = ask(fresh, "POST", "/v1/stream/x", text, &body).await;
+        assert_eq!(post.status / 100, 2, "{post:?}");
+        let (acme, tok) = (of("acme") - before.0, of("tok") - before.1);
+        assert!(
+            acme > 16 << 10 && tok < 16 << 10,
+            "acme sent {acme}, the door {tok}"
+        );
+        let read = ask_as(fresh, "reader", "GET", "/v1/stream/x?offset=-1", "", "").await;
+        assert_eq!((read.status, read.body.len()), (200, body.len()));
     }
 }

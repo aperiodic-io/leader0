@@ -27,24 +27,23 @@ Feature: An operator's scrub finds what a node's disk damaged and restores it fr
     And a scrub of node 1 finds no damaged batch
 
   @cluster
-  Scenario: A node restarted with a damaged batch in its dedup window starts, and a scrub restores the batch
+  Scenario: A node restarted with a damaged batch and a dedup window starts, and a scrub restores the batch
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 3 copies
     And a record of node 1's oldest sealed segment is damaged
     And node 1 is stopped
     And the operator sets "dedup_window_ms" to 300000 in node 1's config
     And node 1 is started
-    Then node 1's metrics count 1 record its dedup rebuild could not read
-    And node 1's log warns of the batch its dedup rebuild skipped
-    And a read from node 1 fails for 1 acknowledged batch, and no other
-    And a scrub of node 1 finds 1 damaged batch and restores 1
+    Then a scrub of node 1 finds 1 damaged batch and restores 1
     And every acknowledged batch is readable from node 1
 
-  @community
+  # A node that still has the batch in memory puts it back; one that started since has it nowhere.
+  @core
   Scenario: A scrub of a node alone says what is damaged, and that no peer holds it
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 1 copy
     And a record of node 0's oldest sealed segment is damaged
+    And node 0 is killed and restarted
     Then a scrub of node 0 finds 1 damaged batch and restores none
     And a scrub of node 0 finds 1 damaged batch and restores none
 
@@ -55,5 +54,5 @@ Feature: An operator's scrub finds what a node's disk damaged and restores it fr
     And a record of node 1's oldest sealed segment is damaged
     And node 0 is stopped
     And node 2 is stopped
-    Then a scrub of node 1 finds 1 damaged batch and restores none
-    And a scrub of node 1 says it could not ask node 0 or node 2
+    And node 1 is killed and restarted
+    Then a scrub of node 1 says it could not ask node 0 or node 2

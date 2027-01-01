@@ -201,43 +201,6 @@ async fn a_batch_stored_after_a_newer_promise_is_not_said_held() {
     assert!(e.contains("owner 2 was promised"), "{e}");
 }
 
-/// Why: a replacement (a repair's, a restore's) takes its place in the log and then the
-/// store's word for it, as an append does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::await_holding_lock)]
-async fn what_is_acknowledged_after_a_dropped_replacement_is_read() {
-    for restore in [false, true] {
-        let d = tempfile::tempdir().unwrap();
-        let node = Node::open(config(d.path())).await.unwrap();
-        let ours = batch(Path::Append, 0);
-        assert!(write(&node, Path::Append, ours.clone()).await);
-        let theirs = Batch::encode(&ours.id.log, 0, &[(0, &b"theirs"[..])]).unwrap();
-        let theirs = Batch::parse(theirs).unwrap();
-        if restore {
-            node.wal.seal_when_ready().await.unwrap();
-        }
-        let commit = node.wal.stats.commit.lock();
-        let mut f = match restore {
-            true => async { node.restore_with(0, ours.clone()).await.map(drop) }.boxed(),
-            false => node.replace_with(&theirs).boxed(),
-        };
-        assert!((&mut f).now_or_never().is_none(), "its commit is held");
-        drop(f);
-        drop(commit);
-        for seq in 0..3 {
-            assert!(write(&node, Path::Store, batch(Path::Store, seq)).await);
-        }
-        assert!(
-            soon(|| read(&node, Path::Store) == [0, 1, 2]).await,
-            "restore {restore}: {:?}",
-            read(&node, Path::Store)
-        );
-        let held = node.store.get(&ours.id).unwrap();
-        let want = if restore { &ours } else { &theirs };
-        assert_eq!(held.bytes, want.bytes, "the replacement stands");
-    }
-}
-
 /// Why: a retention pass logs what a stream keeps again, a group at a time, and then the store
 /// takes each copy's new place: a pass dropped between the two left a group of records the store
 /// never heard of, at which every reader stopped.

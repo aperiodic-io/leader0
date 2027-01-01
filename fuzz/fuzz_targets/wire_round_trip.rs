@@ -1,14 +1,12 @@
-//! Any events of any log, encoded in each batch format, sent in an append or a replicate frame
+//! Any events of any log, encoded in each batch format, sent in an append frame
 //! and read back through the frame reader, parse to the same log and events; with any of them
 //! dropped, to the same identity and the events kept.
 #![no_main]
 use arbitrary::Arbitrary;
 use bytes::{Bytes, BytesMut};
+use leader0_wire::proto::{Batch, BatchCodec, Frame, Kind, LogId, decode_append, encode_append};
+use leader0_wire::rpc::read_frame;
 use libfuzzer_sys::fuzz_target;
-use leader0_node::proto::{
-    Batch, BatchCodec, Frame, Kind, LogId, decode_append, decode_replicate, encode_append, encode_replicate,
-};
-use leader0_node::rpc::read_frame;
 use std::task::{Context, Poll, Waker};
 
 #[derive(Arbitrary, Debug)]
@@ -19,7 +17,6 @@ struct Input {
     epoch: u64,
     first_seq: u64,
     events: Vec<(u64, Vec<u8>, Vec<u8>)>,
-    replicate: bool,
     copies: u8,
     req_id: u64,
     drop: Vec<bool>,
@@ -59,22 +56,14 @@ fuzz_target!(|i: Input| {
         _ => Batch::encode_with(BatchCodec::Zstd, &log, i.first_seq, &ev),
     };
     let Ok(made) = made else { return };
-    let (kind, body) = if i.replicate {
-        (Kind::Replicate, encode_replicate(i.copies as u32, &made))
-    } else {
-        (Kind::Append, encode_append(i.copies, &made))
-    };
-    let f = sent(Frame::new(kind, i.req_id, body));
-    assert!(f.kind == kind && f.req_id == i.req_id);
-    let back = if i.replicate {
-        let (o, b) = decode_replicate(f.body).unwrap();
-        assert_eq!(o, i.copies as u32);
-        b
-    } else {
-        let (c, b) = decode_append(f.body).unwrap();
-        assert_eq!(c, i.copies);
-        b
-    };
+    let f = sent(Frame::new(
+        Kind::Append,
+        i.req_id,
+        encode_append(i.copies, &made),
+    ));
+    assert!(f.kind == Kind::Append && f.req_id == i.req_id);
+    let (c, back) = decode_append(f.body).unwrap();
+    assert_eq!(c, i.copies);
     assert_eq!(back, made);
     let p = Batch::parse(back).expect("an encoded batch parses");
     assert!(p.id.log == log && p.id.first_seq == i.first_seq && p.count as usize == ev.len());

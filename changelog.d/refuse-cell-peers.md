@@ -1,0 +1,1 @@
+- A node refuses a peer that says it is of a cell, so a node of the mesh and one of a later release's cell never take each other for peers.

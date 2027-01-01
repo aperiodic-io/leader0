@@ -368,7 +368,15 @@ fn a_request_reserves_what_its_answer_may_take() {
 fn the_doors_link_no_node() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     for door in [
-        "gateway", "kafka", "router", "otlp", "proxy", "durable", "agents", "cli",
+        "gateway",
+        "kafka",
+        "router",
+        "otlp",
+        "proxy",
+        "durable",
+        "agents",
+        "cli",
+        "gateway-community",
     ] {
         let toml = std::fs::read_to_string(crates.join(door).join("Cargo.toml")).unwrap();
         let (_, deps) = toml.split_once("\n[dependencies]\n").unwrap();
@@ -382,5 +390,28 @@ fn the_doors_link_no_node() {
             .filter(|l| !l.contains("optional = true"))
             .collect();
         assert!(linked.is_empty(), "leader0-{door} links a node: {linked:?}");
+        // (and whose tests start a node process, crates/testkit, name none at all: PRs 4 and 5 of
+        // docs/proposals/one-node-binary.md)
+        assert!(
+            !toml.contains("leader0-node"),
+            "leader0-{door} tests with a node it links"
+        );
+    }
+}
+
+/// Why: Core's acceptance crate is built where no adapter is (the adapters become a workspace of
+/// their own, docs/proposals/one-node-binary.md), so their steps and scenarios are not in it.
+#[test]
+fn cores_acceptance_suite_links_no_adapter() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let toml = std::fs::read_to_string(crates.join("acceptance/Cargo.toml")).unwrap();
+    for door in [
+        "gateway", "kafka", "router", "otlp", "proxy", "durable", "agents", "cli",
+    ] {
+        let named = format!("\nleader0-{door} ");
+        assert!(
+            !toml.contains(&named),
+            "Core's acceptance links leader0-{door}"
+        );
     }
 }

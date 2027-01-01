@@ -17,10 +17,10 @@ func TestAppendsGoOnAtTheNodeThatTookTheLastOne(t *testing.T) {
 			if answers {
 				time.Sleep(150 * time.Millisecond)
 			}
-			return kindAck, []byte{3, 0, 0, 0, 0, 0, 0, 0, 0, 0}, answers // Unknown
+			return kindAck, []byte{ackByID | 3, 0, 0, 0, 0, 0, 0, 0}, answers // Unknown
 		})
 		acks, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) {
-			return kindAck, []byte{0, 1, 0, 0, 0, 0, 0, 0, 0, 0}, true
+			return kindAck, []byte{ackByID, 1, 0, 0, 0, 0, 0, 0}, true
 		})
 		cl, err := Connect([]string{silent, acks}, "tok")
 		if err != nil {
@@ -41,15 +41,18 @@ func TestAppendsGoOnAtTheNodeThatTookTheLastOne(t *testing.T) {
 }
 
 // ackOK and ackUnknown are an Append's answers as a node sends them.
-var ackOK = []byte{0, 1, 0, 0, 0, 0, 0, 0, 0, 0}
-var ackUnknown = []byte{3, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+var ackOK = []byte{ackByID, 1, 0, 0, 0, 0, 0, 0}
+var ackUnknown = []byte{ackByID | 3, 0, 0, 0, 0, 0, 0, 0}
 
 // Why: a batch in flight at a node that then answers that it does not know is sent again at the
 // node that took the one before it, not the one after that, which is the first node again.
 func TestBatchesInFlightAreNotSentBackToTheCutNode(t *testing.T) {
 	var cut atomic.Bool
 	var atCut, atWell atomic.Int32
-	a, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) {
+	a, _ := frameServer(t, func(kind byte, _ []byte) (byte, []byte, bool) {
+		if kind == kindControl { // (whom it follows: no answer)
+			return 0, nil, false
+		}
 		if !cut.Load() {
 			return kindAck, ackOK, true
 		}
@@ -57,7 +60,10 @@ func TestBatchesInFlightAreNotSentBackToTheCutNode(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		return kindAck, ackUnknown, true
 	})
-	b, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) {
+	b, _ := frameServer(t, func(kind byte, _ []byte) (byte, []byte, bool) {
+		if kind == kindControl {
+			return 0, nil, false
+		}
 		atWell.Add(1)
 		return kindAck, ackOK, true
 	})

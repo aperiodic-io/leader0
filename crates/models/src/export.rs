@@ -1,4 +1,4 @@
-//! Export (M0): the derived Parquet + Delta Log export sink (`crates/node/src/export.rs`).
+//! Export (M0): the derived Parquet + Delta Log export sink (`crates/export/src/export.rs`).
 //! A node reads its own log behind what is durable, writes the events of an export class as
 //! Parquet files and commits them, with its watermark, in a Delta log of its own. It never
 //! gates local trim and never serves a cursor read: `PCAP` (`tier.rs`, the Tiered model) is
@@ -12,7 +12,7 @@
 //! one commit of one file (its events, as a set) and the watermark its `txn` says; a version is
 //! removed by a later one. Accept time is `now` when the batch is appended.
 //!
-//! The rules, and the code each is (`crates/node/src/export.rs`):
+//! The rules, and the code each is (`crates/export/src/export.rs`):
 //! - `durable`: a pass reads only below what the node has fsynced (`Exporter::read_log`, below
 //!   `Wal::sync`'s LSN). Off: a crash takes back a tail the table's watermark is past.
 //! - `window`: a pass skips an event whose dedup id it exported within the window, by accept
@@ -925,7 +925,7 @@ mod tests {
 /// (key, day, hour), and the overflow's is the day and hour of acceptance, which a commit's
 /// events share (review of an earlier change: days did not count, and many days were as many PUTs).
 ///
-/// The rules (`crates/node/src/export.rs`):
+/// The rules (`crates/export/src/export.rs`):
 /// - `cap`: a commit opens at most `max_open_partitions` keyed partitions (`Exporter::hold`).
 ///   Off: a file a key value, and a key of a million values is a million PUTs a commit.
 /// - `overflow`: an event whose key would open one more goes to its topic's `_other`
@@ -1103,7 +1103,7 @@ pub fn parts_cases() -> Vec<Case> {
 /// at `now`; a window of `WW`. Events appended once a pass began are the next pass's (the
 /// pass reads below `Wal::sync` at its start).
 ///
-/// The rules (`crates/node/src/export.rs`):
+/// The rules (`crates/export/src/export.rs`):
 /// - `at_end`: the window lets go of ids only once the pass has read every log (`Seen::sweep`
 ///   at the end of `Exporter::pass_inner`), never as it reads (`Seen::admit`). Off (as it was):
 ///   each admit let go of the ids a window before the newest accept time read, from any log,
@@ -1311,7 +1311,7 @@ pub fn window_cases() -> Vec<Case> {
 /// begins a pass only while it owns the stream (`lease`), and either may end a pass before it
 /// commits: a crash is such an end, its memory gone as an ended pass's (Begin reads the table).
 ///
-/// The rules (`crates/node/src/export.rs`):
+/// The rules (`crates/export/src/export.rs`):
 /// - `create`: a commit is `PutMode::Create` of the version after the one its pass read
 ///   (`Exporter::commit`). Off (overwrite): one node's version replaces the other's, and what
 ///   that version held or removed is lost or live again.
@@ -1558,7 +1558,7 @@ pub fn takeover_cases() -> Vec<Case> {
 /// Delta table of `SV` versions, a restart of either node. A node keeps the table it read and
 /// what it read of its logs across passes (`State`), as the code does.
 ///
-/// The rules (`crates/node/src/export.rs`):
+/// The rules (`crates/export/src/export.rs`):
 /// - `rebase`: a commit refused (another node took the version) reads the versions it missed and
 ///   commits again at the next free one with what it read (`Exporter::catch_up`). Off: it
 ///   forgets the table and what it read and replays the whole log (`Exporter::pass`, a failed
@@ -1902,7 +1902,7 @@ pub fn shared_cases() -> Vec<Case> {
 /// flight is). Each table a Delta log of `CV` versions, each version a file (or none), the
 /// versions it removes, and (spans) the watermark.
 ///
-/// The rules, and the code each is (`crates/node/src/export.rs`):
+/// The rules, and the code each is (`crates/export/src/export.rs`):
 /// - `msg_first`: a pass commits a span's messages before the span (`Exporter::commit`, the
 ///   messages table's commit first). Off: a span's file lands, its messages not yet, and a
 ///   crash leaves it naming messages no table holds.

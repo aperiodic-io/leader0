@@ -1,5 +1,5 @@
 //! `ExtentsRead` and `ExtentsTrim`: retention against the trace codec's chains, and trimming at
-//! a chain's root. An event of the codec (`leader0_codec`, clients/codec) is a zstd frame with
+//! a chain's root. An event of the codec (`leader0_wire::codec`) is a zstd frame with
 //! its writer log's previous event as its prefix; a root names nothing, and every event says
 //! how far back its root is. Here a log's `base[i]` (`start[i]`) is event `i`'s root, the
 //! "arena" the names keep from the extents codec that the chains replaced (format version 1;

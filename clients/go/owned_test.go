@@ -129,6 +129,21 @@ func TestAControlEventReadsAsItsTypeAndOtherEventsAsNone(t *testing.T) {
 	}
 }
 
+// ownOnceElected owns the stream, asking again while the cell elects a leader: writes wait for
+// one, and a claim not ruled on in the node's time is answered as unknown.
+func ownOnceElected(t *testing.T, cl *Client, stream string) *Owner {
+	t.Helper()
+	for end := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		o, err := cl.Own(context.Background(), stream)
+		if err == nil {
+			return o
+		}
+		if time.Now().After(end) {
+			t.Fatal(err)
+		}
+	}
+}
+
 // Against real nodes (needs leader0-node, as integration_test.go): an owner numbers its events
 // densely; one that takes over with a node down holds every acknowledged event at its number,
 // and the owner it superseded, still running, is refused at its next batch as fenced; a third,
@@ -182,15 +197,32 @@ func TestATakeoverHoldsEveryAcknowledgedEventAndFencesTheOwnerItSupersedes(t *te
 	reads(second, 15)
 	c.start(t, 1, nil)
 	c.kill(2)
-	third, err := connect(t, c).Own(ctx, "session-1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	third := ownOnceElected(t, connect(t, c), "session-1")
 	reads(third, 15)
 	if seq, err := third.Append(ctx, events(15, 1)); err != nil || seq != 15 {
 		t.Fatalf("third's append: %d %v", seq, err)
 	}
 	reads(third, 16)
+	// (conformance C10: the next owner is handed the checkpoint and the handoff)
+	if seq, err := third.Checkpoint(ctx, 16, json.RawMessage(`{"turn":1}`)); err != nil || seq != 16 {
+		t.Fatalf("checkpoint: %d %v", seq, err)
+	}
+	if seq, err := third.Handoff(ctx, 17, "next", "done"); err != nil || seq != 17 {
+		t.Fatalf("handoff: %d %v", seq, err)
+	}
+	if err := third.Told(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fourth := ownOnceElected(t, connect(t, c), "session-1")
+	if at, ok := fourth.CheckpointSeq(); !ok || at != 16 || fourth.Len() != 18 {
+		t.Fatalf("fourth at %d, checkpoint %d %v", fourth.Len(), at, ok)
+	}
+	if seq, state, ok, err := fourth.ReadCheckpoint(ctx); err != nil || !ok || seq != 16 || string(state) != `{"turn":1}` {
+		t.Fatalf("read checkpoint: %d %s %v %v", seq, state, ok, err)
+	}
+	if seq, h, ok, err := fourth.LastHandoff(ctx); err != nil || !ok || seq != 17 || h.To != "next" || h.Note != "done" {
+		t.Fatalf("last handoff: %d %+v %v %v", seq, h, ok, err)
+	}
 }
 
 func TestAReadFromInsideABatchReadsFromThereAndLeavesOutASupersededOwnersBatch(t *testing.T) {
@@ -220,10 +252,7 @@ func TestAReadFromInsideABatchReadsFromThereAndLeavesOutASupersededOwnersBatch(t
 	c.start(t, 2, nil)
 	// (a new owner from the other two, which never saw it)
 	c.kill(0)
-	b, err := connect(t, c).Own(ctx, "loser/s")
-	if err != nil {
-		t.Fatal(err)
-	}
+	b := ownOnceElected(t, connect(t, c), "loser/s")
 	if _, err := b.Append(ctx, ev("b1")); err != nil {
 		t.Fatal(err)
 	}
@@ -231,16 +260,17 @@ func TestAReadFromInsideABatchReadsFromThereAndLeavesOutASupersededOwnersBatch(t
 	// (node 0 brought up to the new owner's log: with node 2 down, it is needed)
 	c.kill(2)
 	if _, err := b.Append(ctx, ev("b2", "b3")); err != nil {
-		// (b's owner ran on node 2: its client claims again, and sends at the number it expects)
-		var r *OwnerAnswer
-		if !errors.As(err, &r) || r.Code != "reclaim" {
-			t.Fatal(err)
-		}
-		if b, err = connect(t, c).Own(ctx, "loser/s"); err != nil || b.Len() != 2 {
-			t.Fatalf("claimed again: %v", err)
-		}
-		if _, err := b.Append(ctx, ev("b2", "b3")); err != nil {
-			t.Fatal(err)
+		// (the cell was electing a leader, or the claim was lost with it: claimed again, the
+		// batch sent at the number after what is stored)
+		b = ownOnceElected(t, connect(t, c), "loser/s")
+		switch b.Len() {
+		case 2:
+			if _, err := b.Append(ctx, ev("b2", "b3")); err != nil {
+				t.Fatal(err)
+			}
+		case 4: // (stored, its answer lost)
+		default:
+			t.Fatalf("claimed again at %d after %v", b.Len(), err)
 		}
 	}
 	all := []string{"a0", "b1", "b2", "b3"}
@@ -334,6 +364,103 @@ func TestAnAppendItsNodeDidNotAnswerIsAnOutcomeUnknown(t *testing.T) {
 	for _, p := range []string{"x", "y"} {
 		if _, err := o.Append(ctx, []OwnedEvent{{0, []byte(p)}}); !errors.Is(err, ErrOutcomeUnknown) {
 			t.Fatalf("append %s: %v", p, err)
+		}
+	}
+}
+
+// Why (R8): an append no node could be dialled for was sent nothing. Told ErrOutcomeUnknown, its
+// caller takes over again and reads for an event that is nowhere; and the owner, stopped, takes no
+// other. Once a node takes the dial, the same owner's next append goes at the same number.
+func TestAnAppendNoNodeCouldBeDialledForIsNotSentAndDoesNotStopTheOwner(t *testing.T) {
+	var expects []float64
+	live, _ := frameServer(t, func(_ byte, body []byte) (byte, []byte, bool) {
+		var req map[string]any
+		json.Unmarshal(body[4:4+binary.LittleEndian.Uint32(body)], &req)
+		expects = append(expects, req["expect"].(float64))
+		return kindOwner, encodeOwner(map[string]any{"is": "stored", "seq": req["expect"]}, nil), true
+	})
+	dead := "tcp://127.0.0.1:1"
+	cl, err := Connect([]string{dead, dead}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	o := &Owner{cl: cl, stream: "s", epoch: 1, len: 7}
+	ctx := context.Background()
+	for range 2 {
+		if _, err := o.Append(ctx, []OwnedEvent{{0, []byte("x")}}); !errors.As(err, new(NotSent)) || errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("%v; want not sent", err)
+		}
+	}
+	cl.links[1].addr = live
+	if seq, err := o.Append(ctx, []OwnedEvent{{0, []byte("x")}}); err != nil || seq != 7 || o.Len() != 8 || !slices.Equal(expects, []float64{7}) {
+		t.Fatalf("a node is back: %d %v, length %d, expected %v", seq, err, o.Len(), expects)
+	}
+}
+
+// Why (R7): an append that a node took is of an outcome unknown, though the owner's own node could
+// not be dialled before it: told not sent, its caller would append the event twice.
+func TestAnAppendTheNextNodeTookAndDidNotAnswerIsAnOutcomeUnknown(t *testing.T) {
+	next, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) { return 0, nil, false })
+	dead := "tcp://127.0.0.1:1"
+	cl, err := Connect([]string{dead, next, dead}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	o := &Owner{cl: cl, stream: "s", epoch: 1}
+	for range 2 {
+		if _, err := o.Append(context.Background(), []OwnedEvent{{0, []byte("x")}}); !errors.Is(err, ErrOutcomeUnknown) || errors.As(err, new(NotSent)) {
+			t.Fatalf("%v; want the outcome unknown", err)
+		}
+	}
+}
+
+// Why: an owner's append, or a delete, that is out as the client closes may be done by its node; so
+// may one whose answer does not read. Told anything else, the caller would do it again.
+func TestAnAppendOrADeleteOutAtCloseOrAnsweredByNoiseIsAnOutcomeUnknown(t *testing.T) {
+	for _, noise := range []bool{false, true} {
+		out := make(chan struct{}, 1)
+		addr, _ := frameServer(t, func(kind byte, body []byte) (byte, []byte, bool) {
+			switch {
+			case bytes.Contains(body, []byte(`"claim"`)):
+				return kindOwner, encodeOwner(map[string]any{"is": "claimed", "epoch": 1, "len": 0}, nil), true
+			case bytes.Contains(body, []byte(`"floor"`)):
+				return kindControlResp, []byte(`{"op":"deleted","epoch":0}`), true
+			}
+			out <- struct{}{}
+			if kind == kindOwner {
+				return kind, encodeOwner(map[string]any{"is": "what"}, nil), noise
+			}
+			return kindControlResp, []byte(`{}`), noise
+		})
+		ctx := context.Background()
+		for _, what := range []string{"append", "delete"} {
+			cl, err := Connect([]string{addr}, "tok")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cl.Close()
+			o, err := cl.Takeover(ctx, "s", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				if what == "append" {
+					_, err = o.Append(ctx, []OwnedEvent{{0, []byte("x")}})
+				} else {
+					_, err = cl.Delete(ctx, "s")
+				}
+				done <- err
+			}()
+			if <-out; !noise {
+				cl.Close()
+			}
+			if err := <-done; !errors.Is(err, ErrOutcomeUnknown) {
+				t.Errorf("%s, noise %v: %v", what, noise, err)
+			}
 		}
 	}
 }

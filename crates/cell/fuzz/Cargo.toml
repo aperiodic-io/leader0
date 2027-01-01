@@ -1,0 +1,164 @@
+# The cell engine's fuzz targets (cargo-fuzz, a nightly toolchain): every decoder of bytes from
+# disk or the network. Where a checksum stands before the decoder, the target also seals what it
+# hands over, so that the fuzzer gets past it.
+#   cargo +nightly-2026-12-17 fuzz run peer -- -max_total_time=60
+# Its own workspace: libFuzzer and the sanitizer are not part of the product's build.
+[package]
+name = "leader0-cell-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+serde_json = "1"
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+leader0-cell = { path = ".." }
+leader0-storage = { path = "../../storage" }
+bytes = "1"
+leader0-node = { path = "../../node" }
+leader0-wire = { path = "../../wire", default-features = false, features = ["serve"] }
+crc32c = "0.6"
+raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
+tempfile = "3"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[[bin]]
+name = "net"
+path = "fuzz_targets/net.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer"
+path = "fuzz_targets/peer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group"
+path = "fuzz_targets/group.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snap"
+path = "fuzz_targets/snap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "idx"
+path = "fuzz_targets/idx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal"
+path = "fuzz_targets/wal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "copy"
+path = "fuzz_targets/copy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "disk"
+path = "fuzz_targets/disk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "old"
+path = "fuzz_targets/old.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "apply"
+path = "fuzz_targets/apply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client"
+path = "fuzz_targets/client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bucket"
+path = "fuzz_targets/bucket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_append"
+path = "fuzz_targets/client_append.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_append_many"
+path = "fuzz_targets/client_append_many.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_control"
+path = "fuzz_targets/client_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_owner"
+path = "fuzz_targets/client_owner.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_subscribe"
+path = "fuzz_targets/client_subscribe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_subscribe_many"
+path = "fuzz_targets/client_subscribe_many.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_mover"
+path = "fuzz_targets/client_mover.rs"
+test = false
+doc = false
+bench = false
+
+

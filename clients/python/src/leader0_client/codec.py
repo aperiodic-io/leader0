@@ -1,4 +1,4 @@
-"""Leader0's wire formats (crates/wire/src/proto.rs; the Go SDK's wire.go, the C SDK's wire.c)::
+"""Leader0's wire formats (crates/wire/src/proto.rs; the Go SDK's wire.go)::
 
   frame := u32 len | u8 kind | u64 req_id | body            (len covers kind..body)
   batch := "PCB4" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
@@ -49,8 +49,8 @@ K_TIMED_BATCHES = 17
 K_OWNER = 19
 
 #: the peer protocol this client speaks, and the oldest it takes (the Go SDK's wire.go)
-PEER_PROTOCOL = 18
-OLDEST_PEER_PROTOCOL = 18
+PEER_PROTOCOL = 19
+OLDEST_PEER_PROTOCOL = 19
 MAX_FRAME_BYTES = 16 << 20
 MAX_BATCH_BYTES = 8 << 20
 MAX_EVENTS = 65536
@@ -459,21 +459,18 @@ def append_many_body(appends: Iterable[bytes]) -> bytes:
     return b"".join(struct.pack("<I", len(a)) + a for a in appends)
 
 
-#: set in the first byte of an ack that names its nodes by id (peer protocol 12); the rest of
+#: set in the first byte of an ack, which names its nodes by id (peer protocol 12); the rest of
 #: that byte is its status
 ACK_BY_ID = 0x80
 
 
 def ack_len(b: bytes, at: int = 0) -> int:
     """The length of the ack at ``at``, or -1 if none is there (the node's ``ack_len``): u8
-    status | u8 copies, then from a node before peer protocol 12 a bit for each node below 32 and
-    the batch's CRC (10 bytes in all), else the CRC, a u16 count and as many u32 node ids, in
+    ACK_BY_ID | status, u8 copies, the batch's CRC, a u16 count and as many u32 node ids, in
     ascending order."""
     left = len(b) - at
-    if left < 8 or b[at] & ~ACK_BY_ID > 4:
+    if left < 8 or not b[at] & ACK_BY_ID or b[at] & ~ACK_BY_ID > 4:
         return -1
-    if not b[at] & ACK_BY_ID:
-        return 10 if left >= 10 else -1
     n = int.from_bytes(b[at + 6 : at + 8], "little")
     if left < 8 + 4 * n:
         return -1
@@ -482,7 +479,7 @@ def ack_len(b: bytes, at: int = 0) -> int:
 
 
 def split_acks(body: bytes, n: int) -> list[bytes]:
-    """An AppendMany's answer: its n acks, of either layout."""
+    """An AppendMany's answer: its n acks."""
     acks: list[bytes] = []
     at = 0
     while len(acks) < n and (size := ack_len(body, at)) > 0:
@@ -636,6 +633,54 @@ def ctl_stream(op: str, stream: str) -> bytes:
 
 def ctl_cursor_at(stream: str, time_ms: int) -> bytes:
     return dumps({"op": "cursor_at", "stream": stream, "time_ms": time_ms})
+
+
+FOLDED = U64  # a cursor's fold mark: this epoch of the writer, and every lower one it does not name, is read to its end
+
+
+def _reads_from(c: Cursor, writer: str, epoch: int) -> int:
+    """Where ``c`` reads log (writer, epoch) from: its entry; for one it does not name, for good
+    (``FOLDED``) if a later epoch of the writer is a mark, else its start (0)."""
+    if (writer, epoch) in c:
+        return c.get(writer, epoch)
+    return FOLDED if any(w == writer and e > epoch and s == FOLDED for w, e, s in c) else 0
+
+
+def normal_position(c: Cursor) -> Cursor:
+    """``c`` in the fewest entries that read as it does (Rust's ``normal``, Go's ``normalPosition``):
+    per writer with a mark (its highest folded epoch), none below its floor (the lowest epoch below
+    the mark it names short of its end, or else the mark), no other folded one below the mark, and
+    none at its start above the mark."""
+    marks: dict[str, int] = {}
+    for w, e, s in c:
+        if s == FOLDED and e > marks.get(w, -1):
+            marks[w] = e
+    floors = dict(marks)
+    for w, e, s in c:
+        if w in marks and s != FOLDED and e < marks[w] and e < floors[w]:
+            floors[w] = e
+    out = Cursor()
+    for w, e, s in c:
+        below = w in floors and e < floors[w]
+        unread = s == 0 and (w not in marks or e > marks[w])
+        marked = s == FOLDED and w in marks and e < marks[w]
+        if not (below or unread or marked):
+            out.set(w, e, s)
+    return out
+
+
+def join_positions(ga: int, a: Cursor, gb: int, b: Cursor) -> tuple[int, Cursor]:
+    """Two commits of a group's position as one (Rust's ``join_positions``, Go's ``joinPositions``;
+    the Resume model's rule A): the higher generation's whole; of one generation, per writer log the
+    further of where each reads it from, in its normal form. A pointwise max: the same whatever the
+    order."""
+    if ga != gb:
+        return (ga, normal_position(a)) if ga > gb else (gb, normal_position(b))
+    out = Cursor()
+    for c in (a, b):
+        for w, e, _ in c:
+            out.set(w, e, max(_reads_from(a, w, e), _reads_from(b, w, e)))
+    return ga, normal_position(out)
 
 
 def ctl_position(group: str, stream: str) -> bytes:

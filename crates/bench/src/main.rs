@@ -16,9 +16,9 @@ mod streams;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
-use leader0_cluster::client::{Fed, Many, MeshClient, Writer};
-use leader0_cluster::clock;
-use leader0_cluster::transport::Addr;
+use leader0_storage::clock;
+use leader0_wire::client::{Fed, Many, MeshClient, Writer};
+use leader0_wire::transport::Addr;
 use serde::Serialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -331,7 +331,8 @@ async fn owned_scale(
                 let evs: Vec<(u64, &[u8])> = evs.iter().map(|p| (now, &p[..])).collect();
                 // (a node holds a bounded number of owners and forgets idle ones past it:
                 // the append of one forgotten since its claim is answered `reclaim`, and its
-                // client claims again, as the SDK's producers do)
+                // client claims again, as the SDK's producers do; so does one whose append
+                // reached no node)
                 loop {
                     let t0 = clock::now();
                     let mut o = client.own(&stream).await?;
@@ -342,7 +343,7 @@ async fn owned_scale(
                             acks.push(clock::elapsed(t1).as_micros() as u64);
                             break;
                         }
-                        Err(e) if e.reclaim() => again[0] += 1,
+                        Err(e) if e.reclaim() || e.not_sent() => again[0] += 1,
                         // (an outcome not known: the client claims again and sends it again)
                         Err(e) if e.outcome_unknown() => again[1] += 1,
                         Err(e) => return Err(anyhow::Error::from(e)),

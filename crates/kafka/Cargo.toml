@@ -32,7 +32,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zstd = { version = "0.14.4", default-features = false }
 
 [dev-dependencies]
-leader0-node = { path = "../node", default-features = false, features = ["test-util"] }
+# (a node process for the tests: they link none)
+leader0-testkit = { path = "../testkit" }
 proptest = "1"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"

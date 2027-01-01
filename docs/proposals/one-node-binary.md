@@ -69,7 +69,7 @@ things. `decode` and `resume` rebuild the events of a chain for an export of any
 with extents. The rest is the kind `otel_traces`: a table of spans, and a second table that holds
 each distinct message once. The second is committed in an order with the first, and reads the
 node's delete floors and the class's retention (`:485`, `:486`, `:748`). It plugs into the exporter
-through a second hook, `export::Ext` (`crates/node/src/export.rs:196`), with 14 functions.
+through a second hook, `export::Ext` (`crates/export/src/export.rs`), with 14 functions.
 
 **The published crates.** `leader0-wire` and `leader0-client` are on crates.io. `leader0-codec`,
 which extents need, is not. It depends on `anyhow` and `zstd`, and `leader0-wire` has both already.
@@ -155,10 +155,9 @@ repository.** There is no second repository, and none is planned here.
 
 **What crosses the line today**, besides the adapters' own dependencies:
 
-- `crates/acceptance` depends on `leader0-kafka`, and its suite has `kafka.feature`.
-  The steps and the feature go to `apps/acceptance` (PR 7, while it is still
-  `crates/acceptance-agents`), as `kafka-listener`: that crate has a `kafka.feature` already, for
-  the gateway's door.
+- `crates/acceptance` depended on `leader0-kafka` for the listener's steps and scenarios. PR 7
+  moved them to `crates/acceptance-agents` (`features/cluster/kafka-listener.feature`; that
+  crate's `kafka.feature` is the gateway's door), from where they go to `apps/acceptance`.
 - `fuzz/` has a target for the Kafka listener. The target and its seeds go to `apps/fuzz`, a
   workspace of its own as `fuzz/` is, which `apps.yml` runs. Else each change of the node would
   build the listener.
@@ -181,7 +180,9 @@ request.
 
 **Every gate of AGENTS.md stays whole for `apps/`**, which is the owner's rule. What the tools need
 is below. PR 8 brings the mechanisms and their own tests, before anything moves; the new paths and
-what reads the new workflows come with PR 9, since the tools fail on a path that is not there.
+what reads the new workflows come with PR 9, since the tools fail on a path that is not there. So
+do the apps' coverage gates and exempt mains, `ci.yml`'s own exclusion of `apps/**`, and what
+`scripts/ci-local.sh` and the workflows run of `deny`, `fmt`, `clippy` and Kani there.
 
 | Tool | Change |
 |---|---|
@@ -225,7 +226,7 @@ To `leader0-wire`, in two modules behind the feature `serve`, which is off by de
 | Module | Holds | From |
 |---|---|---|
 | `leader0_wire::keys` | `parse_key`, `digest`, `constant_time_eq`, `is_id`, `LEDGER`, `reaches_ledger`, the audit stream's name, the key's times, `Presented` | `crates/node/src/keys.rs`, whole |
-| `leader0_wire::serve` | what any server of the protocol checks: `Need`, `need`, `names_its_writers`, `answer_bound`, `TokenConfig`, `key_allows`, `TlsConfig`, `warn_unbounded`, `Limiter`, `rate_key`, `Feeds`, `Stalled`, `retried`, the connection's bounds, `private_dir`, `private_file` | `node.rs`, `node/config.rs`, `node/feeds.rs`, `stalled.rs` |
+| `leader0_wire::serve` | what any server of the protocol checks: `Need`, `need`, `names_its_writers`, `answer_bound`, `TokenConfig`, `key_allows`, `TlsConfig`, `warn_unbounded`, `Limiter`, `rate_key`, `Feeds`, `Stalled`, `retried`, the connection's bounds, `private_dir`, `private_file` | `node.rs`, `leader0-export`'s `config.rs`, `node/feeds.rs`, `stalled.rs` |
 
 - **The key code moves and is never copied.** The file moves whole, in a pull request that changes
   nothing else, so its diff is a rename. The old paths go in the same pull request, with no
@@ -244,11 +245,10 @@ To `leader0-wire`, in two modules behind the feature `serve`, which is off by de
 
 ### A node for the tests: `apps/testkit`
 
-An unpublished crate, `leader0-testkit`, which depends on `leader0-client`, `leader0-wire` and no
-node crate. It starts a node process and gives its address and a client:
+An unpublished crate, `leader0-testkit`, which depends on `leader0-client` and no node crate. It starts a node process and gives its address and a client:
 
 ```rust
-let node = leader0_testkit::node().stream("acme/*", json!({ "extents": true })).start().await;
+let mut node = leader0_testkit::node().stream("acme/*", json!({ "extents": true })).start().await;
 node.addr(); node.client(); node.kill(); node.restart().await;
 ```
 
@@ -257,8 +257,11 @@ node.addr(); node.client(); node.kill(); node.restart().await;
   else the test fails and prints the `cargo build` to run. It never builds one, because two tests
   would then wait on one build lock.
 - **A stale binary** is the new risk: a developer changes the node and tests an adapter against the
-  old build. The testkit compares the binary's time with the newest file of the node's sources and
-  prints one line if the binary is older. CI always builds first.
+  old build. The testkit compares the binary's time with the sources that cargo lists beside it
+  (`<bin>.d`), or, where a run of the whole workspace built it and cargo lists none, that the
+  compiler lists for the node's own libraries. It fails the test if one is newer: what a passing
+  test prints is shown to no one. A change to a manifest alone is not seen, nor is a copy named by
+  `LEADER0_NODE_BIN` with no list beside it. CI always builds first.
 - **Small hosts.** The config it writes sets the disk and memory reserves to 0 and segments to 1
   MiB, as `test_util::single` and the gateway's `one_node` do, or a test's writes are refused on a
   host with little free.
@@ -270,8 +273,8 @@ node.addr(); node.client(); node.kill(); node.restart().await;
   thread it keeps for the process's life.
 - **Faults get closer to real.** `node.kill()` is SIGKILL, which no test in one process can do.
 - **What tests lose.** The places that reach into the node read `/metrics`, `Status` or the
-  stream instead. `store.watched` has no such answer; its test moves to `crates/node`, or the count
-  becomes a metric. No test on tokio's paused clock starts a node today, and none may: a paused clock
+  stream instead. `store.watched` has no such answer; its test counts the feeds the node accepted
+  (`leader0_requests_total{kind="subscribe"}`). No test on tokio's paused clock starts a node today, and none may: a paused clock
   jumps ahead while a process answers.
 - **Docker.** `clients/rust` already has a `testkit` feature that runs a cluster from the published
   image, for users. This one is for the workspace, where the binary is the code under test.
@@ -296,12 +299,15 @@ their code still runs in the test. What the adapters' tests cover of `crates/nod
 counted for it; PR 5 measures the node's coverage with and without before it lands, and a line that
 only an adapter's test ran gets a test in `crates/node`. For mutants: one of the node no longer
 builds and runs the adapters' tests, and one of an adapter runs against a node with no mutant in it.
-`scripts/mutants.sh` and the `cargo llvm-cov` jobs use target directories of their own, where no
-node binary is, so PR 4 has both build the node once, before the tests, and set `LEADER0_NODE_BIN`.
+A run of the whole workspace's tests builds the node beside them, coverage's too, and the testkit
+looks there. A run of a few packages does not, so `scripts/ci-local.sh`, `scripts/mutants.sh` and
+`scripts/train-check.sh` build it once before the tests (`scripts/test-node.sh`) and set
+`LEADER0_NODE_BIN`; `scripts/ci-paths.py packages` counts the node's sources as those tests' own.
 
 ### `leader0 dev`
 
-`leader0-gateway-community dev` starts `leader0-node` as a child and serves the door in its own
+`leader0-gateway-community dev` starts `leader0-node-single-agents` (the one-node binary with the
+sessions' extents classes, which `dev` has always had) as a child and serves the door in its own
 process.
 
 - **It finds the node** beside its own binary, then on `PATH`, or where `--node-bin` says. With none
@@ -309,11 +315,12 @@ process.
 - **The directory stays**: `./.leader0/token` and `./.leader0/node`, so a developer's streams are
   there after the upgrade. The node's config is written as JSON to `./.leader0/node.json`,
   owner-only, with a new node token each run, as today.
-- **They end together.** Ctrl-C ends the door's requests and then drains the node. A terminal sends
+- **They end together.** Ctrl-C drains the node, with the door still answering, and then ends. A terminal sends
   SIGINT to every process in the foreground group, and the node drains on SIGTERM alone
   (`crates/node/src/sigterm.rs`), so the child gets a process group of its own and the door sends it
-  SIGTERM. A door that is killed takes its node with it (the parent-death signal, set on the main
-  thread; the child checks after it that its parent is still there. It needs one `unsafe` block,
+  SIGTERM. A door that is killed takes its node with it (the parent-death signal, SIGKILL, set on
+  the thread that spawns it; the child checks after it that its parent is still there. It needs
+  one `unsafe` block,
   which the workspace denies by default). A node that ends makes `dev` end with its status, and say
   so.
 - **The node's log** goes to `./.leader0/node.log`. `dev` prints its last lines if it fails to start.
@@ -401,7 +408,7 @@ in what it promises for good, so that becomes a flag:
 | | `serve --single` | `serve` |
 |---|---|---|
 | `NodeConfig::alone` | true: every batch is acknowledged at its one copy, so a rebuilt dedup window counts as acknowledged (`start.rs:349`) | false: this node may get peers later |
-| Peers, copies, the control plane, write caching, a cluster's data directory | refused by name (`edition`, `node/config.rs:1013`) | taken |
+| Peers, copies, the control plane, write caching, a cluster's data directory | refused by name (`edition`, `node/config.rs`) | taken |
 | Runtime | one thread unless `--threads` | the same already (`flavor`, `crates/cluster/src/cli.rs`) |
 | Allocator | mimalloc | mimalloc |
 
@@ -439,7 +446,7 @@ already runs a gateway. B would build a general feature for one user of it.
 - **`crates/table`**: what writes a table, with no edge to the node or to `leader0-storage`, whose
   positions and clock it uses today and gets through the trait (floors, classes and the log are
   asked through a trait that the node implements): the Delta and Iceberg logs, Parquet, the
-  partitions, compaction, checkpoints. It comes out of `crates/node/src/export.rs` and its modules,
+  partitions, compaction, checkpoints. It comes out of `crates/export/src/export.rs` and its modules,
   and the node's exporter uses it for the envelope and for `columns`, as today.
 - **`apps/traces`**: `leader0-gateway-community export-traces --config`. It reads with a consumer,
   asks for accept times (`ReadCursor`'s `times`), decodes chains as any reader does, and writes the
@@ -552,7 +559,7 @@ snapshot that holds an extents class, and stops its plane at one a leader sends 
 | npm, PyPI, Go | no change of name or API: each has its forks and extents already, or does not offer them. Their docs drop "a node of the agents' build". |
 | `StreamConfig::extents`, `Fork`, `ReadEvent` | the same spelling, now served by the released binary |
 | Acceptance | `apps/acceptance`'s features that need no gateway go to `crates/acceptance/features`. `ci.yml`'s matrix is `node` (`--single`) and `cluster`; `apps-acceptance.yml` runs the rest. |
-| `no-agents.feature` | "the build without agents" becomes the previous release (`scripts/previous-node.sh`): it refuses the class by name, and a cluster stopped whole goes to it and back. `upgrade.feature` runs nodes of two releases side by side; the cleanup turns it into stops of the whole cluster. |
+| `no-agents.feature` | "the build without agents" stays a build of this release: it refuses the class by name, and a cluster stopped whole goes to it and back. `upgrade.feature`, which ran nodes of two releases side by side, is gone: a release reads only its own formats (docs/ARCHITECTURE.md, "Upgrading"). |
 | Coverage gates | the moved files keep their 98%, by path, where the crates around them have 83%. `scripts/coverage-gate.sh` fails on a path with no lines, so each of PRs 11 to 18 edits it as it empties a crate. `crates/table` starts at the node's gate, `apps/traces` at 98%. |
 | Formal gate | it passes a line moved unchanged to a new file, not one that lost its `<A>` or changed a `use`; those need a property or model test that runs them, which the moved tests mostly are |
 | `fuzz/` and `bench/agentflow` | also workspaces of their own. They depend on `crates/wire-agents`, `leader0_node::export` and `clients/rust-agents`. CI builds the first and nothing builds the second. PRs 11 and 14 change both, with their lock files. |
@@ -579,7 +586,7 @@ checked before anything is written or sent. Property tests cover them:
 - **`crates/node/tests/addon.rs`** and the toy addon of `crates/cluster/tests/owned.rs` test the
   hook. They go with it, and what they check of a class's path (it is asked before a batch is
   stored, and for each copy) becomes a test of the extents class itself.
-- **`apps/traces`** has a model of its own, `TracesReader`, before its code: the export model's
+- **`apps/traces`** was to have a model of its own before its code: the export model's
   rules that change when the writer is a client: floors asked over the wire, from a node that may be
   behind; the exclusive create; the watermark read again after losing; the messages committed before
   the spans. Each has a case that fails.
@@ -609,19 +616,19 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | 1 | `build: drop the node from the adapters that only test with it` (`otlp`, `durable`, `agents`): built | S | | 3-5 | |
 | 2 | `refactor(wire): move the keys and their comparison out of the node`: built | S | 150 | 3-5 | |
 | 3 | `refactor(wire): move what a server of the protocol checks out of the node`: built | M | 900 | 6-10 | 2 |
-| 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router` | M | | 6-10 | |
-| 5 | `test(gateway): run the doors' tests against a node process` (the gateway and its products) | L | | 12-20 | 4 |
-| 6 | `feat(gateway-community): start the dev node as a process` | M | | 6-10 | 4 |
-| 7 | `test(acceptance): take the Kafka steps out of Core's World` | S | 800 | 3-5 | |
-| 8 | `ci: teach the gates a second workspace` | M | | 6-10 | |
+| 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router`: built, in `crates/testkit` until PR 9 | M | | 6-10 | |
+| 5 | `test(gateway): run the doors' tests against a node process` (the gateway and its products): built | L | | 12-20 | 4 |
+| 6 | `feat(gateway-community): start the dev node as a process`: built | M | | 6-10 | 4 |
+| 7 | `test(acceptance): take the Kafka steps out of Core's World`: built | S | 800 | 3-5 | |
+| 8 | `ci: teach the gates a second workspace`: built (`--workspace apps` for the two coverage gates) | M | | 6-10 | |
 | 9 | `build: give the adapters a workspace of their own`, with its check and its two workflows | M | 60,000 | 8-12 | 1, 3, 5, 6, 7, 8 |
 | | **Move 1** | | | | |
-| 10 | `refactor(wire): take the trace codec into leader0-wire` | S | | 3-5 | the cleanup |
+| 10 | `refactor(wire): take the trace codec into leader0-wire`: built; `leader0-codec` stays, unpublished, as the C ABI over that file | S | | 3-5 | the cleanup |
 | 11 | `refactor(wire,client): move extents, forks and the agent features into the published crates` | M | 1,900 | 6-10 | 9, 10 |
 | 12 | `feat(node): serve extents, event reads and forks in every build` | L | 3,500 | 12-20 | 11 |
 | 13 | `test(acceptance): run a node's features in Core's suite` | M | 2,000 | 6-10 | 12 |
-| 14 | `refactor(export): take the table's writer out of the node`, in two: the trait it asks the node through, then the move | L | 8,000 | 12-20 | |
-| 15 | `test(models): the traces table's writer as a client` | M | | 6-10 | |
+| 14 | `refactor(export): take the table's writer out of the node`, in two: the trait it asks the node through (built, `export::Host`), then the move | L | 8,000 | 12-20 | |
+| 15 | `test(models): the traces table's writer as a client`: deleted; the traces writer was never built | M | | 6-10 | |
 | 16 | `feat(traces): write the traces table beside the gateway`, and take the kind out of the node | L | 1,700 | 12-20 | 12, 14, 15 |
 | 17 | `feat(cluster): serve --single`, and one binary in a release | M | | 6-10 | 12, 16 |
 | 18 | `refactor(node): remove the addon hook` and the empty crates | M | | 6-10 | 16, 17 |

@@ -1,8 +1,8 @@
-//! Context extents: the codec is `leader0-codec`, zstd
+//! Context extents: the codec is `leader0_wire::codec`, zstd
 //! with the previous event as its prefix (re-exported here); what a node and a reader do with a
 //! log of its events is here: one event rebuilt (`rebuild`), and a stream read from anywhere
 //! (`Readers`).
-pub use leader0_codec::*;
+pub use leader0_wire::codec::*;
 
 /// The chunk reader puts back together an event as large as the codec's bound.
 const _: () = assert!(leader0_wire::chunks::MAX_EVENT_BYTES == MAX_EVENT_BYTES);
@@ -290,7 +290,7 @@ impl Readers {
 #[cfg(test)]
 mod model {
     use super::*;
-    use leader0_codec::sessions::*;
+    use leader0_wire::codec::sessions::*;
     use proptest::prelude::*;
 
     /// One writer log as the broker holds it: its events (chunks), and per event sent where it

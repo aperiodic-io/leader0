@@ -1,7 +1,5 @@
 //! The local node (`LocalNode`): accepts appends for *any* writer log and stores them in its
-//! group-commit WAL; a cluster (`leader0-cluster`'s `Node`, through `ext::Ext`) replicates them
-//! directly to peers in other failure domains and acknowledges once `copies` distinct
-//! domains hold a durable copy.
+//! group-commit WAL.
 //!
 //! There is no leader and no per-partition consensus on the data path:
 //! every writer log has exactly one writer, so the order inside a log is fixed
@@ -19,23 +17,23 @@ mod import;
 mod listen;
 mod metrics;
 mod ownership;
-mod peer_answers;
 mod read;
-mod repair;
 mod retention;
 mod rpc;
+mod scrub;
 mod status;
 mod suspend;
 
 use crate::addon::{Addon, NoAddon};
-use leader0_wire::control::Scope;
-use leader0_wire::keys::{Presented, constant_time_eq};
+use leader0_wire::keys::constant_time_eq;
+#[cfg(test)]
+use leader0_wire::serve::TokenConfig;
 use leader0_wire::serve::{
-    CONN_OUT_BYTES, Feeds, MAX_FEEDS_PER_CONN, MAX_HELLO_BYTES, Need, TlsConfig, TokenConfig,
-    answer_bound, key_allows, names_its_writers, need, rate_key, retried, warn_unbounded,
+    CONN_OUT_BYTES, Feeds, MAX_FEEDS_PER_CONN, MAX_HELLO_BYTES, Need, answer_bound,
+    names_its_writers, need, rate_key, retried,
 };
 
-use crate::dedup::{self, Streams};
+use crate::dedup::Streams;
 
 use crate::metrics::{Histogram, SECONDS};
 
@@ -61,8 +59,6 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-
-use std::net::SocketAddr;
 
 use std::path::PathBuf;
 
@@ -196,58 +192,6 @@ pub fn control_edition(c: &Control) -> Edition {
     }
 }
 
-/// `resp` for a connection whose hello says no protocol with times (`timed` false, an earlier change's
-/// review): a `TimedBatches` answer without its times, as a plain read's `Batches`; one whose
-/// times do not read is an error on its request, never sent on as it is.
-fn untimed_answer(resp: Frame, timed: bool) -> Frame {
-    if timed || resp.kind != Kind::TimedBatches {
-        return resp;
-    }
-    match decode_timed_batches(resp.body) {
-        Ok((_, batches)) => Frame::new(Kind::Batches, resp.req_id, batches),
-        Err(e) => Frame::new(Kind::Error, resp.req_id, Bytes::from(e.to_string())),
-    }
-}
-
-fn rpc_ms() -> u64 {
-    1000
-}
-
-/// `NodeConfig::control_heartbeat_ms` by default.
-pub fn control_heartbeat_ms() -> u64 {
-    250
-}
-
-/// `NodeConfig::control_election_ms` by default: a commit of a vote on a loaded disk took
-/// longer than the library's 250 to 500 ms, and no election ended (CI's audit test;
-/// `consensus::model::a_leader_is_elected_while_every_commit_is_slower_than_the_election_timeout`).
-pub fn control_election_ms() -> (u64, u64) {
-    (1000, 2000)
-}
-
-fn repair_ms() -> u64 {
-    1000
-}
-
-fn peer_idle_ms() -> u64 {
-    60_000
-}
-fn drain_ms() -> u64 {
-    10_000
-}
-
-/// Five minutes, ten times the gateway's HTTP door's: an SDK feed (`tail`, `subscribe_many`)
-/// stops reading while its app works on a batch, and one cut short can miss what comes
-/// meanwhile (`subscribe_many` has no position).
-fn write_timeout_ms() -> u64 {
-    300_000
-}
-
-/// As the gateway's frames door's (`leader0_gateway::frames::MAX_CONNS`).
-fn max_conns() -> usize {
-    16_384
-}
-
 /// What a stream (its config key: its name, or its class) ingested and served, for `/metrics`.
 #[derive(Default)]
 pub struct StreamCounts {
@@ -296,156 +240,6 @@ pub struct Traffic {
     pub limit: Option<(u64, String)>,
 }
 
-/// The hooks a cluster adds (`ext::Ext`): the one way the local node reaches the cluster, which
-/// reaches it back through `Node::local` alone (the design notes §6.3). Called on
-/// the `dyn Ext` alone.
-pub mod ext {
-    use super::*;
-
-    /// What a cluster adds to the local node (`Node` is the one there is): a `LocalNode` with
-    /// none is one node on its own, and answers each of these as one node does.
-    pub trait Ext: Send + Sync {
-        /// This node's failure domain, by the cluster's list.
-        fn domain(&self) -> String;
-        /// Whether this node is one of the stream's nodes.
-        fn holds(&self, stream: &str) -> bool;
-        /// The copies the node's own records (reader positions, deletes) are acknowledged at.
-        fn majority(&self) -> u8;
-        /// An append: this node's copy, and the stream's other nodes' (`Node::append`).
-        fn append(self: Arc<Self>, copies: u8, bytes: Bytes) -> BoxFuture<'static, Ack>;
-        /// The streams of every node, this one's among them (`Node::streams`).
-        fn streams(
-            self: Arc<Self>,
-            q: (String, String, u32),
-        ) -> BoxFuture<'static, Result<(Vec<String>, bool)>>;
-        /// `batch` is durable on this node (the archive takes note).
-        fn durable(&self, batch: &Batch);
-        /// A retention pass dropped what it dropped (`Node::forget_gone`).
-        fn retained(&self);
-        /// Why the node is not ready (`/health` answers 503 with it, `/live` does not): the
-        /// cluster's control plane stopped for good on this node.
-        fn unready(&self) -> Option<&'static str> {
-            None
-        }
-        /// The class a stream the config does not name is kept by: its tenant's (under the
-        /// key `<tenant>/*`, which `LocalNode::class` makes: an append reads no key).
-        fn class(&self, stream: &str) -> Option<StreamConfig>;
-        /// Whether the list the node goes by places the stream in an owned class
-        /// (`Rules::owned`): it refuses a plain writer's batch of it.
-        fn owned_class(&self, _stream: &str) -> bool {
-            false
-        }
-        /// Whether the stream's requests wait for the node's first copy of the tenants' classes.
-        fn class_unknown(&self, stream: &str) -> bool;
-        /// What is suspended of the stream (`control::Command::Suspend`), as far as this node
-        /// knows.
-        fn suspended(&self, _stream: &str) -> Option<leader0_wire::control::Suspension> {
-            None
-        }
-        /// Whether a request of `ident` for the stream goes to one of the stream's nodes.
-        fn passes_on(&self, ident: Ident, stream: &str) -> bool;
-        /// Whether the node is new to the stream since it last settled (Placement rule
-        /// `gained_unheard`), or the stream was on more nodes then (ListChange rule
-        /// `fewer_silent`): its read answer with nothing past the cursor says nothing.
-        fn unsettled(&self, _stream: &str) -> bool {
-            false
-        }
-        /// The list of nodes the node goes by: another, once it takes one.
-        fn list_key(&self) -> (u64, u64);
-        /// Asks the peers' lists once the node started (Placement rule `restart_looks`):
-        /// whether a majority of its list answered.
-        fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
-            Box::pin(async { true })
-        }
-        /// The public key the list of nodes gives node `id` (`Rules::keys`).
-        fn peer_key(&self, _id: u32) -> Option<[u8; 32]> {
-            None
-        }
-        /// Whether peer `peer` is one of the stream's nodes.
-        fn peer_holds(&self, peer: u32, stream: &str) -> bool;
-        /// A request one of the stream's nodes answers (`Node::forward`); `once`: one that
-        /// must be applied at most once (a delete), sent to one node at most.
-        fn forward(
-            self: Arc<Self>,
-            stream: String,
-            kind: Kind,
-            body: Bytes,
-            once: bool,
-        ) -> BoxFuture<'static, Result<Frame>>;
-        /// A live feed one of the stream's nodes serves (`Node::relay_feed`).
-        fn relay_feed(
-            self: Arc<Self>,
-            stream: String,
-            req: Frame,
-            ident: Ident,
-            tx: Out,
-        ) -> BoxFuture<'static, ()>;
-        /// The members of a feed of several streams this node does not hold, each carried by
-        /// one of its nodes (`Node::relay_many`): `changes` are their adds and removes, and
-        /// what their nodes answer and push goes to `tx`. It returns when one of them ends its
-        /// part, with why (the feed ends, and says so), or with none once that is said (a key
-        /// refused) or nobody is told (`changes` closed, `tx` gone).
-        fn relay_many(
-            self: Arc<Self>,
-            req_id: u64,
-            ident: Ident,
-            tx: Out,
-            changes: mpsc::Receiver<SubscribeMany>,
-        ) -> BoxFuture<'static, Option<String>>;
-        /// A tenant's key a connection presented, if the control plane takes it.
-        fn key(&self, token: &str) -> Option<Ident>;
-        /// What a tenant's key may do now.
-        fn scope(&self, key: &Presented) -> Option<Scope>;
-        /// A token's append rate, counted for the cluster (`Node::admit_rate`): the wait, or
-        /// none if it is refused.
-        fn admit_rate(
-            self: Arc<Self>,
-            key: String,
-            rate: u64,
-            bytes: u64,
-        ) -> BoxFuture<'static, Option<u64>>;
-        /// A peer's copy of a batch (`Node::replicate`).
-        /// `from`: the peer that sent it, and the incarnation its link's hello said.
-        /// `accept`: when its origin accepted it (`Kind::ReplicateTimed`), else None (a peer of a
-        /// version before it: it is accepted now, here).
-        fn replicate(
-            self: Arc<Self>,
-            batch: Bytes,
-            fenced: bool,
-            from: (u32, u64),
-            accept: Option<u64>,
-        ) -> BoxFuture<'static, Ack>;
-        /// A message of the control plane's log, from peer `from` (authenticated).
-        fn raft(self: Arc<Self>, from: u32, body: Bytes) -> BoxFuture<'static, Result<Bytes>>;
-        /// A request of the Enterprise edition, and those a cluster answers its own way.
-        fn control(
-            self: Arc<Self>,
-            c: Control,
-            ident: Ident,
-        ) -> BoxFuture<'static, Result<ControlResp>>;
-        /// The owner of an owned stream's request (`Kind::Owner`, `OwnerReq`; `tail`: an
-        /// append's batch), when the cluster runs it: its answer as `encode_owner` encodes it.
-        /// None: the node runs it alone (`owner::Local`, crates/models/src/owned_local.rs), as
-        /// a node with no cluster does.
-        fn owner(
-            self: Arc<Self>,
-            _req: &OwnerReq,
-            _tail: &Bytes,
-        ) -> Option<BoxFuture<'static, Bytes>> {
-            None
-        }
-        /// Restores a batch whose copy here (at `lsn`) does not read, from a peer.
-        fn restore(self: Arc<Self>, id: BatchId, lsn: u64) -> BoxFuture<'static, Result<()>>;
-        /// A batch was logged in place of another (the archive takes note).
-        fn replaced(&self, log: &LogId, first_seq: u64);
-        /// The cluster's own series of `/metrics`, and its peers'.
-        fn metrics(&self, out: &mut String);
-        fn peer_metrics(&self, out: &mut String);
-        /// The oldest delete the archive has yet to follow.
-        fn oldest_deleted(&self) -> Option<u64>;
-    }
-}
-
 /// Probes in a row a peer must miss to be gone (with `replace_after_ms` since its last answer):
 /// a peer is gone because it does not answer, not because the leader was slow to ask.
 pub const MISSES: u32 = 3;
@@ -490,9 +284,6 @@ pub struct LocalNode<A: Addon = NoAddon> {
     pub stopped: Arc<AtomicBool>,
     /// Whether the node drains (`drain`): its listeners and connections take no more.
     pub draining: tokio::sync::watch::Sender<bool>,
-    /// The list's keys changed: each peer's connection has its hello checked again, and is closed
-    /// if it is refused now (crates/models/src/node_keys.rs, rule `closes`).
-    pub rekeyed: tokio::sync::watch::Sender<()>,
     pub inflight: Semaphore,
     /// The admin reads under way (`ADMIN_READS`): `Control::Status` and `/metrics`, which walk
     /// every stream under the store's lock, each on a blocking thread. A client that floods
@@ -501,9 +292,6 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// The requests held in memory, in bytes: clients', and peers' (`NodeConfig::inflight_bytes`
     /// each: a peer's replicate never waits behind the clients' appends that wait for it).
     pub admitted: [Meter; 2],
-    /// The batches queued for peers' sockets, of all of them, in bytes, beside each connection's
-    /// own bound. Not the live feeds it relays to a peer, each a page ahead at most.
-    pub peer_answers: peer_answers::PeerAnswers,
     /// Held while a client batch is deduplicated and queued to the log, so ids are claimed in
     /// log order: a batch whose duplicates were dropped is durable only after the batches that
     /// claimed them (the log commits in order and fences on any write error).
@@ -562,7 +350,7 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// What the rewrite for a delete would copy, while it waits for room on the volume (0:
     /// it does not wait): `leader0_deleted_rewrite_waiting_bytes`.
     pub rewrite_waits: AtomicU64,
-    /// This boot, for peers following its log (`Control::Inventory`; `Store::boot`).
+    /// This boot, which its own requests say (`Ident::Peer`).
     pub incarnation: u64,
     /// The config has a class (a `streams` key ending in `*`): streams not named in it may
     /// have a retention too.
@@ -578,8 +366,6 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// Open connections: clients', peers'.
     pub connections: [AtomicU64; 2],
     pub retention_seconds: Histogram,
-    /// The cluster this node is part of, if any (`Ext`): none, and the node is one node.
-    pub ext: std::sync::OnceLock<std::sync::Weak<dyn ext::Ext>>,
     /// Whether the node serves a cluster's requests (`edition_serves`): false for the binary that
     /// runs one node.
     pub cluster: bool,
@@ -592,18 +378,6 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// of it (`Control::Own`'s `acked`): readers read that far (F1-1, `owner_end`). The newest
     /// mark, in RAM; the copy's record has it as of the owner's last tell (`mark_of`).
     committed: parking_lot::Mutex<HashMap<String, Committed>>,
-    /// Batches this node holds whose identity a peer holds other bytes under, until a majority
-    /// settles which (the Replication model's `contested_hidden`, crates/models/src/mesh_a.rs):
-    /// per log, each one's first sequence and identity. Readers stop at a log's first
-    /// (`owner_ends`). Limitation: in RAM, so a restart serves them again; a per-log content
-    /// digest in repair would find them (`repair_compares`, spec/README.md).
-    /// Each entry also says whether readers are kept from it (`hidden`: its node learned of
-    /// the conflict from a peer's answer; a replica that answered Conflict only settles it,
-    /// `settle_due`).
-    contested: parking_lot::Mutex<HashMap<LogId, Contested>>,
-    /// How many of `contested`'s entries are hidden, changed under its lock: 0, the normal
-    /// state, lets a read skip the lock (`hidden_end`, `owner_ends`).
-    hidden: AtomicUsize,
     /// The owners of owned streams this node runs alone, with no cluster's (`owner::Local`).
     pub owner_local: crate::owner::Local,
     /// Striped per-stream gates serializing a plain writer's admission and durable storage
@@ -667,12 +441,8 @@ impl<A: Addon> LocalNode<A> {
             .unwrap_or(0);
         // (a promise at the floor's own epoch is the new stream's owner, `Copy::promise`; a
         // delete's floor is above every fence it saw; a stream of an owned class takes no
-        // plain writer's batch at all, OwnedWriter rule `class_refuses`: a cluster's node by
-        // the list it goes by, a node on its own by its config, its only list)
-        let class = match self.ext() {
-            Some(x) => x.owned_class(stream),
-            None => self.cfg.stream(stream).is_some_and(|(_, c)| c.owned),
-        };
+        // plain writer's batch at all, OwnedWriter rule `class_refuses`)
+        let class = self.cfg.stream(stream).is_some_and(|(_, c)| c.owned);
         fence > 0 && fence >= self.store.floor(stream) || class
     }
 
@@ -714,29 +484,7 @@ impl<A: Addon> LocalNode<A> {
 }
 
 impl<A: Addon> LocalNode<A> {
-    /// The cluster this node is part of, if any.
-    fn ext(&self) -> Option<Arc<dyn ext::Ext>> {
-        self.ext.get().and_then(std::sync::Weak::upgrade)
-    }
-
-    /// This node's failure domain.
-    fn domain(&self) -> String {
-        self.ext()
-            .map_or_else(|| self.cfg.domain.clone(), |x| x.domain())
-    }
-
-    /// Whether this node is one of the stream's nodes: one node alone holds every stream.
-    fn holds(&self, stream: &str) -> bool {
-        self.ext().is_none_or(|x| x.holds(stream))
-    }
-
-    /// The copies the node's own records are acknowledged at.
-    fn majority(&self) -> u8 {
-        self.ext().map_or(1, |x| x.majority())
-    }
-
     /// This node's answer to its own owner's request, as a peer's owner is answered.
-    #[doc(hidden)] // (a cluster's owner: `ext::Ext::owner`)
     pub async fn owner_call(self: &Arc<Self>, c: Control) -> Result<Frame> {
         // (the write gate's floor, as a peer's owner's batch waits under: a fork's copies and a
         // claim's catch-up are many, and what they take is not known when they are admitted)
@@ -898,21 +646,6 @@ const CURSOR_FEED_CHUNK: usize = 4 << 20;
 
 const CURSOR_FEED_READ: usize = CURSOR_FEED_CHUNK + MAX_BATCH_BYTES;
 
-/// Whether a request is answered with batches, or a stream's newest values: what a peer's takes
-/// `LocalNode::peer_answers` for. The rest are lines or a page, and the control plane's messages among them wait for no peer
-/// that takes nothing.
-fn bulk(c: &Control) -> bool {
-    matches!(
-        c,
-        Control::FetchLog { .. }
-            | Control::ReadCursor { .. }
-            | Control::Fetch { .. }
-            | Control::Read { .. }
-            | Control::ReadEvent { .. }
-            | Control::Latest { .. }
-    )
-}
-
 /// Applies a stream's own retention now: how many batches it forgot.
 #[doc(hidden)] // (an addon's tests)
 pub fn trim<A: Addon>(store: &Store, stream: &str, c: &StreamConfig, now: u64) -> usize {
@@ -965,39 +698,7 @@ fn cursor_fits(cursor: &[(String, u64, u64)]) -> Result<()> {
     Ok(())
 }
 
-/// Whether `path` is on a dm-crypt device, or on a device stacked on such, by the sysfs at
-/// `sys`: the block device it is on (`dev/block/<major>:<minor>`) has a `dm/uuid` that starts
-/// `CRYPT-` (LUKS1, LUKS2 and plain dm-crypt), or it has `slaves` and every one of them is
-/// so, down the stack: a device on several (RAID, an LVM volume over disks) writes to each.
-/// A file system on no block device (tmpfs, overlay, btrfs' anonymous ids) is not, nor is a
-/// device whose `slaves` do not read.
-///
-/// Best effort: the `CRYPT-` uuid is what cryptsetup names its devices, not the device's
-/// target, which sysfs does not show (`dmsetup table` reads it, as root): `dmsetup create
-/// --uuid CRYPT-x` over a plain disk passes. It guards against a node started on the wrong
-/// volume, not against whoever is root on the machine.
-pub fn encrypted_volume(sys: &std::path::Path, path: &std::path::Path) -> Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let dev = std::fs::metadata(path)?.dev();
-    let (major, minor) = (libc::major(dev), libc::minor(dev));
-    Ok(crypt_below(
-        &sys.join(format!("dev/block/{major}:{minor}")),
-        0,
-    ))
-}
-
-/// `encrypted_volume` for the device at `dir`, `depth` layers down (8 at most).
-fn crypt_below(dir: &std::path::Path, depth: u32) -> bool {
-    let uuid = std::fs::read_to_string(dir.join("dm/uuid")).unwrap_or_default();
-    // every device below, each with dm-crypt on every path down (one plain disk of
-    // an aggregate is tenants' bytes in the clear); none, or one that does not read, is not
-    let below = || {
-        let slaves =
-            std::fs::read_dir(dir.join("slaves")).and_then(|d| d.collect::<Result<Vec<_>, _>>());
-        slaves.is_ok_and(|s| !s.is_empty() && s.iter().all(|e| crypt_below(&e.path(), depth + 1)))
-    };
-    uuid.starts_with("CRYPT-") || (depth < 8 && below())
-}
+pub use leader0_export::disk::{du, encrypted_volume, volume, volume_of};
 
 /// Names per answer to `Control::Streams` at most.
 const LIST_MAX: u32 = 1000;
@@ -1132,9 +833,6 @@ pub fn decode_position(p: &[u8]) -> Result<Position> {
 
 /// Where an event stands in read order: (event time, writer, epoch, seq).
 pub type Order = (u64, String, u64, u64);
-
-/// A log's contested batches (`LocalNode::contest`): first sequence -> (identity, hidden).
-type Contested = BTreeMap<u64, (u64, bool)>;
 
 /// A compacted stream: key -> (its newest event's place in read order, LSN here, payload).
 /// The newest is the last in read order, not the last logged here: replication and repair bring
@@ -1296,23 +994,24 @@ pub fn write_durably(dir: &std::path::Path, files: Vec<(PathBuf, Vec<u8>)>) -> R
     Ok(())
 }
 
-/// Each of `names`' snapshots (empty where none was written), from `db` (streams.redb 12), with
-/// the file a node before kept each in (`snapshot_path`, PCS2) carried into it first, once
-/// (`Db::carry`). A file that does not read or decode is refused, and kept: once retention
-/// dropped the segments of a key, it is the only copy of its newest value.
+/// Each of `names`' snapshots (empty where none was written), from `db`. A data directory that
+/// holds `compact/`, where a release before kept them in files (PCS2), is refused by name: this
+/// release reads them from the database alone, and taken without them, the keys retention
+/// dropped would lose their newest values.
 pub(crate) fn load_snapshots<'a>(
     db: &crate::summary::Db,
     dir: &std::path::Path,
     names: impl Iterator<Item = &'a str>,
 ) -> Result<HashMap<String, Compacted>> {
+    let old = dir.join("compact");
+    ensure!(
+        !old.try_exists()?,
+        "{}: compacted streams' snapshots in files, of a release before this one, which reads \
+         them only from streams.redb: start on an empty data directory",
+        old.display()
+    );
     let mut out = HashMap::new();
     for name in names {
-        let p = snapshot_path(dir, name);
-        if p.try_exists()? {
-            let b = std::fs::read(&p).with_context(|| format!("{}", p.display()))?;
-            decode_snapshot(&b).with_context(|| format!("{}", p.display()))?;
-            db.carry_snapshot(&p, name, &b)?;
-        }
         let m = match db.snapshot(name)? {
             Some(b) => decode_snapshot(&b)
                 .with_context(|| format!("streams.redb: stream {name:?}'s snapshot"))?,
@@ -1323,21 +1022,7 @@ pub(crate) fn load_snapshots<'a>(
     Ok(out)
 }
 
-fn snapshot_path(dir: &std::path::Path, stream: &str) -> PathBuf {
-    dir.join("compact")
-        .join(format!("{}.snap", hex_encode(stream.as_bytes())))
-}
-
-/// The digests of a batch's keyed events, with their positions, by this node's secret
-/// (`dedup::stream_seed`).
-pub fn digests(batch: &Batch) -> Vec<(usize, u64)> {
-    let seed = dedup::stream_seed(&batch.id.log.stream);
-    batch
-        .keys()
-        .enumerate()
-        .filter_map(|(i, k)| Some((i, dedup::digest(seed, k?))))
-        .collect()
-}
+pub use leader0_export::seed::digests;
 
 /// Applies a durable batch at `lsn` to a compacted stream's newest values (by read order).
 fn apply_compacted(m: &mut Compact, batch: &Batch, lsn: u64) {
@@ -1455,22 +1140,8 @@ pub enum Ident {
     Client,
     /// The holder of `cfg.tokens[i]`.
     Scoped(usize),
-    /// The holder of a tenant's key (`control`): what it may do is asked at every request.
-    Key(Presented),
-    /// A peer node: its id, and the incarnation its hello said (0: none, a node before it).
+    /// The node itself, asking for its owner (`owner_call`): its id and its incarnation.
     Peer(u32, u64),
-}
-
-/// Returns when a live feed with nothing to push asks for its key again
-/// (`Node::feed_goes_on`): a quarter of a lease, so a feed of an idle stream ends within
-/// seconds of its key. Never for a token of the config: its feed has no timer.
-pub async fn key_asked_again(ident: Ident) {
-    match ident {
-        Ident::Key(_) => {
-            tokio::time::sleep(Duration::from_millis(leader0_wire::keys::CONFIRM_MS)).await
-        }
-        _ => std::future::pending().await,
-    }
 }
 
 /// Why a client's batch must not be acknowledged, with its identity, or `None`: a peer's was
@@ -1526,98 +1197,9 @@ const METRICS_CONNS: usize = 64;
 /// Admin reads served at once (`LocalNode::admin`): a scrape and an operator's status.
 const ADMIN_READS: usize = 2;
 
-/// The stream a control request is answered from, by one of its nodes: what the request reads
-/// or deletes is only there. None: any node answers (a reader's position is on every node, and
-/// so is what a request not about one stream asks for).
-fn on_its_nodes(c: &Control) -> Option<&str> {
-    match c {
-        Control::Read { stream, .. }
-        | Control::ReadCursor { stream, .. }
-        | Control::CursorAt { stream, .. }
-        | Control::Latest { stream }
-        | Control::Delete { stream }
-        | Control::DeleteOwned { stream, .. }
-        | Control::Floor { stream } => Some(stream),
-        Control::FetchLog { log, .. } => Some(&log.stream),
-        Control::ReadEvent { log, .. } => Some(&log.stream),
-        // (what this node holds and fences, whatever its list says: the CursorBound model, Ask)
-        Control::Ends { .. }
-        | Control::Commit { .. }
-        | Control::Position { .. }
-        | Control::Nodes { .. }
-        // (an owner asks each of the stream's nodes itself: `Node::owned_control`)
-        | Control::Promise { .. }
-        | Control::Own { .. }
-        | Control::Owned { .. }
-        | Control::Streams { .. }
-        | Control::Stored { .. }
-        | Control::Tenant { .. }
-        | Control::Tenants
-        | Control::Scope { .. }
-        | Control::ScopeOf { .. }
-        | Control::Admit { .. }
-        | Control::Status
-        | Control::Repair
-        | Control::Scrub
-        | Control::Fetch { .. }
-        | Control::Inventory { .. }
-        | Control::Placement { .. }
-        | Control::Place { .. }
-        | Control::Suspend { .. }
-        | Control::Suspension { .. }
-        | Control::Voters { .. }
-        | Control::Fences { .. }
-        | Control::Lacks { .. } => None,
-    }
-}
+use leader0_export::recovery::UNAVAILABLE;
 
-const UNAVAILABLE: &str = "503 Service Unavailable";
-
-/// An answer of the metrics port: a status line, the headers, and a body of text.
-fn http_answer(code: &str, body: &str) -> String {
-    format!(
-        "HTTP/1.1 {code}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-}
-
-/// Bytes on disk under `path`, as `du` counts them (allocated blocks, directories too).
-pub fn du(path: &std::path::Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(m) = std::fs::symlink_metadata(path) else {
-        return 0; // (gone since it was listed: a spare renamed)
-    };
-    let mut n = m.blocks() * 512;
-    if m.is_dir()
-        && let Ok(entries) = std::fs::read_dir(path)
-    {
-        n += entries.flatten().map(|e| du(&e.path())).sum::<u64>();
-    }
-    n
-}
-
-/// The volume under `path`: its bytes free to an unprivileged writer, and its size (`df`).
-pub fn volume(path: &std::path::Path) -> Option<(u64, u64)> {
-    use std::os::unix::ffi::OsStrExt;
-    let p = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    // SAFETY: statvfs is plain integers: all zeroes is a value of it
-    #[allow(unsafe_code)]
-    let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: statvfs fills the struct given for a NUL-terminated path
-    #[allow(unsafe_code)]
-    if unsafe { libc::statvfs(p.as_ptr(), &mut v) } != 0 {
-        return None;
-    }
-    volume_of(v.f_bavail, v.f_blocks, v.f_frsize as u64)
-}
-
-/// A volume's (free, size) in bytes from statvfs's blocks; None for a volume of no size (a
-/// filesystem with no statfs, as some FUSE ones: taken as 0 bytes free, it closed the write
-/// gate for good, found by the Jepsen suite on LazyFS).
-pub fn volume_of(avail: u64, blocks: u64, unit: u64) -> Option<(u64, u64)> {
-    let bytes = |blocks: u64| blocks.saturating_mul(unit);
-    (blocks > 0).then(|| (bytes(avail), bytes(blocks)))
-}
+use leader0_export::recovery::http_answer;
 
 /// This process's CPU seconds, resident bytes and open descriptors, from /proc (Linux).
 pub fn process() -> Option<(f64, u64, u64)> {
@@ -1682,10 +1264,6 @@ fn encode_floors(m: &BTreeMap<String, crate::store::Age>) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod model_compacted_cap;
-#[cfg(test)]
-mod model_position_groups;
-#[cfg(test)]
 mod model_positions;
 #[cfg(test)]
 mod model_writer_logs;
@@ -1720,10 +1298,6 @@ mod model_followed;
 #[cfg(test)]
 mod model_live_feed;
 
-/// How a node reserves its spare segments, as an operator writes it and as the log gets it.
-#[cfg(test)]
-mod props_spare_fill;
-
 /// The commit delay as an operator writes it in the node's config, and as the WAL gets it.
 #[cfg(test)]
 mod props_commit_delay;
@@ -1732,16 +1306,13 @@ mod props_commit_delay;
 #[cfg(test)]
 mod props_control_timing;
 
-/// `encrypted_volume` against a reference, on sysfs trees made up of devices stacked on each
-/// other, some dm-crypt.
+/// A node that requires an encrypted volume (`encrypted_volume`'s own tests are leader0-export's).
 #[cfg(test)]
 mod props_volume;
 
 #[cfg(test)]
 mod props_damage;
 
-#[cfg(test)]
-mod props_contested;
 #[cfg(test)]
 mod props_many_feed;
 
@@ -1793,17 +1364,6 @@ mod props_copy_limit;
 /// the pure functions only leader0-cluster's tests ran: step M of the design notes).
 #[cfg(test)]
 mod props_config;
-
-/// A cluster for the node's own tests (`ext::Ext`): what leader0-cluster's `Node` answers, as
-/// the test sets it, so the code a cluster reaches in this crate is run by this crate's tests
-/// (step M of the design notes). What a test does not set answers as a node alone would.
-#[cfg(test)]
-pub(crate) mod fake_ext;
-
-/// What the node does with what its cluster says (`ext::Ext`, here `fake_ext::Fake`): the code
-/// a cluster reaches in this crate, run by this crate's tests (step M of the design notes).
-#[cfg(test)]
-mod props_cluster_hooks;
 
 /// A tier class's sessions on a node alone with an object store (`tier`, the Tiered model in
 /// crates/models/src/tiered.rs, with extents: the design notes, 8), and where a

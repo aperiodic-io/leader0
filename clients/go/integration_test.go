@@ -3,16 +3,18 @@ package leader0
 // The Go client end to end against a real 3-node cluster of leader0-node processes, as
 // What a market-data deployment moving off Redpanda needs: two producer replicas send
 // the same events with a dedup id; a reader resumes from a committed position on another
-// node, or starts at a time; a compacted stream serves its newest values. Needs
+// node, or starts at a time. Needs
 // target/release/leader0-node (or $LEADER0_NODE); skipped without it.
 
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -85,7 +87,7 @@ func freeBase(t *testing.T) int {
 	return 0
 }
 
-// startCluster writes configs for 3 nodes (stream "state" compacted) and starts nodes `up`;
+// startCluster writes configs for 3 nodes and starts nodes `up`;
 // the others' addresses stay dead. A test of what several nodes do: on the Community node,
 // which runs alone, it is skipped, saying so (`go test -v` lists each).
 func startCluster(t *testing.T, up ...int) *cluster {
@@ -180,7 +182,6 @@ func (c *cluster) start(t *testing.T, i int, edit func(map[string]any)) {
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	cfg["streams"] = map[string]any{"state": map[string]any{"compacted": true}}
 	cfg["dedup_window_ms"] = 300000 // (off unless configured: replicas' copies are dropped)
 	// (every SDK's test cluster: a claim waits this long for its peers' promises,
 	// and at 300 ms a busy runner failed claims)
@@ -193,7 +194,7 @@ func (c *cluster) start(t *testing.T, i int, edit func(map[string]any)) {
 		t.Fatal(err)
 	}
 	log, _ := os.Create(filepath.Join(c.dir, fmt.Sprintf("n%d.log", i)))
-	cmd := exec.Command(c.bin, "serve", "--config", path, "--threads", "2")
+	cmd := exec.Command(c.bin, "serve", "--config", path)
 	cmd.Env = append(os.Environ(), "RUST_LOG=warn")
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
@@ -215,6 +216,19 @@ func (c *cluster) start(t *testing.T, i int, edit func(map[string]any)) {
 			t.Fatalf("node %d exited before it listened (%v): %s", i, cmd.ProcessState, out)
 		case <-time.After(20 * time.Millisecond):
 		}
+	}
+}
+
+// formed returns once the cell takes writes: one node is killed only after, as a node of a cell
+// that has not formed yet may be the one it forms by.
+func formed(t *testing.T, cl *Client) {
+	t.Helper()
+	p := cl.Producer("formed", "test")
+	p.Send(1, []byte("formed"), []byte("formed"))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := p.Sync(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -389,9 +403,11 @@ func TestAPollIsEmptyOnlyWhenCaughtUpEvenPastABatchDedupEmptied(t *testing.T) {
 }
 
 func TestACommittedPositionResumesOnAnotherNode(t *testing.T) {
-	c := startCluster(t, 1, 2) // node 0 is down: every client fails over
+	c := startCluster(t, 0, 1, 2)
 	ctx := context.Background()
 	cl := connect(t, c)
+	formed(t, cl)
+	c.kill(0) // node 0 is down: every client fails over
 	p := cl.Producer("raw.trades.x", "producer-a")
 	for i := range 40 {
 		p.Send(uint64(i), []byte(fmt.Sprintf("id%d", i)), []byte(fmt.Sprintf("t%d", i)))
@@ -409,25 +425,24 @@ func TestACommittedPositionResumesOnAnotherNode(t *testing.T) {
 	if err != nil || len(first) == 0 || len(first) >= 40 {
 		t.Fatalf("first poll: %d events, %v", len(first), err)
 	}
-	missed := Missed{{"producer-a", first[0].Epoch}: {Floor: 1, Seqs: []uint64{3}}}
-	r.SetMissed(missed)
 	if err := r.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// the node that took the commit dies; a new archiver resumes through the other one
-	// (the commit is acknowledged on 2 copies: both live nodes)
+	// the node that took the commit dies and node 0 is back: a new archiver resumes through the
+	// two that are up
 	c.kill(r.node)
+	c.start(t, 0, nil)
 	cl2 := connect(t, c)
-	r2, err := cl2.Consumer(ctx, "raw.trades.x", "archiver", Committed(Beginning()))
-	if err != nil {
-		t.Fatal(err)
+	// (asked again while the two elect a leader, if it was the one that died)
+	var r2 *Consumer
+	for end := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		if r2, err = cl2.Consumer(ctx, "raw.trades.x", "archiver", Committed(Beginning())); err == nil {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal(err)
+		}
 	}
-	if fmt.Sprint(r2.Missed()) != fmt.Sprint(missed) {
-		t.Fatalf("the position says %v was missed, committed with %v", r2.Missed(), missed)
-	}
-	// (node 0 back, empty: a read is caught up only when two of the three nodes say so, any
-	// two holding a copy of every acked batch; the one left alone cannot say)
-	c.start(t, 0, func(cfg map[string]any) { cfg["repair_interval_ms"] = 3_600_000 })
 	rest := drain(t, ctx, r2, 1<<20)
 	all := append(payloads(first), payloads(rest)...)
 	if fmt.Sprint(all) != fmt.Sprint(numbered(40)) {
@@ -449,8 +464,12 @@ func TestANewGroupStartsAtATime(t *testing.T) {
 	if err := p.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// (a margin either side of `since`: a start at a time reads what the cell stamped at or after
+	// it, and the cell's time, the middle of its nodes' clocks, may trail this one's by a little:
+	// R20 in clients/ARCHITECTURE.md, issue 347)
 	time.Sleep(30 * time.Millisecond)
 	since := uint64(time.Now().UnixMilli())
+	time.Sleep(30 * time.Millisecond)
 	p.Send(2, []byte("new"), []byte("new"))
 	if err := p.Sync(ctx); err != nil {
 		t.Fatal(err)
@@ -461,65 +480,6 @@ func TestANewGroupStartsAtATime(t *testing.T) {
 	}
 	if got := payloads(drain(t, ctx, r, 1<<20)); fmt.Sprint(got) != "[new]" {
 		t.Fatalf("from %d: %v", since, got)
-	}
-}
-
-// Latest is served by the Rust node from the batches it decompressed itself, so this is also
-// the round trip of a Go-compressed block (with lz4 matches) through Rust.
-func TestLatestOnACompactedStream(t *testing.T) {
-	c := startAny(t)
-	ctx := context.Background()
-	cl := connect(t, c)
-	s := cl.Producer("state", "collector")
-	v2 := strings.Repeat("v2-", 100)
-	s.Put(1, []byte("k1"), []byte("v1"))
-	s.Put(2, []byte("k1"), []byte(v2))
-	s.Put(3, []byte("k2"), []byte("w"))
-	if err := s.Sync(ctx); err != nil {
-		t.Fatal(err)
-	}
-	es, err := cl.Latest(ctx, "state")
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := map[string]string{}
-	for _, e := range es {
-		got[string(e.Key)] = string(e.Value)
-	}
-	if len(es) != 2 || got["k1"] != v2 || got["k2"] != "w" {
-		t.Fatalf("latest: %v", got)
-	}
-}
-
-// Why: a compacted stream's keys are no dedup ids. A consumer that took a key's newer value for
-// a copy of the one before would never deliver it.
-func TestAConsumerOfACompactedStreamReadsEveryPutOfAKey(t *testing.T) {
-	c := startAny(t)
-	ctx := context.Background()
-	cl := connect(t, c)
-	p := cl.Producer("state", "collector")
-	for i, v := range []string{"v1", "v2"} {
-		p.Put(uint64(i), []byte("k1"), []byte(v))
-		if err := p.Sync(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	r := cl.ConsumerAt("state", nil)
-	got := []string{}
-	for {
-		evs, err := r.Poll(ctx, 1<<20)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(evs) == 0 {
-			break
-		}
-		for _, e := range evs {
-			got = append(got, string(e.Payload))
-		}
-	}
-	if fmt.Sprint(got) != "[v1 v2]" {
-		t.Fatalf("got %v", got)
 	}
 }
 
@@ -535,23 +495,24 @@ func streamOn(t *testing.T, cl *Client, i int) string {
 	return ""
 }
 
-// Why: a node just started on an empty disk, before repair, answers a read with nothing
-// (the codebase audit of 2026-11-27, finding 3). The reader took that for the end, and a
-// drain stopped short of an event the other nodes held, acknowledged. An empty page is the
-// end only when none of the stream's nodes has more: as the Rust reader does.
+// Why: a node just back, behind the others, answered a read with nothing (the codebase audit of
+// 2026-11-27, finding 3). The reader took that for the end, and a drain stopped short of an event
+// the other nodes held, acknowledged. An empty page is the end only when no node has more: as
+// the Rust reader does.
 func TestAnEmptyPageFromANodeThatIsBehindIsNotTheEnd(t *testing.T) {
-	c := startCluster(t, 1, 2)
+	c := startCluster(t, 0, 1, 2)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cl := connect(t, c)
 	stream := streamOn(t, cl, 0)
+	formed(t, cl)
+	c.kill(0)
 	p := cl.Producer(stream, "w")
 	p.Send(1, []byte("id"), []byte("acknowledged"))
 	if err := p.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// node 0 is back, empty, and repairs only in an hour
-	c.start(t, 0, func(cfg map[string]any) { cfg["repair_interval_ms"] = 3_600_000 })
+	c.start(t, 0, nil) // back, without the event yet
 	r, err := cl.Consumer(ctx, stream, "", Beginning())
 	if err != nil {
 		t.Fatal(err)
@@ -562,31 +523,29 @@ func TestAnEmptyPageFromANodeThatIsBehindIsNotTheEnd(t *testing.T) {
 	}
 }
 
-// Why: an acknowledged batch is on 2 of 3 nodes. A poll that heard nothing from the node it
-// asked and no answer from the other two took the one empty answer for the end, as Client.end
-// would not (it needs any n - copies + 1 nodes, EndCoversAcked): an acked event read by no
-// reader, and a fork's look at a stream it would take over, with a writer's events on it, saw
-// nothing there and took it over (a fork refused as existing, CI on an earlier change). It is not caught up:
-// the poll says too few of the stream's nodes answered.
-func TestAPollIsCaughtUpOnlyWhenEnoughOfTheStreamsNodesAnswered(t *testing.T) {
-	c := startCluster(t, 1, 2)
+// Why: an acknowledged batch is on 2 of 3 nodes. A poll that took the one empty answer of a node
+// that lacks it, with the two that hold it gone, for the end would leave an acked event read by no
+// reader. It is not caught up: the poll fails.
+func TestAPollIsNotCaughtUpWhenTheNodesThatHoldTheEventAreGone(t *testing.T) {
+	c := startCluster(t, 0, 1, 2)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cl := connect(t, c)
 	stream := streamOn(t, cl, 0)
+	formed(t, cl)
+	c.kill(0)
 	p := cl.Producer(stream, "w")
 	p.Send(1, []byte("id"), []byte("acknowledged"))
 	if err := p.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// node 0 is back, empty, and repairs only in an hour; the two that hold it go
-	c.start(t, 0, func(cfg map[string]any) { cfg["repair_interval_ms"] = 3_600_000 })
 	c.kill(1)
 	c.kill(2)
+	c.start(t, 0, nil)
 	r := cl.ConsumerAt(stream, Cursor{})
 	evs, err := r.Poll(ctx, 1<<20)
-	if err == nil || !strings.Contains(err.Error(), "answered") {
-		t.Fatalf("caught up with an acked event unread: %d events, %v", len(evs), err)
+	if err == nil {
+		t.Fatalf("caught up with an acked event unread: %d events", len(evs))
 	}
 }
 
@@ -801,6 +760,11 @@ func TestAClusterOverTLSIsWrittenAndRead(t *testing.T) {
 	if got := payloads(drain(t, ctx, r, 1<<20)); strings.Join(got, ",") != strings.Join(numbered(10), ",") {
 		t.Fatalf("%v", got)
 	}
+	// (conformance C20: without the CA, not sent, and the error names TLS)
+	none := connect(t, c)
+	if _, err := none.Delete(ctx, "tls-s"); !errors.As(err, new(NotSent)) || !strings.Contains(err.Error(), "tls") {
+		t.Fatalf("a client without the CA: %v; want not sent", err)
+	}
 }
 
 // Why: a reader of every event from a position had only Consumer.Poll, which answers at
@@ -920,6 +884,59 @@ func TestStreamsAreListedAndADeletedOneReadsNothing(t *testing.T) {
 	}
 }
 
+// Why (R5): a batch that reached no node by its deadline, the way to them down, is sent again; if it
+// is refused once the way is back (the stream is an owner's) it is refused: none of it is stored, and
+// its caller may send its events elsewhere. Told the outcome unknown, it would read for them first.
+func TestABatchThatReachedNoNodeAndIsRefusedOnceItDoesIsRefused(t *testing.T) {
+	c := startAny(t)
+	cl := connect(t, c)
+	formed(t, cl)
+	ctx := context.Background()
+	o, err := cl.Own(ctx, "owned")
+	if err == nil {
+		_, err = o.Append(ctx, []OwnedEvent{{1, []byte("a")}})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	way := fmt.Sprintf("127.0.0.1:%d", freeBase(t)) // (to node 0, once it is there)
+	if cl, err = Connect([]string{"tcp://" + way}, c.token); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cl.Close() })
+	cl.AppendDeadline = 300 * time.Millisecond
+	p := cl.Producer("owned", "w")
+	p.Send(1, nil, []byte("b"))
+	if err := p.Sync(ctx); !errors.Is(err, ErrStillInFlight) || errors.As(err, new(NotSent)) {
+		t.Fatalf("no way to a node: %v; want still in flight", err)
+	}
+	l, err := net.Listen("tcp", way)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			in, err := l.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", strings.TrimPrefix(c.addrs[0], "tcp://"))
+			if err != nil {
+				in.Close()
+				continue
+			}
+			go func() { io.Copy(out, in); out.Close() }()
+			go func() { io.Copy(in, out); in.Close() }()
+		}
+	}()
+	for err = p.Sync(ctx); errors.Is(err, ErrStillInFlight); err = p.Sync(ctx) {
+	}
+	if !errors.Is(err, ErrRefused) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("the way is back: %v; want refused", err)
+	}
+}
+
 // A token the nodes do not take is refused at once (the node closes the connection at the hello),
 // and nothing is stored; an event of 900 KiB is read back byte for byte.
 func TestATokenRefusedStoresNothingAndALargeEventReadsBack(t *testing.T) {
@@ -962,6 +979,14 @@ func TestATokenRefusedStoresNothingAndALargeEventReadsBack(t *testing.T) {
 	if len(got) != 1 || !bytes.Equal(got[0].Payload, big) {
 		t.Fatalf("%d events", len(got))
 	}
+	// (conformance C06: one past 8 MiB, of bytes that do not compress, is refused here)
+	over := make([]byte, 9<<20)
+	_, _ = rand.Read(over)
+	op := cl.Producer("over.s", "w")
+	op.Send(1, nil, over)
+	if err := op.Sync(ctx); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("an event of 9 MiB: %v", err)
+	}
 }
 
 // Conformance C21 (rule R18): a producer of a writer whose epoch is far ahead of the clock, as
@@ -998,5 +1023,50 @@ func TestAProducerBehindAClockAheadIsRefusedOnceThenGoesOnPastIt(t *testing.T) {
 	}
 	if got := payloads(drain(t, ctx, r, 4096)); strings.Join(got, ",") != "ahead,after" {
 		t.Fatalf("read %v; want ahead, then after", got)
+	}
+}
+
+// Why (R8): with every node down an owner's append is sent nothing, so its outcome is known, and the
+// owner goes on: once the nodes are started again its next append is asked of them, and stored in the
+// place of the one not sent, or told to claim again by a node that holds its claim no more. An
+// owner stopped would say the outcome unknown for an event that is nowhere.
+func TestAnOwnersAppendWithEveryNodeDownIsNotSentAndTheOwnerGoesOn(t *testing.T) {
+	c := startAny(t)
+	cl := connect(t, c)
+	formed(t, cl)
+	ctx := context.Background()
+	o, err := cl.Own(ctx, "owned")
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := func(s string) []OwnedEvent { return []OwnedEvent{{1, []byte(s)}} }
+	if _, err := o.Append(ctx, event("a")); err != nil {
+		t.Fatal(err)
+	}
+	for i := range c.addrs {
+		c.kill(i)
+	}
+	for i := range c.addrs { // (its end seen: one written to a connection just killed may have reached it)
+		for cl.at(i).open() != nil {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if _, err := o.Append(ctx, event("b")); !errors.As(err, new(NotSent)) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("every node down: %v; want not sent", err)
+	}
+	for i := range c.addrs {
+		c.start(t, i, nil)
+	}
+	formed(t, cl)
+	var a *OwnerAnswer
+	seq, err := o.Append(ctx, event("b"))
+	if errors.As(err, &a) && a.Code == "reclaim" {
+		if o, err = cl.Own(ctx, "owned"); err != nil {
+			t.Fatal(err)
+		}
+		seq, err = o.Append(ctx, event("b"))
+	}
+	if err != nil || seq != 1 || o.Len() != 2 {
+		t.Fatalf("the nodes started again: stored at %d, %v; want 1", seq, err)
 	}
 }

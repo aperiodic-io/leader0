@@ -11,9 +11,8 @@
 //!   into place on a roll. A background thread keeps `Config::spares` of them.
 //! - `MANIFEST`: two checksummed slots, written alternately: segments, generations, the retention
 //!   floor. The manifest is a cache of what the segment headers already say: a successor segment
-//!   with a valid header and contiguous LSNs is adopted even if the manifest missed it. Its
-//!   segments may have gaps between them, where one was dropped from the middle of the log
-//!   (`Log::drop_segments`); an LSN in a gap reads as one below the floor.
+//!   with a valid header and contiguous LSNs is adopted even if the manifest missed it. A log is
+//!   always one contiguous run from its floor to its end.
 //!
 //! Durability: `append` returns after `fdatasync`, or, with a deferred flush
 //! (`Config::flush_delay_ms`), once written: the fsync then follows within the delay or once
@@ -53,40 +52,26 @@ const IDX_MAGIC: u32 = u32::from_le_bytes(*b"PCIX");
 const MF_MAGIC: u32 = u32::from_le_bytes(*b"PCMF");
 /// The manifest's version: 3 says the active segment is written with write caching
 /// (`Manifest::caching`), which recovery decides a lost tail by, and is written only then: a log
-/// written with an fsync per group writes 2, byte for byte the release before's, so it rolls
-/// back. 2 lists segments with gaps between them, where a segment was dropped from the middle of
-/// the log (an earlier change). 1 and 2 are read as a log written without caching (the
-/// fail-closed reading: damage before a later group is refused, never dropped as a lost tail);
-/// a release that reads only 1 or 2 refuses 3 as a newer format.
+/// written with an fsync per group writes 2, and is read as a log written without
+/// caching (the fail-closed reading: damage before a later group is refused, never dropped as
+/// a lost tail). Both are this release's. A log is one contiguous run of segments: a manifest
+/// listing a gap between two is not whole and is refused on open.
 const MF_VERSION: u32 = 3;
-/// The oldest manifest format this build reads.
-const OLDEST_MF_VERSION: u32 = 1;
+/// The oldest manifest format this build reads: 2, its own without caching. 1, of the
+/// releases before, is refused by name (`older_manifest`).
+const OLDEST_MF_VERSION: u32 = 2;
 /// A segment's format, the format of the records it holds (`record::FORMAT`): 3 holds records
-/// whose tag, the batch's identity, is 64 bits; 2 records with their batch's accept time
-///. 2, the format before it, is still read; a version before 3 refuses a segment of 3,
-/// loudly (its header does not match the manifest).
+/// whose tag, the batch's identity, is 64 bits. A log holding a segment of a format before it
+/// (1 or 2, of the releases before) is refused by name (`older_format`).
 const SEG_VERSION: u32 = record::FORMAT as u32;
-/// The oldest segment format this build reads (the one before `SEG_VERSION`): a log holding a
-/// segment of a format before it (1, before an earlier change) is refused by name (`older_format`).
-const OLDEST_SEG_VERSION: u32 = 2;
-/// The index file's own version, one per segment format (`idx_of`): 3 has each entry's accept
-/// time (format 2's), 4 a 64-bit tag (format 3's). A segment keeps its format's index, so a
-/// version before its format reads its index as it wrote it. Version 2 (format 1's) is not
-/// read: as any index that does not decode, it is rebuilt from its segment, which the open
-/// refuses first (`older_format`).
+/// The index file's own version: 4, a 64-bit tag (format 3's). An index of another version (3,
+/// format 2's) does not decode: as any, it is rebuilt from its segment.
 const IDX_VERSION: u32 = 4;
 const IDX_HEADER: usize = 40;
 const IDX_ENTRY: usize = 52;
 /// A sealed segment's index goes to disk this much at a time, each synced (`write_index`).
 const IDX_CHUNK: usize = if cfg!(test) { 4 << 10 } else { 4 << 20 };
 
-/// The index version and entry size of a segment of `format`.
-fn idx_of(format: u8) -> (u32, usize) {
-    match format {
-        2 => (3, 48),
-        _ => (IDX_VERSION, IDX_ENTRY),
-    }
-}
 /// Limitation: a 64 KiB manifest slot holds 1,336 segments (1.3 TiB at 1 GiB; 1,335 with write
 /// caching), `Manifest::fits`: past them the log is full (`Error::Full`). Grow the slot when
 /// needed.
@@ -277,8 +262,6 @@ struct Seg {
     /// The first error an fsync of the file got (Ack means durable): read without `syncing`,
     /// which an fsync holds, by every append (`Log::refuse_if_failed`).
     sync_failed: OnceLock<String>,
-    /// Its format (`SEG_VERSION`, or an older one it was written in): its records'.
-    format: u8,
 }
 
 impl Seg {
@@ -289,20 +272,7 @@ impl Seg {
         file: impl Into<Arc<File>>,
         disk: Option<DiskIdx>,
     ) -> Seg {
-        Seg::of(record::FORMAT, id, generation, base_lsn, file, disk)
-    }
-
-    /// `new`, of `format`.
-    fn of(
-        format: u8,
-        id: u64,
-        generation: u64,
-        base_lsn: Lsn,
-        file: impl Into<Arc<File>>,
-        disk: Option<DiskIdx>,
-    ) -> Seg {
         Seg {
-            format,
             id,
             generation,
             base_lsn,
@@ -313,11 +283,6 @@ impl Seg {
             syncing: Mutex::new(()),
             sync_failed: OnceLock::new(),
         }
-    }
-
-    /// The bytes of a record's header in this segment, before its key.
-    fn head(&self) -> usize {
-        record::head_of(self.format)
     }
 
     /// Runs `sync`, an fsync of a handle of this segment's file (`once`: the failpoint). A writeback error is
@@ -404,7 +369,9 @@ impl Seg {
                 if rel >= d.n as u64 {
                     return Ok(None);
                 }
-                let b = d.file.read(IDX_HEADER as u64 + rel * d.entry as u64, 12)?;
+                let b = d
+                    .file
+                    .read(IDX_HEADER as u64 + rel * IDX_ENTRY as u64, 12)?;
                 let (off, len) = (u64_at(&b, 0), u32_at(&b, 8));
                 self.check_span(off, len, 0)?;
                 Ok(Some((off, len)))
@@ -413,11 +380,11 @@ impl Seg {
         }
     }
 
-    /// Rejects a damaged index entry whose length is below the format's header and its key, above
+    /// Rejects a damaged index entry whose length is below a record's header and its key, above
     /// `MAX_RECORD`, or overflows `offset + len`, before any read buffer is allocated or a payload
     /// length is taken from it (`MEMORY.md` finding 12): bytes from disk, an error, never a panic.
     fn check_span(&self, offset: u64, len: u32, key_len: usize) -> Result<()> {
-        if (len as usize) < self.head() + key_len
+        if (len as usize) < record::HEADER + key_len
             || len as usize > record::MAX_RECORD
             || offset.checked_add(len as u64).is_none()
         {
@@ -453,10 +420,10 @@ struct IdxPages {
     file: File,
     len: u64,
     sums: Vec<u32>,
-    /// The segment: its id, its file, its (generation, format) and its first LSN.
+    /// The segment: its id, its file, its generation and its first LSN.
     segment: u64,
     records: Arc<File>,
-    of: (u64, u8),
+    generation: u64,
     base_lsn: Lsn,
     /// It is being rebuilt, or could not be: once is enough, as each reads the whole segment.
     rebuilding: AtomicBool,
@@ -466,15 +433,15 @@ struct IdxPages {
 
 impl IdxFile {
     /// `file`, open for reads and writes, holds `b`: the index `decode_index` took, of the
-    /// segment of `format` whose records `records` holds.
-    fn of(file: File, b: &[u8], records: &Arc<File>, format: u8) -> IdxFile {
+    /// segment whose records `records` holds.
+    fn of(file: File, b: &[u8], records: &Arc<File>) -> IdxFile {
         IdxFile(Arc::new(IdxPages {
             file,
             len: b.len() as u64,
             sums: IdxPages::sums_of(b),
             segment: u64_at(b, 8),
             records: records.clone(),
-            of: (u64_at(b, 16), format),
+            generation: u64_at(b, 16),
             base_lsn: u64_at(b, 24),
             rebuilding: AtomicBool::new(false),
             failed: OnceLock::new(),
@@ -550,14 +517,14 @@ impl IdxPages {
     /// open after a crash checks the file whole, as any.
     fn rebuild(&self) -> Result<()> {
         // (to the last record it reads: whether that is the segment's last, the sums say)
-        let s = scan(&self.records, self.of, self.base_lsn, Some(u64::MAX), None)?;
-        let b = encode_index_as(
-            self.of.1,
-            self.segment,
-            self.of.0,
+        let s = scan(
+            &self.records,
+            self.generation,
             self.base_lsn,
-            &s.entries,
-        );
+            Some(u64::MAX),
+            None,
+        )?;
+        let b = encode_index(self.segment, self.generation, self.base_lsn, &s.entries);
         if b.len() as u64 != self.len || Self::sums_of(&b) != self.sums {
             let id = self.segment;
             return Err(Error::Corrupt(format!(
@@ -577,8 +544,6 @@ impl IdxPages {
 struct DiskIdx {
     file: IdxFile,
     n: u32,
-    /// Bytes an entry takes: its index version's (`idx_of`).
-    entry: usize,
     /// The key section, up to the checksum: where `Keys` offsets count from, and its end.
     keys_at: u64,
     keys_end: u64,
@@ -624,7 +589,7 @@ impl DiskIdx {
 
     /// `(first_seq, count)` of entry `i` in the by-key section (one 12-byte read).
     fn seq_count_at(&self, i: u32) -> Result<(u64, u32)> {
-        let at = IDX_HEADER as u64 + (self.n as u64 + i as u64) * self.entry as u64 + 16;
+        let at = IDX_HEADER as u64 + (self.n as u64 + i as u64) * IDX_ENTRY as u64 + 16;
         let b = self.file.read(at, 12)?;
         Ok((u64_at(&b, 0), u32_at(&b, 8)))
     }
@@ -632,22 +597,19 @@ impl DiskIdx {
     /// `n` entries from the `i`-th of a section (0: by LSN, 1: by key), with each entry's key
     /// field: its key's index in `keys` (by LSN) or its record's index (by key).
     fn read(&self, section: u64, i: u32, n: u32) -> Result<Vec<(u32, IdxEntry)>> {
-        let at = IDX_HEADER as u64 + (section * self.n as u64 + i as u64) * self.entry as u64;
-        let b = self.file.read(at, n as usize * self.entry)?;
+        let at = IDX_HEADER as u64 + (section * self.n as u64 + i as u64) * IDX_ENTRY as u64;
+        let b = self.file.read(at, n as usize * IDX_ENTRY)?;
         let key_of = |e: &[u8], at: u32| match section {
             0 => u32_at(e, 12),
             _ => self.key_of(at),
         };
-        let mut want: Vec<u32> = (b.chunks_exact(self.entry).zip(i..))
+        let mut want: Vec<u32> = (b.chunks_exact(IDX_ENTRY).zip(i..))
             .map(|(e, at)| key_of(e, at))
             .collect();
         want.sort_unstable();
         want.dedup();
         let keys = self.keys_of(&want)?;
-        // (where the tag ends: a 64-bit tag in an index of version 4)
-        let wide = self.entry == IDX_ENTRY;
-        let t = if wide { 36 } else { 32 };
-        b.chunks_exact(self.entry)
+        b.chunks_exact(IDX_ENTRY)
             .zip(i..)
             .map(|(e, at)| {
                 let k = u32_at(e, 12);
@@ -661,13 +623,9 @@ impl DiskIdx {
                             key: key.clone(),
                             first_seq: u64_at(e, 16),
                             count: u32_at(e, 24),
-                            tag: if wide {
-                                u64_at(e, 28)
-                            } else {
-                                u32_at(e, 28) as u64
-                            },
-                            time_ms: u64_at(e, t),
-                            accept_ms: u64_at(e, t + 8),
+                            tag: u64_at(e, 28),
+                            time_ms: u64_at(e, 36),
+                            accept_ms: u64_at(e, 44),
                         },
                     },
                 ))
@@ -730,9 +688,6 @@ struct Shared {
     next_lsn: Bound,
     cache: RwLock<TailCache>,
     cache_hits: AtomicU64,
-    /// The segments listed have a gap between two of them (`Log::drop_segments`): a reader
-    /// then looks for the segment of an LSN before it answers.
-    holes: AtomicBool,
     /// Why the index write a roll handed off failed (`Log::roll`): the log is fenced from
     /// then on, as by a failed fsync of its own (`Log::refuse_if_failed`).
     seal_failed: OnceLock<String>,
@@ -856,10 +811,10 @@ impl Reader {
         };
         let mut buf = vec![0u8; e.len as usize];
         seg.file.read_exact_at(&mut buf, e.offset)?;
-        match decode_in(&buf, 0, seg.generation, seg.format) {
+        match record::decode(&buf, 0, seg.generation) {
             Decoded::Record { header, key, .. } if header.lsn == lsn => {
                 let meta = meta_of(&header, key);
-                let start = header.head() + header.key_len as usize;
+                let start = record::HEADER + header.key_len as usize;
                 let end = header.len as usize;
                 Ok(Some(Record {
                     lsn,
@@ -886,9 +841,9 @@ impl Reader {
         detach: bool,
     ) -> Result<Option<bytes::Bytes>> {
         let start = range.start;
-        match decode_in(&bytes[range], 0, seg.generation, seg.format) {
+        match record::decode(&bytes[range], 0, seg.generation) {
             Decoded::Record { header, .. } if header.lsn == lsn => {
-                let p_start = start + header.head() + header.key_len as usize;
+                let p_start = start + record::HEADER + header.key_len as usize;
                 let p_end = start + header.len as usize;
                 let payload = if detach {
                     bytes::Bytes::copy_from_slice(&bytes[p_start..p_end])
@@ -919,10 +874,8 @@ impl Reader {
         {
             let mut hits = 0u64;
             let c = s.cache.read().unwrap();
-            // (a hole's records may be in the cache: a segment of copies sealed just before)
-            let holes = s.holes.load(Ordering::Acquire);
             for (i, &lsn) in lsns.iter().enumerate() {
-                if !(first..next).contains(&lsn) || holes && self.trimmed(lsn) {
+                if !(first..next).contains(&lsn) {
                     continue;
                 }
                 if let Some(b) = c.get_payload(lsn) {
@@ -1021,18 +974,8 @@ impl Reader {
     }
 
     /// Below the retention floor.
-    /// Below the floor, or in a hole: a sealed segment dropped from the middle of the log.
     fn trimmed(&self, lsn: Lsn) -> bool {
-        let s = &self.shared;
-        if lsn < s.first_lsn.load(Ordering::Acquire) {
-            return true;
-        }
-        if !s.holes.load(Ordering::Acquire) {
-            return false;
-        }
-        let segs = s.segs.read().unwrap();
-        let i = segs.partition_point(|g| g.base_lsn <= lsn);
-        i == 0 || (segs[i - 1].sealed.load(Ordering::Acquire) && lsn >= segs[i - 1].end_lsn())
+        lsn < self.shared.first_lsn.load(Ordering::Acquire)
     }
 
     /// Index entries from `from`, at most `limit`, of durable records only (a sealed segment's
@@ -1090,21 +1033,6 @@ impl Reader {
         };
         let seg = seg.ok_or_else(|| Error::Invalid(format!("no segment starts at {base}")))?;
         seg.each_keys(chunk, &mut f)
-    }
-
-    /// The segment that started at `base` is no longer in the log: below its floor or dropped
-    /// from its middle (the store's ranges in it are gone; the Emptiest model's
-    /// `gone_by_listing`).
-    pub fn gone(&self, base: Lsn) -> bool {
-        let s = &self.shared;
-        if base < s.first_lsn.load(Ordering::Acquire) {
-            return true;
-        }
-        if !s.holes.load(Ordering::Acquire) {
-            return false;
-        }
-        let segs = s.segs.read().unwrap();
-        segs.binary_search_by_key(&base, |g| g.base_lsn).is_err()
     }
 
     /// The sealed segments in the log: (first LSN, end LSN), oldest first.
@@ -1243,17 +1171,8 @@ fn entry(seg: &Seg, lsn: Lsn, e: IdxEntry) -> Entry {
         lsn,
         segment: seg.id,
         offset: e.offset,
-        payload_len: e.len - (seg.head() + e.meta.key.len()) as u32,
+        payload_len: e.len - (record::HEADER + e.meta.key.len()) as u32,
         meta: e.meta,
-    }
-}
-
-/// `record::decode` of a record of a segment of `format`: a record of another format is none of
-/// the segment's (its payload would be read bytes off).
-fn decode_in(buf: &[u8], off: usize, generation: u64, format: u8) -> Decoded<'_> {
-    match record::decode(buf, off, generation) {
-        Decoded::Record { header, .. } if header.format != format => Decoded::Invalid,
-        d => d,
     }
 }
 
@@ -1310,19 +1229,18 @@ impl Manifest {
     /// What every manifest this log writes holds (TigerStyle R1, paired): segment ids strictly
     /// increasing, generations never decreasing (the open adopts a segment the manifest missed
     /// of the generation before the next one: `Log::open`), both below the next ones, every
-    /// segment but the last sealed, and each sealed one ending at or before where the next
-    /// begins (a gap: a segment dropped from the middle, `Log::drop_segments`). Checked on
-    /// load, as damage the checksum missed (`open_manifest`), and asserted before each write
-    /// (`write_manifest`).
+    /// segment but the last sealed, and each sealed one ending where the next begins (a log is
+    /// one contiguous run). Checked on load, as damage the checksum missed (`open_manifest`),
+    /// and asserted before each write (`write_manifest`).
     fn whole(&self) -> std::result::Result<(), String> {
         for w in self.segs.windows(2) {
             let (a, b) = (&w[0], &w[1]);
             if a.id >= b.id || a.generation > b.generation {
                 return Err(format!("segment {} listed after {}", b.id, a.id));
             }
-            if !a.sealed || a.end_lsn > b.base_lsn {
+            if !a.sealed || a.end_lsn != b.base_lsn {
                 return Err(format!(
-                    "segment {} does not end before {} begins",
+                    "segment {} does not end where {} begins",
                     a.id, b.id
                 ));
             }
@@ -1453,11 +1371,6 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
-/// Whether two segments the manifest lists have a gap between them.
-fn has_holes(m: &Manifest) -> bool {
-    m.segs.windows(2).any(|w| w[0].end_lsn < w[1].base_lsn)
-}
-
 /// Makes what the page cache holds of `file` durable, then drops the file's clean pages, so
 /// what is read of it next is what is on disk (fsyncgate). A failed fsync is fatal and the
 /// process exits, but on ext4 and XFS the pages it did not write stay in the cache with their
@@ -1554,25 +1467,37 @@ fn slot_sums(b: &[u8]) -> bool {
     body.is_some_and(|body| crc32c::crc32c_append(crc32c::crc32c(&b[..20]), body) == u32_at(b, 20))
 }
 
-/// The format of a segment file's header before `OLDEST_SEG_VERSION`, its checksum holding (the
-/// layout is the same): a release before this one's wrote it, and it is refused by name
+/// The format of a segment file's header before `SEG_VERSION`, its checksum holding (the layout
+/// is the same): a release before this one wrote it, and it is refused by name
 /// (`older_format`), never read as damage, swept or dropped. Version 0 is none: damage.
 fn older_header(f: &File) -> Option<u32> {
     let mut b = [0u8; 36];
     f.read_exact_at(&mut b, 0).ok()?;
     let v = u32_at(&b, 4);
     (u32_at(&b, 0) == SEG_MAGIC
-        && (1..OLDEST_SEG_VERSION).contains(&v)
+        && (1..SEG_VERSION).contains(&v)
         && crc32c::crc32c(&b[..32]) == u32_at(&b, 32))
     .then_some(v)
 }
 
 fn older_format(id: u64, v: u32) -> Error {
     Error::Older(format!(
-        "segment {id} is format {v}: this node reads formats {OLDEST_SEG_VERSION} to \
-         {SEG_VERSION} (a release before it wrote it): upgrade through a release that reads \
-         both (the design notes), and run it until retention has dropped the segment, then \
-         upgrade to this one"
+        "segment {id} is format {v}: this release reads only format {SEG_VERSION} (a release \
+         before it wrote it): start on an empty data directory"
+    ))
+}
+
+/// The format of a manifest slot before `OLDEST_MF_VERSION`, its checksum holding (the layout
+/// is the same): a release before this one wrote it, refused by name (`older_manifest`).
+fn older_slot(b: &[u8]) -> Option<u32> {
+    let v = u32_at(b.get(..8)?, 4);
+    (u32_at(b, 0) == MF_MAGIC && (1..OLDEST_MF_VERSION).contains(&v) && slot_sums(b)).then_some(v)
+}
+
+fn older_manifest(v: u32) -> Error {
+    Error::Older(format!(
+        "MANIFEST is format {v}: this release reads only formats {OLDEST_MF_VERSION} and \
+         {MF_VERSION} (a release before it wrote it): start on an empty data directory"
     ))
 }
 
@@ -1584,31 +1509,28 @@ fn newer_format(what: &str, v: u32, magic: u32) -> Error {
     ))
 }
 
-/// (id, generation, base_lsn, format) of a segment file, if its header is valid.
-fn read_seg_header(f: &File) -> Option<(u64, u64, Lsn, u8)> {
+/// (id, generation, base_lsn) of a segment file, if its header is valid.
+fn read_seg_header(f: &File) -> Option<(u64, u64, Lsn)> {
     let mut b = [0u8; 36];
     f.read_exact_at(&mut b, 0).ok()?;
     let version = u32_at(&b, 4);
     if u32_at(&b, 0) != SEG_MAGIC
-        || !(OLDEST_SEG_VERSION..=SEG_VERSION).contains(&version)
+        || version != SEG_VERSION
         || crc32c::crc32c(&b[..32]) != u32_at(&b, 32)
     {
         return None;
     }
-    Some((u64_at(&b, 8), u64_at(&b, 16), u64_at(&b, 24), version as u8))
+    Some((u64_at(&b, 8), u64_at(&b, 16), u64_at(&b, 24)))
 }
 
-/// An entry of an index whose entries are `entry` bytes (`idx_of`).
-fn idx_entry(b: &mut Vec<u8>, e: &IdxEntry, k: u32, entry: usize) {
+/// An entry of an index (`IDX_ENTRY` bytes).
+fn idx_entry(b: &mut Vec<u8>, e: &IdxEntry, k: u32) {
     b.extend_from_slice(&e.offset.to_le_bytes());
     b.extend_from_slice(&e.len.to_le_bytes());
     b.extend_from_slice(&k.to_le_bytes());
     b.extend_from_slice(&e.meta.first_seq.to_le_bytes());
     b.extend_from_slice(&e.meta.count.to_le_bytes());
-    match entry {
-        IDX_ENTRY => b.extend_from_slice(&e.meta.tag.to_le_bytes()),
-        _ => b.extend_from_slice(&(e.meta.tag as u32).to_le_bytes()),
-    }
+    b.extend_from_slice(&e.meta.tag.to_le_bytes());
     b.extend_from_slice(&e.meta.time_ms.to_le_bytes());
     b.extend_from_slice(&e.meta.accept_ms.to_le_bytes());
 }
@@ -1616,20 +1538,7 @@ fn idx_entry(b: &mut Vec<u8>, e: &IdxEntry, k: u32, entry: usize) {
 /// Header (magic, version, id, generation, base LSN, n records, k keys), n entries by LSN (key
 /// field: the key's index), the same n entries by key (key field: the record's index), the k
 /// keys (run start, run length, key length u16, key), CRC-32C of all before it.
-#[cfg(any(test, kani))]
 fn encode_index(id: u64, generation: u64, base_lsn: Lsn, ents: &[IdxEntry]) -> Vec<u8> {
-    encode_index_as(record::FORMAT, id, generation, base_lsn, ents)
-}
-
-/// `encode_index` of a segment of `format` (`idx_of`).
-fn encode_index_as(
-    format: u8,
-    id: u64,
-    generation: u64,
-    base_lsn: Lsn,
-    ents: &[IdxEntry],
-) -> Vec<u8> {
-    let (version, entry) = idx_of(format);
     // each record's key index, looked up once: a segment has many records of few keys, and
     // the lookup per comparison of the sort below took a second per 400k records, on the WAL
     // thread at every roll (an earlier change)
@@ -1638,21 +1547,21 @@ fn encode_index_as(
     let keys: Vec<&[u8]> = keys.into_iter().collect();
     let key = |e: &IdxEntry| keys.binary_search(&e.meta.key.as_slice()).unwrap() as u32;
     let key: Vec<u32> = ents.iter().map(key).collect();
-    let mut b = Vec::with_capacity(IDX_HEADER + ents.len() * 2 * entry + 4);
+    let mut b = Vec::with_capacity(IDX_HEADER + ents.len() * 2 * IDX_ENTRY + 4);
     b.extend_from_slice(&IDX_MAGIC.to_le_bytes());
-    b.extend_from_slice(&version.to_le_bytes());
+    b.extend_from_slice(&IDX_VERSION.to_le_bytes());
     for v in [id, generation, base_lsn] {
         b.extend_from_slice(&v.to_le_bytes());
     }
     b.extend_from_slice(&(ents.len() as u32).to_le_bytes());
     b.extend_from_slice(&(keys.len() as u32).to_le_bytes());
     for (e, &k) in ents.iter().zip(&key) {
-        idx_entry(&mut b, e, k, entry);
+        idx_entry(&mut b, e, k);
     }
     let mut by_key: Vec<u32> = (0..ents.len() as u32).collect();
     by_key.sort_unstable_by_key(|&i| (key[i as usize], ents[i as usize].meta.first_seq, i));
     for &i in &by_key {
-        idx_entry(&mut b, &ents[i as usize], i, entry);
+        idx_entry(&mut b, &ents[i as usize], i);
     }
     let mut start = 0u32;
     for (k, kb) in keys.iter().enumerate() {
@@ -1684,14 +1593,14 @@ fn decode_index(
         return None;
     }
     let h = body.get(..IDX_HEADER)?;
-    if u32_at(h, 0) != IDX_MAGIC || !(3..=IDX_VERSION).contains(&u32_at(h, 4)) {
+    if u32_at(h, 0) != IDX_MAGIC || u32_at(h, 4) != IDX_VERSION {
         return None;
     }
     if (u64_at(h, 8), u64_at(h, 16), u64_at(h, 24)) != (id, generation, base_lsn) {
         return None;
     }
     let (n, k) = (u32_at(h, 32), u32_at(h, 36));
-    let at = IDX_HEADER.checked_add((n as usize).checked_mul(2 * idx_entry_of(h))?)?;
+    let at = IDX_HEADER.checked_add((n as usize).checked_mul(2 * IDX_ENTRY)?)?;
     let section = body.get(at..)?;
     let mut rest = section;
     let mut keys = Vec::with_capacity((k as usize).min(section.len() / 10));
@@ -1713,14 +1622,6 @@ fn decode_index(
     (rest.is_empty() && next == n).then_some((n, keys, (at as u64, body.len() as u64)))
 }
 
-/// The bytes of an entry of the index whose header is `h`.
-fn idx_entry_of(h: &[u8]) -> usize {
-    match u32_at(h, 4) {
-        3 => idx_of(2).1,
-        _ => IDX_ENTRY,
-    }
-}
-
 /// Segment `id`'s index file, for reads and for `IdxPages::rebuild`.
 fn open_index(dir: &Path, id: u64) -> std::io::Result<File> {
     let mut o = OpenOptions::new();
@@ -1740,7 +1641,7 @@ fn write_index(
     rate: u64,
     hurry: &AtomicBool,
 ) -> Result<DiskIdx> {
-    let b = encode_index_as(seg.format, seg.id, seg.generation, seg.base_lsn, ents);
+    let b = encode_index(seg.id, seg.generation, seg.base_lsn, ents);
     let tmp = dir.join(format!("seg-{:016}.idx.tmp", seg.id));
     let mut f = File::create(&tmp)?;
     let (start, mut done) = (crate::clock::now(), 0);
@@ -1768,8 +1669,7 @@ fn write_index(
     let (n, keys, (keys_at, keys_end)) =
         decode_index(&b, seg.id, seg.generation, seg.base_lsn).unwrap();
     Ok(DiskIdx {
-        file: IdxFile::of(open_index(dir, seg.id)?, &b, &seg.file, seg.format),
-        entry: idx_entry_of(&b),
+        file: IdxFile::of(open_index(dir, seg.id)?, &b, &seg.file),
         n,
         keys_at,
         keys_end,
@@ -2201,6 +2101,9 @@ impl Log {
             {
                 return Err(newer_format("MANIFEST", v, MF_MAGIC));
             }
+            if let Some(v) = slots.clone().find_map(older_slot) {
+                return Err(older_manifest(v));
+            }
             let a = b.get(..MF_SLOT).and_then(Manifest::decode);
             let c = b.get(MF_SLOT..2 * MF_SLOT).and_then(Manifest::decode);
             let m = match (a, c) {
@@ -2303,18 +2206,12 @@ impl Log {
                 return Ok(true);
             }
             // one among them the manifest does not list: an empty one the open dropped
-            // (`grow_empty`) goes, and one that starts in a gap of the manifest, dropped from
-            // the middle of the log (`drop_segments`; Emptiest's `sweep_holes`); one that holds
-            // a record elsewhere is a manifest that lost it, refused
+            // (`grow_empty`) goes; one that holds a record elsewhere is a manifest that lost
+            // it, refused
             let path = seg_path(dir, id);
             let f = File::open(&path)?;
-            let in_gap =
-                |b: Lsn| (manifest.segs.windows(2)).any(|w| w[0].end_lsn <= b && b < w[1].base_lsn);
             let held = match read_seg_header(&f) {
-                Some((_, _, b, _)) if in_gap(b) => false,
-                Some((_, g, b, format)) => {
-                    !scan(&f, (g, format), b, None, None)?.entries.is_empty()
-                }
+                Some((_, g, b)) => !scan(&f, g, b, None, None)?.entries.is_empty(),
                 None => true,
             };
             match held {
@@ -2372,7 +2269,6 @@ impl Log {
                 ..Default::default()
             }),
             cache_hits: AtomicU64::new(0),
-            holes: AtomicBool::new(has_holes(&manifest)),
             seal_failed: OnceLock::new(),
             indexed: Default::default(),
         });
@@ -2461,8 +2357,8 @@ impl Log {
             if !m.sealed {
                 read_from_disk(&file)?;
             }
-            let format = match read_seg_header(&file) {
-                Some((id, g, b, f)) if id == m.id && g == m.generation && b == m.base_lsn => f,
+            match read_seg_header(&file) {
+                Some((id, g, b)) if id == m.id && g == m.generation && b == m.base_lsn => {}
                 _ => {
                     return Err(Error::Corrupt(format!(
                         "segment {} header does not match MANIFEST",
@@ -2471,27 +2367,22 @@ impl Log {
                 }
             };
             if m.sealed {
-                // (an index of version 3 is of a segment of format 2 alone, 4 of 3: another is
-                // rebuilt from its segment)
+                // (an index that does not decode, of this version, is rebuilt from its segment)
                 let index = open_index(&dir, m.id).ok().and_then(|mut f| {
                     let mut b = vec![];
                     std::io::Read::read_to_end(&mut f, &mut b).ok()?;
                     let d = decode_index(&b, m.id, m.generation, m.base_lsn)?;
-                    let entry = idx_entry_of(&b);
-                    let file = IdxFile::of(f, &b, &file, format);
-                    (entry == idx_of(format).1).then_some((d, entry, file))
+                    Some((d, IdxFile::of(f, &b, &file)))
                 });
                 let index = index.filter(|(e, ..)| m.base_lsn + e.0 as u64 == m.end_lsn);
                 let seg = match index {
-                    Some(((n, keys, (keys_at, keys_end)), entry, index)) => Seg::of(
-                        format,
+                    Some(((n, keys, (keys_at, keys_end)), index)) => Seg::new(
                         m.id,
                         m.generation,
                         m.base_lsn,
                         file,
                         Some(DiskIdx {
                             file: index,
-                            entry,
                             n,
                             keys_at,
                             keys_end,
@@ -2499,8 +2390,7 @@ impl Log {
                         }),
                     ),
                     None => {
-                        let of = (m.generation, format);
-                        let s = scan(&file, of, m.base_lsn, Some(m.end_offset), None)?;
+                        let s = scan(&file, m.generation, m.base_lsn, Some(m.end_offset), None)?;
                         log.stats.index_rebuilds += 1;
                         log.stats.recovery_scanned_bytes += s.scanned;
                         if s.damaged {
@@ -2515,7 +2405,7 @@ impl Log {
                                 m.id
                             )));
                         }
-                        let seg = Seg::of(format, m.id, m.generation, m.base_lsn, file, None);
+                        let seg = Seg::new(m.id, m.generation, m.base_lsn, file, None);
                         *seg.entries.write().unwrap() = s.entries;
                         seal_now(&dir, &seg)?;
                         seg
@@ -2524,8 +2414,7 @@ impl Log {
                 segs.push(Arc::new(seg));
                 kept.push(m.clone());
             } else {
-                segs.push(Arc::new(Seg::of(
-                    format,
+                segs.push(Arc::new(Seg::new(
                     m.id,
                     m.generation,
                     m.base_lsn,
@@ -2554,7 +2443,7 @@ impl Log {
             let seg = segs.pop().unwrap();
             let s = scan(
                 &seg.file,
-                (seg.generation, seg.format),
+                seg.generation,
                 seg.base_lsn,
                 None,
                 unsynced_of(seg.id),
@@ -2573,12 +2462,12 @@ impl Log {
             // (its header too: a roll's header whose sync failed is in the cache alone)
             read_from_disk(&file)?;
             match read_seg_header(&file) {
-                Some((hid, g, b, format))
+                Some((hid, g, b))
                     if hid == id
                         && b == next_lsn
                         && g >= manifest.next_generation.saturating_sub(1) =>
                 {
-                    let s = scan(&file, (g, format), b, None, successor_unsynced)?;
+                    let s = scan(&file, g, b, None, successor_unsynced)?;
                     log.stats.recovery_scanned_bytes += s.scanned;
                     let mut m = manifest.clone();
                     m.segs.push(MfSeg::default());
@@ -2622,11 +2511,11 @@ impl Log {
                     manifest.next_segment_id = id + 1;
                     manifest.next_generation = manifest.next_generation.max(g + 1);
                     next_lsn = b + s.entries.len() as u64;
-                    let seg = Arc::new(Seg::of(format, id, g, b, file, None));
+                    let seg = Arc::new(Seg::new(id, g, b, file, None));
                     active = Some((seg, s));
                     log.write_manifest(&mut manifest)?;
                 }
-                Some((hid, g, b, _)) if hid == id => {
+                Some((hid, g, b)) if hid == id => {
                     // A durable successor that does not continue the log: something before it
                     // is damaged or missing. Recycling it would discard acknowledged records.
                     return Err(Error::Corrupt(format!(
@@ -2676,19 +2565,6 @@ impl Log {
             *seg.entries.write().unwrap() = s.entries;
             let file = seg.file.try_clone()?;
             let capacity = file.metadata()?.len();
-            // (an empty segment of an older format is of this one from here, in place: sealed
-            // empty, it would hold no time of its own, which retention takes for the oldest,
-            // an earlier change. Its header, 36 bytes in the first sector, is written whole or not)
-            let old = seg.format < record::FORMAT;
-            let seg = match old && seg.entries.read().unwrap().is_empty() {
-                true => {
-                    file.write_all_at(&seg_header(seg.id, seg.generation, seg.base_lsn), 0)?;
-                    file.sync_data()?;
-                    let f = file.try_clone()?;
-                    Arc::new(Seg::new(seg.id, seg.generation, seg.base_lsn, f, None))
-                }
-                false => seg,
-            };
             log.active = Some(Active {
                 seg: seg.clone(),
                 file,
@@ -2721,9 +2597,7 @@ impl Log {
             .collect();
         log.manifest = manifest;
 
-        // Start with an active segment so no append ever waits for a spare to be zero-filled; a
-        // segment of an older format takes no record of this one: the first is
-        // rolled to.
+        // Start with an active segment so no append ever waits for a spare to be zero-filled.
         // With no spare (an empty directory) the roll zero-fills that segment here, before the node
         // listens: decided, not an oversight. Reserved by `fallocate` it opened 0.7 s sooner, and
         // its fsyncs then acked 37-45% fewer MB/s at ~2x the latency until the segment was full
@@ -2956,10 +2830,9 @@ impl Log {
     }
 
     fn must_roll(&self, total: u64) -> bool {
-        // (a segment of an older format takes no record of this one)
         self.active
             .as_ref()
-            .is_none_or(|a| a.seg.format < record::FORMAT || a.offset + total > a.capacity)
+            .is_none_or(|a| a.offset + total > a.capacity)
     }
 
     /// Appends one write group. Returns the LSN of its first record after the whole group is
@@ -3093,14 +2966,6 @@ impl Log {
             .open(self.cfg.dir.join("MANIFEST"))?;
         f.write_all_at(&bytes, (m.seq % 2) * MF_SLOT as u64)?;
         f.sync_data()?;
-        // (without caching, the other slot too while it is of format 3: a release before this
-        // one refuses a MANIFEST either slot of which is newer than it reads, and a node is
-        // rolled back to one by a start with caching off)
-        let mut h = [0u8; 8];
-        let other = ((m.seq + 1) % 2) * MF_SLOT as u64;
-        if m.caching.is_none() && f.read_exact_at(&mut h, other).is_ok() && u32_at(&h, 4) > 2 {
-            return self.write_manifest(m);
-        }
         Ok(())
     }
 
@@ -3374,17 +3239,6 @@ impl Log {
         self.drop_until_with(end, true)
     }
 
-    /// Drops the sealed segments that start at `bases`, wherever they lie (the cleaner's
-    /// emptiest: the Emptiest model, `crates/models/src/emptiest.rs`), as `drop_until_with` the
-    /// oldest: everything written made durable first, the manifest written without them, then
-    /// their files removed or recycled. The first LSN moves only when the first segment goes.
-    /// Returns the new first LSN.
-    pub fn drop_segments(&mut self, bases: &[Lsn], recycle: bool) -> Result<Lsn> {
-        let (floor, files) = self.begin_drop_segments(bases, recycle)?;
-        files.finish()?;
-        Ok(floor)
-    }
-
     /// `drop_until`, and with `recycle` false no dropped file becomes a spare: a spare keeps
     /// the bytes it held until a roll writes over them, and what a delete dooms must leave the
     /// disk (the owner's deletion bound).
@@ -3410,22 +3264,9 @@ impl Log {
     /// `finish` removes or recycles the files off the log's lock (a crash before `finish`
     /// sweeps any segment below the manifest's first on the next open).
     pub fn begin_drop(&mut self, end: Lsn, recycle: bool) -> Result<(Lsn, DropFiles)> {
-        let bases: Vec<Lsn> = (self.manifest.segs.iter())
-            .take_while(|s| s.sealed && s.end_lsn <= end)
-            .map(|s| s.base_lsn)
-            .collect();
-        self.begin_drop_segments(&bases, recycle)
-    }
-
-    /// The durable part of `drop_segments`, as `begin_drop` is of `drop_until_with`.
-    pub fn begin_drop_segments(
-        &mut self,
-        bases: &[Lsn],
-        recycle: bool,
-    ) -> Result<(Lsn, DropFiles)> {
         self.flush()?; // a fenced log refuses
         let ids: HashSet<u64> = (self.manifest.segs.iter())
-            .filter(|s| s.sealed && bases.contains(&s.base_lsn))
+            .take_while(|s| s.sealed && s.end_lsn <= end)
             .map(|s| s.id)
             .collect();
         if ids.is_empty() {
@@ -3449,12 +3290,10 @@ impl Log {
             old <= floor && floor <= self.next_lsn(),
             "retention moved the floor from {old} to {floor}"
         );
-        let holes = has_holes(&m);
         self.manifest = m;
         let mut segs = self.shared.segs.write().unwrap();
         // (under the segments' lock: a reader that sees either sees both)
         self.shared.first_lsn.store(floor, Ordering::Release);
-        self.shared.holes.store(holes, Ordering::Release);
         segs.retain(|g| !ids.contains(&g.id));
         assert!(
             segs.iter()
@@ -3576,7 +3415,7 @@ impl Drop for Log {
 /// on this node's fsync). Found by crates/models/src/storage.rs.
 fn scan(
     file: &File,
-    (generation, format): (u64, u8),
+    generation: u64,
     base_lsn: Lsn,
     end: Option<u64>,
     unsynced: Option<(u64, u64)>,
@@ -3604,7 +3443,7 @@ fn scan(
     let mut stopped_on_written = false;
     while off < limit {
         let rel = w.cover_ahead(off, limit)?;
-        match decode_in(&w.buf, rel, generation, format) {
+        match record::decode(&w.buf, rel, generation) {
             Decoded::Record {
                 header, key, next, ..
             } => {
@@ -3627,7 +3466,7 @@ fn scan(
             // Short: the record runs past the end of the file
             Decoded::Short => break,
             Decoded::Invalid => {
-                stopped_on_written = w.written_at(rel, (generation, record::magic_of(format)));
+                stopped_on_written = w.written_at(rel, generation);
                 break;
             }
         }
@@ -3658,14 +3497,12 @@ fn scan(
     // a record of this generation was written at x but fails validation: damage, not a clean end
     let mut dirty = x + u64::from(stopped_on_written);
     let mut pos = x + 8;
-    let magic = record::magic_of(format);
     while pos < window_end {
         let rel = w.cover_ahead(pos, window_end)?;
-        if w.written_at(rel, (generation, magic)) {
+        if w.written_at(rel, generation) {
             // zeroing a record's header is enough to make it unreadable for good
             dirty = dirty.max(pos + record::HEADER as u64);
-            if let Decoded::Record { header, next, .. } = decode_in(&w.buf, rel, generation, format)
-            {
+            if let Decoded::Record { header, next, .. } = record::decode(&w.buf, rel, generation) {
                 if header.group_start > x {
                     later = Some(header.group_start);
                     break;
@@ -3675,14 +3512,14 @@ fn scan(
                 continue;
             }
         }
-        pos += unwritten_run(&w.buf, rel, magic);
+        pos += unwritten_run(&w.buf, rel);
     }
     // With write caching, a later group may be part of the unsynced tail: everything written
     // past x must then lie within the bound. `dirty` ends at or before the end of the furthest
     // record (a record is at least its header).
     let lost_tail = match (later, unsynced) {
         (Some(_), Some(u)) => {
-            dirty = dirty.max(written_end(&mut w, pos, window_end, (generation, format))?);
+            dirty = dirty.max(written_end(&mut w, pos, window_end, generation)?);
             dirty <= x.saturating_add(u)
         }
         _ => false,
@@ -3709,7 +3546,7 @@ fn scan(
     if s.damaged {
         // zero at least one record header past the end, so a torn group's remains are gone
         s.dirty_end = dirty.max(x + record::HEADER as u64).min(len);
-        s.truncated = records_in(&mut w, s.end, s.dirty_end, (generation, format))?;
+        s.truncated = records_in(&mut w, s.end, s.dirty_end, generation)?;
         s.scanned = w.scanned;
     }
     Ok(s)
@@ -3717,16 +3554,11 @@ fn scan(
 
 /// The records of this generation that read, starting in `[pos, end)`: what a truncation there
 /// drops.
-fn records_in(
-    w: &mut Window<'_>,
-    mut pos: u64,
-    end: u64,
-    (generation, format): (u64, u8),
-) -> Result<u64> {
+fn records_in(w: &mut Window<'_>, mut pos: u64, end: u64, generation: u64) -> Result<u64> {
     let mut n = 0;
     while pos < end {
         let rel = w.cover_ahead(pos, w.len)?;
-        if let Decoded::Record { next, .. } = decode_in(&w.buf, rel, generation, format) {
+        if let Decoded::Record { next, .. } = record::decode(&w.buf, rel, generation) {
             n += 1;
             pos += (next - rel) as u64;
             continue;
@@ -3738,19 +3570,13 @@ fn records_in(
 
 /// The end of the header of the last record of this generation written in `[pos, end)`
 /// (`pos` if none), skipping over the records that decode.
-fn written_end(
-    w: &mut Window<'_>,
-    mut pos: u64,
-    end: u64,
-    (generation, format): (u64, u8),
-) -> Result<u64> {
+fn written_end(w: &mut Window<'_>, mut pos: u64, end: u64, generation: u64) -> Result<u64> {
     let mut last = pos;
-    let magic = record::magic_of(format);
     while pos < end {
         let rel = w.cover_ahead(pos, end)?;
-        if w.written_at(rel, (generation, magic)) {
+        if w.written_at(rel, generation) {
             last = pos + record::HEADER as u64;
-            if let Decoded::Record { next, .. } = decode_in(&w.buf, rel, generation, format) {
+            if let Decoded::Record { next, .. } = record::decode(&w.buf, rel, generation) {
                 pos += (next - rel) as u64;
                 continue;
             }
@@ -3766,14 +3592,14 @@ const SEARCH_WINDOW: u64 = (2 * MAX_GROUP + record::MAX_RECORD) as u64;
 
 /// How far the tail walk moves on from a position (at `rel` in `buf`) where nothing of this
 /// segment was written: one step of 8 bytes, and every next step whose 8 bytes are in `buf`
-/// and do not start with `magic` (no header there, `Window::written_at`). The 8-byte walk passed
+/// and do not start with a record's magic (no header there, `Window::written_at`). The 8-byte walk passed
 /// each of them one at a time, a `cover_ahead` each: 10M steps over 80 MiB, 75% of a restart
 /// (0.1 s, 0.3 s on a loaded CPU, #40; `props_tail_walk`). A run may pass the window's end
 /// (the buffer reads ahead past it): the walk stops there all the same, and nothing reads where
 /// it stopped unless it found a later group, before the end.
-fn unwritten_run(buf: &[u8], rel: usize, magic: u32) -> u64 {
+fn unwritten_run(buf: &[u8], rel: usize) -> u64 {
     let unwritten = (buf[rel..].chunks_exact(8).skip(1))
-        .take_while(|c| u32_at(c, 0) != magic)
+        .take_while(|c| u32_at(c, 0) != record::MAGIC)
         .count();
     8 * (1 + unwritten as u64)
 }
@@ -3818,14 +3644,11 @@ impl Window<'_> {
         self.cover(from, from.saturating_add(MAX_SCAN).min(limit))
     }
 
-    /// Bytes at `rel` start with a record header of this generation, in the segment's format
-    /// (its magic: an active segment of an older format holds that format's records):
-    /// something was written there.
-    /// (`magic`: `record::magic_of` the segment's format, taken once before a loop over the
-    /// zeroed tail recovery walks 8 bytes at a time: the bench gate's `recover`.)
-    fn written_at(&self, rel: usize, (generation, magic): (u64, u32)) -> bool {
+    /// Bytes at `rel` start with a record header of this generation: something was written
+    /// there.
+    fn written_at(&self, rel: usize, generation: u64) -> bool {
         let b = &self.buf[rel..];
-        b.len() >= 24 && u32_at(b, 0) == magic && u64_at(b, 16) == generation
+        b.len() >= 24 && u32_at(b, 0) == record::MAGIC && u64_at(b, 16) == generation
     }
 }
 
@@ -3957,18 +3780,15 @@ mod tests {
             std::fs::write(&p, b).unwrap();
             read_seg_header(&File::open(&p).unwrap())
         };
-        assert_eq!(check(&seg_header(3, 4, 5)), Some((3, 4, 5, 3)));
+        assert_eq!(check(&seg_header(3, 4, 5)), Some((3, 4, 5)));
         assert_eq!(
             check(&header_with(SEG_MAGIC, SEG_VERSION, 3, 4, 5)),
-            Some((3, 4, 5, 3))
+            Some((3, 4, 5))
         );
-        // (format 2, before the 64-bit tag, still reads: an earlier change; format 1, before the accept
-        // time, an earlier change, no more: the open refuses it by name, `props_older_format`)
+        // (formats 1 and 2, of the releases before, no more: the open refuses them by name,
+        // `props_older_format`)
         assert_eq!(check(&header_with(SEG_MAGIC, 1, 3, 4, 5)), None);
-        assert_eq!(
-            check(&header_with(SEG_MAGIC, 2, 3, 4, 5)),
-            Some((3, 4, 5, 2))
-        );
+        assert_eq!(check(&header_with(SEG_MAGIC, 2, 3, 4, 5)), None);
         // each check on its own, with a valid checksum
         assert_eq!(
             check(&header_with(SEG_MAGIC ^ 1, SEG_VERSION, 3, 4, 5)),
@@ -4011,12 +3831,10 @@ mod tests {
         let p = d.path().join("i");
         std::fs::write(&p, &b).unwrap();
         let idx = DiskIdx {
-            entry: IDX_ENTRY,
             file: IdxFile::of(
                 File::open(&p).unwrap(),
                 &b,
                 &Arc::new(File::open(&p).unwrap()),
-                3,
             ),
             n,
             keys_at,
@@ -4069,7 +3887,7 @@ mod tests {
         for cut in [0, 10, 39, b.len() - 1] {
             assert!(decode_index(&b[..cut], 3, 4, 50).is_none(), "cut at {cut}");
         }
-        // under a valid checksum: a wrong magic or version (version 1, and 2 of format 1, no more), an
+        // under a valid checksum: a wrong magic or version (only 4, format 3's), an
         // entry or key count that lies, key runs that do not tile the section in key order
         let resealed = |at: usize, v: &[u8]| {
             let mut x = b[..b.len() - 4].to_vec();
@@ -4156,14 +3974,14 @@ mod proofs {
     #[kani::unwind(7)]
     fn unwritten_run_passes_only_steps_with_no_header() {
         let b: [u8; 40] = kani::any();
-        let (rel, magic): (usize, u32) = (kani::any(), kani::any());
+        let rel: usize = kani::any();
         kani::assume(rel <= b.len());
-        let r = unwritten_run(&b, rel, magic);
+        let r = unwritten_run(&b, rel);
         assert!(r >= 8 && r % 8 == 0);
         let p: u64 = kani::any();
         kani::assume(p >= 8 && p < r && p % 8 == 0);
         let at = rel + p as usize;
-        assert!(at + 8 <= b.len() && u32_at(&b, at) != magic);
+        assert!(at + 8 <= b.len() && u32_at(&b, at) != record::MAGIC);
     }
 
     #[kani::proof]
@@ -4174,7 +3992,7 @@ mod proofs {
         let b: [u8; 24 + 28 + 49 + 24] = kani::any();
         let n: usize = kani::any();
         kani::assume(n <= b.len());
-        // (an accepted one is of a format this build reads, 1 to 3, under its magic, and says
+        // (an accepted one is of a format this build reads, 2 and 3, under its magic, and says
         // write caching only in 3)
         if let Some(m) = Manifest::decode(&b[..n]) {
             assert!(u32_at(&b, 0) == MF_MAGIC);
@@ -4203,13 +4021,22 @@ mod proofs {
             );
             assert!(at <= end);
             // the runs and the key records each start at the section's start, in order: a run
-            // ends at the next one's start (the last at n), a key at the next one's record
-            assert!(keys.first().is_none_or(|k| *k == (0, 0)));
-            for w in keys.windows(2) {
-                assert!(w[0].1 <= w[1].1 && w[0].0 + 10 <= w[1].0);
+            // ends at the next one's start (the last at n), a key at the next one's record.
+            // (Checked on a copy of the keys, read once in order: reading the decoder's vector
+            // where it was, by `windows(2)`, `first` and `last`, took CBMC near 10 GB a harness,
+            // and CI runs two at once on a runner of 16)
+            let mut ks = [(0u32, 0u32); 2];
+            for (i, k) in keys.iter().enumerate().take(ks.len()) {
+                ks[i] = *k;
+            }
+            let ks = &ks[..keys.len().min(ks.len())];
+            assert!(keys.len() <= ks.len());
+            assert!(ks.first().is_none_or(|k| *k == (0, 0)));
+            for i in 1..ks.len() {
+                assert!(ks[i - 1].1 <= ks[i].1 && ks[i - 1].0 + 10 <= ks[i].0);
             }
             assert!(
-                keys.last()
+                ks.last()
                     .is_none_or(|k| k.1 <= n && at + k.0 as u64 + 10 <= end)
             );
         }
@@ -4268,8 +4095,8 @@ mod props_disk_idx {
             let (n, keys, (keys_at, keys_end)) = decode_index(&b, 3, 4, 50).unwrap();
             let p = d.path().join("i");
             std::fs::write(&p, &b).unwrap();
-            let file = IdxFile::of(File::open(&p).unwrap(), &b, &Arc::new(File::open(&p).unwrap()), 3);
-            let idx = DiskIdx { file, entry: IDX_ENTRY, n, keys_at, keys_end, keys };
+            let file = IdxFile::of(File::open(&p).unwrap(), &b, &Arc::new(File::open(&p).unwrap()));
+            let idx = DiskIdx { file, n, keys_at, keys_end, keys };
             let from = window.0.index(n as usize) as u32;
             let len = window.1.index((n - from) as usize + 1) as u32;
             let got = idx.read(by_key as u64, from, len).unwrap();
@@ -4679,194 +4506,6 @@ mod props_fsync {
 }
 
 #[cfg(test)]
-mod props_holes {
-    //! A segment dropped from the middle of the log (an earlier change; the Emptiest model,
-    //! `crates/models/src/emptiest.rs`): the log reads as before around the hole, answers in it as
-    //! below its floor, and opens again after a crash at any step of the drop.
-    use super::*;
-    use proptest::prelude::*;
-
-    /// A log of `n` sealed segments of 3 records each, and an active one with a record.
-    fn log_of(dir: &Path, n: usize) -> (Log, Vec<Sealed>) {
-        let mut cfg = Config::new(dir);
-        (cfg.segment_size, cfg.spares) = (16 << 10, 0);
-        let mut log = Log::open(cfg).unwrap();
-        for i in 0..3 * n as u64 + 1 {
-            let meta = Meta {
-                key: i.to_le_bytes().to_vec(),
-                ..Meta::default()
-            };
-            log.append(&[(meta, &[7u8; 100][..])]).unwrap();
-            if i % 3 == 2 {
-                log.seal_active().unwrap();
-            }
-        }
-        log.wait_index().unwrap();
-        let segs = log.segments().0;
-        assert_eq!(segs.len(), n);
-        (log, segs)
-    }
-
-    /// What the log reads: each LSN below its end, the record's key or none, and the entries
-    /// from its first LSN on.
-    fn reads(log: &Log) -> (Vec<Option<Vec<u8>>>, Vec<Lsn>) {
-        let r = log.reader();
-        let each: Vec<Option<Vec<u8>>> = (0..r.next_lsn())
-            .map(|l| r.read(l).unwrap().map(|x| x.meta.key))
-            .collect();
-        let entries = r
-            .entries(0, 1 << 10)
-            .unwrap()
-            .iter()
-            .map(|e| e.lsn)
-            .collect();
-        // (the batch read, from the cache or the disk, answers as the single one)
-        let all: Vec<Lsn> = (0..r.next_lsn()).collect();
-        let many: Vec<bool> = (r.read_payload_many(&all).into_iter())
-            .map(|x| x.unwrap().is_some())
-            .collect();
-        assert_eq!(many, each.iter().map(Option::is_some).collect::<Vec<_>>());
-        (each, entries)
-    }
-
-    /// What it should read with the segments `dropped` (by index) gone.
-    fn want(segs: &[Sealed], dropped: &[usize], next: Lsn) -> (Vec<Option<Vec<u8>>>, Vec<Lsn>) {
-        let gone = |l: Lsn| (dropped.iter()).any(|&i| segs[i].base <= l && l < segs[i].end);
-        let each: Vec<_> = (0..next)
-            .map(|l| (!gone(l)).then(|| l.to_le_bytes().to_vec()))
-            .collect();
-        let entries = (0..next).filter(|&l| !gone(l)).collect();
-        (each, entries)
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(32))]
-        /// Why: the cleaner drops the emptiest segment, which may be any sealed one. Records in
-        /// the segments still listed read as before, from the cache or the disk; one in a hole
-        /// reads as one below the floor does (none, never an error); the entries step over a
-        /// hole (repair's inventory pages the log by them); the log's first LSN moves only when
-        /// its first segment goes; and a reopen reads the same.
-        #[test]
-        fn a_log_reads_around_segments_dropped_from_its_middle(
-            drops in proptest::collection::vec(0usize..5, 1..4),
-        ) {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut log, segs) = log_of(dir.path(), 5);
-            let next = log.next_lsn();
-            let mut dropped = vec![];
-            for i in drops {
-                let first = log.first_lsn();
-                let floor = log.drop_segments(&[segs[i].base], true).unwrap();
-                if !dropped.contains(&i) {
-                    dropped.push(i);
-                }
-                let listed = log.segments().0;
-                prop_assert_eq!(floor, log.first_lsn());
-                let head = log.manifest.segs.first().map_or(log.next_lsn(), |s| s.base_lsn);
-                prop_assert_eq!(floor, head);
-                prop_assert!(floor >= first, "the floor went back");
-                prop_assert!(listed.iter().all(|s| !log.reader().gone(s.base)));
-                prop_assert!(log.reader().gone(segs[i].base));
-                prop_assert_eq!(reads(&log), want(&segs, &dropped, next));
-            }
-            let cfg = log.cfg.clone();
-            drop(log);
-            let log = Log::open(cfg).unwrap();
-            prop_assert_eq!(log.next_lsn(), next);
-            prop_assert_eq!(reads(&log), want(&segs, &dropped, next));
-        }
-
-        /// Why: a drop writes the manifest before it removes the file; a crash between leaves a
-        /// file the manifest does not list, in the middle of the log. The open removes it (it
-        /// lies in a gap of the manifest) and reads the log as the drop left it; one that lies
-        /// in no gap and holds records is still a manifest that lost it, refused.
-        #[test]
-        fn an_open_removes_a_middle_segment_a_drop_left(i in 1usize..4) {
-            let dir = tempfile::tempdir().unwrap();
-            let (log, segs) = log_of(dir.path(), 4);
-            let (mut cfg, next) = (log.cfg.clone(), log.next_lsn());
-            drop(log);
-            cfg.failpoints.fail_at = Some("retain:after_manifest");
-            let mut log = Log::open(cfg.clone()).unwrap();
-            prop_assert!(log.drop_segments(&[segs[i].base], true).is_err());
-            drop(log);
-            let id = |base| {
-                fs::read_dir(dir.path()).unwrap().flatten()
-                    .filter_map(|e| e.file_name().to_str()?.strip_prefix("seg-")?
-                        .strip_suffix(".log")?.parse::<u64>().ok())
-                    .find(|&id| File::open(seg_path(dir.path(), id)).ok()
-                        .and_then(|f| read_seg_header(&f)).is_some_and(|h| h.2 == base))
-            };
-            prop_assert!(id(segs[i].base).is_some(), "the file is still there");
-            cfg.failpoints.fail_at = None;
-            let log = Log::open(cfg).unwrap();
-            prop_assert!(id(segs[i].base).is_none(), "the open removed it");
-            prop_assert_eq!(reads(&log), want(&segs, &[i], next));
-        }
-    }
-
-    /// Why: a record of a dropped segment is gone, which is an answer. Its LSN lies past the end
-    /// of the segment before the hole, and the read of that one's index is of nothing: not a
-    /// read past the file's end, which is damage.
-    #[test]
-    fn a_record_of_a_dropped_segment_between_two_is_gone_not_damaged() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut log, _) = log_of(dir.path(), 12);
-        log.reader().wait_indexed();
-        // (a hole longer than the index of the segment before it: past its file's end too)
-        let gone = log.segments().0[1..11].to_vec();
-        let bases: Vec<Lsn> = gone.iter().map(|s| s.base).collect();
-        log.drop_segments(&bases, true).unwrap();
-        let r = log.reader();
-        for lsn in bases[0]..gone[9].end {
-            assert!(matches!(r.read_disk(lsn), Ok(None)), "{lsn}");
-            assert!(matches!(r.time_ms(lsn), Ok(None)), "{lsn}");
-            assert!(matches!(r.accept_ms(lsn), Ok(None)), "{lsn}");
-        }
-    }
-
-    /// Why: formats are versioned. A manifest of version 1 (every release before holes) opens
-    /// and reads as before; this build writes version 2, which lists segments with gaps.
-    #[test]
-    fn a_manifest_of_version_1_opens_and_the_next_write_is_version_2() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut log, _) = log_of(dir.path(), 3);
-        let cfg = log.cfg.clone();
-        let mut m = log.manifest.clone();
-        m.seq += 1;
-        let mut b = m.encode().unwrap();
-        b[4..8].copy_from_slice(&1u32.to_le_bytes());
-        let h = crc32c::crc32c_append(
-            crc32c::crc32c(&b[..20]),
-            &b[24..24 + u32_at(&b, 16) as usize],
-        );
-        b[20..24].copy_from_slice(&h.to_le_bytes());
-        let f = OpenOptions::new()
-            .write(true)
-            .open(dir.path().join("MANIFEST"))
-            .unwrap();
-        f.write_all_at(&b, (m.seq % 2) * MF_SLOT as u64).unwrap();
-        log.close();
-        drop(log);
-        let mut log = Log::open(cfg.clone()).unwrap();
-        let before = reads(&log);
-        assert_eq!(Manifest::decode(&b).map(|x| x.segs), Some(m.segs.clone()));
-        let base = log.segments().0[1].base;
-        log.drop_segments(&[base], true).unwrap();
-        let mf = fs::read(dir.path().join("MANIFEST")).unwrap();
-        let newest = [&mf[..MF_SLOT], &mf[MF_SLOT..]]
-            .into_iter()
-            .max_by_key(|s| u64_at(s, 8))
-            .unwrap();
-        // (without write caching: with it, 3, `Manifest::caching`)
-        assert_eq!(u32_at(newest, 4), 2);
-        drop(log);
-        let log = Log::open(cfg).unwrap();
-        assert_eq!(reads(&log).1.len(), before.1.len() - 3);
-    }
-}
-
-#[cfg(test)]
 mod props_sweep {
     use super::*;
     use proptest::prelude::*;
@@ -4982,199 +4621,13 @@ mod props_segment_keys {
 }
 
 #[cfg(test)]
-mod model_format {
+mod props_segment_header {
     use super::*;
-
-    /// Why: a log of format 2, whose records' tags (their batches' identities) are 32
-    /// bits, still reads with each tag as it was written, and appends in format 3, its 64-bit
-    /// tags whole, across a restart (the Identity model's `legacy`).
-    #[test]
-    fn a_log_of_format_2_still_reads_its_32_bit_tags_and_appends_in_format_3() {
-        a_log_of_an_old_format_still_reads_and_appends_in_this_one(2);
-    }
-
-    /// Why: recovery fails closed on damage followed by a later group (`scan`), and tells the
-    /// two apart by what is written past the damage (`Window::written_at`). That looked for
-    /// this format's record magic alone: in an active segment of an older format (a node
-    /// upgraded before it rolled) no later record was seen, the damage was taken for a torn
-    /// tail, and the records after it were dropped. Of the older format still read (2), damage
-    /// in a middle group of three is refused, never truncated.
-    #[test]
-    fn damage_followed_by_a_later_group_of_an_older_format_fails_closed() {
-        for format in [2u8] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut cfg = Config::new(dir.path());
-            (cfg.segment_size, cfg.spares) = (1 << 20, 0);
-            let (id, generation, base) = {
-                let log = Log::open(cfg.clone()).unwrap();
-                let a = log.active.as_ref().unwrap();
-                (a.seg.id, a.seg.generation, a.seg.base_lsn)
-            };
-            let mut b = seg_header(id, generation, base);
-            b[4..8].copy_from_slice(&(format as u32).to_le_bytes());
-            let c = crc32c::crc32c(&b[..32]);
-            b[32..36].copy_from_slice(&c.to_le_bytes());
-            let mut middle = 0;
-            for i in 0..3u64 {
-                let at = b.len();
-                let meta = Meta {
-                    key: b"k".to_vec(),
-                    first_seq: i,
-                    count: 1,
-                    ..Meta::default()
-                };
-                record::encode_in(
-                    format,
-                    &mut b,
-                    (generation, at as u64, base + i),
-                    &meta,
-                    b"payload",
-                );
-                if i == 1 {
-                    middle = b.len() - 4; // (a byte of its payload: its checksum fails)
-                }
-            }
-            b[middle] ^= 0xff;
-            let f = OpenOptions::new()
-                .write(true)
-                .open(seg_path(dir.path(), id))
-                .unwrap();
-            f.write_all_at(&b, 0).unwrap();
-            f.sync_data().unwrap();
-            drop(f);
-            let r = Log::open(cfg);
-            assert!(
-                matches!(r, Err(Error::Corrupt(_))),
-                "format {format}: {:?}",
-                r.err()
-            );
-        }
-    }
-
-    /// Why: a segment of an older format takes no record of this one, so the open rolls past
-    /// it: a full log an older release left (it does not start there, and the operator
-    /// upgrades) has no room for that roll either. It opens all the same, serves what it
-    /// holds, writes nothing in the old segment, though it has bytes left, and rolls once
-    /// a drop has made room.
-    #[test]
-    fn a_full_log_whose_active_segment_is_of_format_2_opens_and_rolls_once_there_is_room() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::new(dir.path());
-        (cfg.segment_size, cfg.spares) = (8 << 10, 0);
-        let mut log = Log::open(cfg.clone()).unwrap();
-        let meta = Meta::default();
-        for _ in 0..(MF_SLOT - 24 - 28) / 49 - 1 {
-            log.append(&[(meta.clone(), &b"new"[..])]).unwrap();
-            log.seal_active().unwrap();
-        }
-        let a = log.active.as_ref().unwrap();
-        let (id, generation, base) = (a.seg.id, a.seg.generation, a.seg.base_lsn);
-        drop(log);
-        let mut b = seg_header(id, generation, base);
-        b[4..8].copy_from_slice(&2u32.to_le_bytes());
-        let c = crc32c::crc32c(&b[..32]);
-        b[32..36].copy_from_slice(&c.to_le_bytes());
-        let at = b.len() as u64;
-        record::encode_in(2, &mut b, (generation, at, base), &meta, b"old");
-        let f = OpenOptions::new()
-            .write(true)
-            .open(seg_path(dir.path(), id));
-        f.unwrap().write_all_at(&b, 0).unwrap();
-
-        let mut log = Log::open(cfg).unwrap();
-        let read = |log: &Log, l| log.reader().read(l).unwrap().map(|r| r.payload.to_vec());
-        assert_eq!(
-            (log.next_lsn(), read(&log, 0)),
-            (base + 1, Some(b"new".to_vec()))
-        );
-        assert_eq!(read(&log, base), Some(b"old".to_vec()));
-        let r = log.append(&[(meta.clone(), &b"x"[..])]);
-        assert!(matches!(r, Err(Error::Full(_))), "{r:?}");
-        assert_eq!(log.active.as_ref().unwrap().seg.id, id);
-        log.drop_until(1).unwrap();
-        assert_eq!(log.append(&[(meta, &b"x"[..])]).unwrap(), base + 1);
-        assert_eq!(log.active.as_ref().unwrap().seg.format, record::FORMAT);
-        assert_eq!(read(&log, base), Some(b"old".to_vec()));
-    }
-
-    fn a_log_of_an_old_format_still_reads_and_appends_in_this_one(format: u8) {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::new(dir.path());
-        (cfg.segment_size, cfg.spares) = (1 << 20, 0);
-        let (id, generation, base) = {
-            let log = Log::open(cfg.clone()).unwrap();
-            let a = log.active.as_ref().unwrap();
-            (a.seg.id, a.seg.generation, a.seg.base_lsn)
-        };
-        // (its empty active segment, written again as a log of that format wrote it)
-        let mut b = seg_header(id, generation, base);
-        b[4..8].copy_from_slice(&(format as u32).to_le_bytes());
-        let c = crc32c::crc32c(&b[..32]);
-        b[32..36].copy_from_slice(&c.to_le_bytes());
-        let meta = |i: u64| Meta {
-            key: b"k".to_vec(),
-            first_seq: i,
-            count: 1,
-            tag: 0xdead_beef + i,
-            time_ms: 100 + i,
-            accept_ms: 1,
-        };
-        for i in 0..2 {
-            let at = b.len() as u64;
-            record::encode_in(format, &mut b, (generation, at, base + i), &meta(i), b"old");
-        }
-        let f = OpenOptions::new()
-            .write(true)
-            .open(seg_path(dir.path(), id))
-            .unwrap();
-        f.write_all_at(&b, 0).unwrap();
-        f.sync_data().unwrap();
-        drop(f);
-        let old = |i: u64| (100 + i, 1);
-        let check = |log: &Log, lsn: Lsn, payload: &[u8], times: (u64, u64), tag: u64| {
-            let r = log.reader().read(lsn).unwrap().unwrap();
-            assert_eq!(&r.payload[..], payload, "{lsn}");
-            assert_eq!(r.meta.tag, tag, "{lsn}");
-            assert_eq!((r.meta.time_ms, r.meta.accept_ms), times, "{lsn}");
-            assert_eq!(log.reader().accept_ms(lsn).unwrap(), Some(times.1));
-            // (its payload's length by its segment's header: 4 bytes fewer in format 2)
-            let e = &log.reader().entries(lsn, 1).unwrap()[0];
-            assert_eq!(e.payload_len as usize, payload.len(), "{lsn}");
-        };
-        let mut log = Log::open(cfg.clone()).unwrap();
-        let a = &log.active.as_ref().unwrap().seg;
-        assert!(
-            a.id != id && a.format == record::FORMAT,
-            "rolled to this format"
-        );
-        for i in 0..2 {
-            check(&log, base + i, b"old", old(i), 0xdead_beef + i);
-        }
-        let new = Meta {
-            accept_ms: 5,
-            tag: u64::MAX - 1,
-            ..meta(2)
-        };
-        let lsn = log.append(&[(new, &b"new"[..])]).unwrap();
-        check(&log, lsn, b"new", (102, 5), u64::MAX - 1);
-        drop(log);
-        let log = Log::open(cfg).unwrap();
-        // (its index of its format's version, which a version of that format reads as it
-        // wrote it)
-        let idx = fs::read(idx_path(dir.path(), id)).unwrap();
-        assert_eq!(u32_at(&idx, 4), idx_of(format).0);
-        // (and that version is the one the release of format 2 wrote)
-        assert_eq!(idx_of(2), (3, 48));
-        for i in 0..2 {
-            check(&log, base + i, b"old", old(i), 0xdead_beef + i);
-        }
-        check(&log, lsn, b"new", (102, 5), u64::MAX - 1);
-    }
 
     /// Why: a segment past the manifest's (a roll's) continues the log only if it starts
     /// where the log before it ends. One of this log that starts elsewhere says records before
     /// it are damaged or missing: the log refuses to open, naming both, and recycles nothing
-    /// (it would discard what was acknowledged in it). Its header of either format reads.
+    /// (it would discard what was acknowledged in it).
     #[test]
     fn a_successor_segment_that_does_not_continue_the_log_is_refused_and_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -5237,110 +4690,6 @@ mod model_format {
         }
         fs::write(&path, &was).unwrap();
         assert!(Log::open(cfg).is_ok());
-    }
-
-    /// Why: an index of version 3 holds 32-bit tags, so it is of a segment of format 2
-    /// alone. One beside a segment of format 3 is rebuilt from the segment, not read as if each
-    /// record's tag were its low 32 bits.
-    #[test]
-    fn an_index_whose_version_is_not_its_segment_s_is_rebuilt() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::new(dir.path());
-        (cfg.segment_size, cfg.spares) = (1 << 20, 0);
-        let mut log = Log::open(cfg.clone()).unwrap();
-        let m = Meta {
-            tag: u64::MAX - 1,
-            ..Meta::default()
-        };
-        let lsn = log.append(&[(m, &b"x"[..])]).unwrap();
-        let seg = log.active.as_ref().unwrap().seg.clone();
-        let ents = seg.entries.read().unwrap().clone();
-        log.roll().unwrap();
-        drop(log);
-        let idx = encode_index_as(2, seg.id, seg.generation, seg.base_lsn, &ents);
-        fs::write(idx_path(dir.path(), seg.id), idx).unwrap();
-        let log = Log::open(cfg).unwrap();
-        let r = log.reader();
-        r.wait_indexed();
-        assert_eq!(r.entries(lsn, 1).unwrap()[0].meta.tag, u64::MAX - 1);
-    }
-
-    /// Why (an earlier change's second review): a segment's records are of its format. A record of format 2
-    /// in a segment of format 3 is no record of it (its payload would be read 4 bytes off):
-    /// recovery takes it as a torn tail, as any record that does not decode there.
-    #[test]
-    fn a_record_of_another_format_than_its_segment_s_is_none_of_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::new(dir.path());
-        (cfg.segment_size, cfg.spares) = (1 << 20, 0);
-        let (id, generation, base) = {
-            let log = Log::open(cfg.clone()).unwrap();
-            let a = log.active.as_ref().unwrap();
-            (a.seg.id, a.seg.generation, a.seg.base_lsn)
-        };
-        let mut b = vec![];
-        record::encode_in(
-            2,
-            &mut b,
-            (generation, SEG_HEADER, base),
-            &Meta::default(),
-            b"old",
-        );
-        let f = OpenOptions::new()
-            .write(true)
-            .open(seg_path(dir.path(), id))
-            .unwrap();
-        f.write_all_at(&b, SEG_HEADER).unwrap();
-        f.sync_data().unwrap();
-        drop(f);
-        let log = Log::open(cfg).unwrap();
-        assert_eq!(log.next_lsn(), base, "no record");
-    }
-
-    /// Why: a log of a version before this format whose active segment holds nothing
-    /// takes it as of this format, in place: rolled from, it was sealed empty, with no time of
-    /// its own, and retention took that for the oldest (`model_accept`'s test of a node begun
-    /// in format 2).
-    #[test]
-    fn an_empty_segment_of_format_2_is_of_this_format_in_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::new(dir.path());
-        (cfg.segment_size, cfg.spares) = (1 << 20, 0);
-        let id = Log::open(cfg.clone())
-            .unwrap()
-            .active
-            .as_ref()
-            .unwrap()
-            .seg
-            .id;
-        let path = seg_path(dir.path(), id);
-        let mut b = fs::read(&path).unwrap();
-        b[4..8].copy_from_slice(&OLDEST_SEG_VERSION.to_le_bytes());
-        let c = crc32c::crc32c(&b[..32]);
-        b[32..36].copy_from_slice(&c.to_le_bytes());
-        fs::write(&path, &b).unwrap();
-        let mut log = Log::open(cfg.clone()).unwrap();
-        let a = &log.active.as_ref().unwrap().seg;
-        assert_eq!(
-            (a.id, a.format),
-            (id, record::FORMAT),
-            "the same segment, of this format"
-        );
-        assert!(log.reader().sealed().is_empty(), "none sealed empty");
-        let lsn = log
-            .append(&[(
-                Meta {
-                    accept_ms: 5,
-                    ..Meta::default()
-                },
-                &b"x"[..],
-            )])
-            .unwrap();
-        drop(log);
-        let log = Log::open(cfg).unwrap();
-        let h = read_seg_header(&File::open(&path).unwrap()).unwrap();
-        assert_eq!(h.3, record::FORMAT, "its header says this format");
-        assert_eq!(log.reader().accept_ms(lsn).unwrap(), Some(5));
     }
 }
 
@@ -5452,7 +4801,7 @@ mod props_empty_segment {
         /// Why: recovery fails closed. A segment file the manifest does not list among its
         /// segments is swept only if it holds no record (an empty one the open dropped); one
         /// that holds a record is damage (a manifest that lost it), refused, the file kept;
-        /// one that starts where a listed segment starts too lies in no gap, and is refused.
+        /// one that starts where a listed segment starts is refused too.
         #[test]
         fn an_unlisted_segment_that_holds_a_record_is_refused_not_swept(
             n in 1usize..4,
@@ -5572,7 +4921,7 @@ mod props_manifest {
     use proptest::prelude::*;
 
     /// A log of three sealed segments and its active one, and its manifest damaged by `d` (none
-    /// past 6).
+    /// past 8).
     fn damaged(dir: &Path, d: u8) -> (Log, Manifest) {
         let mut cfg = Config::new(dir);
         (cfg.segment_size, cfg.spares) = (16 << 10, 0);
@@ -5597,20 +4946,20 @@ mod props_manifest {
             4 => m.next_segment_id = m.segs[n].id,
             5 => m.next_generation = m.segs[n].generation,
             6 => (m.segs[n].sealed, m.segs[n].end_lsn) = (true, m.segs[n].base_lsn - 1),
+            7 => m.segs[0].end_lsn -= 1,
             _ => {}
         }
         (log, m)
     }
 
     proptest! {
-        /// Why: the manifest says which segments hold the log, in order, none overlapping the
-        /// next (R1, paired; a gap is a segment dropped from the middle, `props_holes`): a
-        /// manifest whose checksum holds but which is not whole (out of order, an overlap, a
-        /// segment not below the next ids, one ending before it begins) is damage,
-        /// refused on open as `Corrupt`, never asserted on: one bad file must not make a crash
-        /// loop.
+        /// Why: the manifest says which segments hold the log, in order, each sealed one ending
+        /// where the next begins (R1, paired: a log is one contiguous run): a manifest whose
+        /// checksum holds but which is not whole (out of order, an overlap, a gap, a segment not
+        /// below the next ids, one ending before it begins) is damage, refused on open as
+        /// `Corrupt`, never asserted on: one bad file must not make a crash loop.
         #[test]
-        fn a_manifest_that_is_not_whole_is_refused_on_open(d in 0u8..7) {
+        fn a_manifest_that_is_not_whole_is_refused_on_open(d in 0u8..8) {
             let dir = tempfile::tempdir().unwrap();
             let (log, mut m) = damaged(dir.path(), d);
             prop_assert!(m.whole().is_err());
@@ -5634,7 +4983,7 @@ mod props_manifest {
     #[test]
     fn a_log_that_adopts_a_segment_of_the_generation_before_opens_again() {
         let dir = tempfile::tempdir().unwrap();
-        let (log, m) = damaged(dir.path(), 7);
+        let (log, m) = damaged(dir.path(), 8);
         let mut cfg = log.cfg.clone();
         drop(log);
         // (a roll's file the manifest missed: its header, the rest of it zeros)
@@ -5663,7 +5012,7 @@ mod props_manifest {
     #[test]
     fn a_sealed_last_segment_with_no_record_is_whole() {
         let dir = tempfile::tempdir().unwrap();
-        let (_log, mut m) = damaged(dir.path(), 7);
+        let (_log, mut m) = damaged(dir.path(), 8);
         let last = m.segs.last_mut().unwrap();
         (last.sealed, last.end_lsn) = (true, last.base_lsn);
         assert_eq!(m.whole(), Ok(()));
@@ -5671,8 +5020,7 @@ mod props_manifest {
         assert!(m.whole().is_err());
     }
 
-    /// `m` as version 2 wrote it (a release before this one): no `caching`, which a manifest
-    /// without it still is.
+    /// `m` as version 2 writes it: no `caching`, which a manifest without it is.
     fn as_v2(m: &Manifest) -> Vec<u8> {
         let b = Manifest {
             caching: None,
@@ -5707,11 +5055,11 @@ mod props_manifest {
             cut in 0usize..24,
         ) {
             let dir = tempfile::tempdir().unwrap();
-            let (_log, mut m) = damaged(dir.path(), 7);
+            let (_log, mut m) = damaged(dir.path(), 8);
             m.caching = c;
             let b = m.encode().unwrap();
             prop_assert_eq!(Manifest::decode(&b), Some(m.clone()));
-            // version 3 with caching alone: without it, the release before's bytes
+            // version 3 with caching alone: without it, version 2
             prop_assert_eq!(u32_at(&b, 4), if c.is_some() { 3 } else { 2 });
             // version 3 cut short: the caching block is missing, or its checksum no longer holds
             let mut short = Manifest { caching: Some(Caching { segment: 1, from: 2, bound: 3 }), ..m.clone() }.encode().unwrap();
@@ -5753,9 +5101,10 @@ mod props_manifest {
         }
     }
 
-    /// Why: a log a release before this one wrote with write caching, its tail lost in a power
-    /// loss, has no word of how it was written: it is read as written without caching, and its
-    /// open refuses the hole followed by later records loudly rather than guess.
+    /// Why: a log written with write caching under a manifest of version 2 (one that does not
+    /// say so), its tail lost in a power loss, has no word of how it was written: it is read as
+    /// written without caching, and its open refuses the hole followed by later records loudly
+    /// rather than guess.
     #[test]
     fn a_lost_tail_under_a_manifest_of_version_2_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -5800,6 +5149,66 @@ mod props_manifest {
         let dir = tempfile::tempdir().unwrap();
         let (mut log, mut m) = damaged(dir.path(), 2);
         let _ = log.write_manifest(&mut m);
+    }
+
+    /// Why: formats are versioned, and this release reads only its own. A manifest of version 1
+    /// in either slot is refused by name, saying what the operator does, and the directory is
+    /// left as it was: never read as damage, nor rewritten.
+    #[test]
+    fn a_manifest_of_version_1_is_refused_by_name_and_left_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = damaged(dir.path(), 8);
+        let cfg = log.cfg.clone();
+        let mut m = log.manifest.clone();
+        m.seq += 1;
+        let mut b = m.encode().unwrap();
+        b[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let h = crc32c::crc32c_append(
+            crc32c::crc32c(&b[..20]),
+            &b[24..24 + u32_at(&b, 16) as usize],
+        );
+        b[20..24].copy_from_slice(&h.to_le_bytes());
+        let f = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("MANIFEST"))
+            .unwrap();
+        f.write_all_at(&b, (m.seq % 2) * MF_SLOT as u64).unwrap();
+        log.close();
+        drop(log);
+        let before = fs::read(dir.path().join("MANIFEST")).unwrap();
+        let e = Log::open(cfg)
+            .err()
+            .expect("a manifest of version 1 opened");
+        assert!(matches!(e, Error::Older(_)), "{e}");
+        let said = "MANIFEST is format 1: this release reads only formats 2 and 3";
+        assert!(e.to_string().contains(said), "{e}");
+        assert!(
+            e.to_string().contains("start on an empty data directory"),
+            "{e}"
+        );
+        assert_eq!(fs::read(dir.path().join("MANIFEST")).unwrap(), before);
+    }
+
+    /// Why: a log is one contiguous run of segments. A manifest that lists a gap between two
+    /// segments (as a drop from the middle of the log would leave) is not whole and is
+    /// refused on open as `Corrupt`, never read as a log with a hole in it.
+    #[test]
+    fn a_manifest_that_lists_a_gap_is_refused_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, mut m) = damaged(dir.path(), 7);
+        assert!(m.whole().is_err());
+        let cfg = log.cfg.clone();
+        drop(log);
+        m.seq += 1;
+        let f = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("MANIFEST"))
+            .unwrap();
+        f.write_all_at(&m.encode().unwrap(), (m.seq % 2) * MF_SLOT as u64)
+            .unwrap();
+        let e = Log::open(cfg).err().expect("a manifest with a gap opened");
+        assert!(matches!(e, Error::Corrupt(_)), "{e}");
+        assert!(e.to_string().contains("does not end where"), "{e}");
     }
 }
 
@@ -6164,6 +5573,30 @@ mod props_bounds {
         assert!(file.read(bad.len() as u64 - 1, 2).is_err());
     }
 
+    /// Why: a rebuild reads its segment's records. Where the disk will not give them, it writes
+    /// nothing, and says the disk's error, not damage it did not find.
+    #[test]
+    fn an_index_whose_segment_does_not_read_is_not_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = encode_index(1, 1, 0, &[]);
+        let (idx, seg) = (dir.path().join("i"), dir.path().join("s"));
+        fs::write(&idx, &b).unwrap();
+        fs::write(&seg, vec![0u8; 2 * SEG_HEADER as usize]).unwrap();
+        // (open to write only: each read of it fails)
+        let records = Arc::new(OpenOptions::new().write(true).open(&seg).unwrap());
+        let open = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&idx)
+            .unwrap();
+        let file = IdxFile::of(open, &b, &records);
+        match file.0.rebuild() {
+            Err(Error::Io(_)) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(&idx).unwrap(), b, "written over");
+    }
+
     /// Why: the bound refuses what no append writes, nothing more: a record of `MAX_RECORD` bytes,
     /// the largest `append` takes, reads back from its sealed segment's index.
     #[test]
@@ -6448,16 +5881,16 @@ mod props_older_format {
         f.sync_data().unwrap();
     }
 
-    /// Why: a log that still holds a segment of a format this release no longer reads
-    /// (format 1, before an earlier change) is refused by that format, naming the segment and what the
-    /// operator does, and nothing in it is swept, dropped or written (the format invariant:
-    /// old data reads or is refused loudly, never silently truncated). A sealed segment, the
-    /// active one, and a roll's successor the manifest does not list yet (which a torn roll's
-    /// would be dropped) alike. Version 0 is no format: damage in a listed segment. Under a
-    /// format it reads, the log opens again with every record.
+    /// Why: a log that still holds a segment of a format this release does not read (any
+    /// before `SEG_VERSION`: 1 and 2, the releases before it) is refused by that format, naming
+    /// the segment and what the operator does, and nothing in it is swept, dropped or written
+    /// (the format invariant: old data reads or is refused loudly, never silently truncated). A
+    /// sealed segment, the active one, and a roll's successor the manifest does not list yet
+    /// (which a torn roll's would be dropped) alike. Version 0 is no format: damage in a listed
+    /// segment. Under the format it reads, the log opens again with every record.
     #[test]
-    fn a_log_of_a_format_before_the_last_two_is_refused_by_name_and_left_as_it_was() {
-        for case in 0..3 {
+    fn a_log_of_a_format_before_this_one_is_refused_by_name_and_left_as_it_was() {
+        for (case, old) in (0..3).flat_map(|c| [(c, 1), (c, 2)]) {
             let dir = tempfile::tempdir().unwrap();
             let mut cfg = Config::new(dir.path());
             (cfg.segment_size, cfg.spares) = (64 << 10, 0);
@@ -6480,16 +5913,20 @@ mod props_older_format {
                     last + 1
                 }
             };
-            say(&seg(id), 1);
+            say(&seg(id), old);
             let before = files(dir.path());
-            let e = Log::open(cfg.clone()).err().expect("format 1 opened");
+            let e = Log::open(cfg.clone())
+                .err()
+                .expect("an older format opened");
             assert!(matches!(e, Error::Older(_)), "{case}: {e}");
             let said = format!(
-                "segment {id} is format 1: this node reads formats {OLDEST_SEG_VERSION} to \
-                 {SEG_VERSION}"
+                "segment {id} is format {old}: this release reads only format {SEG_VERSION}"
             );
             assert!(e.to_string().contains(&said), "{case}: {e}");
-            assert!(e.to_string().contains("upgrade through"), "{case}: {e}");
+            assert!(
+                e.to_string().contains("start on an empty data directory"),
+                "{case}: {e}"
+            );
             assert_eq!(files(dir.path()), before, "{case}");
             // (version 0: a listed segment's is damage; a successor's, a roll torn before its
             // header was durable, which the open drops)
@@ -6542,7 +5979,7 @@ mod props_tail_walk {
             plants in proptest::collection::vec((0usize..4096, any::<bool>()), 0..6),
             noise in any::<bool>(),
         ) {
-            let magic = record::magic_of(record::FORMAT);
+            let magic = record::MAGIC;
             let mut buf = vec![0u8; len];
             if noise {
                 for (i, b) in buf.iter_mut().enumerate() {
@@ -6558,7 +5995,7 @@ mod props_tail_walk {
                 }
             }
             let rel = rel.min(len);
-            let got = unwritten_run(&buf, rel, magic);
+            let got = unwritten_run(&buf, rel);
             prop_assert_eq!(got, reference(&buf, rel, magic));
         }
     }

@@ -19,11 +19,12 @@ bytes = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["net", "io-util", "time", "rt", "sync", "macros"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+tempfile = { version = "3", optional = true }
 
 [features]
-# A Leader0 cluster in Docker for tests (`testkit`): the published node image, nodes stopped and
-# started at will.
-testkit = []
+# A Leader0 cell in processes of this machine for tests (`testkit`): nodes of the `leader0-node`
+# binary built from this tree, stopped and started at will.
+testkit = ["dep:tempfile"]
 # The low-level wire client under the SDK (`Client::mesh`, `Client::tail`, `Owner::takeover` at
 # an epoch of the caller's): leader0-wire's API and its errors, outside this crate's.
 wire = []

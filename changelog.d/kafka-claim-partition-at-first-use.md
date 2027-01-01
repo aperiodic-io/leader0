@@ -1,0 +1,1 @@
+- The Kafka listener claims a partition at its first produce, not when its topic is created.

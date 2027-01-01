@@ -24,12 +24,8 @@ Feature: A reader's cursor across writer starts
     Then an event writer "crash-looping" of stream "churn" sends as a new start is read by the reader, and by a reader of group "g" resumed from its commit
     And a reader of stream "churn" from where it ended before the fold, past what a node takes, reads nothing while node 1 is killed, and reads an event writer "crash-looping" sent meanwhile once the node is started
 
-  # A commit is acknowledged on two nodes; the third, down meanwhile and not yet repaired, holds
-  # an older position or none (these nodes repair only when a scenario says so, and node 2 is
-  # checked behind on both sides of the reopen). A reopen asks as many nodes as meet every two,
-  # and keeps the newest by the order each node keeps its record by (the Resume model in
-  # crates/models/src/consumers.rs: the one-node read Jepsen's cursor workload caught, a group
-  # resumed at 15 after 18; a late commit is the ordering rule's, MC_resume_node_time).
+  # A commit is an entry of the log. A node that was down when it was made answers a reopen once it
+  # has caught up, never with the older position it had.
   @cluster
   Scenario: A group reopens at its last acknowledged commit through a node that missed it
     Given a 3-node cluster with 1 MiB segments
@@ -38,11 +34,9 @@ Feature: A reader's cursor across writer starts
     And node 2 is killed
     And reader group "g" commits a position in the writer's stream at batch 9 through node 0
     And the killed node is started
-    Then node 2 does not hold reader group "g"'s position in the writer's stream at batch 9
-    And a reader of reader group "g" whose client asks node 2 first resumes at batch 9 of the writer's stream
-    And node 2 does not hold reader group "g"'s position in the writer's stream at batch 9
+    Then a reader of reader group "g" whose client asks node 2 first resumes at batch 9 of the writer's stream
 
-  @node
+  @core
   Scenario: A late commit does not move a group back, across a node killed and restarted
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 10 batches of 100 bytes with 1 copy
@@ -51,7 +45,7 @@ Feature: A reader's cursor across writer starts
     And node 0 is killed and restarted
     Then a reader of reader group "g" whose client asks node 0 first resumes at batch 9 of the writer's stream
 
-  @node
+  @core
   Scenario: A rewound group resumes where it was taken back, though a reader from before the rewind commits after it
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 10 batches of 100 bytes with 1 copy
@@ -61,21 +55,11 @@ Feature: A reader's cursor across writer starts
     And node 0 is killed and restarted
     Then a reader of reader group "g" whose client asks node 0 first resumes at batch 2 of the writer's stream
 
-  # crates/models/src/start_time.rs, rule `quorum`: the second node missed both events, and asked
-  # alone answers a start before the first.
+  # The node that was down has the events from the log by the time it answers.
   @cluster
   Scenario: A reader that starts at a time gets nothing older, though a node of its stream missed the events
-    Given a 3-node cluster with 4 MiB segments, where stream "raw" has 3 copies
-    When the operator sets "repair_interval_ms" to 3600000 in node 0's config
-    And the operator sets "repair_interval_ms" to 3600000 in node 1's config
-    And the operator sets "repair_interval_ms" to 3600000 in node 2's config
-    And node 0 is killed and restarted
-    And node 1 is killed and restarted
-    And node 2 is killed and restarted
-    And node 0 says it has heard its peers since it started, within 10 seconds
-    And node 1 says it has heard its peers since it started, within 10 seconds
-    And node 2 says it has heard its peers since it started, within 10 seconds
-    And the second node of stream "raw" is stopped
+    Given a 3-node cluster with 4 MiB segments
+    When the second node of stream "raw" is stopped
     And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
     And the time is noted
     And writer "a" appends its second event with dedup key "t2" to stream "raw" through its first node

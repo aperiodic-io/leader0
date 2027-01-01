@@ -54,7 +54,7 @@ pub trait ForkHost: Send + Sync {
 /// The streams forks copy into on this node, each locked while one does: a fork asked again
 /// (its client gave up; the node goes on) waits for the one running.
 #[derive(Default)]
-#[doc(hidden)] // (a cluster's owners' too: `ext::Ext::owner`)
+#[doc(hidden)]
 pub struct Copying(parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>);
 
 impl Copying {
@@ -157,7 +157,7 @@ fn refusal(code: OwnerCode, at: u64, why: impl Into<String>) -> OwnerResp {
 
 /// What an owner's error `e` answers: a node's refusal at a majority (`Refused`) or a fork's
 /// (`addon::Addon::fork_refused`) by its code; any other is an outcome not known.
-#[doc(hidden)] // (a cluster's owners' too: `ext::Ext::owner`)
+#[doc(hidden)]
 pub fn answer_of<A: Addon>(e: &anyhow::Error) -> OwnerResp {
     let why = format!("{e:#}");
     if let Some((code, at)) = A::fork_refused(e) {
@@ -310,9 +310,8 @@ mod props {
 #[cfg(test)]
 mod props_batches {
     use super::*;
-    use crate::node::LocalNode;
     use bytes::Bytes;
-    use leader0_wire::proto::{LogId, OWNER, OwnerReq, encode_owner};
+    use leader0_wire::proto::{LogId, OWNER};
     use proptest::prelude::*;
 
     proptest! {
@@ -363,34 +362,5 @@ mod props_batches {
         // (a stream a plain writer wrote: no owner's to claim)
         assert_eq!(code(Refused::Written.into()), (OwnerCode::Exists, 0));
         assert_eq!(code(anyhow::anyhow!("lost")), (OwnerCode::Unknown, 0));
-    }
-
-    /// Why: a peer's owner's `Own` with its batch in binary is a node's request: from a client
-    /// it is refused (it would write past the owner), and only a `Control::Own` is one.
-    #[tokio::test]
-    async fn an_owner_s_batch_to_a_peer_is_a_peer_s_alone() {
-        let d = tempfile::tempdir().unwrap();
-        let mut c = crate::node::NodeConfig::single(1, "a", d.path().into(), "tok".into());
-        c.target_copies = 1;
-        let n = LocalNode::open(c).await.unwrap();
-        let own = Control::Own {
-            stream: "s".into(),
-            epoch: 1,
-            log: vec![(1, 0)],
-            batch: None,
-            gone: 0,
-            acked: 0,
-            ckpt: None,
-            handed: false,
-        };
-        let frame = |own| Frame::new(Kind::Owner, 1, encode_owner(&OwnerReq::Peer { own }, b""));
-        let peer = crate::node::Ident::Peer(2, 0);
-        let e = n
-            .handle(frame(own.clone()), crate::node::Ident::Client)
-            .await
-            .unwrap_err();
-        assert!(e.to_string().contains("non-peer"), "{e:#}");
-        let e = n.handle(frame(Control::Status), peer).await.unwrap_err();
-        assert!(e.to_string().contains("Control::Own"), "{e:#}");
     }
 }

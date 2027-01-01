@@ -10,7 +10,7 @@
 #   merge       a pull request that conflicts with the train before it breaks it
 #   compile     the workspace's every target, and both acceptance suites (`test = false` keeps
 #               them out of `--all-targets`)
-#   lib         the unit, property and model tests of leader0-cluster, leader0-node and every
+#   lib         the unit, property and model tests of leader0-cell, leader0-node and every
 #               other crate the train changes
 #   acceptance  the feature files the train reaches (scripts/acceptance.py reached)
 # What fails is run again on fewer of the pull requests (a bisection), what failed alone, down to
@@ -42,7 +42,7 @@ compile() { # [directory of a crate]...
 }
 
 lib() { # ["<package> <test>"]...
-  local p packages=() only=()
+  local p node packages=() only=()
   if [ "$#" -gt 0 ]; then crates=$(printf '%s\n' "${@%% *}" | sort -u); fi
   for p in $crates; do
     # (a crate that an earlier merge of the train does not have yet)
@@ -50,6 +50,11 @@ lib() { # ["<package> <test>"]...
   done
   for p in "$@"; do only+=("(package(${p% *}) & test(=${p#* }))"); done
   if [ "$#" -gt 0 ]; then only=(-E "$(printf '%s|' "${only[@]}" | sed 's/|$//')"); fi
+  # (the node process that some of them start; an earlier merge of the train may not have the script)
+  if [ -x scripts/test-node.sh ]; then
+    node=$(scripts/test-node.sh $crates) || return 1
+    [ -z "$node" ] || export LEADER0_NODE_BIN=$node
+  fi
   # (fsync is a no-op, as in scripts/mutants.sh: these tests wait on the disk half their time, and
   # none can tell)
   cc -shared -fPIC -o "$dir/nosync.so" "$here/mutants-nosync.c" 2> /dev/null || rm -f "$dir/nosync.so"
@@ -130,7 +135,7 @@ main() {
   at "${tips[n]}"
   crates=$(cd "$tree" && git diff --name-only "${tips[0]}" HEAD -- 'crates/*' 'clients/*' | cut -d/ -f1,2 | sort -u |
     while read -r d; do if [ -e "$d/Cargo.toml" ]; then name "$d"; fi; done |
-    { cat; printf 'leader0-cluster\nleader0-node\n'; } | grep -vxE 'leader0-(models|acceptance|acceptance-agents)' | sort -u | paste -sd ' ')
+    { cat; printf 'leader0-cell\nleader0-node\n'; } | grep -vxE 'leader0-(models|acceptance|acceptance-agents)' | sort -u | paste -sd ' ')
   mapfile -t reached < <("$here/acceptance.py" reached "${tips[0]}...${tips[n]}" | sed '/^$/d')
 
   for s in compile lib acceptance; do
@@ -169,10 +174,10 @@ test_() {
   # fail a test; `flaky` fails it the first time
   cat > "$t/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
-echo "$*" >> "$STUB/ran"
+echo "$* node=${LEADER0_NODE_BIN:-}" >> "$STUB/ran"
 has() { grep -rqx "$1" crates; }
 case "$1" in
-  metadata) echo '{"name":"leader0-cluster"},{"name":"leader0-node"},{"name":"leader0-a"}' ;;
+  metadata) echo '{"name":"leader0-cell"},{"name":"leader0-node"},{"name":"leader0-a"}' ;;
   check) if has x && has y; then echo "crates/a/f.rs:1:1: error[E0063]: missing field"; exit 1; fi ;;
   nextest)
     if has full; then echo "io: No space left on device (os error 28)"; echo "        FAIL [   0.1s] (1/2) leader0-a a::t"; exit 100; fi
@@ -190,6 +195,9 @@ if [ "$1" = reached ]; then echo crates/a/a.feature; exit; fi
 echo "scenarios $*" >> "$STUB/ran"
 if grep -rqx bad crates && grep -rqx worse crates; then echo "      Defined: a.feature:3:5"; exit 1; fi
 STUB
+  # (a's tests start a node process)
+  printf '#!/usr/bin/env bash\necho "node for $*" >> "$STUB/ran"\necho /a/node\n' > "$t/w/scripts/test-node.sh"
+  chmod +x "$t/w/scripts/test-node.sh"
   cp "$self" "$here/mutants-nosync.c" "$t/w/scripts/"
   chmod +x "$t/w/scripts/acceptance.py"
   printf 'name = "leader0-a"\n' > "$t/w/crates/a/Cargo.toml"
@@ -212,13 +220,14 @@ STUB
   }
   expect "a train that holds" 0 "train ok 1 2 3" 1 2 3
   grep -q -- '-p leader0-a .*--lib' "$t/ran" || { echo "FAIL the changed crate's tests did not run"; cat "$t/ran"; exit 1; }
+  { grep -q 'node for leader0-a' "$t/ran" && grep -q -- '--lib.*node=/a/node$' "$t/ran"; } || { echo "FAIL its tests' node was not built"; cat "$t/ran"; exit 1; }
   grep -q 'scenarios crates/a/a.feature' "$t/ran" || { echo "FAIL no scenario ran"; exit 1; }
   expect "two that do not compile together" 1 "train broken by 4: compile: crates/a/f.rs:1:1: error[E0063]: missing field" 1 2 3 4 5
   [ "$(grep '^check' "$t/ran" | tail -n 2 | grep -c -- '-p leader0-a --all-targets')" -ge 1 ] || { echo "FAIL the bisection checked the whole workspace"; cat "$t/ran"; exit 1; }
   expect "the same, the other way" 1 "train broken by 2: compile: crates/a/f.rs:1:1: error[E0063]: missing field" 4 1 2 3
   expect "two that fail a test together" 1 "train broken by 6: lib: leader0-a a::t" 5 1 6 3
   # (what is run again is the test that failed, alone)
-  [ "$(tail -n 1 "$t/ran" | grep -v leader0-cluster | grep -c -- '-p leader0-a .*package(leader0-a) & test(=a::t)')" = 1 ] || { echo "FAIL the bisection ran more than the test that failed"; cat "$t/ran"; exit 1; }
+  [ "$(tail -n 1 "$t/ran" | grep -v leader0-cell | grep -c -- '-p leader0-a .*package(leader0-a) & test(=a::t)')" = 1 ] || { echo "FAIL the bisection ran more than the test that failed"; cat "$t/ran"; exit 1; }
   expect "two that fail a scenario together" 1 "train broken by 11: acceptance: crates/a/a.feature" 10 11 1
   expect "a tree older than scripts/acceptance.py" 0 "train ok 1 13" 1 13
   grep -q 'scenarios crates/a/a.feature' "$t/ran" || { echo "FAIL no scenario ran on the older tree"; exit 1; }

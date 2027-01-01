@@ -35,27 +35,28 @@
 ;; node has caught up, never beside the faults that take copies, and the final reads only
 ;; after the catch-up.
 
-(def caught {:passes 5 :fetched 100 :peers 2 :peers-up 2})
-(def catching (assoc caught :fetched 40))
+(def caught {:applied 100 :head 100 :voter true :waits 0 :peers 2 :peers-up 2})
+(def catching (assoc caught :applied 40))
 
-(deftest a-node-has-caught-up-when-a-full-pass-fetched-nothing-with-every-peer-up
-  (is (dn/caught-up? caught (assoc caught :passes 6)))
-  (is (not (dn/caught-up? caught caught)) "no pass ran between the samples")
-  (is (not (dn/caught-up? catching (assoc caught :passes 6))) "it still fetched")
-  (is (not (dn/caught-up? (assoc caught :peers-up 1) (assoc caught :peers-up 1 :passes 6)))
-      "a peer is down: a pass followed fewer than every peer")
+(deftest a-node-has-caught-up-when-it-votes-and-applied-what-the-cell-had
+  (is (dn/caught-up? caught (assoc caught :applied 120 :head 130))
+      "what the cell had at the earlier sample: it goes on taking writes")
+  (is (not (dn/caught-up? caught catching)) "it is behind")
+  (is (not (dn/caught-up? caught (assoc caught :voter false))) "its new disk has no vote yet")
+  (is (not (dn/caught-up? caught (assoc caught :waits 1))) "it waits for its peers' word")
+  (is (not (dn/caught-up? (assoc caught :peers-up 1) (assoc caught :peers-up 1)))
+      "a peer is down: the cell's head may be there")
   (is (not (dn/caught-up? nil caught)) "no earlier sample")
   (is (not (dn/caught-up? caught nil)) "the node does not answer")
-  (is (not (dn/caught-up? (assoc caught :passes 0) (assoc caught :passes 1)))
-      "its first pass: nothing is known to have been followed"))
+  (is (not (dn/caught-up? (assoc caught :head 0) (assoc caught :applied 0)))
+      "no node said what the cell has"))
 
 (deftest metrics-are-read-into-a-sample
   (let [text (str "# TYPE leader0_looked gauge\nleader0_looked 1\n"
-                  "leader0_repair_pass_seconds_count 7\n"
-                  "leader0_repair_fetched_bytes_total{peer=\"1\"} 10\n"
-                  "leader0_repair_fetched_bytes_total{peer=\"2\"} 32\n"
+                  "leader0_applied_entry 7\nleader0_control_rejoining 0\n"
+                  "leader0_waits_for_peers 0\n"
                   "leader0_peer_up{peer=\"1\"} 1\nleader0_peer_up{peer=\"2\"} 1\n")]
-    (is (= {:passes 7 :fetched 42 :peers 2 :peers-up 2} (dn/sample-of text)))
+    (is (= {:applied 7 :voter true :waits 0 :peers 2 :peers-up 2} (dn/sample-of text)))
     (is (= [3 2] ((juxt :peers :peers-up) (dn/sample-of (str text "leader0_peer_up{peer=\"3\"} 0\n")))))
     (is (nil? (dn/sample-of "")) "nothing of a node that said nothing")))
 
@@ -89,12 +90,12 @@
 (deftest no-second-wipe-before-the-first-node-has-caught-up
   (let [{[_ b c d] :ops done :done}
         (wipe-run [:wipe :wipe :wipe :wipe]
-                  ;; (still fetching; a pass that fetched; a pass that fetched nothing)
-                  [catching (assoc caught :passes 6) (assoc caught :passes 7)])
+                  ;; (still behind; behind; has what the cell had)
+                  [catching catching caught])
         wipes (filter (comp #{:wipe} first) done)]
     (is (= :skipped (:wipe (:value b))) "the second asks and the node is still fetching")
-    (is (= :skipped (:wipe (:value c))) "the third: the pass before it fetched")
-    (is (not= :skipped (:wipe (:value d))) "the fourth: a pass fetched nothing")
+    (is (= :skipped (:wipe (:value c))) "the third: still behind")
+    (is (not= :skipped (:wipe (:value d))) "the fourth: it has what the cell had")
     (is (= 2 (count wipes)))))
 
 (deftest a-wiped-node-that-never-answers-is-never-wiped-over
@@ -106,7 +107,7 @@
   (let [done (atom [])
         each (fn [test nodes f] (into {} (map (fn [node] [node (f test node)]) nodes)))
         nem  (:nemesis (dn/wipe-package {:interval 1}))
-        s    (atom [nil catching caught (assoc caught :passes 6)])]
+        s    (atom [nil catching caught])]
     (with-redefs [c/on-nodes (fn ([test f] (each test (:nodes test) f))
                                ([test ns f] (each test ns f)))
                   ddb/wipe!  (fn [_ node] :wiped)
@@ -120,7 +121,7 @@
         (reset! done [])
         (let [op (n/invoke! nem test {:type :info :f :start-wiped})]
           (is (= (map (fn [x] [:start x]) ["n1" "n2" "n3"]) (filter (comp #{:start} first) @done)))
-          (is (< 2 (count (filter (comp #{:sample} first) @done))) "it sampled until the pass")
+          (is (< 2 (count (filter (comp #{:sample} first) @done))) "it sampled until it caught up")
           (is (true? (:caught-up (:value op)))))))))
 
 (deftest a-final-heal-that-never-catches-up-fails-the-test
@@ -155,3 +156,8 @@
                   dn/catch-up-deadline-ms  120000]
       (is (false? (dn/await-caught-up! {} "n1")))
       (is (<= @t 200000) "a few samples, not sixty"))))
+
+;; A cell's members do not change yet: its list cannot be shrunk or grown.
+(deftest no-run-asks-a-cell-to-change-its-members
+  (is (not (contains? dn/all-faults :membership)) "`all` leaves it out")
+  (is (re-find #"members" (str (dn/fault-conflict #{:membership})))))

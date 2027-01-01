@@ -26,7 +26,7 @@ logged durably to its session.
 
 ## Run
 
-Build PostgreSQL 16 and `leader0-node` first (`cargo build --release -p leader0-cluster --bin leader0-node`
+Build PostgreSQL 16 and `leader0-node` first (`cargo build --release -p leader0-cell --bin leader0-node`
 at the repository root), then build the platform:
 
 ```bash

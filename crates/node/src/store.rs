@@ -36,6 +36,7 @@ use crate::smallmap::SmallMap;
 use crate::summary::{Checkpoint, Db, LogSum, StreamSum, encode_checkpoint};
 use crate::timed::Timed;
 use anyhow::Context;
+pub use leader0_export::summary::{Age, Cold, ColdStream};
 use leader0_storage::record::Meta;
 use leader0_storage::{Lsn, Reader};
 #[cfg(all(test, shuttle))]
@@ -91,14 +92,6 @@ struct Rec {
     first: u64,
     e: Entry,
     time: u64,
-}
-
-/// A log's batches in one sealed segment: their sequences lie in `lo..hi`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Cold {
-    pub base: Lsn,
-    pub lo: u64,
-    pub hi: u64,
 }
 
 /// One writer log. Its frontier outlives its batches: once it holds nothing it leaves RAM for a
@@ -457,16 +450,6 @@ impl ManyWake {
     }
 }
 
-/// What the node keeps of its peers' logs and its own boots, with the checkpoint, under a lock
-/// of its own (`Store::peers`): nothing else in the store changes with it.
-#[derive(Default)]
-struct PeerState {
-    /// Repair's position in each peer's log: (its incarnation, the next LSN to ask for).
-    peers: BTreeMap<u32, (u64, u64)>,
-    /// This node's boots, oldest first: (incarnation, where its log ended at the open).
-    boots: Vec<(u64, Lsn)>,
-}
-
 #[derive(Default)]
 struct StreamLog {
     /// The stream's writer logs.
@@ -547,23 +530,6 @@ pub struct News {
     behind: Vec<LogId>,
 }
 
-/// A stream's batches still retained in one absorbed segment.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ColdStream {
-    pub end: Lsn,
-    pub batches: u64,
-    pub events: u64,
-    pub bytes: u64,
-    pub max_time: u64,
-    /// At most the age of its oldest batch (exact when absorbed).
-    pub min: Age,
-}
-
-/// The order a stream trims in, oldest first: (append time, first sequence, LSN). A copy forward
-/// keeps its time and sequence; append times tie (milliseconds), and the sequence then keeps a
-/// log's batches in order where the copy's later LSN would not. The LSN only orders other logs.
-pub type Age = (u64, u64, Lsn);
-
 /// A stream's own floors: its retention's, the epoch it is deleted below, and the LSN it was
 /// given up below (`StreamLog`).
 type Floors = (Age, u64, Lsn);
@@ -641,7 +607,7 @@ pub enum Reserve {
 
 /// A reader's position in a stream, valid on every node: per writer log, the next sequence to
 /// read. A log missing from it is read from its start, or not at all under a fold (`position`).
-pub use frontier::Unread;
+pub use leader0_export::pass::Unread;
 pub use leader0_wire::cursor::{
     Cursor, Ends, FOLDED, cursor_from_wire, cursor_to_wire, now_ms, position,
 };
@@ -662,21 +628,6 @@ fn read_run(r: &Reader, id: &LogId, base: Lsn) -> Res<Vec<leader0_storage::Entry
 
 /// Retained (batches, events, bytes).
 type Totals = (u64, u64, u64);
-
-/// Boots a node keeps: a follower of an older one follows its log from the start again.
-const BOOTS: usize = 64;
-
-/// Where a peer that followed this node's log up to `from` in the boot `theirs` goes on from,
-/// given its `boots` (oldest first; the last is this one): no later than where the log ended at
-/// the open of any boot after `theirs` (a crash may have lost an unsynced tail, and other
-/// records were logged at those LSNs since); from the start for a boot it no longer knows
-/// (the Inventory model in crates/models/src/mesh_a.rs: one boot back is not enough, `MC_inventory_lastboot`).
-pub fn rejoin(from: Lsn, theirs: u64, boots: &[(u64, Lsn)]) -> Lsn {
-    match boots.iter().rposition(|b| b.0 == theirs) {
-        Some(i) => boots[i + 1..].iter().fold(from, |m, b| m.min(b.1)),
-        None => 0,
-    }
-}
 
 /// While the log is replayed (`Store::replay`, a local of it): the absorbed segments' runs a
 /// batch that is not clear of its log was checked against (`Inner::replay_overlap`), by (log,
@@ -973,76 +924,7 @@ pub struct HotStats {
     pub evictions: u64,
 }
 
-/// Where a start's recovery is: its phase and how far that is, for the node's log and its
-/// health endpoints (docs/ARCHITECTURE.md, "Recovery").
-#[derive(Default)]
-pub struct Recovery {
-    /// The phase the recovery is in: its name, what it counts, and when it began.
-    phase: Mutex<Option<(&'static str, &'static str, std::time::Instant)>>,
-    /// How far the phase is, and its end (`Log::open` counts its segments here itself).
-    pub steps: Arc<leader0_storage::Progress>,
-}
-
-impl Recovery {
-    /// Begins a phase of `total` steps (each one `unit`); the phase before it is done.
-    pub fn phase(&self, phase: &'static str, unit: &'static str, total: u64) {
-        self.done();
-        // under the lock the readers hold: none sees one phase's position with another's end
-        let mut at = self.phase.lock();
-        self.steps.done.store(0, Relaxed);
-        self.steps.total.store(total, Relaxed);
-        *at = Some((phase, unit, crate::clock::now()));
-    }
-
-    /// The phase the recovery is in, with how far it is and its end, read together.
-    fn read(&self) -> Option<(&'static str, &'static str, std::time::Instant, u64, u64)> {
-        let at = self.phase.lock();
-        let (phase, unit, began) = (*at)?;
-        let (done, total) = (
-            self.steps.done.load(Relaxed),
-            self.steps.total.load(Relaxed),
-        );
-        Some((phase, unit, began, done, total))
-    }
-
-    /// The phase is `done` steps far.
-    pub fn at(&self, done: u64) {
-        self.steps.done.store(done, Relaxed);
-    }
-
-    /// Ends the phase the recovery is in, with a line of what it took.
-    pub fn done(&self) {
-        if let Some((phase, unit, began)) = self.phase.lock().take() {
-            let (steps, ms) = (
-                self.steps.done.load(Relaxed),
-                crate::clock::elapsed(began).as_millis(),
-            );
-            tracing::info!(phase, steps, unit, ms = ms as u64, "recovered");
-        }
-    }
-
-    /// Where the recovery is ("index replay: 1200 of 5000 records"); None: in no phase.
-    pub fn status(&self) -> Option<String> {
-        let (phase, unit, _, done, total) = self.read()?;
-        Some(format!("{phase}: {done} of {total} {unit}"))
-    }
-
-    /// A line of where the recovery is, with its rate since the line before (`last`: that
-    /// line's phase, position and time) or since the phase began.
-    pub fn log(&self, last: &mut Option<(&'static str, u64, std::time::Instant)>) {
-        let Some((phase, unit, began, done, total)) = self.read() else {
-            return;
-        };
-        let now = crate::clock::now();
-        let (d0, t0) = match *last {
-            Some((p, d, t)) if p == phase => (d, t),
-            _ => (0, began),
-        };
-        let per_s = done.saturating_sub(d0) as f64 / (now - t0).as_secs_f64().max(1e-9);
-        tracing::info!(phase, done, total, unit, per_s = per_s as u64, "recovering");
-        *last = Some((phase, done, now));
-    }
-}
+pub use leader0_export::recovery::Recovery;
 
 /// A checkpoint taken under the store's lock, to be written once the log has synced what it
 /// covers (`Store::end_checkpoint`).
@@ -1155,8 +1037,6 @@ type TailPick = (Lsn, LogId, u64, u64);
 
 pub struct Store {
     inner: Timed<Inner>,
-    /// Taken alone, or after `inner` (a checkpoint), never before it.
-    peers: Mutex<PeerState>,
     /// Taken alone, or after `inner` (a wake-up), never before it.
     watchers: Mutex<Watchers>,
     reader: Reader,
@@ -1571,12 +1451,6 @@ mod model_log_index;
 #[cfg(test)]
 mod tests;
 
-/// Model-based test: random reserves (retries, overlaps, conflicting contents), durable marks
-/// and failures against a reference model of the per-node rules the Replication model in crates/models/src/mesh_a.rs
-/// assumes (identity, overlap = conflict, durable-only visibility) and of frontier arithmetic.
-#[cfg(test)]
-mod props_rejoin;
-
 #[cfg(test)]
 mod props_ooo;
 
@@ -1621,9 +1495,6 @@ mod model_late;
 
 #[cfg(test)]
 mod props_expired;
-
-#[cfg(test)]
-mod props_progress;
 
 #[cfg(test)]
 mod model_list;
@@ -1677,12 +1548,6 @@ mod props_unsure;
 
 #[cfg(test)]
 mod props_damage;
-
-/// Model test of what the store keeps of its peers' logs and its own boots (`PeerState`, under
-/// a lock of its own): after every step it agrees with a reference, and a restart from a
-/// checkpoint taken at any step finds what the reference held then.
-#[cfg(test)]
-mod model_peers;
 
 #[cfg(test)]
 mod model_news;

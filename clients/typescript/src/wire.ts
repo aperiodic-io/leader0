@@ -1,5 +1,4 @@
-// Leader0's native wire formats (leader0's crates/wire/src/proto.rs; the Go SDK's wire.go, the
-// C client's wire.c):
+// Leader0's native wire formats (leader0's crates/wire/src/proto.rs; the Go SDK's wire.go):
 //
 //   frame := u32 len | u8 kind | u64 req_id | body           (len covers kind..body)
 //   batch := "PCB4" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
@@ -43,8 +42,8 @@ export const K = {
 } as const;
 
 /** The peer protocol this client speaks, and the oldest it takes (the Go SDK's, wire.go). */
-export const PEER_PROTOCOL = 18;
-export const OLDEST_PEER_PROTOCOL = 18;
+export const PEER_PROTOCOL = 19;
+export const OLDEST_PEER_PROTOCOL = 19;
 export const MAX_FRAME_BYTES = 16 << 20;
 export const MAX_BATCH_BYTES = 8 << 20;
 export const MAX_EVENTS = 65536;
@@ -108,18 +107,16 @@ export function frameHeader(h: Uint8Array): { kind: number; id: number; bodyLen:
   return { kind: h[4], id: Number(v.getBigUint64(5, true)), bodyLen: n - 9 };
 }
 
-/** Set in the first byte of an ack that names its nodes by id (peer protocol 12); the rest of that byte is its status. */
+/** Set in the first byte of an ack, which names its nodes by id (peer protocol 12); the rest of that byte is its status. */
 export const ACK_BY_ID = 0x80;
 
 /**
  * The length of the ack `b` begins with, or -1 if it begins with none (the node's `ack_len`): u8
- * status | u8 copies, then from a node before peer protocol 12 a bit for each node below 32 and
- * the batch's CRC (10 bytes in all), else the CRC, a u16 count and as many u32 node ids, in
+ * ACK_BY_ID | status, u8 copies, the batch's CRC, a u16 count and as many u32 node ids, in
  * ascending order.
  */
 export function ackLen(b: Uint8Array): number {
-  if (b.length < 8 || (b[0] & ~ACK_BY_ID) > 4) return -1;
-  if ((b[0] & ACK_BY_ID) === 0) return b.length >= 10 ? 10 : -1;
+  if (b.length < 8 || (b[0] & ACK_BY_ID) === 0 || (b[0] & ~ACK_BY_ID) > 4) return -1;
   const v = view(b);
   const end = 8 + 4 * v.getUint16(6, true);
   if (end > b.length) return -1;
@@ -127,7 +124,7 @@ export function ackLen(b: Uint8Array): number {
   return end;
 }
 
-/** An AppendMany's answer split into its n acks, of either layout, refused unless one for each. */
+/** An AppendMany's answer split into its n acks, refused unless one for each. */
 export function splitAcks(body: Uint8Array, n: number): Uint8Array[] {
   const acks: Uint8Array[] = [];
   let rest = body;

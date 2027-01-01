@@ -81,14 +81,14 @@ func TestPropsEveryAppendIsAnsweredOnceInWriterOrder(t *testing.T) {
 			fate, d := nr.IntN(40), time.Duration(nr.IntN(2000))*time.Microsecond
 			rmu.Unlock()
 			time.Sleep(d)
-			acks := bytes.Repeat([]byte{0, 1, 0, 0, 0, 0, 0, 0, 0, 0}, len(parts))
+			acks := bytes.Repeat([]byte{ackByID, 1, 0, 0, 0, 0, 0, 0}, len(parts))
 			switch fate {
 			case 0:
 				return 0, nil, false
 			case 1:
 				return kindError, []byte("no"), true
 			case 2:
-				return kindAck, acks[10:], true
+				return kindAck, acks[8:], true
 			}
 			return kindAck, acks, true
 		})

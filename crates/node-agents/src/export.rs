@@ -7,13 +7,12 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use leader0_node::addon::Addon;
 use leader0_node::export::{
-    Action, Add, Column, ExportConfig, ExportKind, Exporter, File, KeyConfig, Kind, Layout,
+    Action, Add, Column, ExportConfig, ExportKind, Exporter, File, Host, KeyConfig, Kind, Layout,
     Message, Part, Remove, Row, Source, State, Table, Val, encode, of_the_file, un_uri, unreadable,
     uri,
 };
-use leader0_node::node::{LocalNode, StreamConfig};
+use leader0_node::node::StreamConfig;
 use leader0_node::obj::Bucket;
 use leader0_node::proto::{Batch, Event, LogId};
 use leader0_wire_agents::extents::Readers;
@@ -94,9 +93,9 @@ impl leader0_node::export::Ext for Traces {
     async fn open(x: &X, st: &mut St) -> Result<()> {
         open(x, st).await
     }
-    async fn commit<A: Addon>(
+    async fn commit<H: Host>(
         x: &X,
-        node: &LocalNode<A>,
+        node: &H,
         st: &mut St,
         parts: &[(Part, Vec<Row>)],
         removes: &[String],
@@ -109,10 +108,10 @@ impl leader0_node::export::Ext for Traces {
         let topics = std::mem::take(&mut st.side.topics);
         messages_moved(x, &mut st.side, &topics, false).await
     }
-    fn due<A: Addon>(x: &X, node: &LocalNode<A>, st: &St, now: u64) -> bool {
+    fn due<H: Host>(x: &X, node: &H, st: &St, now: u64) -> bool {
         (st.side.mtable.as_ref()).is_some_and(|t| !gone(x, node, t, now).is_empty())
     }
-    async fn tidy<A: Addon>(x: &X, node: &LocalNode<A>, st: &mut St, now: u64) -> Result<()> {
+    async fn tidy<H: Host>(x: &X, node: &H, st: &mut St, now: u64) -> Result<()> {
         tidy(x, node, &mut st.side, now).await
     }
 }
@@ -146,7 +145,7 @@ pub fn take(a: &str, doc: &serde_json::Value) -> Option<serde_json::Value> {
 
 /// Whether a stored event is a trace-codec event's first chunk, as the gateway writes each
 /// event of a stream not raw: a whole or first chunk's tag, the codec's version, its `back` (a
-/// varint), then a zstd frame's magic (`leader0_codec`'s layout).
+/// varint), then a zstd frame's magic (`leader0_wire::codec`'s layout).
 pub fn encoded(p: &[u8]) -> bool {
     use leader0_node::chunks::{FIRST, WHOLE};
     let head = matches!(p, [WHOLE | FIRST, v, ..] if *v == leader0_wire_agents::extents::VERSION);
@@ -467,7 +466,7 @@ fn both(a: Epochs, b: Epochs) -> Epochs {
 /// The messages files a commit removes: those of deleted or expired spans, and those that spans
 /// of both sides of a delete named (the ExportCompact model's `msg_repair`), for what deleted
 /// ones alone named. What surviving spans name of them is written again (`carried`).
-fn gone<A: Addon>(x: &X, node: &LocalNode<A>, table: &Table, now: u64) -> Vec<String> {
+fn gone<H: Host>(x: &X, node: &H, table: &Table, now: u64) -> Vec<String> {
     let mut out = x.follow(node, table, now);
     let mixed = x.mixed(table, |topic| x.own_floor(node, topic));
     out.extend(mixed.into_iter().map(|f| f.0));
@@ -482,9 +481,9 @@ fn gone<A: Addon>(x: &X, node: &LocalNode<A>, table: &Table, now: u64) -> Vec<St
 /// written again by the commit that removes them (the ExportCompact model's `carry`: a delete
 /// below some spans of a stream only, or a file expiring before a later span of its day, left
 /// a hash naming nothing).
-async fn carried<A: Addon>(
+async fn carried<H: Host>(
     x: &X,
-    node: &LocalNode<A>,
+    node: &H,
     st: &St,
     (mp, files): (&Part, &[String]),
     spans_removes: &[String],
@@ -503,7 +502,7 @@ async fn carried<A: Addon>(
         .collect();
     let layout = cfg.layout();
     let floor = x.floor(node, &mp.topic);
-    let keep = node.class(&mp.topic).and_then(|c| c.1.remote_retention_ms);
+    let keep = node.keeps_ms(&mp.topic);
     for (path, f) in (table.files.iter()).filter(|(p, _)| !spans_removes.contains(p)) {
         let part = Part::of_path(path, &layout).map_err(anyhow::Error::msg)?;
         if part.topic != mp.topic || part.dt != mp.dt {
@@ -547,9 +546,9 @@ async fn read_messages(x: &X, prefix: &Path, path: &str, size: u64) -> Result<Ve
 /// Refused, the versions missed are read, and if one touched a partition of these topics, or
 /// of what is carried, the
 /// pass goes (the ExportCompact model's `topic_check`): what it chose may be there now.
-pub async fn commit_messages<A: Addon>(
+pub async fn commit_messages<H: Host>(
     x: &X,
-    node: &LocalNode<A>,
+    node: &H,
     st: &mut St,
     parts: &[(Part, Vec<Row>)],
     spans_removes: &[String],
@@ -643,7 +642,7 @@ pub async fn commit_messages<A: Addon>(
         let name = format!(
             "{}/{min}-{max}-{}-{v}_{n}-{r:016x}.parquet",
             mp.dir(),
-            node.cfg.id
+            node.id()
         );
         let size = bytes.len() as u64;
         x.put_object(&X::at(&side.mprefix, &name)?, bytes.into(), PutMode::Create)
@@ -734,7 +733,7 @@ async fn known(
 
 /// A pass's end (`Ext::tidy`): the messages table compacted, a partition's hashes unwritten
 /// for a day let go, and its removed files purged.
-pub async fn tidy<A: Addon>(x: &X, node: &LocalNode<A>, side: &mut Scope, now: u64) -> Result<()> {
+pub async fn tidy<H: Host>(x: &X, node: &H, side: &mut Scope, now: u64) -> Result<()> {
     compact(x, node, side, now).await?;
     side.known
         .retain(|_, (t, _)| t.saturating_add(DAY_MS) > now);
@@ -744,12 +743,7 @@ pub async fn tidy<A: Addon>(x: &X, node: &LocalNode<A>, side: &mut Scope, now: u
 /// The messages table's compaction (E5, the ExportCompact model), as the spans' (`Exporter::
 /// compact`): a messages file of deleted or expired spans alone is the removing commit's, which
 /// writes again what surviving spans name: `merge` drops a merge that holds one (`carry`).
-pub async fn compact<A: Addon>(
-    x: &X,
-    node: &LocalNode<A>,
-    side: &mut Scope,
-    now: u64,
-) -> Result<()> {
+pub async fn compact<H: Host>(x: &X, node: &H, side: &mut Scope, now: u64) -> Result<()> {
     let table = side.mtable.as_ref().context("no table")?;
     for (dir, picked) in x.picks(table) {
         merge(x, node, side, &dir, picked, now).await?;
@@ -758,9 +752,9 @@ pub async fn compact<A: Addon>(
 }
 
 /// One compaction of the messages table: `picked`, files of the partition at `dir`, merged.
-pub async fn merge<A: Addon>(
+pub async fn merge<H: Host>(
     x: &X,
-    node: &LocalNode<A>,
+    node: &H,
     side: &mut Scope,
     dir: &str,
     picked: Vec<(String, File)>,
@@ -768,7 +762,7 @@ pub async fn merge<A: Addon>(
 ) -> Result<()> {
     let topic = picked[0].1.topic.clone();
     let floor = x.floor(node, &topic);
-    let keep = node.class(&topic).and_then(|c| c.1.remote_retention_ms);
+    let keep = node.keeps_ms(&topic);
     let live = |accept: u64| keep.is_none_or(|k| accept.saturating_add(k) >= now);
     let prefix = side.mprefix.clone();
     let (mut accept, mut epochs, mut msgs) = (0, NONE, vec![]);
@@ -817,7 +811,7 @@ pub async fn merge<A: Addon>(
         .collect();
     if let (Some(min), Some(max)) = (min, max) {
         let dir = un_uri(dir).map_err(anyhow::Error::msg)?;
-        let name = format!("{dir}/{min}-{max}-{}-{v}_c-{r:016x}.parquet", node.cfg.id);
+        let name = format!("{dir}/{min}-{max}-{}-{v}_c-{r:016x}.parquet", node.id());
         let size = bytes.len() as u64;
         x.put_object(&X::at(&prefix, &name)?, bytes.into(), PutMode::Create)
             .await?;

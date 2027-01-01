@@ -30,8 +30,8 @@ url = "2"
 # (a paused clock)
 tokio = { version = "1", features = ["full", "test-util"] }
 bytes = "1"
-leader0-gateway = { path = "../gateway", features = ["testkit"] }
-leader0-node = { path = "../node", default-features = false, features = ["test-util"] }
+# (a node process for the tests: they link none)
+leader0-testkit = { path = "../testkit" }
 proptest = "1"
 tempfile = "3"
 hyper = { version = "1", features = ["server", "http1"] }

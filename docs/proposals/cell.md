@@ -4,7 +4,8 @@ Status: decided, December 2026, if the engine passes what the [switch](#the-swit
 is in this repository unless it says so. Main keeps shipping today's engine until then. What changes
 for a user then is [below](#what-the-switch-release-says).
 
-Words used here. The **mesh** is today's engine (`crates/cluster` and the store in `crates/node`):
+Words used here. The **mesh** is the engine of releases up to 0.10 (`crates/cluster`, deleted now,
+and the store in `crates/node`):
 any node takes a write, and nodes settle afterwards what each of them holds. A **cell** is a
 cluster of one or three nodes that keeps one log, ordered by Raft. The **switch** is the pull
 request that makes `leader0-node` run a cell.
@@ -17,10 +18,11 @@ request that makes `leader0-node` run a cell.
 2. **The engine arrives beside the mesh and is not shipped.** It is a crate that no released binary
    links, one piece a pull request, each with its tests, models and proofs.
 3. **One pull request switches the binary**, and one release carries it. Then the mesh is deleted.
+   Both are done in this repository.
 4. **Three promises end for good**: more than three nodes in a cluster, writes that go on with no
    pause when a node dies, and a number of copies for each stream.
-5. **No data is converted.** An old data directory is refused by name, and data moves with
-   `leader0-node copy` from the old cluster to a new one beside it.
+5. **No data is converted.** An old data directory is refused by name. `copy` into a cell is
+   dropped: it will not be built.
 
 ## Why
 
@@ -70,14 +72,12 @@ step take from where.
 | | What is bound to the mesh's store, written for the cell: retention by class, suspension, metrics, the archive, dedup by key, backup, the receiving end of `copy` | written beside the old, which step 5 deletes |
 | **2. The hooks** | What a build may add to the control plane (`control::Tenancy`) becomes operations of the one log, applied through a hook of the cell. This repository's build adds none | written in `crates/cell`; `control.rs` stays until step 5 |
 | **3. The switch** | `leader0-node` is the cell: the binary, what it refuses, the scenarios whose promise changes, the README and [ARCHITECTURE.md](../ARCHITECTURE.md), in one | the binary's name |
-| **4. One binary** | PRs 11 to 13 and 16 to 18 of one-node-binary.md, on the cell | the agents' features and `leader0-node-single` off the mesh's store |
-| **5. The deletion** | `crates/cluster`; the mesh's store, owners and serving in `crates/node`; their models; the requests that only mesh nodes send; openraft and redb | deletions only |
+| **4. One binary** | PRs 11 to 13 and 16 to 18 of one-node-binary.md, and the agents' features on a cell | `leader0-node-single` off the store of releases up to 0.10 |
+| **5. The deletion** | `crates/cluster`, the clustered agents' build, the mesh's models, openraft. Done, before step 4. The cluster's hooks in `crates/node` (`node::ext`) and the peer requests they served went after. redb stays: the one-node binary's database | deletions only |
 
 PRs 11 to 13 and 16 to 18 of one-node-binary.md (extents, forks and event reads in every build, the
-traces reader, `serve --single`) **wait for the switch**, since they would be written once for the
-mesh and again for the cell. Until they are done, `leader0-node-single` and the agents' builds stay
-on the store of today, so the deletion comes after them. It also waits until the release of the
-switch has run long enough to trust.
+traces reader, `serve --single`) are not done. `leader0-node-single` and its agents' build stay on
+the store of releases up to 0.10, and [the agents' features run on one node](#not-built-yet).
 
 A piece that other pieces depend on goes first, and one whose format is still changing waits until
 it stops: a file or a message has a version from the pull request that brings it.
@@ -139,33 +139,43 @@ To go in its notes, in these words or plainer ones:
 - **Every stream has an age limit.** A config that leaves a stream without one is refused by name.
 - **Settings of the mesh are refused by name**, each with what to do instead.
 - **An old data directory is refused by name**, and nothing in it is changed: the message says that
-  it is of an earlier release and names `copy`. An old node refuses a new directory by name too, and
+  it is of an earlier release and to keep the 0.10 cluster. An old node refuses a new directory by name too, and
   nodes of the two engines refuse each other.
 - **The whole cluster is stopped to upgrade it**, for this release and each after it before 1.0.
 - **What is not in it yet** is listed, and a config that asks for it is refused by name.
 
 ### Moving the data
 
-With both clusters running, the steps of
-[Copying a prefix into another cluster](../ARCHITECTURE.md#copying-a-prefix-into-another-cluster):
+Dropped: nothing copies a 0.10 cluster's streams into a cell, and nothing will. There is no data
+of an earlier release to move. A cluster of more than three nodes will need several cells.
 
-1. Start a new cluster beside the old one: on the same machines with other ports, if the disks hold
-   both.
-2. `suspend --reads --token T` the prefix in the new cluster, so that nobody uses it half copied.
-   Then `leader0-node copy --token T` it while its clients still write to the old one. Repeat the
-   copy until little is left.
-3. `suspend` the prefix's writes in the old cluster, `copy --token T` once more, and
-   `resume --token T` it in the new one. Point the clients there.
-4. Keep the old cluster suspended until satisfied. Going back is free until clients write to the new
-   one; there is no copy back.
+## Not built yet
 
-A cluster of more than three nodes needs several new ones: choose which prefixes go to which, and
-copy each.
+The cell does not have these. A config that asks for one of the settings named is refused by name,
+saying it is not built yet or dropped (`crates/cell/src/config.rs`), and so is one of the
+releases before's mesh and one that is no setting at all; the two settings of the object store's
+packs alone are read and do nothing. A restore from the archive is built.
 
-Writes stop for the last copy alone. How long that takes will be measured and printed with the
-steps. A copy leaves behind the dedup window, and the values of a compacted stream that only its
-snapshot still holds; the notes say so. The mesh's last release has to have `copy` and the check of
-peers in step 0, and its notes say that it is the last.
+- **Compacted streams (`compacted`, `compacted_stream_bytes_max`): dropped, not before 1.0.** A stream cannot keep the newest value of each key: it is kept by age and size alone. They come back, if ever, on the cell, with their model first. Scenarios removed: "A compacted stream at its cap refuses a new key and takes an overwrite of no more bytes"; "A stream past a cap lowered across a restart still serves its values, and only growth is refused"; "The newest values of a stream too large for one answer say to read it from a consumer"; "A consumer reads every put of a compacted stream's key, on a node with a dedup window"; "The archive holds every put of a compacted stream's key, and a restore gives back the newest"; "Dedup ids on many streams, a compacted stream of many keys, many reader groups"; "The newest values hold a put that node <node> missed"; "A value deleted while node <node> was down does not come back"; "A node that refuses a damaged compacted snapshot is recovered from its peers, as the runbook says".
+- **Write caching (`flush_delay_ms`).** Until it is back every append waits for a disk sync: no lower latency is to be had by giving that up. Scenarios removed: "With write caching, a subscriber that stops reading while 900 batches are written gets each of them once and in order when it reads again"; "With write caching, what a node acknowledged and lost in a power cut is still on its peers"; "With write caching, two nodes that lose power at the same moment lose nothing the third still holds"; "With write caching, a node back from a power cut tells no reader that it has all of a stream until it followed its peers"; "With write caching and one copy, a power cut loses batches the node acknowledged"; "A node that lost power under write caching starts though its operator has turned write caching off"; "Damage followed by later data stops the node, though its operator has turned write caching on"; "Appends are answered within seconds while a capped log rolls and retention copies forward"; "A write-caching node whose config does not name the spare fill writes no spare of zeros and keeps acknowledging across rolls"; "A node whose fsync fails while a client holds its drain exits 70 at the deadline". They come back with the feature.
+- **The agents' features on more than one node** (context extents, forks, the extents event read, the traces export: `leader0-node-single-agents` alone). `leader0-node` has none of them and refuses their settings and requests by name. Until they are back an operator who needs them runs one node, and loses what the other two give: writes and reads stop while it is down, and a lost disk takes what the object store's archive does not have yet. Scenarios removed: the agents' scenarios of several nodes; those of the Kafka listener and of the Claude Agent SDK and LangGraph stores run on one node.
+- **A one-node file backup and its restore (`backup`): dropped.** The cell's archive covers it: an object store, a directory (`file:///dir`) included, and `leader0-node restore` from it. `leader0-node backup` is refused by name. Scenarios removed: "The operator backs up a stopped Community node, wipes it, and restores it: every acknowledged event and the saved positions come back"; "A restore killed in the middle leaves a node that refuses to start until the restore is run again, which finishes it"; "A restore killed in the middle and run again with another backup file of the same length is refused, and finishes with its own file's streams alone"; "A backup file <how> is refused, and the node is left empty"; "The operator backs up a stopped node that has an object store: the file holds its disk, and says the store is not in it". The archive's own scenarios (`archive.feature`) hold a restore's promise.
+- **Fair group filling between prefixes.** Until it is back one busy prefix can make a small writer under another wait behind its backlog. Scenarios removed: "A small writer is acknowledged ahead of a neighbour's backlog of several groups". They come back with the feature.
+- **A bound on when deleted bytes leave the disk and the store (`delete_within_ms`, and a store's retention).** Until it is back there is no promise when deleted or expired bytes are gone from the disk or the store, and the store is told of neither a delete nor retention. Near a full disk a delete frees no room soon: it waits for the log's oldest segments to go. Scenarios removed: "A delete's rewrite of old batches past a dedup key's hides it from no restart within the window"; "A delete reaches the store as a mark, and the packs are rid of the deleted stream's bytes"; "Retention reaches the store as a mark, and the packs are rid of what it dropped"; "Writes are refused near a full disk, taken again once a delete frees room, and nothing acknowledged is lost". They come back with the feature.
+- **A key for each node (`node_key`, `require_node_keys`).** Until it is back nodes are told apart by the shared peer token alone: one node cannot be shut out without changing it on all. Scenarios removed: "A node whose key the operator takes out of the list is refused by the others, which go on". They come back with the feature.
+- **Tiered streams (`tier`, `remote_retention_ms`).** Until they are back no stream can keep history in the object store that has left the disk, and be read from there. Scenarios removed: "A tiered stream read from the start after its age limit on the node is served whole from the store, and listed"; "A tiered stream's writer goes on past the age limit while what is past it leaves the disk, through kills, and a cursor reads it all back"; "A tiered stream reads whole across a compaction of its pack, the node killed, and the node replaced empty"; "With the store unreachable a tiered stream stays on the node, and a mirrored one goes by its age limit"; "Restarted with the store unreachable, a node reads a tiered stream it holds from its disk"; "With the store unreachable a tiered stream's delete is refused, to be tried again, and a mirrored one's goes through"; "A tiered stream kept in the store for a time loses its oldest batches there, and a read says where it begins". They come back with the feature.
+- **A busy stream's own packs and a limit on uploads (`split_stream_bytes`, `upload_bytes_per_sec`).** Until they are back a busy stream shares its packs with the others, and uploads cannot be slowed to spare appends. Scenarios removed: "A busy stream's batches go to packs of its own, so its age limit leaves the other streams' packs as they were, and they read whole"; "With an upload limit, appends keep their latency while a backlog uploads, and the node says its uploads waited". They come back with the feature.
+- **Moving a tenant from one cell to another.** The mover is built (`crates/cell/src/mover.rs`, the model `CellMove`), and no command runs it. Until it is, a cell's tenants stay in it: more capacity is a new cell for new tenants. Nor does a cell take a node out for good or a fourth node: it is of the nodes its configs name, one or three (`leader0-node voters` and `place` are refused by name; docs/runbooks/replace-a-node.md).
+- **What a group's reader missed, in its position.** Until it is back a commit keeps the group's cursor and not the events its reader says it jumped past, so a group that goes on elsewhere does not learn of them. The Go suite no longer asserts it of a real node.
+- **A panicking append failing alone.** A panic in a read's job fails that read (`node::caught`) and the node goes on; a panic on the log's thread aborts the node (`panics`), which restarts whole. An append that panics in the node's loop ends the node (exit status 101) too: one bad append takes it down, and what it acknowledged is held when it comes back (`panic.feature`).
+- **Idle streams leaving memory (`dormant_after_ms`, `hot_streams_bytes`).** Until it is back the node's memory grows with every stream that was ever written, idle or not. Scenarios removed: "Streams that come faster than their segment fills leave RAM all the same".
+- **A bound on what retention copies forward (`copy_ratio`): dropped.** A cell copies nothing forward in its log: what streams keep past the cap is in a file of its own (`old-N`), at most half the cap. Scenarios removed: "A node says at its start that its streams retain most of its cap"; "A node told to bound its copies copies forward no more than it takes in"; "A node whose class of streams retains more than its copies allow says so when it first cuts one"; "A node whose streams retain more than its copies allow cuts them, with no copy_ratio set".
+- **Some metrics (appends per token prefix, index entries in memory, what appends waited for, peer links).** Until they are back an operator cannot see which tenant sends the traffic, what the index takes, what held up an append, or whether a peer's link is up. Scenarios removed: "A tenant's traffic is counted under its prefix, and no token is in the metrics"; "A node counts what its index holds in RAM"; "A node says what its appends waited for and who held it up"; "A node closes its idle connections to its peers, says they are up, and opens them again for an append".
+
+## Known limits
+
+- **An event sent again under its dedup key just after a new leader took over may be stored twice**; a consumer of the SDK still delivers it once.
+- **A cell does not check its log's batch formats at its start.** A batch of another format is stored and served as it is, and every SDK's decoder refuses it, naming the format (`formats.feature`).
 
 ## Not decided here
 

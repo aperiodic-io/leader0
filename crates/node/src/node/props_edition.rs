@@ -593,8 +593,8 @@ async fn a_rebuild_that_finds_owner_batches_and_no_copies_is_refused() {
         LocalNode::start(community(d.path())).await.err().unwrap()
     );
     assert!(e.contains("owned") && e.contains("streams.redb"), "{e}");
-    // (a rebuild beside an owned.redb, the fences of a node before streams.redb 11: refused
-    // too, naming it, and kept; this release carries none)
+    // (a rebuild beside an owned.redb, the fences of a release before: refused too, naming
+    // it, and kept; this release carries none)
     tokio::time::sleep(Duration::from_millis(50)).await;
     let _ = std::fs::remove_file(d.path().join("n/streams.redb"));
     let old = redb::Database::create(d.path().join("n/owned.redb")).unwrap();
@@ -612,7 +612,7 @@ async fn a_rebuild_that_finds_owner_batches_and_no_copies_is_refused() {
         LocalNode::start(community(d.path())).await.err().unwrap()
     );
     assert!(
-        e.contains("owned.redb") && e.contains("release before this one"),
+        e.contains("owned.redb") && e.contains("start on an empty data directory"),
         "{e}"
     );
     assert!(d.path().join("n/owned.redb").exists());
@@ -1715,31 +1715,6 @@ async fn a_batch_a_node_never_held_below_what_retention_took_is_not_held() {
         .await,
         (1, None)
     );
-}
-
-proptest::proptest! {
-    /// Why: a config that does not say how many copies takes one rule in both editions, the
-    /// lesser of three and the nodes it names (itself and its peers): a lone node could never
-    /// meet three, a cluster of two never five. One that says takes what it says, and the
-    /// rest of the file reads as it would.
-    #[test]
-    fn a_config_without_copies_takes_the_lesser_of_three_and_its_nodes(
-        peers in 0usize..=5,
-        copies in proptest::option::of(1u8..=5),
-    ) {
-        let mut v = serde_json::json!({"id": 0, "domain": "a", "data_dir": "/x",
-            "token": "t", "listen_tcp": null, "segment_size": 4096,
-            "peers": (1..=peers).map(|i| serde_json::json!({"id": i, "domain": "b",
-                "addr": format!("tcp://127.0.0.1:{}", 9000 + i)})).collect::<Vec<_>>()});
-        if let Some(n) = copies {
-            v["target_copies"] = n.into();
-        }
-        let c = NodeConfig::parse(&serde_json::to_vec(&v).unwrap()).unwrap();
-        let want = copies.unwrap_or((peers + 1).min(3) as u8);
-        proptest::prop_assert_eq!((c.target_copies, c.segment_size), (want, 4096));
-        let damaged = NodeConfig::parse(b"{not json");
-        proptest::prop_assert!(damaged.is_err());
-    }
 }
 
 #[test]

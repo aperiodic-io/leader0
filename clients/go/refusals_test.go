@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +38,7 @@ var refusal = fmt.Errorf("%w (status 2)", ErrRefused)
 // again in its place, the oldest still, and no ack after it is told before it settles.
 func TestAnUnknownOutcomeIsSentAgainInItsPlaceAndNoAckAfterItIsTold(t *testing.T) {
 	p, _ := inFlight(t, 0)
+	p.cl.links[0].addr, _ = frameServer(t, func(byte, []byte) (byte, []byte, bool) { return 0, nil, false })
 	p.cl.AppendDeadline = 50 * time.Millisecond
 	p.put(context.Background(), nil, []byte{0}, p.log.Epoch)
 	younger := make(chan error, 1)
@@ -59,7 +61,7 @@ func TestAnUnknownOutcomeIsSentAgainInItsPlaceAndNoAckAfterItIsTold(t *testing.T
 func TestADuplicateIsAStoredBatch(t *testing.T) {
 	for _, before := range []bool{false, true} {
 		tr := &tries{attempt: 2, unknown: before}
-		done, err := tr.settle(frame{kind: kindAck, body: []byte{1, 2, 3, 0, 0, 0, 0, 0, 0, 0}}, nil)
+		done, err := tr.settle(frame{kind: kindAck, body: []byte{ackByID | 1, 2, 0, 0, 0, 0, 0, 0}}, nil)
 		if !done || err != nil {
 			t.Fatalf("settled %v, %v (an attempt before unknown: %v); want stored", done, err, before)
 		}
@@ -73,9 +75,9 @@ func TestARefusalAfterAnAttemptOfUnknownOutcomeIsTheOutcomeUnknown(t *testing.T)
 	var n atomic.Int32
 	addr, _ := frameServer(t, func(kind byte, _ []byte) (byte, []byte, bool) {
 		if n.Add(1) == 1 {
-			return kindAck, []byte{3, 1, 0, 0, 0, 0, 0, 0, 0, 0}, true // Unknown: 1 copy of 2
+			return kindAck, []byte{ackByID | 3, 1, 0, 0, 0, 0, 0, 0}, true // Unknown: 1 copy of 2
 		}
-		return kindAck, []byte{4, 0, 0, 0, 0, 0, 0, 0, 0, 0}, true // Rejected
+		return kindAck, []byte{ackByID | 4, 0, 0, 0, 0, 0, 0, 0}, true // Rejected
 	})
 	cl, err := Connect([]string{addr}, "tok")
 	if err != nil {
@@ -89,6 +91,134 @@ func TestARefusalAfterAnAttemptOfUnknownOutcomeIsTheOutcomeUnknown(t *testing.T)
 	n.Store(1)
 	if err := cl.append(context.Background(), 0, []byte("batch"), 2); !errors.Is(err, ErrRefused) {
 		t.Fatalf("%v; want refused: no attempt before it", err)
+	}
+}
+
+// Why (R5): a node that could not be dialled was sent nothing. Were an append's outcome unknown for
+// it, a refusal after it would be told so too, and the caller would not send again what is nowhere.
+func TestANodeThatCannotBeDialledWasSentNothing(t *testing.T) {
+	refuses, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) {
+		return kindAck, []byte{ackByID | 4, 0, 0, 0, 0, 0, 0, 0}, true
+	})
+	for _, leads := range []bool{false, true} {
+		cl := deadlined(t, leads, "tcp://127.0.0.1:1", refuses)
+		if err := cl.append(context.Background(), 0, []byte("batch"), 2); !errors.Is(err, ErrRefused) || errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("leads %v: %v; want refused", leads, err)
+		}
+	}
+}
+
+// deadlined is a client whose appends have 200 ms; leads: its nodes say whom they follow.
+func deadlined(t *testing.T, leads bool, addrs ...string) *Client {
+	cl, err := Connect(addrs, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cl.Close() })
+	cl.RPCTimeout, cl.AppendDeadline = 50*time.Millisecond, 200*time.Millisecond
+	if leads {
+		cl.follow.heard(true)
+	}
+	return cl
+}
+
+// Why (R5): an append is told not sent at its deadline only if no node took it. A node that took it
+// and did not answer may have stored it, though every attempt after that reached none: told not
+// sent, its caller would store it twice.
+func TestAnAppendIsNotSentAtItsDeadlineOnlyIfNoNodeTookIt(t *testing.T) {
+	dead := "tcp://127.0.0.1:1"
+	for _, leads := range []bool{false, true} {
+		cl := deadlined(t, leads, dead, dead)
+		if err := cl.append(context.Background(), 0, []byte("batch"), 2); !errors.As(err, new(NotSent)) || strings.Contains(err.Error(), "unknown") {
+			t.Fatalf("leads %v, no node: %v; want not sent", leads, err)
+		}
+		took := make(chan struct{}, 100)
+		mute, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) { took <- struct{}{}; return 0, nil, false })
+		cl = deadlined(t, leads, mute, dead)
+		cl.AppendDeadline = 70 * time.Millisecond // (its last attempt is at the dead node)
+		err := cl.append(context.Background(), 0, []byte("batch"), 2)
+		if <-took; errors.As(err, new(NotSent)) || !strings.Contains(err.Error(), "unknown") {
+			t.Fatalf("leads %v, a node took it: %v; want its outcome unknown", leads, err)
+		}
+	}
+}
+
+// Why (R5): the same where the batch waits for its home to be dialled. The dial that fails sent
+// nothing: refused by the next node, the batch is refused. One not even dialled for by its deadline
+// was not sent. And one that goes on alone and reaches no node may be stored by the attempt that is
+// out at another still.
+func TestABatchThatWaitedForItsHomesDialWasNotSentByIt(t *testing.T) {
+	refuses, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) {
+		return kindAck, []byte{ackByID | 4, 0, 0, 0, 0, 0, 0, 0}, true
+	})
+	dead := "tcp://127.0.0.1:1"
+	cl, g := deadlined(t, true, dead, refuses), &gate{}
+	cl.AppendDeadline = 10 * time.Second
+	g.rest = 50 * time.Millisecond // (before it dials)
+	one := sends(t, cl, g, 0, 0, 0)
+	cl.follow.names.Store(0) // (no node leads by then: each goes on alone)
+	if r := <-one; !errors.Is(r.err, ErrRefused) || errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatalf("%v; want refused", r.err)
+	}
+
+	cl, g = deadlined(t, true, dead, dead), &gate{}
+	g.rest = time.Minute
+	if r := <-sends(t, cl, g, 0, 0, 0); !errors.As(r.err, new(NotSent)) || !errors.Is(r.err, context.DeadlineExceeded) {
+		t.Fatalf("%v; want not sent", r.err)
+	}
+
+	o := &outgoing{cl: cl, g: &gate{}, body: encodeAppend(1, mustBatch(t)), ch: make(chan error, 1), start: time.Now()}
+	o.g.mu.Lock()
+	o.flies(attempt{home: 1, node: 2})
+	o.alone(nil)
+	o.g.mu.Unlock()
+	if err := <-o.ch; errors.As(err, new(NotSent)) || !strings.Contains(err.Error(), "unknown") {
+		t.Fatalf("%v; want the outcome unknown", err)
+	}
+}
+
+// Why (R5): a batch's deadline may pass as an attempt that went on alone dials its node. It is told not
+// sent, so that attempt sends nothing once the node takes the dial; and once one was sent, the
+// deadline says so, though its answer is not in yet.
+func TestABatchToldNotSentIsNotSentByTheDialThatEndsAfter(t *testing.T) {
+	var got atomic.Int32
+	addr, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) { got.Add(1); return 0, nil, false })
+	cl := deadlined(t, false, addr)
+	for _, told := range []bool{true, false} {
+		o := &outgoing{cl: cl, g: &gate{}, body: encodeAppend(1, mustBatch(t)), done: told}
+		o.flies(attempt{alone: true})
+		if err := o.unsettled(1, nil); !errors.As(err, new(NotSent)) {
+			t.Fatalf("%v; want not sent: it dials still", err)
+		}
+		_, err := cl.appendOnce(context.Background(), 0, o.body, o.sends)
+		if errors.As(err, new(NotSent)) != told || (got.Load() == 0) != told {
+			t.Fatalf("told %v: %v, %d sent", told, err, got.Load())
+		}
+		if err := o.unsettled(1, nil); errors.As(err, new(NotSent)) != told {
+			t.Fatalf("told %v: %v", told, err)
+		}
+	}
+}
+
+// Why (R5): a producer's batch that reached no node by its deadline is sent again, the oldest still.
+// It is not told not sent then (its caller would send it too), and refused later it is refused: none
+// of it is stored. One that a node took before is not, whatever its attempts since.
+func TestABatchThatReachedNoNodeAndIsThenRefusedIsRefused(t *testing.T) {
+	for _, took := range []bool{false, true} {
+		p, chs := inFlight(t, 1)
+		outcomes := []error{NotSent{errors.New("dial")}}
+		if took {
+			outcomes = []error{errors.New("no answer"), NotSent{errors.New("dial")}}
+		}
+		for _, err := range outcomes {
+			chs[0] <- err
+			if err := p.Reaped(<-chs[0]); !errors.Is(err, ErrStillInFlight) || errors.As(err, new(NotSent)) {
+				t.Fatalf("took %v: %v; want still in flight", took, err)
+			}
+		}
+		if err := p.Reaped(refusal); errors.Is(err, ErrRefused) == took || errors.Is(err, ErrOutcomeUnknown) != took {
+			t.Fatalf("took %v: %v", took, err)
+		}
 	}
 }
 
@@ -140,7 +270,7 @@ func TestAnAppendEveryNodeAnswersUnknownBacksOffBetweenRounds(t *testing.T) {
 	var n atomic.Int32
 	addr, _ := frameServer(t, func(kind byte, _ []byte) (byte, []byte, bool) {
 		n.Add(1)
-		return kindAck, []byte{3, 1, 0, 0, 0, 0, 0, 0, 0, 0}, true
+		return kindAck, []byte{ackByID | 3, 1, 0, 0, 0, 0, 0, 0}, true
 	})
 	cl, err := Connect([]string{addr}, "tok")
 	if err != nil {

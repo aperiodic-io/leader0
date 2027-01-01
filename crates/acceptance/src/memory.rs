@@ -80,8 +80,6 @@ pub struct Limits {
     pub peaks: Mutex<Vec<u64>>,
     /// Streams the scenario wrote, for the steps that read them back: (prefix, count, bytes).
     pub wrote: Option<(String, usize, usize)>,
-    /// Bytes of a node's `streams.redb`, as noted.
-    pub db_len: Option<u64>,
     /// How many batches of each of those streams were acknowledged.
     pub ends: Vec<AtomicU64>,
     /// Requests a hostile step sent, and how many the node refused (answered with an error).
@@ -795,46 +793,6 @@ pub async fn dedup_burst(w: &mut Mesh, stream: String, batches: u64, events: u64
     }
 }
 
-#[when(regex = r#"^stream "([\w/-]+)" gets (\d+) keys with values of (\d+) bytes$"#)]
-pub async fn many_keys(w: &mut Mesh, stream: String, keys: usize, size: usize) {
-    let c = conn(w, 0).await;
-    let per = 500;
-    let v = vec![7u8; size];
-    let (ok, _) = pipeline(&c, keys.div_ceil(per), 16, 1, |j| {
-        let ks: Vec<[u8; 8]> = (j * per..((j + 1) * per).min(keys))
-            .map(|k| (k as u64).to_le_bytes())
-            .collect();
-        let evs: Vec<(u64, &[u8], &[u8])> = ks.iter().map(|k| (j as u64, &k[..], &v[..])).collect();
-        Batch::encode_keyed(&log_of(&stream, "w"), (j * per) as u64, &evs).unwrap()
-    })
-    .await;
-    assert_eq!(ok, keys.div_ceil(per), "every append is acknowledged");
-}
-
-#[when(regex = r#"^(\d+) reader groups each commit a position on stream "([\w/-]+)"$"#)]
-pub async fn many_groups(w: &mut Mesh, n: usize, stream: String) {
-    let c = &conn(w, 0).await;
-    let stream = &stream;
-    let failed = futures::stream::iter(0..n)
-        .map(|j| async move {
-            let req = Control::Commit {
-                group: format!("group-{j:08}"),
-                stream: stream.clone(),
-                cursor: vec![("w0".into(), 1, 1)],
-                generation: 0,
-                missed: vec![],
-            };
-            let body = Bytes::from(serde_json::to_vec(&req).unwrap());
-            c.call(Kind::Control, body, Duration::from_secs(60))
-                .await
-                .is_err() as usize
-        })
-        .buffer_unordered(64)
-        .fold(0, |a, x| std::future::ready(a + x))
-        .await;
-    assert_eq!(failed, 0, "commits that were not acknowledged");
-}
-
 // --- hostile inputs: each is answered within a frame or refused; the verdict says the node lived
 
 #[when(
@@ -971,12 +929,6 @@ pub async fn status_asked(w: &mut Mesh, i: usize) {
     judge(w, r);
 }
 
-#[when(regex = r#"^a client asks for the newest value of every key of stream "([\w/-]+)"$"#)]
-pub async fn latest_asked(w: &mut Mesh, stream: String) {
-    let r = ask(w, 0, &Control::Latest { stream }).await;
-    judge(w, r);
-}
-
 #[then(regex = r"^the node refused (\d+) of those requests$")]
 pub async fn refused(w: &mut Mesh, n: usize) {
     assert_eq!(w.mem.refused.1, n, "of {} requests", w.mem.refused.0);
@@ -1061,55 +1013,18 @@ pub async fn restarting_writers(
     }
 }
 
-#[then(
-    regex = r"^node (\d+)'s metrics count at most (\d+) writer logs and at most (\d+) index entries for the segments it keeps$"
-)]
-pub async fn index_is_flat(w: &mut Mesh, node: usize, logs: u64, most: u64) {
-    // (once retention has caught up with the last appends: a sample taken as they end
-    // counts the segments the next pass drops, and the logs its checkpoint retires; entries
-    // that leaked would never go)
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let per_segment = index_entries(w, node, "log_segment").await
-            + index_entries(w, node, "stream_segment").await;
-        let held = index_entries(w, node, "writer_log").await;
-        if per_segment <= most && held <= logs {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{per_segment} entries for the segments kept, {held} writer logs"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
-/// The cleaner did copy forward (since the node started): the log turned over many times.
-#[then(regex = r"^node (\d+)'s cleaner copied batches forward$")]
-pub async fn copied_forward(w: &mut Mesh, node: usize) {
-    let copied = metric(w, node, "leader0_retention_copied_batches_total").await;
-    // (with what the node's metrics say of its retention: what was cut, what it holds)
-    if copied == 0 {
-        let m = scrape(w, node).await;
-        let lines: Vec<&str> = (m.lines())
-            .filter(|l| l.starts_with("leader0_retention") || l.starts_with("leader0_stream_bytes"))
+#[when(regex = r#"^stream "([\w/-]+)" gets (\d+) keys with values of (\d+) bytes$"#)]
+pub async fn many_keys(w: &mut Mesh, stream: String, keys: usize, size: usize) {
+    let c = conn(w, 0).await;
+    let per = 500;
+    let v = vec![7u8; size];
+    let (ok, _) = pipeline(&c, keys.div_ceil(per), 16, 1, |j| {
+        let ks: Vec<[u8; 8]> = (j * per..((j + 1) * per).min(keys))
+            .map(|k| (k as u64).to_le_bytes())
             .collect();
-        panic!("node {node} copied no batch forward:\n{}", lines.join("\n"));
-    }
-}
-
-fn streams_db(w: &Mesh, i: usize) -> u64 {
-    let p = w.root().join(format!("n{i}/streams.redb"));
-    std::fs::metadata(p).expect("its database").len()
-}
-
-#[then(regex = r"^the size of node (\d+)'s streams database is noted$")]
-pub async fn note_db(w: &mut Mesh, i: usize) {
-    w.mem.db_len = Some(streams_db(w, i));
-}
-
-#[then(regex = r"^node (\d+)'s streams database is at most (\d+) MiB larger than noted$")]
-pub async fn db_grew(w: &mut Mesh, i: usize, mib: u64) {
-    let (was, is) = (w.mem.db_len.expect("noted"), streams_db(w, i));
-    assert!(is <= was + (mib << 20), "from {was} to {is} bytes");
+        let evs: Vec<(u64, &[u8], &[u8])> = ks.iter().map(|k| (j as u64, &k[..], &v[..])).collect();
+        Batch::encode_keyed(&log_of(&stream, "w"), (j * per) as u64, &evs).unwrap()
+    })
+    .await;
+    assert_eq!(ok, keys.div_ceil(per), "every append is acknowledged");
 }

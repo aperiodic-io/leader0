@@ -2134,7 +2134,8 @@ async fn store<R: Record>(
                 }
                 // (a tenant past its rate is told so, and costs the nodes no question)
                 Err(Some(refusal))
-                    if refusal.0 == StatusCode::TOO_MANY_REQUESTS || !door.has_owner(&to).await =>
+                    if refusal.0 == StatusCode::TOO_MANY_REQUESTS
+                        || !door.has_owner(door.client_for(tenant, &to), &to).await =>
                 {
                     return Err(refusal);
                 }
@@ -4665,7 +4666,6 @@ mod model {
     async fn door_to(node: SocketAddr, change: impl FnOnce(&mut Http)) -> (Arc<Http>, SocketAddr) {
         leader0_gateway::testkit::door_to(node, PRODUCTS, change).await
     }
-    use leader0_gateway::testkit::Node;
     use std::io::Write;
     use std::net::SocketAddr;
     use std::sync::Arc;
@@ -4726,6 +4726,16 @@ mod model {
                 assert_eq!(ask(at, &head, b"{}", None).await.0, 403, "{path} {more}");
             }
         }
+    }
+
+    /// Why: a span whose stream the nodes did not take, and that no owner holds, is told to
+    /// come back (503), never answered as stored or as another owner's: with no node to ask,
+    /// its exporter retries it and loses nothing.
+    #[tokio::test]
+    async fn a_span_no_node_took_is_told_to_come_back() {
+        let (_door, at) = door_to("127.0.0.1:1".parse().unwrap(), |_| {}).await;
+        let sent = protobuf(&[span(1, 2, Some("c-1"))]);
+        assert_eq!(post(at, "acme", PB, &sent).await.0, 503);
     }
 
     /// The events of `stream`, as the read route gives them.
@@ -4808,12 +4818,8 @@ mod model {
     /// `partialSuccess` and the others are stored. Against one node over loopback.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_exporter_s_spans_fill_their_streams_once_however_often_they_are_sent() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let (door, at): (Arc<Http>, _) =
             door_to(node_at, |h| h.body_timeout = Duration::from_millis(200)).await;
         let (a, b, c) = (
@@ -4953,7 +4959,9 @@ mod model {
     /// The spans a route stream holds, read from its start by the door's reader, each event
     /// decoded as the router decodes it.
     async fn held(door: &Http, stream: &str) -> Vec<Span> {
-        let mut c = door.reader(stream, "").unwrap();
+        let mut c = door
+            .reader(&leader0_gateway::testkit::tenant_of(door, 0), stream, "")
+            .unwrap();
         let mut out = vec![];
         loop {
             let evs = c.poll(1 << 20).await.unwrap();
@@ -4973,12 +4981,8 @@ mod model {
     /// tenant the router does not name has no route stream, and no tenant reads one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_routed_tenant_s_spans_fill_its_route_streams_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         const ROUTED: Products = |_| {
             let router = serde_json::json!({"shards": 2, "prefixes": {"acme": {}}});
             let otlp = Otlp {
@@ -5048,12 +5052,8 @@ mod model {
     /// loopback.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_exporter_s_log_records_fill_their_streams_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let (_door, at): (Arc<Http>, _) = door_to(node_at, |_| {}).await;
         let logs = serde_json::json!({ "resourceLogs": [{
             "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "api" } }] },
@@ -5114,12 +5114,8 @@ mod model {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_gzip_exports_that_fit_one_at_a_time_are_both_stored() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let (a, b) = (
             gzip(&protobuf(&[span(1, 1, Some("x"))])),
             gzip(&protobuf(&[span(2, 2, Some("y"))])),
@@ -5168,12 +5164,8 @@ mod model {
     /// the same size is not, and one that fits is served.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_json_body_is_held_as_what_it_parses_to() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let most = (1 << 20) / JSON_FACTOR;
         let (_door, at): (Arc<Http>, _) = door_to(node_at, |h| {
             (h.admitted, h.budget) = (leader0_wire::rpc::Meter::new(1 << 20), 1 << 20);
@@ -5243,12 +5235,8 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_protobuf_request_holds_what_it_decodes_to_until_it_is_stored() {
         const VALUES: usize = 80_000;
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let limit = 8 << 20;
         let body_of = |id: u8| {
             // (the costliest there is: past what an ordinary request is let in with; of a few
@@ -5441,12 +5429,8 @@ mod model {
     /// still the whole request's answer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stream_that_refuses_its_spans_for_good_does_not_hold_the_others_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let (door, at): (Arc<Http>, _) = door_to(node_at, |_| {}).await;
         let client = leader0_client::Client::connect(&[format!("tcp://{node_at}")], "tok").unwrap();
         let _owner = client.own("acme/owned").await.unwrap();
@@ -5519,12 +5503,8 @@ mod model {
     /// deadline, never mid-append, and the request is told to come back for the rest.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_request_holds_its_room_while_its_spans_are_stored_and_stops_at_its_deadline() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let (door, at): (Arc<Http>, _) = door_to(node_at, |h| {
             h.body_timeout = Duration::from_millis(200);
             h.admitted = leader0_wire::rpc::Meter::new(MAX_REQUEST + (1 << 20));

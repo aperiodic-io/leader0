@@ -36,9 +36,11 @@ type Answer = "ok" | "dup" | "conflict" | "rejected" | "unknown" | "lost" | "not
 const frameOf = (a: Answer) =>
   a === "badack"
     ? { kind: K.Ack, body: Uint8Array.of(0) }
-    : { kind: K.Ack, body: Uint8Array.of({ ok: 0, dup: 1, conflict: 2, unknown: 3, rejected: 4 }[a as "ok"], 2, 0, 0, 0, 0, 0, 0, 0, 0) };
+    : { kind: K.Ack, body: Uint8Array.of(0x80 | { ok: 0, dup: 1, conflict: 2, unknown: 3, rejected: 4 }[a as "ok"], 2, 0, 0, 0, 0, 0, 0) };
 
 test("model: an append's attempts settle as the Pipeline model's `unsure` says", () => {
+  // (an ack that does not read may have been of a batch stored)
+  const doubt = (a: Answer) => a === "lost" || a === "unknown" || a === "badack";
   const answer = fc.constantFrom<Answer>("ok", "dup", "conflict", "rejected", "unknown", "lost", "notsent", "badack");
   fc.assert(
     fc.property(fc.array(answer, { minLength: 1, maxLength: 8 }), (as) => {
@@ -53,15 +55,15 @@ test("model: an append's attempts settle as the Pipeline model's `unsure` says",
         if (out !== undefined) break;
       }
       // the reference: the first answer that settles decides; a refusal after any attempt that
-      // may have stored the batch (lost once sent, or Unknown) is unknown
+      // may have stored the batch (lost once sent, Unknown, or not read) is unknown
       const settles = as.findIndex((a) => ["ok", "dup", "conflict", "rejected"].includes(a));
       if (settles < 0) {
         assert.equal(out!, undefined);
-        assert.equal(t.unknown, as.some((a) => a === "lost" || a === "unknown"));
+        assert.equal(t.unknown, as.some(doubt));
         return;
       }
       assert.equal(k, settles);
-      const unsure = as.slice(0, settles).some((a) => a === "lost" || a === "unknown");
+      const unsure = as.slice(0, settles).some(doubt);
       const a = as[settles];
       if (a === "ok" || a === "dup") assert.equal(out!, null);
       else if (unsure) assert.ok(out! instanceof OutcomeUnknownError);

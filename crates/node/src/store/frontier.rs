@@ -1,45 +1,7 @@
-//! Frontiers, inventories, gaps and the peers' positions.
+//! Frontiers and gaps.
 
 use super::*;
 use leader0_storage::Error;
-
-/// A look at every stream the node holds that did not read whole: when it is taken again. A
-/// summary that does not decode never will, and the walk of them all holds the store's lock
-/// (~1.3 s at 1M streams): the next is once 50 times as long as the last took has passed.
-#[derive(Default)]
-pub struct Unread(Option<std::time::Instant>);
-
-impl Unread {
-    /// The last look did not read whole, and another is due.
-    pub fn due(&self) -> bool {
-        self.0.is_some_and(|at| crate::clock::now() >= at)
-    }
-
-    /// The last look did not read whole, and it is too soon for another.
-    pub fn waits(&self) -> bool {
-        self.0.is_some() && !self.due()
-    }
-
-    /// A look: `frontiers_read` of every stream.
-    pub fn look(&mut self, store: &Store) -> (Vec<Frontier>, Option<Error>) {
-        let from = crate::clock::now();
-        let (read, unread) = store.frontiers_read(None);
-        let to = crate::clock::now();
-        self.0 = (unread.is_some()).then(|| Self::next(from, to));
-        (read, unread)
-    }
-
-    /// When the look after one that took from `from` to `to` is due.
-    fn next(from: std::time::Instant, to: std::time::Instant) -> std::time::Instant {
-        to + to.duration_since(from) * 50
-    }
-
-    /// One whose next look is due at `at`.
-    #[cfg(test)]
-    pub fn until(at: std::time::Instant) -> Unread {
-        Unread(Some(at))
-    }
-}
 
 impl Store {
     /// The logs of every dormant stream (from their summaries): `stream` None. A stream whose
@@ -432,89 +394,6 @@ impl Store {
         Ok(v)
     }
 
-    /// Repair's view of this node's log from LSN `from`: the next LSN to ask for, the end of what
-    /// is durable here now, and the frontier of every log with a batch logged in between (at most
-    /// `max` records of it, naming at most `max_logs` logs). A peer that follows it compares
-    /// only those logs, not every one. A page's work is a frontier per log it names, so it is
-    /// cut by logs: cut by records, 256-record pages named ~256 logs each at 1k streams where
-    /// 16k-record pages named ~1k (11% of 1k streams' throughput).
-    /// An index that does not read is an error: an empty page at `from` would have the peer
-    /// ask again at once, for as long as it does not read. A log whose summary does not read is
-    /// named up to its records in the page, not left out: a peer that lacks one of them asks for
-    /// it, and that is the error (the RepairSkip model, `whole_answers`); one that holds them
-    /// goes on to the other logs.
-    pub fn inventory(
-        &self,
-        from: Lsn,
-        max: usize,
-        max_logs: usize,
-        skip: impl Fn(&LogId, u64) -> bool,
-    ) -> Result<(Lsn, Lsn, Vec<Frontier>), String> {
-        let end = self.durable_len();
-        let from = from.max(self.reader.first_lsn());
-        let stop = end.min(from.saturating_add(max as u64));
-        let (mut next, mut logs) = (from.max(end.min(from)), BTreeMap::<LogId, u64>::new());
-        // read a chunk at a time: a page of many streams ends after a few of its records, and
-        // one whose logs reach `max_logs` at a chunk's end reads no further for a log it holds
-        'page: while next < stop && logs.len() < max_logs.max(1) {
-            let n = (stop - next).min(max_logs.max(1) as u64) as usize;
-            // (none, below where the log is durable: an index that does not read either)
-            let es = match self.reader.entries(next, n) {
-                Ok(es) if !es.is_empty() => es,
-                r => {
-                    let why = r.err().map_or("no entries".into(), |e| e.to_string());
-                    let e = format!("reading the log's index at lsn {next}: {why}");
-                    tracing::error!("{e}");
-                    return Err(e);
-                }
-            };
-            for e in &es {
-                // (a log `skip` says the asker holds up to this record's end: judged by the
-                // page's own records, before its frontier is looked up, RepairSkip's
-                // `skip_by_page`; a later record of it that the asker lacks names it)
-                let end = e.meta.first_seq + e.meta.count as u64;
-                if let Ok((log, _)) = decode_record_key(&e.meta.key) {
-                    if let Some(to) = logs.get_mut(&log) {
-                        *to = end.max(*to);
-                    } else if !skip(&log, end) {
-                        // (it ends before the record of a log one too many: at least one log
-                        // a page)
-                        if logs.len() >= max_logs.max(1) {
-                            next = e.lsn;
-                            break 'page;
-                        }
-                        logs.insert(log, end);
-                    }
-                }
-                next = e.lsn + 1;
-            }
-        }
-        let mut g = self.inner.lock();
-        let mut out = vec![];
-        for (log, high) in logs {
-            // a dormant stream's from its summary (`asleep`): woken, every stream a peer's
-            // full repair named was in RAM at once
-            let f = self.asleep(&g, &log).and_then(|v| match v {
-                Some(v) => Ok(v.log(&log).map(|(_, l)| Self::frontier_of(l))),
-                None => {
-                    self.wake_or(&mut g, &log)?;
-                    Ok(g.log(&log).map(|(_, l)| Self::frontier_of(l)))
-                }
-            });
-            let f = f.unwrap_or_else(|e| {
-                tracing::error!("{e}");
-                Some(Frontier {
-                    log,
-                    contiguous: 0,
-                    high,
-                })
-            });
-            // (one of a stream given up holds nothing: as one never seen, as `frontiers` lists)
-            out.extend(f.filter(|f| f.high > 0));
-        }
-        Ok((next, end, out))
-    }
-
     /// The log's stream as waking it would put it in RAM (`wake_log`, `reconcile` included),
     /// in an `Inner` of its own as `view` copies one: what a peer's repair reads of a dormant
     /// stream (inventory, fetches), which then stays out of RAM. None: the stream is in
@@ -554,40 +433,9 @@ impl Store {
         )
     }
 
-    /// Repair's position in a peer's log (kept with the checkpoint): its incarnation and the next
-    /// LSN to ask for.
-    pub fn peer(&self, id: u32) -> Option<(u64, Lsn)> {
-        self.peers.lock().peers.get(&id).copied()
-    }
-
-    pub fn set_peer(&self, id: u32, incarnation: u64, next: Lsn) {
-        self.peers.lock().peers.insert(id, (incarnation, next));
-    }
-
-    /// Repair follows every peer's log from its start again, those of no list the node goes
-    /// by now too: a position is good only for the lists it was reached under.
-    pub fn forget_peers(&self) {
-        self.peers.lock().peers.clear();
-    }
-
     /// Sets the fault the summaries' database injects (tests: `summary::Db`).
     pub fn set_failpoint(&self, at: Option<&'static str>) {
         self.db.set_failpoint(at);
-    }
-
-    /// A boot of this node, `incarnation`, whose log ended at `recovered` when it opened. Kept
-    /// with the checkpoint, at most `BOOTS` of them.
-    pub fn boot(&self, incarnation: u64, recovered: Lsn) {
-        let mut g = self.peers.lock();
-        g.boots.push((incarnation, recovered));
-        let n = g.boots.len().saturating_sub(BOOTS);
-        g.boots.drain(..n);
-    }
-
-    /// Where a peer that followed this node's log up to `from` in its boot `theirs` goes on from
-    /// (`rejoin`).
-    pub fn rejoin(&self, from: Lsn, theirs: u64) -> Lsn {
-        rejoin(from, theirs, &self.peers.lock().boots)
     }
 
     /// Every durable batch of the stream, by LSN (a compacted stream's replay at start), or why
@@ -633,10 +481,10 @@ mod props_unread {
         let c = leader0_storage::Config::new(dir.path().join("log"));
         let log = leader0_storage::Log::open(c).unwrap();
         let s = Store::open(log.reader(), Db::memory()).unwrap();
-        assert!(u.look(&s).1.is_none());
+        assert!(u.look(|| s.frontiers_read(None)).1.is_none());
         assert_eq!(said(&u), (false, false));
         s.set_failpoint(Some("summary:read"));
-        assert!(u.look(&s).1.is_some());
+        assert!(u.look(|| s.frontiers_read(None)).1.is_some());
         assert!(u.due() || u.waits());
         // (one that took 2 s: 100 s after it, so that looks hold the lock a fiftieth of the time)
         let (from, s) = (crate::clock::now(), std::time::Duration::from_secs);

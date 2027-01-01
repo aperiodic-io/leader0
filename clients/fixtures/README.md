@@ -5,14 +5,14 @@ of each decoder read it, so a format change has to update these files on purpose
 
 | File | Format | Pinned by | Also read by |
 |---|---|---|---|
-| `batch.json` | batches: PCB4, PCZ6, PCZ7 | `crates/wire/tests/fixtures.rs` | Go (`TestBatchCorpusReads`), C (`clients/c/tests/test_wire.c`), TypeScript (`clients/typescript/tests/fixtures.test.ts`), Python (`clients/python/tests/test_wire.py`) |
+| `batch.json` | batches: PCB4, PCZ6, PCZ7 | `crates/wire/tests/fixtures.rs` | Go (`TestBatchCorpusReads`), TypeScript (`clients/typescript/tests/fixtures.test.ts`), Python (`clients/python/tests/test_wire.py`) |
 | `record.json` | storage records: PCR1 to PCR3 | `crates/storage/src/record.rs` (`props_fixtures`) | |
 | `archive.json` | the archive's chunk (`PCAR`) and pack (`PCAP`), and other versions refused | `crates/node/tests/fixtures.rs` | |
-| `wire.json` | frames, control JSON, xxh3, batches as the Go SDK writes them | `crates/cluster/tests/go_fixtures.rs` | Go, C, TypeScript, Python |
+| `wire.json` | frames, control JSON, xxh3, batches as the Go SDK writes them | `crates/wire/tests/go_fixtures.rs` | Go, TypeScript, Python |
 | `journal.json` | what a session journal replays as a recorded step | the Python and TypeScript SDKs' tests | |
 | `codec.json` | the trace codec's encoded events, through its C ABI | `clients/codec/src/abi.rs` | TypeScript (`clients/typescript/tests/gateway/codec.test.js`), Python (`clients/python/tests/gateway/test_extents.py`), both skipped where the codec is not built (`clients/codec/build.sh`) |
 | `fork.json` | a fork's event | `crates/node-agents/tests/agents/go_fixtures.rs` | Go (`TestAForkEventIsTheRustSDKsBytes`) |
-| `go_zstd.json` | the Go producer's PCZ7 batches | Go (`TestGoZstdBatchesForRust`) | `go_fixtures.rs`, C, TypeScript, Python |
+| `go_zstd.json` | the Go producer's PCZ7 batches | Go (`TestGoZstdBatchesForRust`) | `go_fixtures.rs`, TypeScript, Python |
 
 `batch.json`, `record.json` and `archive.json` are named by format and version (`corpus.rs`
 checks them). An entry is never changed, and is removed only when its format is: old bytes must

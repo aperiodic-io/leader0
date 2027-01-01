@@ -20,7 +20,7 @@ func fenceNode(t *testing.T, status byte, newest map[string]uint64, also ...stri
 	addr, _ := frameServer(t, func(kind byte, body []byte) (byte, []byte, bool) {
 		switch {
 		case kind == kindAppend:
-			return kindAck, []byte{status, 0, 0, 0, 0, 0, 0, 0, 0, 0}, true
+			return kindAck, []byte{ackByID | status, 0, 0, 0, 0, 0, 0, 0}, true
 		case kind != kindControl:
 			return kindError, []byte(fmt.Sprintf("kind %d", kind)), true
 		case newest == nil:
@@ -131,7 +131,7 @@ func fenceNodeBy(t *testing.T, acks []byte, wait time.Duration, newest map[strin
 		switch {
 		case kind == kindAppend:
 			s := acks[min(int(n.Add(1))-1, len(acks)-1)]
-			return kindAck, []byte{s, 1, 0, 0, 0, 0, 0, 0, 0, 0}, true
+			return kindAck, []byte{ackByID | s, 1, 0, 0, 0, 0, 0, 0}, true
 		case kind == kindControl && strings.Contains(string(body), `"nodes"`):
 			return kindControlResp, []byte(`{"op":"nodes","nodes":[{"id":0,"domain":"","addr":""}]}`), true
 		case kind == kindControl && strings.Contains(string(body), `"ends"`):
@@ -211,7 +211,7 @@ func TestASyncRefusedByAFenceReturnsByItsContext(t *testing.T) {
 // by the first attempt: its outcome is unknown to the caller (R3). The node fenced it all the
 // same: going on at the clock alone, the producer was refused again for as long as another
 // producer of the writer had a clock ahead (R18; CursorBound, NewestPlusOne). It goes on past
-// the writer's newest epoch, as the Rust and C SDKs do.
+// the writer's newest epoch, as the Rust SDK does.
 func TestAProducerRejectedAfterAnUnknownAttemptGoesPastTheNewestEpoch(t *testing.T) {
 	const ahead = math.MaxUint64 / 2
 	cl, err := Connect([]string{fenceNodeBy(t, []byte{3, 4}, 0, map[string]uint64{"w": ahead})}, "tok")

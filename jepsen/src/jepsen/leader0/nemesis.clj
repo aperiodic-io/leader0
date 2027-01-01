@@ -29,23 +29,26 @@
 
 (def all-faults
   "What `--nemesis all` runs: every fault but `wipe`, which a run asks for by name, beside the
-  faults that cannot take its copies (`fault-conflict`)."
-  (disj known-faults :wipe))
+  faults that cannot take its copies (`fault-conflict`). `membership` is in neither: a cell's
+  members do not change yet."
+  (disj known-faults :wipe :membership))
 
 (def wipe-conflicts
   "The faults `wipe` is never composed with. A wipe takes one node's copies for good; kills
   (with lost tails), whole-cluster restarts and the moves of membership can take more copies
   with it than a majority leaves, which loses data by construction; a full disk, a partition or
-  a frozen peer make a repair pass fetch nothing, which `caught-up?` reads as caught up."
+  a frozen peer hides how far the cell's log goes, which `caught-up?` asks of every node."
   #{:kill :restart :membership :disk :pause :partition})
 
 (defn fault-conflict
   "A message naming the faults of `faults` that must not run together, or nil."
   [faults]
-  (when (contains? faults :wipe)
-    (when-let [with (seq (sort (filter wipe-conflicts faults)))]
-      (str "wipe cannot run with " (str/join ", " (map name with))
-           ": together they can take a majority of a stream's copies"))))
+  (or (when (contains? faults :wipe)
+        (when-let [with (seq (sort (filter wipe-conflicts faults)))]
+          (str "wipe cannot run with " (str/join ", " (map name with))
+               ": together they can take a majority of a stream's copies")))
+      (when (contains? faults :membership)
+        "membership cannot run: a cell's members do not change yet")))
 
 ;; ---------------------------------------------------------------------------- partitions
 
@@ -140,7 +143,7 @@
 ;; --------------------------------------------------------------------------------- wipes
 
 (def catch-up-interval-ms
-  "How long the final heal waits between a wiped node's samples (the nodes repair every second)."
+  "How long the final heal waits between a wiped node's samples."
   2000)
 
 (def catch-up-deadline-ms
@@ -150,41 +153,46 @@
 (defn now-ms [] (System/currentTimeMillis))
 
 (defn sample-of
-  "What a node's /metrics text says of its repair: the repair passes it ran,
-  the bytes they fetched from every peer, and how many of its peers it holds a link to. nil for no text."
+  "What a node's /metrics text says of how far it is: the last entry of the cell's log it
+  applied, whether it votes, the nodes it waits for, and how many of its peers it holds a link
+  to. nil for no text."
   [text]
   (when-not (str/blank? text)
     (let [vals (for [l (str/split-lines text)
                      :let [[_ k v] (re-matches #"(leader0_[a-z_]+(?:\{[^}]*\})?) (\S+)" l)]
                      :when k]
                  [k (parse-double v)])
-          of   (fn [pfx] (for [[k v] vals :when (str/starts-with? k pfx)] v))]
-      {:passes   (long (or (first (of "leader0_repair_pass_seconds_count")) 0))
-       :fetched  (long (reduce + 0 (of "leader0_repair_fetched_bytes_total")))
+          of   (fn [pfx] (for [[k v] vals :when (str/starts-with? k pfx)] v))
+          one  (fn [k] (some (fn [[n v]] (when (= n k) (long v))) vals))]
+      {:applied  (or (one "leader0_applied_entry") 0)
+       :voter    (= 0 (one "leader0_control_rejoining"))
+       :waits    (or (one "leader0_waits_for_peers") 0)
        :peers    (count (of "leader0_peer_up"))
        :peers-up (long (reduce + 0 (of "leader0_peer_up")))})))
 
 (defn caught-up?
   "Whether a node has caught up from its peers, by two of its samples, `prev` then `now`: it
-  holds a link to every one of its peers in both, and a repair
-  pass ran between the samples, not its first, which fetched nothing. A repair pass follows
-  every peer's log, so one that fetched nothing found nothing left to fetch. A limit: a link
-  that reads as up is local state, and a pass that could not reach a peer fetches nothing too,
-  which is why `wipe` is never composed with the faults that cut or freeze a peer
-  (`wipe-conflicts`)."
+  holds a link to every one of its peers in both, it votes, waits for no peer's word, and has
+  applied what any node of the cell had applied at `prev` (`:head`). A limit: a link that reads
+  as up is local state, which is why `wipe` is never composed with the faults that cut or freeze
+  a peer (`wipe-conflicts`)."
   [prev now]
   (boolean
     (and prev now
          (pos? (:peers now))
          (= (:peers now) (:peers-up prev) (:peers-up now))
-         (pos? (:passes prev))
-         (< (:passes prev) (:passes now))
-         (= (:fetched prev) (:fetched now)))))
+         (:voter now)
+         (zero? (:waits now))
+         (pos? (:head prev))
+         (>= (:applied now) (:head prev)))))
 
 (defn sample!
-  "The node's sample (`sample-of` its /metrics)."
+  "The node's sample (`sample-of` its /metrics), with the most that any node of the cell has
+  applied (`:head`)."
   [test node]
-  (sample-of (get (c/on-nodes test [node] (fn [t n] (ddb/metrics! t n))) node)))
+  (let [all (c/on-nodes test (:nodes test) (fn [t n] (sample-of (ddb/metrics! t n))))]
+    (when-let [own (get all node)]
+      (assoc own :head (reduce max 0 (keep :applied (vals all)))))))
 
 (defn await-caught-up!
   "Samples `node` until it has caught up (`caught-up?`): true, or false once
@@ -200,7 +208,7 @@
 
 (defn wipe-package
   "One node at a time loses its disk for good and starts again empty, to catch up from its
-  peers (the cluster's repair). A node is wiped only once the one before has caught up, which
+  peers (the cell's log, or a copy of a peer's files). A node is wiped only once the one before has caught up, which
   each wipe asks by a sample against the last (`caught-up?`): a wipe that finds it has not is
   skipped, and so is every one after it until it has. The nemesis never waits (it would hold up
   the partitions and pauses that run beside it): the final heal does, until the node caught up,

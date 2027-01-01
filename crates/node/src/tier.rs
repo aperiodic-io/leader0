@@ -44,23 +44,15 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use object_store::path::Path;
 use object_store::{ObjectStore, PutMode};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// About what a chunk holds of batches.
-pub const CHUNK_BYTES: usize = 8 << 20;
+pub use leader0_export::config::{CHUNK_BYTES, Destination, ObjectStoreConfig, PACK_BYTES};
 /// No chunk is larger (a chunk ends within one batch past `CHUNK_BYTES`), and a restore
 /// reads nothing larger into memory.
 pub const MAX_OBJECT: u64 = (CHUNK_BYTES + 2 * crate::proto::MAX_FRAME_BYTES) as u64;
-/// About what a pack holds before it is put (a test's packs are small: a pass puts several).
-pub const PACK_BYTES: usize = if cfg!(any(test, feature = "test-util")) {
-    32 << 10
-} else {
-    CHUNK_BYTES
-};
 /// No pack is larger: `PACK_BYTES` of chunks and their entries, or one chunk and its entry.
 pub const MAX_PACK: u64 = MAX_OBJECT + (1 << 18);
 /// What a read of a pack's index asks for first: the whole index, but for a pack of thousands
@@ -76,87 +68,6 @@ pub const INDEX_READ: u64 = if cfg!(any(test, feature = "test-util")) {
 // Limitation: one listing and a read of every pack's index an hour; the packs' indexes in a
 // table of their own if a store holds more than that should read
 const SWEEP: Duration = Duration::from_secs(3600);
-
-/// The object store a node keeps its logs' chunks in (`NodeConfig::object_store`): the
-/// default destination, and (Enterprise) those a tenant can name.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ObjectStoreConfig {
-    /// `s3://bucket/prefix`, or `file:///dir` (a directory of one writer process: a cluster's
-    /// nodes share one in tests and development only): the default destination, the streams of no tenant and of a tenant that names none.
-    pub url: String,
-    /// The store's options by `object_store`'s names, over the `AWS_*` variables. A
-    /// credential belongs in the environment, or in a file the options name.
-    #[serde(default)]
-    pub options: BTreeMap<String, String>,
-    /// What one call to the store may take, its retries included.
-    #[serde(default = "timeout_ms")]
-    pub timeout_ms: u64,
-    /// How often a pass runs: with the time a pack takes to upload, the recovery point while
-    /// the store answers (`leader0_archive_lag_seconds`).
-    #[serde(default = "interval_ms")]
-    pub interval_ms: u64,
-    /// A pack whose live chunks are fewer bytes than this percent of it is put again with
-    /// them alone (one with a deleted log's chunk at once).
-    #[serde(default = "pack_live_percent")]
-    pub pack_live_percent: u8,
-    /// A pack compaction put again is removed this long after its rewrite read back: a read
-    /// of it under way meanwhile still finds it.
-    #[serde(default = "compact_grace_ms")]
-    pub compact_grace_ms: u64,
-    /// A stream that puts at least this many bytes in a pass's pack of its scope is put in a
-    /// pack of its own (audit §7.2): its retention then removes that pack whole, never puts
-    /// the quiet streams' again. 0: never.
-    #[serde(default = "split_stream_bytes")]
-    pub split_stream_bytes: u64,
-    /// The bytes a second the node's background PUTs (packs, compaction, the export) may
-    /// take, past a burst (`obj::Uploads`): ingest keeps the disk and the network while a
-    /// backlog uploads. None: no limit. Lifted while the disk write gate is closed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upload_bytes_per_sec: Option<u64>,
-    /// What the upload limit saves up while idle, and puts at once.
-    #[serde(default = "upload_burst_bytes")]
-    pub upload_burst_bytes: u64,
-    /// Enterprise: a node whose heartbeat in a destination is older than this is taken for
-    /// gone, and the next node of each of its streams' lists puts them. Longer than a pass
-    /// takes. None: 30 s.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub takeover_ms: Option<u64>,
-    /// Enterprise: the destinations a tenant's record can name (`leader0-node tenant
-    /// --archive`), by name: 1 to 32 of a-z, 0-9 and `-`, and not `default`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub destinations: BTreeMap<String, Destination>,
-}
-
-/// A store a tenant's streams go to (`ObjectStoreConfig::destinations`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Destination {
-    /// `s3://bucket/prefix`, or `file:///dir`, as `ObjectStoreConfig::url`.
-    pub url: String,
-    /// The store's options by `object_store`'s names, over the `AWS_*` variables.
-    #[serde(default)]
-    pub options: BTreeMap<String, String>,
-}
-
-fn timeout_ms() -> u64 {
-    10_000
-}
-fn interval_ms() -> u64 {
-    5_000
-}
-fn pack_live_percent() -> u8 {
-    50
-}
-fn compact_grace_ms() -> u64 {
-    60_000
-}
-fn split_stream_bytes() -> u64 {
-    PACK_BYTES as u64 / 4
-}
-fn upload_burst_bytes() -> u64 {
-    2 * CHUNK_BYTES as u64
-}
 
 /// Counted since the node started, for one store.
 #[derive(Default)]
@@ -196,13 +107,7 @@ pub struct Stats {
     pub adopted: AtomicU64,
 }
 
-/// No answer: the deadline, or a test's fault.
-pub fn lost() -> object_store::Error {
-    object_store::Error::Generic {
-        store: "archive",
-        source: "no answer (the deadline, or a test's fault)".into(),
-    }
-}
+pub use leader0_export::obj::lost;
 
 /// A read that failed for what the object is (missing, damaged, of another version, gone)
 /// is passed over when `lossy`, and said; an error of the store itself is never, nor batches of
@@ -223,62 +128,7 @@ pub fn passed<T>(read: Result<T>, lossy: bool) -> Result<Option<T>> {
     }
 }
 
-/// The logs appended to since a pass put them (or the streams deleted since, `K`): since when
-/// (ms since the epoch), and how many times.
-pub struct Dirty<K = LogId>(parking_lot::Mutex<BTreeMap<K, (u64, u64)>>);
-
-impl<K> Default for Dirty<K> {
-    fn default() -> Self {
-        Dirty(Default::default())
-    }
-}
-
-impl<K: Ord + Clone> Dirty<K> {
-    /// A batch of `log` is durable here: the next pass looks at the log.
-    pub fn note(&self, log: &K) {
-        self.note_at(log, crate::store::now_ms());
-    }
-
-    /// `k` waits since `at` (ms), or since before if it waited already.
-    pub fn note_at(&self, k: &K, at: u64) {
-        let mut dirty = self.0.lock();
-        let w = dirty.entry(k.clone()).or_insert((at, 0));
-        (w.0, w.1) = (w.0.min(at), w.1 + 1);
-    }
-
-    /// What waits, as a pass begins.
-    pub fn noted(&self) -> (u64, BTreeMap<K, (u64, u64)>) {
-        (crate::store::now_ms(), self.0.lock().clone())
-    }
-
-    /// The logs a pass that began at `noted` is done with: they wait no more, unless
-    /// noted since.
-    pub fn settle<'a>(
-        &self,
-        done: impl IntoIterator<Item = &'a K>,
-        (began, noted): &(u64, BTreeMap<K, (u64, u64)>),
-    ) where
-        K: 'a,
-    {
-        let mut dirty = self.0.lock();
-        for log in done {
-            match (dirty.get_mut(log), noted.get(log)) {
-                (Some(now), Some(then)) if now.1 == then.1 => drop(dirty.remove(log)),
-                // (noted again since the pass began: what it read may end before it, and
-                // waits, as old as the pass at most)
-                (Some(now), _) => now.0 = now.0.max(*began),
-                (None, _) => {}
-            }
-        }
-    }
-
-    /// The logs waiting, each with since when.
-    pub fn all(&self) -> Vec<(K, u64)> {
-        (self.0.lock().iter())
-            .map(|(l, (at, _))| (l.clone(), *at))
-            .collect()
-    }
-}
+pub use leader0_export::pass::Dirty;
 
 /// Packs and what their indexes say, by an id each (leader0-models `archive_pack`).
 #[derive(Default)]
@@ -914,8 +764,9 @@ pub fn next_run<A: Addon>(
     synced: leader0_storage::Lsn,
 ) -> Result<Option<Run>> {
     let (mut range, mut run) = (None, vec![]);
-    // (to the first contested batch: the archive is a restore's)
-    let below = node.log_batches_shared(log, at.max(local), CHUNK_BYTES, synced);
+    let below = node
+        .store
+        .log_batches_below(log, at.max(local), CHUNK_BYTES, synced);
     for (bytes, lsn) in below.map_err(anyhow::Error::msg)? {
         let b = Batch::parse(bytes)?;
         let (first, end) = (b.id.first_seq, b.end_seq());
@@ -1020,7 +871,7 @@ impl Uploader {
         let mut unread = None;
         if sweep || p.unread.due() {
             let held;
-            (held, unread) = p.unread.look(&node.store);
+            (held, unread) = p.unread.look(|| node.store.frontiers_read(None));
             let held = held.into_iter().map(|f| f.log);
             logs.extend(held.filter(|l| !l.stream.starts_with("__")));
         }
@@ -1403,22 +1254,21 @@ impl Uploader {
         within: &Path,
         pass: bool,
     ) -> Result<()> {
-        let alone = node.alone();
         let all = self.packer.list_objects(within).await?;
         let mut listed: Vec<(Path, u64)> = vec![];
         for m in all {
             let pack = m.location.parts().any(|p| p.as_ref() == "pack");
             match named_size(&m.location) {
                 Some(len) if pack && len == m.size => listed.push((m.location, m.size)),
-                Some(_) if pack && alone => self.packer.delete_object(&m.location).await?,
+                Some(_) if pack => self.packer.delete_object(&m.location).await?,
                 _ => {}
             }
         }
         listed.sort();
         let mut packs = self.view(&self.packer, node, listed).await?;
-        let keep = |l: &LogId| alone || node.tier_class(&l.stream);
+        let keep = |_: &LogId| true;
         self.take(&self.packer, node, &packs, keep).await?;
-        if alone {
+        {
             // (how much of the packs' bytes is live: what compaction leaves,
             // `pack_live_percent`; of all the store's, not one scope's)
             let me = node.cfg.id;
@@ -2036,8 +1886,7 @@ impl<'a, A: Addon> Sync<'a, A> {
         let left = (node.store)
             .log_batches_below(log, at.max(local), 1, leader0_storage::Lsn::MAX)
             .map_err(anyhow::Error::msg)?;
-        let contested = node.hidden_end(log) != u64::MAX;
-        Ok(contiguous >= high && left.iter().all(|b| b.1 < self.synced) && !contested)
+        Ok(contiguous >= high && left.iter().all(|b| b.1 < self.synced))
     }
 
     /// `item` of `log` to wait for its pack, what waits put first if the item would take its
@@ -2782,20 +2631,6 @@ mod props_tier {
                 .load(Relaxed),
             1
         );
-    }
-
-    /// Why: in a cluster the archive's pass of each stream's first fresh node puts its logs
-    /// (`leader0_cluster::archive`), and the node's own uploader puts none (`uploads`): two
-    /// would put every batch twice.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_node_in_a_cluster_leaves_its_logs_to_the_archive_s_pass() {
-        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let node = LocalNode::open(alone(d.path(), store.path()))
-            .await
-            .unwrap();
-        assert!(node.alone() && node.uploads().is_some());
-        let _cluster = crate::node::fake_ext::Fake::default().attach(&node);
-        assert!(!node.alone() && node.uploads().is_none());
     }
 
     /// Why (`Uploader::epochs`, a delete's floor): a tenant's own destination is listed too, with

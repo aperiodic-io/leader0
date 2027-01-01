@@ -1,0 +1,5544 @@
+//! The derived Parquet + Delta Log export (E1; the Export model,
+//! crates/models/src/export.rs): a node alone writes the events of each export class
+//! (`StreamConfig::export`) to an object store as Parquet files, Hive-partitioned by topic and
+//! event time, and commits them in a Delta log of its own that DuckDB (`delta_scan`), DataFusion,
+//! Spark or Trino read with no Leader0 decoder. It reads the node's log behind what is durable,
+//! and `PCAP` (`Uploader::read_cold`) where a tier class's log left the disk first; it never
+//! gates local trim, never serves a cursor read, and changes nothing of `tier.rs`.
+//!
+//! The table, at the store's `<prefix>`: `_delta_log/<version>.json` (protocol, metaData, add,
+//! remove, txn: nothing else is written) and the files
+//! `topic=<stream>/dt=<YYYY-MM-DD>/[hr=<HH>/]<min_ts>-<max_ts>-<node>-<version>_<n>.parquet`,
+//! each written once. Each writer log's watermark is a `txn` (`appId`
+//! `leader0:<stream>:<writer>:<epoch>`, `version` the sequence it is exported to), in the same
+//! version as the files that take it there.
+//!
+//! The model's rules, and the code each is:
+//!
+//!   durable       `Exporter::read_log`: only below `Wal::sync`'s LSN
+//!   window        `Seen::admit`: an id exported within the window, by accept time, is skipped
+//!   rebuild       `Exporter::rebuild`, `fill` (`ids`): a restarted exporter holds the ids it exported
+//!                 first, from the node's own disk: no file of the table is read for them
+//!   deletes       `Exporter::follow`: a file of a deleted stream's logs is removed
+//!   drop_deleted  `Exporter::flush`: no row of a log its stream is deleted below is written
+//!   expire        `Exporter::follow` (`max_accept_ms` past `remote_retention_ms`), `flush`
+//!   file_level    `Exporter::follow`: a file goes once its newest row expires, whole
+//!   atomic        `Exporter::commit`: a version holds the files and the watermarks they reach
+//!   create        `Exporter::commit`: `PutMode::Create`; refused, the table is read again
+//!   read_cold     `Exporter::read_log`: a tier class's trimmed sequences from `PCAP`
+//!   count_skipped `Exporter::read_log`: a `tier: false` class's, counted (`skipped`)
+//!
+//! E2 (the `ExportParts` model): a key (`export.key`) partitions a topic's files by a value of
+//! each event, and promoted columns (`export.columns`) follow the envelope:
+//!
+//!   cap, overflow `Exporter::hold`: `max_open_partitions` a commit, the rest to `_other`
+//!   reserve       `key_value`: a value that starts with `_` gets one more, so none is `_other`
+
+test_pub! { mod bounds; }
+pub mod compactor;
+pub use bounds::split_by;
+test_pub! { mod delta; }
+mod host;
+test_pub! { mod iceberg; }
+pub mod ids;
+#[cfg(feature = "fuzz")]
+#[doc(hidden)]
+pub mod fuzz {
+    pub use super::iceberg::fuzz::{
+        manifest as iceberg_manifest, manifest_list as iceberg_manifest_list,
+        metadata as iceberg_metadata,
+    };
+}
+pub use iceberg::{live_files_iceberg, scan_iceberg};
+
+use crate::obj::Bucket;
+use crate::proto::{Batch, LogId};
+use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
+pub use host::{Host, Next};
+use object_store::path::Path;
+use object_store::{ObjectStore, PutMode};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+
+/// Where and how a node exports its export classes (`NodeConfig::export`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportConfig {
+    /// `s3://bucket/prefix`, or `file:///dir` (a directory of one writer process): the table's
+    /// root.
+    pub url: String,
+    /// What kind of table the export writes: a Delta log (the default) or an Apache Iceberg
+    /// table. Fixed for a table: a node refuses a table of another format or a
+    /// format-specific setting it cannot honor.
+    #[serde(default)]
+    pub format: ExportFormat,
+    /// The store's options by `object_store`'s names, over the `AWS_*` variables.
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
+    /// What one call to the store may take, its retries included.
+    #[serde(default = "timeout_ms")]
+    pub timeout_ms: u64,
+    /// How often a pass runs.
+    #[serde(default = "interval_ms")]
+    pub interval_ms: u64,
+    /// What is read is written once it holds this many bytes of events...
+    #[serde(default = "target_file_bytes")]
+    pub target_file_bytes: u64,
+    /// ... or once its oldest has waited this long (ms).
+    #[serde(default = "max_delay_ms")]
+    pub max_delay_ms: u64,
+    /// Partition by hour too (`hr=<HH>` under `dt=`). Fixed for a table: a node refuses a table
+    /// made the other way.
+    #[serde(default)]
+    pub hour: bool,
+    /// The dedup window the export skips a copy of an id within, by accept time, as the
+    /// consumers' is. None: the node's `dedup_window_ms`; both none, nothing is skipped, and of
+    /// a compacted stream nothing ever.
+    #[serde(default)]
+    pub dedup_window_ms: Option<u64>,
+    /// A file removed (a deleted stream's, or expired) is deleted from the store this long after:
+    /// a reader of the version before still finds it.
+    #[serde(default = "compact_grace_ms")]
+    pub compact_grace_ms: u64,
+    /// A partition key under the topic (`topic=<stream>/<name>=<value>/dt=...`): a value taken
+    /// from each event, as it is or as one of `hash` buckets. Fixed for a table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<KeyConfig>,
+    /// Typed columns after the envelope, each a value taken from each event (null where it has
+    /// none). Fixed for a table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<Column>,
+    /// At most this many key partitions a commit opens (every topic's and day's together, null's
+    /// too); an event whose value would open another goes to its topic's and day's `_other`.
+    #[serde(default = "max_open_partitions")]
+    pub max_open_partitions: usize,
+    /// What the table holds: each event as it is (the envelope), or a kind a build adds
+    /// (`Ext`), whose partitions and columns are then fixed (`preset`).
+    #[serde(default)]
+    pub kind: ExportKind,
+    /// A partition's files under `target_file_bytes` are merged into one (up to
+    /// `target_file_bytes`) once it holds this many (0: never).
+    #[serde(default = "compact_files")]
+    pub compact_files: usize,
+    /// A Parquet checkpoint of the Delta log every this many commits, and `_last_checkpoint`
+    /// naming it, so a reader's start reads one file and the commits since (0: none).
+    #[serde(default = "checkpoint_interval")]
+    pub checkpoint_interval: u64,
+}
+
+/// The table format an export writes (`ExportConfig::format`): `delta` (the default) or
+/// `iceberg`. A table's format is fixed: a node refuses a table of another one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum ExportFormat {
+    /// Parquet files committed in a Delta log: snapshots, deletes, retention, compaction and
+    /// checkpoints. The default, and the format existing tables use.
+    #[default]
+    Delta,
+    /// An Apache Iceberg v2 table: metadata JSON, Avro manifests and a manifest list, read by
+    /// DuckDB `iceberg_scan`, Spark, Trino and the Iceberg Rust reader.
+    Iceberg,
+}
+
+impl ExportFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            ExportFormat::Delta => "delta",
+            ExportFormat::Iceberg => "iceberg",
+        }
+    }
+}
+
+impl TryFrom<String> for ExportFormat {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        match s.as_str() {
+            "delta" => Ok(ExportFormat::Delta),
+            "iceberg" => Ok(ExportFormat::Iceberg),
+            "parquet" => Err(
+                "export.format \"parquet\" is not supported: it was measured and \
+                dropped (docs/EXPORT-FORMATS.md); use \"delta\" or \"iceberg\""
+                    .into(),
+            ),
+            other => Err(format!(
+                "export.format {other:?} is unknown: use \"delta\" or \"iceberg\""
+            )),
+        }
+    }
+}
+
+impl From<ExportFormat> for String {
+    fn from(f: ExportFormat) -> String {
+        f.name().into()
+    }
+}
+
+/// What an export's table holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportKind {
+    #[default]
+    Envelope,
+    /// A kind a build adds (`Ext`), by its name; a node without it refuses it by name.
+    #[serde(untagged)]
+    Named(String),
+}
+
+/// What a build adds to the export, the type an `Exporter` is of (Core's: `NoExt`): a kind of
+/// table (`ExportKind::Named`), which may keep tables of its own beside the export's (its
+/// `Scope`, a scope's `State::side`), its sources (`Source::Named`) and list columns
+/// (`Kind::List`), and the events it stores encoded, read back as they were sent (`decode`).
+/// Associated functions, no `dyn`: a build's are called as Core's own. Each is called only
+/// where its kind, source or column is configured, but `decode` (a batch) and `resume` (a read
+/// of a log), of any export.
+pub trait Ext: Default + Send + Sync + 'static {
+    /// A scope's state of the build's.
+    type Scope: Default + Send + Sync;
+    /// Fixes `cfg`, of kind `kind`, to the table it makes (its partitions and columns), or
+    /// refuses it.
+    fn preset(cfg: &mut ExportConfig, kind: &str) -> Result<()>;
+    /// Refuses a table of the kind an older build made, by what it is (before `fits`).
+    fn fits(cfg: &ExportConfig, table: &Table) -> Result<()>;
+    /// `Source::Named`'s value in a payload read as JSON.
+    fn take(name: &str, doc: &serde_json::Value) -> Option<serde_json::Value>;
+    /// `Kind::List`'s elements of a value.
+    fn list(v: &serde_json::Value) -> Vec<String>;
+    /// A row of the kind, its columns taken, before its partition: what else it holds.
+    fn split(cfg: &ExportConfig, r: &mut Row, doc: Option<&serde_json::Value>);
+    /// A file's rows of the kind, in the order it writes them.
+    fn sort(cfg: &ExportConfig, rows: &mut [Row]);
+    /// A scope's export table under `base` (a named kind's).
+    fn table(cfg: &ExportConfig, base: Path) -> Path;
+    /// Batch `b`'s events at or past `at`, decoded, where they are stored encoded (as they
+    /// say, or its stream's `class` does); None: they are not. It stops at the event that
+    /// takes it to `room` bytes decoded (a batch may decode to any size). `Some(seq)` beside
+    /// them: the log is read again from `seq`, and the rest of the batch is not read.
+    fn decode(
+        side: &mut Self::Scope,
+        b: &Batch,
+        at: u64,
+        class: &crate::config::StreamConfig,
+        room: usize,
+    ) -> Option<(Vec<crate::proto::Event>, Option<u64>)>;
+    /// Where a log read decoded commits: never inside an event.
+    fn resume(side: &Self::Scope, log: &LogId) -> Option<u64>;
+    /// The kind's step before a scope's table is read (a pass's first, or after a failed one).
+    fn open(x: &Exporter<Self>, st: &mut State<Self>) -> impl Future<Output = Result<()>> + Send;
+    /// The kind's step before the files of `parts` are put, the export's removes `removes`.
+    fn commit<H: Host>(
+        x: &Exporter<Self>,
+        node: &H,
+        st: &mut State<Self>,
+        parts: &[(Part, Vec<Row>)],
+        removes: &[String],
+        now: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// The kind's step once those files are put, before their commit.
+    fn put(x: &Exporter<Self>, st: &mut State<Self>) -> impl Future<Output = Result<()>> + Send;
+    /// Whether the kind's own tables have files to remove: a commit then is due.
+    fn due<H: Host>(x: &Exporter<Self>, node: &H, st: &State<Self>, now: u64) -> bool;
+    /// The kind's step at a pass's end (its own tables compacted and purged).
+    fn tidy<H: Host>(
+        x: &Exporter<Self>,
+        node: &H,
+        st: &mut State<Self>,
+        now: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Core's export: no kind but the envelope (a named one is refused by name), nothing decoded.
+#[derive(Default)]
+pub struct NoExt;
+
+impl Ext for NoExt {
+    type Scope = ();
+    fn preset(_: &mut ExportConfig, kind: &str) -> Result<()> {
+        bail!("export.kind {kind:?} is {}", crate::config::NOT_IN_BUILD)
+    }
+    fn fits(_: &ExportConfig, _: &Table) -> Result<()> {
+        Ok(())
+    }
+    fn take(_: &str, _: &serde_json::Value) -> Option<serde_json::Value> {
+        None
+    }
+    fn list(_: &serde_json::Value) -> Vec<String> {
+        vec![]
+    }
+    fn split(_: &ExportConfig, _: &mut Row, _: Option<&serde_json::Value>) {}
+    fn sort(_: &ExportConfig, _: &mut [Row]) {}
+    fn table(_: &ExportConfig, base: Path) -> Path {
+        base
+    }
+    #[inline]
+    fn decode(
+        _: &mut (),
+        _: &Batch,
+        _: u64,
+        _: &crate::config::StreamConfig,
+        _: usize,
+    ) -> Option<(Vec<crate::proto::Event>, Option<u64>)> {
+        None
+    }
+    #[inline]
+    fn resume(_: &(), _: &LogId) -> Option<u64> {
+        None
+    }
+    async fn open(_: &Exporter<Self>, _: &mut State<Self>) -> Result<()> {
+        Ok(())
+    }
+    async fn commit<H: Host>(
+        _: &Exporter<Self>,
+        _: &H,
+        _: &mut State<Self>,
+        _: &[(Part, Vec<Row>)],
+        _: &[String],
+        _: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn put(_: &Exporter<Self>, _: &mut State<Self>) -> Result<()> {
+        Ok(())
+    }
+    fn due<H: Host>(_: &Exporter<Self>, _: &H, _: &State<Self>, _: u64) -> bool {
+        false
+    }
+    async fn tidy<H: Host>(_: &Exporter<Self>, _: &H, _: &mut State<Self>, _: u64) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Where a value comes from in an event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Source {
+    /// Its dedup key, as UTF-8 (none: no key).
+    DedupKey,
+    /// A JSON pointer (RFC 6901, `/a/b`) into its payload, a JSON document.
+    Json(String),
+    /// A value a build's kind takes (`Ext::take`), by its name: none without it.
+    #[serde(skip)]
+    Named(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyConfig {
+    /// The partition column's name.
+    pub name: String,
+    pub from: Source,
+    /// The value's bucket of this many (`Hash(N)`: `xxh3(value) % N`), not the value itself
+    /// (`Identity`).
+    #[serde(default)]
+    pub hash: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Column {
+    pub name: String,
+    pub from: Source,
+    #[serde(rename = "type")]
+    pub kind: Kind,
+}
+
+/// A promoted column's type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    String,
+    Long,
+    Double,
+    /// A JSON object's members, each value as text (a string as it is, any other as its JSON,
+    /// null as null): Parquet's `MAP<string, string>`.
+    Map,
+    /// A build's kind's list of strings (`Ext::list`): Parquet's `LIST<string>`.
+    #[serde(skip)]
+    List,
+}
+
+/// A promoted column's value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Val {
+    Str(String),
+    Long(i64),
+    Double(f64),
+    Map(Vec<(String, Option<String>)>),
+    List(Vec<String>),
+}
+
+impl Val {
+    /// Its value as a column of its kind holds it (`Kind::of` makes it of that kind).
+    fn text(self) -> Option<parquet::data_type::ByteArray> {
+        let Val::Str(s) = self else { return None };
+        Some(s.into_bytes().into())
+    }
+    pub fn long(self) -> Option<i64> {
+        let Val::Long(l) = self else { return None };
+        Some(l)
+    }
+    fn double(self) -> Option<f64> {
+        let Val::Double(d) = self else { return None };
+        Some(d)
+    }
+}
+
+impl Source {
+    /// The value an event carries here (`doc`: its payload as JSON, if it is).
+    pub fn take(&self, key: &[u8], doc: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+        let v = match self {
+            Source::DedupKey if key.is_empty() => return None,
+            Source::DedupKey => String::from_utf8_lossy(key).into_owned().into(),
+            Source::Json(p) => doc?.pointer(p)?.clone(),
+            Source::Named(_) => return None,
+        };
+        (!v.is_null()).then_some(v)
+    }
+}
+
+test_pub! {
+/// A value as text: a string as it is, any other as its JSON.
+fn text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        v => v.to_string(),
+    }
+}
+}
+
+impl Kind {
+    test_pub! {
+    fn of(self, v: &serde_json::Value) -> Option<Val> {
+        let parsed = || text(v);
+        match self {
+            Kind::String => Some(Val::Str(text(v))),
+            Kind::Long => v.as_i64().or_else(|| parsed().parse().ok()).map(Val::Long),
+            Kind::Double => v
+                .as_f64()
+                .or_else(|| parsed().parse().ok())
+                .map(Val::Double),
+            Kind::Map => Some(Val::Map(
+                (v.as_object()?.iter())
+                    .map(|(k, v)| (k.clone(), (!v.is_null()).then(|| text(v))))
+                    .collect(),
+            )),
+            Kind::List => None,
+        }
+    }
+    }
+
+    /// Its type as Delta's schema says it.
+    fn delta(self) -> serde_json::Value {
+        match self {
+            Kind::String => "string".into(),
+            Kind::Long => "long".into(),
+            Kind::Double => "double".into(),
+            Kind::Map => serde_json::json!({
+                "type": "map", "keyType": "string", "valueType": "string", "valueContainsNull": true,
+            }),
+            Kind::List => serde_json::json!({
+                "type": "array", "elementType": "string", "containsNull": false,
+            }),
+        }
+    }
+}
+
+/// A message of a conversation, as the messages table holds it: its hash (BLAKE3-128 of its
+/// role and content), role, content, when it was first seen (ns) and its conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub hash: u128,
+    /// Its `role` when a string (None: none, or one of another type, kept in `content`).
+    pub role: Option<String>,
+    pub content: String,
+    pub first_seen_ns: i64,
+    pub conversation_id: Option<String>,
+}
+
+/// The overflow's key value (`max_open_partitions`), and the directory of a null one (Hive's).
+pub const OTHER: &str = "_other";
+pub const NULL_DIR: &str = "__HIVE_DEFAULT_PARTITION__";
+
+/// A key's value as its partition says it: one that starts with `_` gets one more, so none is
+/// `_other` (the overflow's) and none is named as Hive's null (the Export model's `reserve`).
+pub fn key_value(v: &str) -> String {
+    match v.starts_with('_') {
+        true => format!("_{v}"),
+        false => v.to_string(),
+    }
+}
+
+impl KeyConfig {
+    /// The partition value of an event's key (None: it has none, Hive's null).
+    fn value(&self, key: &[u8], doc: Option<&serde_json::Value>) -> Option<String> {
+        // (an empty value is null: every engine reads an empty partition value so)
+        let v = Some(text(&self.from.take(key, doc)?)).filter(|v| !v.is_empty())?;
+        Some(match self.hash {
+            Some(n) => (xxhash_rust::xxh3::xxh3_64(v.as_bytes()) % n.max(1) as u64).to_string(),
+            None => key_value(&v),
+        })
+    }
+}
+
+/// The names a column of the table already has: the envelope's and the partitions'.
+const NAMES: [&str; 11] = [
+    "stream",
+    "writer",
+    "epoch",
+    "seq",
+    "event_time_us",
+    "accept_ms",
+    "key",
+    "payload",
+    "topic",
+    "dt",
+    "hr",
+];
+
+impl ExportConfig {
+    /// The table this config makes: its partitions and its schema.
+    pub fn layout(&self) -> Layout {
+        Layout {
+            key: self.key.as_ref().map(|k| k.name.clone()),
+            hour: self.hour,
+        }
+    }
+
+    /// The table a kind fixes (`Ext::preset`): a named kind's partitions and columns, or its
+    /// refusal by name where this build has none.
+    pub fn preset<X: Ext>(&mut self) -> Result<()> {
+        if let ExportKind::Named(k) = &self.kind {
+            X::preset(self, &k.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Refuses names a column cannot take (a-z, 0-9 and `_`, not starting with a digit, not the
+    /// envelope's or a partition's, each once), and a key of 0 buckets.
+    pub fn check(&self) -> Result<()> {
+        let names = (self.key.iter().map(|k| &k.name)).chain(self.columns.iter().map(|c| &c.name));
+        let mut seen = std::collections::BTreeSet::new();
+        for n in names {
+            let ok = !n.is_empty()
+                && n.bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+                && !n.as_bytes()[0].is_ascii_digit()
+                && !NAMES.contains(&n.as_str());
+            ensure!(
+                ok && seen.insert(n),
+                "export: a column named {n:?}: a-z, 0-9 and _, once, not one of {NAMES:?}"
+            );
+        }
+        ensure!(
+            self.key.as_ref().is_none_or(|k| k.hash != Some(0)),
+            "export.key.hash: at least 1 bucket"
+        );
+        let from = (self.key.iter().map(|k| &k.from)).chain(self.columns.iter().map(|c| &c.from));
+        for f in from {
+            if let Source::Json(p) = f {
+                ensure!(
+                    p.is_empty() || p.starts_with('/'),
+                    "export: {p:?} is no JSON pointer (/a/b)"
+                );
+            }
+        }
+        match self.format {
+            ExportFormat::Delta => {}
+            ExportFormat::Iceberg => {
+                ensure!(
+                    !matches!(self.kind, ExportKind::Named(_)),
+                    "export.format iceberg does not take export.kind {:?}",
+                    self.kind
+                );
+                ensure!(
+                    self.columns
+                        .iter()
+                        .all(|c| !matches!(c.kind, Kind::Map | Kind::List)),
+                    "export.format iceberg: map and list columns are not supported"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn timeout_ms() -> u64 {
+    10_000
+}
+fn interval_ms() -> u64 {
+    5_000
+}
+fn target_file_bytes() -> u64 {
+    128 << 20
+}
+fn max_delay_ms() -> u64 {
+    300_000
+}
+fn compact_grace_ms() -> u64 {
+    60_000
+}
+fn max_open_partitions() -> usize {
+    1024
+}
+fn compact_files() -> usize {
+    10
+}
+fn checkpoint_interval() -> u64 {
+    10
+}
+
+/// The characters a partition value keeps as they are; any other byte is `%XX` (Hive's).
+fn plain(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.')
+}
+
+/// A byte as a directory names it: itself if plain, else `%XX` (upper case), and its length.
+fn escaped(c: u8) -> ([u8; 3], usize) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    match plain(c) {
+        true => ([c, 0, 0], 1),
+        false => ([b'%', HEX[(c >> 4) as usize], HEX[(c & 15) as usize]], 3),
+    }
+}
+
+/// The byte `b` starts with as `escaped` writes it, and its length, or why no byte's escape
+/// starts it (a byte escaped needlessly, a lower-case or cut `%XX`, a byte no escape writes).
+fn unescaped(b: &[u8]) -> Result<(u8, usize), &'static str> {
+    let hex = |x: u8| match x {
+        b'0'..=b'9' => Some(x - b'0'),
+        b'A'..=b'F' => Some(x - b'A' + 10),
+        _ => None,
+    };
+    match b {
+        [b'%', h, l, ..] => {
+            let v = hex(*h).zip(hex(*l)).ok_or("a bad escape")?;
+            let v = v.0 << 4 | v.1;
+            match plain(v) {
+                true => Err("an escape of a plain byte"),
+                false => Ok((v, 3)),
+            }
+        }
+        [c, ..] if plain(*c) => Ok((*c, 1)),
+        _ => Err("a byte no escape writes"),
+    }
+}
+
+/// A partition value as its directory names it.
+pub fn escape(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for &c in v.as_bytes() {
+        let (e, n) = escaped(c);
+        out.extend(e[..n].iter().map(|&x| x as char));
+    }
+    out
+}
+
+/// A key partition's directory value (the sanitiser): its value escaped, or Hive's null.
+/// Never with a `/` (its segment, `<name>=<this>`, is never `.` or `..` either), never
+/// `_other` or Hive's null for a value (`key_value`), and one value one directory (`props`,
+/// `proofs`).
+pub fn key_dir(v: Option<&str>) -> String {
+    v.map_or_else(|| NULL_DIR.to_string(), escape)
+}
+
+/// The partition value a directory names, or why it names none: what `escape` writes and
+/// nothing else (a byte escaped needlessly, a lower-case or cut `%XX`, a byte no escape
+/// writes, or not UTF-8).
+pub fn unescape(s: &str) -> Result<String, &'static str> {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
+    while i < b.len() {
+        let (v, n) = unescaped(&b[i..])?;
+        out.push(v);
+        i += n;
+    }
+    String::from_utf8(out).map_err(|_| "not UTF-8")
+}
+
+/// The day (`YYYY-MM-DD`) and hour of `us` microseconds since the epoch, UTC.
+pub fn day_hour(us: u64) -> (String, u8) {
+    let secs = us / 1_000_000;
+    let (days, hour) = ((secs / 86_400) as i64, (secs % 86_400 / 3600) as u8);
+    // (civil from days: Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (format!("{y:04}-{m:02}-{d:02}"), hour)
+}
+
+/// A table's partitions: `topic`, its key's column (if any), `dt`, `hr` (with `hour`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub key: Option<String>,
+    pub hour: bool,
+}
+
+impl Layout {
+    /// Its partition columns, in order.
+    pub fn columns(&self) -> Vec<String> {
+        let mut c = vec!["topic".to_string()];
+        c.extend(self.key.clone());
+        c.push("dt".into());
+        if self.hour {
+            c.push("hr".into());
+        }
+        c
+    }
+
+    /// The layout of a table partitioned by `cols`, or why it is none this node writes.
+    fn of_columns(cols: &[String]) -> Result<Layout> {
+        let hour = cols.last().is_some_and(|c| c == "hr");
+        let mid = &cols[..cols.len() - usize::from(hour)];
+        let key = match mid {
+            [t, d] if t == "topic" && d == "dt" => None,
+            [t, k, d] if t == "topic" && d == "dt" && !NAMES.contains(&k.as_str()) => {
+                Some(k.clone())
+            }
+            _ => bail!("a Delta table partitioned by {cols:?}, not as this node writes"),
+        };
+        Ok(Layout { key, hour })
+    }
+}
+
+/// A file's partition: its topic, its key's value (with a key: Hive's null for none), its
+/// day and hour (with `hour`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Part {
+    pub topic: String,
+    pub key: Option<(String, Option<String>)>,
+    pub dt: String,
+    pub hr: Option<u8>,
+}
+
+impl Part {
+    /// Its directory under the table, as Hive names it.
+    pub fn dir(&self) -> String {
+        let mut d = format!("topic={}", escape(&self.topic));
+        if let Some((name, v)) = &self.key {
+            d.push_str(&format!("/{name}={}", key_dir(v.as_deref())));
+        }
+        d.push_str(&format!("/dt={}", escape(&self.dt)));
+        if let Some(h) = self.hr {
+            d.push_str(&format!("/hr={h:02}"));
+        }
+        d
+    }
+
+    /// A partition column's value for this part, by its column name.
+    pub fn value(&self, name: &str) -> Option<String> {
+        match name {
+            "topic" => Some(self.topic.clone()),
+            "dt" => Some(self.dt.clone()),
+            "hr" => self.hr.map(|h| format!("{h:02}")),
+            other => self
+                .key
+                .as_ref()
+                .filter(|(n, _)| n == other)
+                .and_then(|(_, v)| v.clone()),
+        }
+    }
+
+    /// Its values, as a Delta `add` says them (null: Hive's null).
+    pub fn values(&self) -> BTreeMap<String, Option<String>> {
+        let mut v = BTreeMap::from([
+            ("topic".to_string(), Some(self.topic.clone())),
+            ("dt".to_string(), Some(self.dt.clone())),
+        ]);
+        if let Some((name, k)) = &self.key {
+            v.insert(name.clone(), k.clone());
+        }
+        if let Some(h) = self.hr {
+            v.insert("hr".into(), Some(format!("{h:02}")));
+        }
+        v
+    }
+
+    /// The partition of a file's path within the table (its URI, as an `add` says it), or why
+    /// it names none.
+    pub fn of_path(path: &str, layout: &Layout) -> Result<Part, &'static str> {
+        // (an add's path is a URI: the directory's own `%` is `%25` in it, and no other
+        // escape is written)
+        let path = un_uri(path)?;
+        let mut parts = path.split('/');
+        let mut field = |name: &str| {
+            let p = parts.next().ok_or("a path cut short")?;
+            let v = p.strip_prefix(name).ok_or("a partition out of place")?;
+            unescape(v.strip_prefix('=').ok_or("a partition out of place")?)
+        };
+        let topic = field("topic")?;
+        let key = match &layout.key {
+            Some(name) => {
+                let v = field(name)?;
+                let v = match v == NULL_DIR {
+                    true => None,
+                    false => Some(v),
+                };
+                let reserved = v
+                    .as_deref()
+                    .is_some_and(|v| v.starts_with('_') && v != OTHER && !v.starts_with("__"));
+                if reserved {
+                    return Err("a key value no partition writes");
+                }
+                Some((name.clone(), v))
+            }
+            None => None,
+        };
+        let dt = field("dt")?;
+        let hr = match layout.hour {
+            true => {
+                let h = field("hr")?;
+                let ok = h.len() == 2 && h.bytes().all(|c| c.is_ascii_digit());
+                Some(
+                    h.parse()
+                        .ok()
+                        .filter(|&h: &u8| ok && h < 24)
+                        .ok_or("a bad hour")?,
+                )
+            }
+            false => None,
+        };
+        let name = parts.next().ok_or("a path without a file")?;
+        if parts.next().is_some() || !name.ends_with(".parquet") || !name.bytes().all(plain) {
+            return Err("a path that names no file of a partition");
+        }
+        Ok(Part { topic, key, dt, hr })
+    }
+}
+
+/// A path within the table as an `add` names it: Hadoop URI path encoding (delta-kernel's
+/// `path_encoding`, RFC 2396 path characters; our Hive-escaped directories' `%` becomes `%25`).
+pub fn uri(path: &str) -> String {
+    delta::uri_encode_path(path).into_owned()
+}
+
+/// The path within the table an `add`'s URI names (`uri`'s), or why it names none.
+pub fn un_uri(uri: &str) -> Result<String, &'static str> {
+    let path = delta::uri_decode_path(uri).ok_or("an escape no add writes")?;
+    if delta::uri_encode_path(&path) != uri {
+        return Err("an escape no add writes");
+    }
+    Ok(path.into_owned())
+}
+
+/// The `appId` of a writer log's watermark (its `txn`): the stream's length first, so a `:`
+/// in a name cuts no other log's.
+pub fn app_id(log: &LogId) -> String {
+    let (s, w, e) = (&log.stream, &log.writer, log.epoch);
+    format!("leader0:{}:{s}:{w}:{e}", s.len())
+}
+
+/// Whether a JSON value carries data (not null, nor an object/array of absent fields).
+fn json_present(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Array(a) => a.iter().any(json_present),
+        serde_json::Value::Object(o) => o.values().any(json_present),
+        _ => true,
+    }
+}
+
+fn json_object<'a>(
+    v: &'a serde_json::Value,
+    what: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>> {
+    v.as_object()
+        .with_context(|| format!("{what} is not a JSON object"))
+}
+
+fn reject_fields(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    what: &str,
+    unsupported: &[&str],
+) -> Result<()> {
+    for (k, v) in obj {
+        if json_present(v) && unsupported.contains(&k.as_str()) {
+            bail!(
+                "unsupported Delta {what} field {k:?}: this node writes and reads protocol (1, 2) tables"
+            )
+        }
+    }
+    Ok(())
+}
+
+fn validate_protocol(v: &serde_json::Value) -> Result<()> {
+    let obj = json_object(v, "protocol")?;
+    for k in obj.keys() {
+        ensure!(
+            matches!(
+                k.as_str(),
+                "minReaderVersion" | "minWriterVersion" | "readerFeatures" | "writerFeatures"
+            ),
+            "unsupported Delta protocol field {k:?}"
+        );
+    }
+    for k in ["minReaderVersion", "minWriterVersion"] {
+        ensure!(
+            obj.get(k).is_some_and(serde_json::Value::is_u64),
+            "a Delta protocol without numeric {k}"
+        );
+    }
+    for k in ["readerFeatures", "writerFeatures"] {
+        if let Some(v) = obj.get(k)
+            && !v.is_null()
+        {
+            let f = v
+                .as_array()
+                .with_context(|| format!("protocol.{k} is not a list"))?;
+            ensure!(
+                f.is_empty(),
+                "Delta protocol {k} are not supported by this node (protocol (1, 2) only)"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_metadata(v: &serde_json::Value) -> Result<()> {
+    let obj = json_object(v, "metaData")?;
+    for k in obj.keys() {
+        ensure!(
+            matches!(
+                k.as_str(),
+                "id" | "name"
+                    | "description"
+                    | "format"
+                    | "schemaString"
+                    | "partitionColumns"
+                    | "configuration"
+                    | "createdTime"
+            ),
+            "unsupported Delta metaData field {k:?}"
+        );
+    }
+    let fmt = json_object(
+        obj.get("format")
+            .context("a Delta metaData without format")?,
+        "metaData.format",
+    )?;
+    for k in fmt.keys() {
+        ensure!(
+            matches!(k.as_str(), "provider" | "options"),
+            "unsupported Delta metaData.format field {k:?}"
+        );
+    }
+    ensure!(
+        fmt.get("provider").and_then(serde_json::Value::as_str) == Some("parquet"),
+        "a Delta table whose format is not parquet"
+    );
+    if let Some(o) = fmt.get("options") {
+        ensure!(
+            !o.is_null(),
+            "Delta metaData.format.options is not an object"
+        );
+        ensure!(
+            json_object(o, "metaData.format.options")?.is_empty(),
+            "Delta metaData.format options are not supported by this node"
+        );
+    }
+    if let Some(c) = obj.get("configuration").filter(|v| !v.is_null()) {
+        let c = json_object(c, "metaData.configuration")?;
+        for (k, v) in c {
+            let enabled =
+                |x: Option<&str>| x.is_some_and(|s| s.eq_ignore_ascii_case("true") || s == "1");
+            let bad = match k.as_str() {
+                "delta.columnMapping.mode" => {
+                    v.as_str().is_none_or(|s| !s.eq_ignore_ascii_case("none"))
+                }
+                // (`appendOnly` forbids the removes this node writes: deletes, retention,
+                // compaction; legal under protocol (1, 2), so refused here by name)
+                "delta.enableDeletionVectors" | "delta.enableRowTracking" | "delta.appendOnly" => {
+                    enabled(v.as_str())
+                }
+                _ => k.starts_with("delta.feature."),
+            };
+            ensure!(
+                !bad,
+                "unsupported Delta table feature configuration {k}={v}: this node reads protocol (1, 2) tables without table features"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_add(v: &serde_json::Value) -> Result<()> {
+    let obj = json_object(v, "add")?;
+    const KNOWN: [&str; 13] = [
+        "path",
+        "partitionValues",
+        "size",
+        "modificationTime",
+        "dataChange",
+        "stats",
+        "tags",
+        "stats_parsed",
+        "partitionValues_parsed",
+        "deletionVector",
+        "baseRowId",
+        "defaultRowCommitVersion",
+        "clusteringProvider",
+    ];
+    for k in obj.keys() {
+        ensure!(
+            KNOWN.contains(&k.as_str()),
+            "unsupported Delta add field {k:?}: this node writes and reads protocol (1, 2) tables"
+        );
+    }
+    reject_fields(
+        obj,
+        "add",
+        &[
+            "deletionVector",
+            "baseRowId",
+            "defaultRowCommitVersion",
+            "clusteringProvider",
+        ],
+    )
+}
+
+fn validate_remove(v: &serde_json::Value) -> Result<()> {
+    let obj = json_object(v, "remove")?;
+    const KNOWN: [&str; 11] = [
+        "path",
+        "deletionTimestamp",
+        "dataChange",
+        "extendedFileMetadata",
+        "partitionValues",
+        "size",
+        "stats",
+        "tags",
+        "deletionVector",
+        "baseRowId",
+        "defaultRowCommitVersion",
+    ];
+    for k in obj.keys() {
+        ensure!(
+            KNOWN.contains(&k.as_str()),
+            "unsupported Delta remove field {k:?}: this node writes and reads protocol (1, 2) tables"
+        );
+    }
+    reject_fields(
+        obj,
+        "remove",
+        &["deletionVector", "baseRowId", "defaultRowCommitVersion"],
+    )
+}
+
+fn validate_txn(v: &serde_json::Value) -> Result<()> {
+    let obj = json_object(v, "txn")?;
+    for k in obj.keys() {
+        ensure!(
+            matches!(k.as_str(), "appId" | "version" | "lastUpdated"),
+            "unsupported Delta txn field {k:?}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_action_body(kind: &str, body: &serde_json::Value) -> Result<()> {
+    ensure!(!body.is_null(), "an unsupported null Delta {kind} action");
+    match kind {
+        "protocol" => validate_protocol(body),
+        "metaData" => validate_metadata(body),
+        "add" => validate_add(body),
+        "remove" => validate_remove(body),
+        "txn" => validate_txn(body),
+        "commitInfo" => Ok(()),
+        other => bail!("an unsupported Delta action {other:?}"),
+    }
+}
+
+/// Validates one commit line before serde decodes it: exactly one supported action, or an ignored
+/// `commitInfo`; unsupported fields/features fail closed.
+fn validate_commit_line(v: &serde_json::Value) -> Result<()> {
+    let obj = json_object(v, "a commit's line")?;
+    ensure!(!obj.is_empty(), "an empty commit line");
+    for (k, body) in obj {
+        ensure!(
+            obj.len() == 1,
+            "a commit line with more than one Delta action"
+        );
+        validate_action_body(k, body)?;
+    }
+    Ok(())
+}
+
+/// Validates one checkpoint Parquet row (columns for other actions are null) and returns its
+/// action, or None for `commitInfo`.
+fn checkpoint_action(row: &serde_json::Value) -> Result<Option<Action>> {
+    let obj = json_object(row, "a checkpoint's row")?;
+    let mut present = 0;
+    let mut found = false;
+    for (k, body) in obj {
+        if !json_present(body) {
+            continue;
+        }
+        present += 1;
+        ensure!(
+            present == 1,
+            "a checkpoint row with more than one Delta action"
+        );
+        if k == "commitInfo" {
+            continue;
+        }
+        validate_action_body(k, body)?;
+        found = true;
+    }
+    if !found {
+        return Ok(None);
+    }
+    let a: Action = serde_json::from_value(row.clone()).context("a checkpoint's action")?;
+    Ok(Some(a))
+}
+
+/// One line of a Delta commit: one action (or, read, one this node does not write, ignored).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Action {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<Protocol>,
+    #[serde(default, rename = "metaData", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Meta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add: Option<Add>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove: Option<Remove>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub txn: Option<Txn>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Protocol {
+    pub min_reader_version: u32,
+    pub min_writer_version: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Meta {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub format: Format,
+    pub schema_string: String,
+    pub partition_columns: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub configuration: BTreeMap<String, String>,
+    #[serde(
+        default,
+        deserialize_with = "delta_long_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub created_time: Option<u64>,
+}
+
+/// A field another Delta writer sets to `null` for "none" (serde's `default` covers an absent
+/// field only).
+fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// A number Delta types as long (a file's size and times, a txn's version, a table's
+/// `createdTime`): one past
+/// `i64::MAX` is refused, as a checkpoint could not hold it (code review of this change: it was
+/// accepted, and the next checkpoint wrote it negative and was refused at every later start).
+fn delta_long<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let v = u64::deserialize(d)?;
+    match i64::try_from(v) {
+        Ok(_) => Ok(v),
+        Err(_) => Err(serde::de::Error::custom(format!(
+            "{v} is past a Delta long"
+        ))),
+    }
+}
+
+/// `delta_long`, of a number that may be absent.
+fn delta_long_opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    #[derive(Deserialize)]
+    struct Long(#[serde(deserialize_with = "delta_long")] u64);
+    Ok(Option::<Long>::deserialize(d)?.map(|Long(v)| v))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Format {
+    pub provider: String,
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Add {
+    pub path: String,
+    pub partition_values: BTreeMap<String, Option<String>>,
+    #[serde(deserialize_with = "delta_long")]
+    pub size: u64,
+    #[serde(deserialize_with = "delta_long")]
+    pub modification_time: u64,
+    pub data_change: bool,
+    /// `maxAcceptMs` and `maxEpoch` of its rows: what retention and deletes go by.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub tags: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Remove {
+    pub path: String,
+    #[serde(deserialize_with = "delta_long")]
+    pub deletion_timestamp: u64,
+    pub data_change: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Txn {
+    pub app_id: String,
+    #[serde(deserialize_with = "delta_long")]
+    pub version: u64,
+    #[serde(
+        default,
+        deserialize_with = "delta_long_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_updated: Option<u64>,
+}
+
+/// A commit's bytes: an action a line.
+pub fn encode(actions: &[Action]) -> Vec<u8> {
+    let mut out = vec![];
+    for a in actions {
+        serde_json::to_writer(&mut out, a).expect("an action encodes");
+        out.push(b'\n');
+    }
+    out
+}
+
+/// The envelope (an earlier change's v1 schema), by name and Delta type.
+const ENVELOPE: [(&str, &str); 8] = [
+    ("stream", "string"),
+    ("writer", "string"),
+    ("epoch", "long"),
+    ("seq", "long"),
+    ("event_time_us", "long"),
+    ("accept_ms", "long"),
+    ("key", "binary"),
+    ("payload", "binary"),
+];
+
+impl ExportConfig {
+    /// The table's schema, as Delta says it: the envelope, the promoted columns, then the
+    /// partitions (strings).
+    /// Refuses a table partitioned or typed otherwise than this export's: they are fixed.
+    pub fn fits(&self, table: &Table) -> Result<()> {
+        ensure!(
+            table.layout == Some(self.layout())
+                && table.schema.as_deref() == Some(&self.schema_string()),
+            "the Delta table at {} is partitioned or typed otherwise than export's hour, key and \
+             columns say: they are fixed for a table",
+            self.url
+        );
+        Ok(())
+    }
+
+    pub fn schema_string(&self) -> String {
+        let field = |name: &str, t: serde_json::Value| serde_json::json!({"name": name, "type": t, "nullable": true, "metadata": {}});
+        let mut fields: Vec<serde_json::Value> = ENVELOPE
+            .iter()
+            .map(|(n, t)| field(n, (*t).into()))
+            .collect();
+        fields.extend(self.columns.iter().map(|c| field(&c.name, c.kind.delta())));
+        fields.extend(
+            self.layout()
+                .columns()
+                .iter()
+                .map(|c| field(c, "string".into())),
+        );
+        serde_json::json!({"type": "struct", "fields": fields}).to_string()
+    }
+}
+
+/// A live file of the table: what follows its partition, and its tags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    pub topic: String,
+    pub size: u64,
+    pub max_accept_ms: u64,
+    pub max_epoch: u64,
+    /// Its rows' oldest epoch (0 where its `add` does not say).
+    pub min_epoch: u64,
+}
+
+/// The table as its log says, replayed (`apply`, a commit at a time).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Table {
+    /// The next version to commit.
+    pub next: u64,
+    /// Its partitions and schema, as its metaData says (None: none read yet).
+    pub layout: Option<Layout>,
+    pub schema: Option<String>,
+    pub files: BTreeMap<String, File>,
+    /// Files removed, and when: deleted from the store `compact_grace_ms` after.
+    pub removed: BTreeMap<String, u64>,
+    pub txns: HashMap<String, u64>,
+    /// Its protocol and metaData as last committed: what a checkpoint says of it.
+    pub protocol: Option<Protocol>,
+    pub meta: Option<Meta>,
+}
+
+impl Table {
+    /// Applies commit `bytes`, version `self.next`, or says why it is no commit this node
+    /// reads: a line that is not a whole action, a first commit with no protocol, a protocol
+    /// past (1, 2), a schema partitioned otherwise than its first, or an `add` whose path is not
+    /// its partition's.
+    pub fn apply(&mut self, bytes: &[u8]) -> Result<()> {
+        let text = std::str::from_utf8(bytes).context("a commit not UTF-8")?;
+        // (Delta Kernel and delta-rs may omit the final newline, and their commits carry
+        // `commitInfo`; this node's never omit it, so one of its own without it was cut at a
+        // line's end: refused below, not applied in part)
+        let (body, whole) = match text.strip_suffix('\n') {
+            Some(b) => (b, true),
+            None => (text, false),
+        };
+        ensure!(!body.is_empty(), "a commit cut short");
+        let mut info = false;
+        let mut next = self.clone();
+        let mut protocol = self.next > 0;
+        for line in body.split('\n') {
+            ensure!(!line.is_empty(), "a commit cut short");
+            let raw: serde_json::Value = serde_json::from_str(line).context("a commit's line")?;
+            validate_commit_line(&raw)?;
+            info |= raw.get("commitInfo").is_some();
+            // (from the line itself: a `Value` keeps the last of a key given twice, and the
+            // action would go silently; the derive refuses the duplicate)
+            let a: Action = serde_json::from_str(line).context("a commit's line")?;
+            if a == Action::default() {
+                // (commitInfo and other metadata-only actions this reader does not use)
+                continue;
+            }
+            if let Some(p) = a.protocol {
+                protocol = true;
+                next.protocol = Some(p.clone());
+                ensure!(
+                    p.min_reader_version <= 1 && p.min_writer_version <= 2,
+                    "a Delta table of protocol ({}, {}): this node writes (1, 2)",
+                    p.min_reader_version,
+                    p.min_writer_version
+                );
+            }
+            if let Some(m) = a.meta {
+                let layout = Layout::of_columns(&m.partition_columns)?;
+                ensure!(
+                    next.layout.as_ref().is_none_or(|l| *l == layout)
+                        && next.schema.as_ref().is_none_or(|s| *s == m.schema_string),
+                    "a Delta table whose partitions or schema changed"
+                );
+                (next.layout, next.schema) = (Some(layout), Some(m.schema_string.clone()));
+                next.meta = Some(m);
+            }
+            if let Some(add) = a.add {
+                let layout = next
+                    .layout
+                    .as_ref()
+                    .context("an add before the table's metaData")?;
+                let part = Part::of_path(&add.path, layout).map_err(anyhow::Error::msg)?;
+                ensure!(
+                    part.values() == add.partition_values,
+                    "{}: not the partition its path says",
+                    add.path
+                );
+                let tag = |k: &str| -> Result<u64> {
+                    let v = add
+                        .tags
+                        .get(k)
+                        .with_context(|| format!("{}: no {k}", add.path))?;
+                    Ok(v.parse()?)
+                };
+                let file = File {
+                    topic: part.topic,
+                    size: add.size,
+                    max_accept_ms: tag("maxAcceptMs")?,
+                    max_epoch: tag("maxEpoch")?,
+                    min_epoch: match add.tags.contains_key("minEpoch") {
+                        true => tag("minEpoch")?,
+                        false => 0,
+                    },
+                };
+                next.removed.remove(&add.path);
+                next.files.insert(add.path, file);
+            }
+            if let Some(r) = a.remove {
+                next.files.remove(&r.path);
+                next.removed.insert(r.path, r.deletion_timestamp);
+            }
+            if let Some(t) = a.txn {
+                next.txns.insert(t.app_id, t.version);
+            }
+        }
+        ensure!(
+            next.layout.is_some(),
+            "a Delta log whose first commit has no metaData"
+        );
+        ensure!(protocol, "a Delta table whose first commit has no protocol");
+        ensure!(
+            whole || info,
+            "a commit cut short (no final newline and no commitInfo: not a Delta Kernel or \
+             delta-rs commit)"
+        );
+        next.next = next
+            .next
+            .checked_add(1)
+            .context("a Delta commit at the last version")?;
+        *self = next;
+        Ok(())
+    }
+}
+
+/// The Delta checkpoint's Parquet schema: an action a row, the fields this node writes.
+const CHECKPOINT: &str = "message spark_schema {
+  OPTIONAL group txn { OPTIONAL BYTE_ARRAY appId (UTF8); OPTIONAL INT64 version; OPTIONAL INT64 lastUpdated; }
+  OPTIONAL group add { OPTIONAL BYTE_ARRAY path (UTF8); OPTIONAL group partitionValues (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } OPTIONAL INT64 size; OPTIONAL INT64 modificationTime; OPTIONAL BOOLEAN dataChange; OPTIONAL group tags (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } }
+  OPTIONAL group remove { OPTIONAL BYTE_ARRAY path (UTF8); OPTIONAL INT64 deletionTimestamp; OPTIONAL BOOLEAN dataChange; }
+  OPTIONAL group metaData { OPTIONAL BYTE_ARRAY id (UTF8); OPTIONAL group format { OPTIONAL BYTE_ARRAY provider (UTF8); OPTIONAL group options (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } } OPTIONAL BYTE_ARRAY schemaString (UTF8); OPTIONAL group partitionColumns (LIST) { REPEATED group list { OPTIONAL BYTE_ARRAY element (UTF8); } } OPTIONAL group configuration (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } OPTIONAL INT64 createdTime; OPTIONAL BYTE_ARRAY name (UTF8); OPTIONAL BYTE_ARRAY description (UTF8); }
+  OPTIONAL group protocol { OPTIONAL INT32 minReaderVersion; OPTIONAL INT32 minWriterVersion; }
+}";
+
+/// One leaf of a checkpoint's column: each row's value (or none) at its definition and
+/// repetition levels.
+#[derive(Default)]
+struct Leaf {
+    vals: Vec<Cell>,
+    defs: Vec<i16>,
+    reps: Vec<i16>,
+}
+
+enum Cell {
+    Str(String),
+    Long(i64),
+    Int(i32),
+    Bool(bool),
+}
+
+impl Leaf {
+    /// A scalar `d` deep (its groups and itself optional), of an action present or not.
+    fn scalar(&mut self, present: bool, v: Option<Cell>, d: i16) {
+        let def = match (present, &v) {
+            (false, _) => 0,
+            (true, Some(_)) => d,
+            (true, None) => d - 1,
+        };
+        self.vals.extend(v.filter(|_| present));
+        self.defs.push(def);
+        self.reps.push(0);
+    }
+
+    /// A collection's leaf `d` deep (the collection's own group): of an absent action, an
+    /// empty collection, or each item repeated after the first; a map's key is required
+    /// (`opt` false), a value or a list's element optional.
+    fn items(&mut self, present: bool, items: Vec<Option<String>>, d: i16, opt: bool) {
+        if !present || items.is_empty() {
+            self.defs.push(if present { d } else { 0 });
+            self.reps.push(0);
+            return;
+        }
+        for (j, v) in items.into_iter().enumerate() {
+            self.defs.push(d + 1 + i16::from(opt && v.is_some()));
+            self.reps.push(i16::from(j > 0));
+            self.vals.extend(v.map(Cell::Str));
+        }
+    }
+}
+
+/// A table as a Delta checkpoint (a Parquet file, an action a row: its protocol, metaData,
+/// watermarks, live files and removed ones), each kind in its own order: one table, one file.
+pub fn checkpoint(t: &Table) -> Result<Vec<u8>> {
+    let actions = checkpoint_table_actions(t)?;
+    checkpoint_actions(&actions)
+}
+
+fn checkpoint_table_actions(t: &Table) -> Result<Vec<Action>> {
+    let mut actions = vec![
+        Action {
+            protocol: Some(t.protocol.clone().context("a table of no protocol")?),
+            ..Default::default()
+        },
+        Action {
+            meta: Some(t.meta.clone().context("a table of no metaData")?),
+            ..Default::default()
+        },
+    ];
+    let mut txns: Vec<_> = t.txns.iter().collect();
+    txns.sort();
+    actions.extend(txns.into_iter().map(|(a, &v)| Action {
+        txn: Some(Txn {
+            app_id: a.clone(),
+            version: v,
+            last_updated: None,
+        }),
+        ..Default::default()
+    }));
+    let layout = t.layout.as_ref().context("a table of no metaData")?;
+    for (path, f) in &t.files {
+        let part = Part::of_path(path, layout).map_err(anyhow::Error::msg)?;
+        actions.push(Action {
+            add: Some(Add {
+                path: path.clone(),
+                partition_values: part.values(),
+                size: f.size,
+                modification_time: 0,
+                data_change: true,
+                tags: BTreeMap::from([
+                    ("maxAcceptMs".into(), f.max_accept_ms.to_string()),
+                    ("maxEpoch".into(), f.max_epoch.to_string()),
+                    ("minEpoch".into(), f.min_epoch.to_string()),
+                ]),
+            }),
+            ..Default::default()
+        });
+    }
+    actions.extend(t.removed.iter().map(|(path, &at)| Action {
+        remove: Some(Remove {
+            path: path.clone(),
+            deletion_timestamp: at,
+            data_change: false,
+        }),
+        ..Default::default()
+    }));
+    Ok(actions)
+}
+
+fn checkpoint_actions(actions: &[Action]) -> Result<Vec<u8>> {
+    use parquet::data_type::{BoolType, ByteArray, ByteArrayType, Int32Type, Int64Type};
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    let schema = Arc::new(parquet::schema::parser::parse_message_type(CHECKPOINT)?);
+    let mut leaf: Vec<Leaf> = (0..27).map(|_| Leaf::default()).collect();
+    let s = |v: &str| Some(Cell::Str(v.to_string()));
+    let l = |v: u64| Some(Cell::Long(v as i64));
+    let keys = |m: &BTreeMap<String, Option<String>>| m.keys().cloned().map(Some).collect();
+    let vals = |m: &BTreeMap<String, Option<String>>| m.values().cloned().collect();
+    let some = |m: &BTreeMap<String, String>| -> BTreeMap<String, Option<String>> {
+        m.iter()
+            .map(|(k, v)| (k.clone(), Some(v.clone())))
+            .collect()
+    };
+    for a in actions {
+        let (tx, ad, r, m, p) = (&a.txn, &a.add, &a.remove, &a.meta, &a.protocol);
+        let (t, ad_, r_, m_) = (tx.is_some(), ad.is_some(), r.is_some(), m.is_some());
+        leaf[0].scalar(t, tx.as_ref().and_then(|x| s(&x.app_id)), 2);
+        leaf[1].scalar(t, tx.as_ref().and_then(|x| l(x.version)), 2);
+        leaf[2].scalar(t, tx.as_ref().and_then(|x| x.last_updated.and_then(l)), 2);
+        leaf[3].scalar(ad_, ad.as_ref().and_then(|x| s(&x.path)), 2);
+        let pv = ad
+            .as_ref()
+            .map(|x| x.partition_values.clone())
+            .unwrap_or_default();
+        leaf[4].items(ad_, keys(&pv), 2, false);
+        leaf[5].items(ad_, vals(&pv), 2, true);
+        leaf[6].scalar(ad_, ad.as_ref().and_then(|x| l(x.size)), 2);
+        leaf[7].scalar(ad_, ad.as_ref().and_then(|x| l(x.modification_time)), 2);
+        leaf[8].scalar(ad_, ad.as_ref().map(|x| Cell::Bool(x.data_change)), 2);
+        let tags = ad.as_ref().map(|x| some(&x.tags)).unwrap_or_default();
+        leaf[9].items(ad_, keys(&tags), 2, false);
+        leaf[10].items(ad_, vals(&tags), 2, true);
+        leaf[11].scalar(r_, r.as_ref().and_then(|x| s(&x.path)), 2);
+        leaf[12].scalar(r_, r.as_ref().and_then(|x| l(x.deletion_timestamp)), 2);
+        leaf[13].scalar(r_, r.as_ref().map(|x| Cell::Bool(x.data_change)), 2);
+        leaf[14].scalar(m_, m.as_ref().and_then(|x| s(&x.id)), 2);
+        leaf[15].scalar(m_, m.as_ref().and_then(|x| s(&x.format.provider)), 3);
+        let opts = m
+            .as_ref()
+            .map(|x| some(&x.format.options))
+            .unwrap_or_default();
+        leaf[16].items(m_, keys(&opts), 3, false);
+        leaf[17].items(m_, vals(&opts), 3, true);
+        leaf[18].scalar(m_, m.as_ref().and_then(|x| s(&x.schema_string)), 2);
+        let cols = m
+            .as_ref()
+            .map(|x| x.partition_columns.clone())
+            .unwrap_or_default();
+        leaf[19].items(m_, cols.into_iter().map(Some).collect(), 2, true);
+        let conf = m
+            .as_ref()
+            .map(|x| some(&x.configuration))
+            .unwrap_or_default();
+        leaf[20].items(m_, keys(&conf), 2, false);
+        leaf[21].items(m_, vals(&conf), 2, true);
+        leaf[22].scalar(m_, m.as_ref().and_then(|x| x.created_time.and_then(l)), 2);
+        leaf[23].scalar(
+            m_,
+            m.as_ref().and_then(|x| x.name.as_ref().and_then(|v| s(v))),
+            2,
+        );
+        leaf[24].scalar(
+            m_,
+            m.as_ref()
+                .and_then(|x| x.description.as_ref().and_then(|v| s(v))),
+            2,
+        );
+        let pr = |f: fn(&Protocol) -> u32| p.as_ref().map(|x| Cell::Int(f(x) as i32));
+        leaf[25].scalar(p.is_some(), pr(|x| x.min_reader_version), 2);
+        leaf[26].scalar(p.is_some(), pr(|x| x.min_writer_version), 2);
+    }
+    let props = WriterProperties::builder().build();
+    let mut w = SerializedFileWriter::new(vec![], schema, Arc::new(props))?;
+    let mut g = w.next_row_group()?;
+    let mut leaves = leaf.into_iter();
+    while let Some(mut col) = g.next_column()? {
+        let x = leaves
+            .next()
+            .context("a checkpoint leaf more than written")?;
+        let (d, r) = (Some(&x.defs[..]), Some(&x.reps[..]));
+        macro_rules! put {
+            ($t:ty, $p:pat => $v:expr) => {{
+                let of = |c| if let $p = c { Some($v) } else { None };
+                let v: Vec<_> = x.vals.into_iter().filter_map(of).collect();
+                col.typed::<$t>().write_batch(&v, d, r)?;
+            }};
+        }
+        use parquet::column::writer::ColumnWriter as W;
+        match col.untyped() {
+            W::ByteArrayColumnWriter(_) => {
+                put!(ByteArrayType, Cell::Str(v) => ByteArray::from(v.into_bytes()))
+            }
+            W::Int64ColumnWriter(_) => put!(Int64Type, Cell::Long(v) => v),
+            W::Int32ColumnWriter(_) => put!(Int32Type, Cell::Int(v) => v),
+            _ => put!(BoolType, Cell::Bool(v) => v),
+        }
+        col.close()?;
+    }
+    g.close()?;
+    Ok(w.into_inner()?)
+}
+
+impl Table {
+    /// The table a checkpoint of version `v` says (`checkpoint`), its actions applied as one
+    /// commit (`apply`'s checks), next to commit `v + 1`; or why it is none.
+    pub fn of_checkpoint(bytes: Bytes, v: u64) -> Result<Table> {
+        let next = v
+            .checked_add(1)
+            .context("a Delta checkpoint at the last version")?;
+        let mut actions = vec![];
+        // (a row's rendering is the `parquet` crate's, and panics on a value out of chrono's
+        // range: inside the reader's boundary)
+        let json = |row: parquet::record::Row| parquet_step(|| row.to_json_value());
+        for a in parquet_rows(bytes, |row| checkpoint_action(&json(row)?))? {
+            actions.extend(a);
+        }
+        // Checkpoints are snapshots: rows may put adds before metaData/protocol (Kernel/delta-rs
+        // write them that way). Put the table's layout and protocol first, preserving the data
+        // actions' relative order.
+        actions.sort_by_key(|a| u8::from(a.protocol.is_none() && a.meta.is_none()));
+        let mut t = Table::default();
+        t.apply(&encode(&actions))?;
+        t.next = next;
+        Ok(t)
+    }
+}
+
+/// The `txn` that says the epoch `stream` is deleted below (`Exporter::unsaid`).
+fn floor_id(stream: &str) -> String {
+    format!("leader0-floor:{stream}")
+}
+
+test_pub! {
+/// The epoch `stream` is deleted below, as the table says (0: it says none).
+fn floor_said(table: &Table, stream: &str) -> u64 {
+    table.txns.get(&floor_id(stream)).copied().unwrap_or(0)
+}
+}
+
+/// Whether `e`, of a read of a table's file, is the file's own (gone, longer than its table
+/// says, damaged), which trying again does not mend, and not the store's.
+pub fn unreadable(e: &anyhow::Error) -> bool {
+    !e.chain().any(|c| c.is::<object_store::Error>())
+}
+
+/// A read of a table's file, or what the file itself is refused for; a store's failure fails.
+pub fn of_the_file<T>(read: Result<T>) -> Result<Result<T>> {
+    match read {
+        Err(e) if !unreadable(&e) => Err(e),
+        read => Ok(read),
+    }
+}
+
+/// Whether a file holds rows of both sides of `floor`, by its oldest and newest epochs, and may
+/// be written again (`Exporter::mixed`).
+fn two_sided(
+    min_epoch: u64,
+    max_epoch: u64,
+    floor: u64,
+    path: &str,
+    unread: &std::collections::HashSet<String>,
+) -> bool {
+    min_epoch < floor && floor <= max_epoch && !unread.contains(path)
+}
+
+/// The name of commit `v` under the table.
+pub fn commit_path(prefix: &Path, v: u64) -> Path {
+    prefix
+        .clone()
+        .join("_delta_log")
+        .join(format!("{v:020}.json"))
+}
+
+/// The version a name in `_delta_log/` is the commit of (None: not a commit's).
+pub fn version_of(name: &str) -> Option<u64> {
+    match delta::parse_log_path(name)? {
+        delta::LogFile::Commit(v) => Some(v),
+        _ => None,
+    }
+}
+
+/// One row: the envelope, then the promoted columns (`export.columns`, in order).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub stream: String,
+    pub writer: String,
+    pub epoch: u64,
+    pub seq: u64,
+    pub event_time_us: u64,
+    pub accept_ms: u64,
+    pub key: Vec<u8>,
+    pub payload: Vec<u8>,
+    pub cols: Vec<Option<Val>>,
+    /// The messages a build's kind takes out of it (`Ext::split`), for a table of its own:
+    /// what waits counts them.
+    pub messages: Vec<Message>,
+}
+
+test_pub! {
+/// The ids exported within the window, a stream's each by its accept times and the epochs of
+/// the copies kept (the model's `window`; the consumers' `Seen`).
+/// Limitation: one entry an accept time an id held, a scan of them all a pass (`sweep`); the
+/// consumers' cap (`dedup_max_entries`) if a node exports more ids a window than memory holds
+#[derive(Default)]
+struct Seen {
+    ids: HashMap<(String, u64), Vec<(u64, u64)>>,
+}
+}
+
+impl Seen {
+    /// Whether an event of `stream` (its log's `epoch`, the stream deleted below `floor`) with
+    /// `key`, accepted at `at`, is new within `window`: then it is held. An id held from a log
+    /// deleted since is no copy's (a delete forgets the stream's ids). Every accept time of an
+    /// id is held, since a pass reads logs out of accept order (the ExportWindow model's
+    /// `all_times`), and none is let go here (`at_end`).
+    fn admit(
+        &mut self,
+        stream: &str,
+        key: &[u8],
+        (epoch, floor): (u64, u64),
+        at: u64,
+        w: u64,
+    ) -> bool {
+        let k = (stream.to_string(), crate::proto::id_digest(key));
+        let held = self.ids.entry(k).or_default();
+        if held.iter().any(|&(t, e)| e >= floor && t.abs_diff(at) < w) {
+            return false;
+        }
+        held.push((at, epoch));
+        true
+    }
+
+    test_pub! {
+    /// Holds an id kept before, as it was (`Exporter::rebuild`).
+    fn hold(&mut self, stream: &str, key: &[u8], epoch: u64, at: u64) {
+        let k = (stream.to_string(), crate::proto::id_digest(key));
+        self.ids.entry(k).or_default().push((at, epoch));
+    }
+    }
+
+    /// Lets go of the ids held from a window before `bound`, the start of a pass that read
+    /// every log to what was durable then: whatever is read after it was accepted at or after
+    /// it (the ExportWindow model's `at_end` and `from_start`).
+    /// Limitation: an append stamped before the start whose WAL write is after `Wal::sync`'s is
+    /// read with its accept time a little before it: a copy at the window's very edge
+    fn sweep(&mut self, bound: u64, w: u64) {
+        self.ids.retain(|_, held| {
+            held.retain(|&(t, _)| t.saturating_add(w) > bound);
+            !held.is_empty()
+        });
+    }
+}
+
+/// Counted since the node started.
+#[derive(Default)]
+pub struct Stats {
+    pub rows: AtomicU64,
+    pub files: AtomicU64,
+    pub commits: AtomicU64,
+    /// Sequences of a `tier: false` class that retention trimmed before the export read them.
+    /// Limitation: a Delta log is held at `i64::MAX`, and what is trimmed at or past it is in
+    /// the warning alone (`read_log`).
+    pub skipped: AtomicU64,
+    /// Keyed events skipped as a copy of an id exported within the window.
+    pub late_copies: AtomicU64,
+    pub removed: AtomicU64,
+    pub failures: AtomicU64,
+    /// Batches with no accept time on record, taken at their newest event's.
+    pub untimed: AtomicU64,
+    /// Compactions committed (a partition's small files merged into one).
+    pub compactions: AtomicU64,
+    pub checkpoints: AtomicU64,
+}
+
+/// A test's faults.
+#[derive(Default)]
+pub struct Faults {
+    /// The next commit fails after its files are put: they are orphans.
+    pub fail_commit: bool,
+    /// The next compaction fails after its merged file is put: an orphan, its files live.
+    pub fail_compact: bool,
+    /// The next this many compactions find a delete came since they read their files
+    /// (`Exporter::merge`).
+    pub overtaken: u32,
+}
+
+/// What is read and not yet committed, and where each log stands.
+#[derive(Default)]
+pub struct State<X: Ext = NoExt> {
+    /// The table's root (`Exporter::prefix_of` its scope).
+    pub prefix: Path,
+    /// The table's root as a URI (`ExportConfig::url` with the scope, for Iceberg).
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub url: String,
+    #[cfg(not(any(test, feature = "test-util")))]
+    pub(crate) url: String,
+    pub table: Option<Table>,
+    /// The Iceberg table state (`ExportFormat::Iceberg`; None while not loaded).
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub ice: Option<iceberg::IceTable>,
+    #[cfg(not(any(test, feature = "test-util")))]
+    pub(crate) ice: Option<iceberg::IceTable>,
+    /// Whether the format's table state has been loaded.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub loaded: bool,
+    #[cfg(not(any(test, feature = "test-util")))]
+    pub(crate) loaded: bool,
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub seen: Seen,
+    #[cfg(not(any(test, feature = "test-util")))]
+    seen: Seen,
+    /// The table's scope (`Exporter::route`), which the node keeps its ids under (`ids`).
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub scope: String,
+    #[cfg(not(any(test, feature = "test-util")))]
+    scope: String,
+    /// How far the ids of each log (`app_id`) are held (`ids::Exporter::fill`).
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub known: HashMap<String, u64>,
+    #[cfg(not(any(test, feature = "test-util")))]
+    known: HashMap<String, u64>,
+    /// The streams this pass does not read: they wait for the ids of their logs.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub waits: std::collections::BTreeSet<String>,
+    #[cfg(not(any(test, feature = "test-util")))]
+    waits: std::collections::BTreeSet<String>,
+    /// Why the last pass left a stream's logs out (`Exporter::readable`).
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub unread: Option<anyhow::Error>,
+    #[cfg(not(any(test, feature = "test-util")))]
+    unread: Option<anyhow::Error>,
+    /// The bound of the last sweep (`Seen::sweep`), and of the last whose pass is in the table.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub swept: u64,
+    #[cfg(not(any(test, feature = "test-util")))]
+    swept: u64,
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub landed: u64,
+    #[cfg(not(any(test, feature = "test-util")))]
+    landed: u64,
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub rows: BTreeMap<Part, Vec<Row>>,
+    #[cfg(not(any(test, feature = "test-util")))]
+    rows: BTreeMap<Part, Vec<Row>>,
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub bytes: u64,
+    #[cfg(not(any(test, feature = "test-util")))]
+    bytes: u64,
+    /// When the oldest row waiting was read (ms).
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub since: Option<u64>,
+    #[cfg(not(any(test, feature = "test-util")))]
+    since: Option<u64>,
+    /// The key partitions opened for the next commit (`max_open_partitions`).
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub open: usize,
+    #[cfg(not(any(test, feature = "test-util")))]
+    open: usize,
+    /// Where each log read reads next, and its watermark once what is read commits.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub read: HashMap<LogId, (u64, u64)>,
+    #[cfg(not(any(test, feature = "test-util")))]
+    read: HashMap<LogId, (u64, u64)>,
+    /// What the build keeps of the scope (`Ext::Scope`).
+    pub side: X::Scope,
+}
+
+/// A cluster's answer of where a stream goes from this node (`Exporter::route`): its table's
+/// scope, and whether its tenant is deleted (the table then emptied: `Exporter::floor`).
+pub type Route = Box<dyn Fn(&str) -> Option<(String, bool)> + Send + Sync>;
+
+pub struct Exporter<X: Ext = NoExt> {
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub store: Arc<dyn ObjectStore>,
+    #[cfg(not(any(test, feature = "test-util")))]
+    store: Arc<dyn ObjectStore>,
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub prefix: Path,
+    #[cfg(not(any(test, feature = "test-util")))]
+    prefix: Path,
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub cfg: ExportConfig,
+    #[cfg(not(any(test, feature = "test-util")))]
+    cfg: ExportConfig,
+    deadline: Duration,
+    pub interval: Duration,
+    /// Each table's: a scope's (a tenant's, under `<url>/<tenant>`; the others', `_`, at
+    /// `<url>` itself).
+    pub state: tokio::sync::Mutex<BTreeMap<String, State<X>>>,
+    /// Streams whose summaries did not read when it looked for what the node holds.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub looked: tokio::sync::Mutex<crate::pass::Unread>,
+    #[cfg(not(any(test, feature = "test-util")))]
+    looked: tokio::sync::Mutex<crate::pass::Unread>,
+    /// The node's upload limit (`obj::Uploads`, the object store's), which its PUTs wait for.
+    pub uploads: Option<Arc<crate::obj::Uploads>>,
+    /// The table a stream goes to from this node now, by scope (`_`: the root's), or None: this
+    /// node does not export it now (a cell's: not yet in its map; a cluster's: not the stream's
+    /// archiver, the ExportTakeover model's `lease`); unset, every stream to the root table.
+    pub route: std::sync::OnceLock<Route>,
+    /// The tables kept by scope though no log of this pass goes to one (a cell's, by its map):
+    /// each is passed, so what was deleted of it goes from it. Unset: those `route` names.
+    pub scopes: std::sync::OnceLock<Box<dyn Fn() -> Vec<String> + Send + Sync>>,
+    /// Whether the node's peers have filled its logs (a cluster's; unset, a node alone): until
+    /// then a log shorter than the table's watermark may be one still to come (`fill`).
+    pub filled: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// Since when each stream waits for the ids of its logs (`fill`).
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub waiting: parking_lot::Mutex<HashMap<String, std::time::Instant>>,
+    #[cfg(not(any(test, feature = "test-util")))]
+    waiting: parking_lot::Mutex<HashMap<String, std::time::Instant>>,
+    /// The logs (`app_id`) whose ids are waited for no more, whatever pass fails after: when
+    /// each was last looked at, and how long after it is again.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub lost: parking_lot::Mutex<HashMap<String, (std::time::Instant, std::time::Duration)>>,
+    #[cfg(not(any(test, feature = "test-util")))]
+    lost: parking_lot::Mutex<HashMap<String, (std::time::Instant, std::time::Duration)>>,
+    /// The streams with something to export that another node exports (`fill`).
+    away: parking_lot::Mutex<std::collections::BTreeSet<String>>,
+    /// A stream was deleted since the last pass, or none ran yet (`forget`).
+    pub purge: std::sync::atomic::AtomicBool,
+    /// Logs appended to since a pass read them.
+    pub dirty: crate::pass::Dirty,
+    pub stats: Stats,
+    pub faults: parking_lot::Mutex<Faults>,
+    /// What one compaction takes of its files' events in bytes (`bounds::MERGE_BYTES`; a
+    /// test sets less).
+    pub merge_bytes: AtomicU64,
+    /// What one row may be charged (`bounds::MERGE_BYTES`; a test sets less): past it, no
+    /// reader takes its file.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub row_bytes: AtomicU64,
+    #[cfg(not(any(test, feature = "test-util")))]
+    row_bytes: AtomicU64,
+    /// Files a compaction leaves as they are: it could not read them, or they are too big to
+    /// merge (until the node restarts).
+    set_aside: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// The files with deleted rows left as they are: one does not read (`Exporter::mixed`).
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub unread: parking_lot::Mutex<std::collections::HashSet<String>>,
+    #[cfg(not(any(test, feature = "test-util")))]
+    unread: parking_lot::Mutex<std::collections::HashSet<String>>,
+}
+
+impl<X: Ext> Bucket for Exporter<X> {
+    fn store(&self) -> &Arc<dyn ObjectStore> {
+        &self.store
+    }
+
+    async fn call<T: Send>(
+        &self,
+        _what: &str,
+        f: impl Future<Output = object_store::Result<T>> + Send,
+    ) -> object_store::Result<T> {
+        crate::obj::bounded(&crate::obj::BACKGROUND, self.deadline, f).await
+    }
+
+    fn uploads(&self) -> Option<&crate::obj::Uploads> {
+        self.uploads.as_deref()
+    }
+}
+
+test_pub! {
+/// Who merges files, and what it knows of their stream (`Exporter::merge_by`).
+struct By<'a> {
+    /// Its name in the merged file's.
+    pub id: String,
+    /// The class's `remote_retention_ms`.
+    pub keep: Option<u64>,
+    /// The epoch the stream is deleted below, the table read as far as it is.
+    pub floor: &'a (dyn Fn(&Table) -> u64 + Sync),
+}
+}
+
+/// About what one read of a log asks for.
+const READ_BYTES: usize = 8 << 20;
+
+impl Exporter {
+    /// Core's exporter (`NoExt`).
+    pub fn open(cfg: &ExportConfig) -> Result<Exporter> {
+        Self::open_as(cfg)
+    }
+}
+
+impl<X: Ext> Exporter<X> {
+    /// An exporter of build `X`'s.
+    pub fn open_as(cfg: &ExportConfig) -> Result<Exporter<X>> {
+        let mut cfg = cfg.clone();
+        cfg.preset::<X>()?;
+        cfg.check()?;
+        let (store, prefix) = crate::obj::open_store(&cfg.url, &cfg.options)?;
+        Ok(Exporter {
+            store,
+            prefix,
+            deadline: Duration::from_millis(cfg.timeout_ms),
+            interval: Duration::from_millis(cfg.interval_ms.max(1)),
+            cfg: cfg.clone(),
+            state: Default::default(),
+            looked: Default::default(),
+            uploads: None,
+            route: Default::default(),
+            scopes: Default::default(),
+            filled: Default::default(),
+            waiting: Default::default(),
+            away: Default::default(),
+            lost: Default::default(),
+            purge: std::sync::atomic::AtomicBool::new(true),
+            dirty: Default::default(),
+            stats: Default::default(),
+            faults: Default::default(),
+            merge_bytes: bounds::MERGE_BYTES.into(),
+            row_bytes: bounds::MERGE_BYTES.into(),
+            set_aside: Default::default(),
+            unread: Default::default(),
+        })
+    }
+
+    /// One pass (the Export model's Read, Put, Send): the table read first if it is not yet
+    /// (`open`, `rebuild`), what the export classes' logs hold durable past where each stands,
+    /// and, once enough waits or a file is to be removed, a commit (`commit`). `now`: ms.
+    /// A pass that fails forgets what it read (the model's Crash, of the exporter alone): the
+    /// next reads the table and the logs again from its watermarks. It is counted.
+    pub async fn pass<H: Host>(&self, node: &H, now: u64) -> Result<()> {
+        let r = self.pass_all(node, now).await;
+        if r.is_err() {
+            self.stats.failures.fetch_add(1, Relaxed);
+        }
+        r
+    }
+
+    /// Lets go of what was read and of the tables as they were, for a node that did not export
+    /// for a while: the next pass reads them again and each log from its watermark there.
+    pub async fn restart(&self) {
+        self.state.lock().await.clear();
+        let noted = self.dirty.noted();
+        self.dirty.settle(noted.1.keys(), &noted);
+    }
+
+    /// Something was deleted: the next pass lets go of its dedup ids.
+    pub fn deleted(&self) {
+        self.purge.store(true, Relaxed);
+    }
+
+    /// Its config, as `preset` fixed it.
+    pub fn cfg(&self) -> &ExportConfig {
+        &self.cfg
+    }
+
+    /// The table's root (`url`'s path).
+    pub fn prefix(&self) -> &Path {
+        &self.prefix
+    }
+
+    async fn pass_all<H: Host>(&self, node: &H, now: u64) -> Result<()> {
+        let mut states = self.state.lock().await;
+        self.forget(node).await?;
+        // (a table not loaded (the node's start, a failed pass): every export log the node
+        // holds is noted, so what was read and lost, and the tail of a stream it takes over
+        // later, is read from the table's watermark: the ExportShared model's `note_held`)
+        // (a stream that does not read is the pass's error once the others' tables are done)
+        let (mut unread, mut failed) = (self.looked.lock().await, None);
+        if states.is_empty() || states.values().any(|s| !s.loaded) || unread.due() {
+            let (held, e) = node.held(&mut unread);
+            failed = e;
+            for f in held {
+                if node.class(&f.log.stream).is_some_and(|c| c.export) {
+                    self.dirty.note(&f.log);
+                }
+            }
+        }
+        for log in node.appended() {
+            if node.class(&log.stream).is_some_and(|c| c.export) {
+                self.dirty.note(&log);
+            }
+        }
+        let noted = self.dirty.noted();
+        let synced = node.synced().await?;
+        let mut logs: std::collections::BTreeSet<LogId> = noted.1.keys().cloned().collect();
+        logs.extend(states.values().flat_map(|s| s.read.keys().cloned()));
+        let mut scopes: BTreeMap<String, std::collections::BTreeSet<LogId>> = (states.keys())
+            .map(|k| (k.clone(), Default::default()))
+            .collect();
+        // (a node alone's one table, made at its first pass; a cluster's, once a stream goes
+        // to each)
+        if states.is_empty() && self.route.get().is_none() {
+            scopes.insert("_".into(), Default::default());
+        }
+        for scope in self.scopes.get().map(|f| f()).unwrap_or_default() {
+            scopes.entry(scope).or_default();
+        }
+        let mut done = std::collections::BTreeSet::new();
+        for log in logs {
+            match self.scope(node, &log) {
+                Some(scope) => _ = scopes.entry(scope).or_default().insert(log),
+                // (an export class's log of a stream another node exports waits noted, read
+                // once this node does: a takeover, the ExportShared model's `keep_noted`)
+                None if node.class(&log.stream).is_some_and(|c| c.export) => {
+                    _ = self.away.lock().insert(log.stream);
+                }
+                None => _ = done.insert(log),
+            }
+        }
+        for (scope, mut logs) in scopes {
+            let st = (states.entry(scope.clone())).or_insert_with(|| self.state_of(&scope));
+            match (self.pass_inner(node, now, st, &mut logs, synced)).await {
+                Ok(()) => {
+                    done.extend(logs);
+                    failed = failed.or(st.unread.take());
+                }
+                // (its logs wait, the lag of their table growing)
+                Err(e) => {
+                    *st = self.state_of(&scope);
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        self.dirty.settle(&done, &noted);
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// The table this node reads `log` for now: an export class's, of a stream it exports.
+    fn scope<H: Host>(&self, node: &H, log: &LogId) -> Option<String> {
+        node.class(&log.stream).filter(|c| c.export)?;
+        match self.route.get() {
+            Some(route) => route(&log.stream).map(|r| r.0),
+            None => Some("_".into()),
+        }
+    }
+
+    /// The epoch `stream` is deleted below: the node's delete floor, or every epoch where its
+    /// tenant is deleted (`Route`'s answer), so its table is emptied and nothing more of it is
+    /// written (the model's `deletes`: a tenant delete is its every stream's floor).
+    pub fn floor<H: Host>(&self, node: &H, stream: &str) -> u64 {
+        let gone = (self.route.get()).is_some_and(|r| r(stream).is_some_and(|r| r.1));
+        if gone {
+            u64::MAX
+        } else {
+            node.deleted_below(stream)
+        }
+    }
+
+    /// A scope's table: a node alone's at `<url>`; a cluster's each under it, a tenant's at
+    /// `<url>/<tenant>` and the others' at `<url>/_`, none inside another.
+    fn prefix_of(&self, scope: &str) -> Path {
+        match self.route.get() {
+            None => self.prefix.clone(),
+            Some(_) => self.prefix.clone().join(scope),
+        }
+    }
+
+    /// Whether the table is of a build's kind (`Ext`), which its hooks then take part in.
+    fn named(&self) -> bool {
+        matches!(self.cfg.kind, ExportKind::Named(_))
+    }
+
+    fn url_of(&self, scope: &str) -> String {
+        let base = self.cfg.url.trim_end_matches('/');
+        match self.route.get() {
+            None => base.to_string(),
+            Some(_) => format!("{base}/{scope}"),
+        }
+    }
+
+    test_pub! {
+    /// A scope's state before its tables are read: where they are.
+    fn state_of(&self, scope: &str) -> State<X> {
+        let base = self.prefix_of(scope);
+        State {
+            prefix: match self.named() {
+                true => X::table(&self.cfg, base),
+                false => base,
+            },
+            url: self.url_of(scope),
+            scope: scope.to_string(),
+            ..Default::default()
+        }
+    }
+    }
+
+    async fn pass_inner<H: Host>(
+        &self,
+        node: &H,
+        now: u64,
+        st: &mut State<X>,
+        logs: &mut std::collections::BTreeSet<LogId>,
+        synced: leader0_storage::Lsn,
+    ) -> Result<()> {
+        match self.cfg.format {
+            ExportFormat::Delta => self.pass_inner_delta(node, now, st, logs, synced).await,
+            ExportFormat::Iceberg => self.pass_inner_iceberg(node, now, st, logs, synced).await,
+        }
+    }
+
+    /// Leaves out of `logs` those of a stream whose summary does not read: they wait, noted, and
+    /// the rest of the table goes on. The pass's error once it has (`pass_all`).
+    fn readable<H: Host>(
+        &self,
+        node: &H,
+        logs: &mut std::collections::BTreeSet<LogId>,
+        st: &mut State<X>,
+    ) {
+        logs.retain(|l| {
+            let read = node.reads(&l.stream);
+            if let Err(e) = read {
+                let e = e.context(format!("{l:?}"));
+                st.unread.get_or_insert(e);
+                return false;
+            }
+            true
+        });
+    }
+
+    async fn pass_inner_delta<H: Host>(
+        &self,
+        node: &H,
+        now: u64,
+        st: &mut State<X>,
+        logs: &mut std::collections::BTreeSet<LogId>,
+        synced: leader0_storage::Lsn,
+    ) -> Result<()> {
+        if st.table.is_none() {
+            if self.named() {
+                X::open(self, st).await?;
+            }
+            let (schema, layout) = (self.cfg.schema_string(), self.cfg.layout());
+            let table = self.replay(&st.prefix, schema, layout).await?;
+            X::fits(&self.cfg, &table)?;
+            self.cfg.fits(&table)?;
+            st.table = Some(table);
+            self.rebuild(node, st).await?;
+            st.loaded = true;
+        }
+        logs.extend(st.read.keys().cloned());
+        self.readable(node, logs, st);
+        st.waits.clear();
+        self.fill(node, now, logs, st).await?;
+        for log in logs.clone() {
+            tokio::task::yield_now().await;
+            // (what is read reached `target_file_bytes`: committed before the log is read
+            // on, so a backlog is never in memory whole)
+            while logs.contains(&log) && !self.read_log(node, &log, synced, now, st).await? {
+                self.commit(node, st, vec![], now).await?;
+                self.fill(node, now, logs, st).await?;
+            }
+        }
+        // (a stream that waits was not read: a copy of an id it holds may be there still)
+        if let Some(w) = self.window(node).filter(|_| st.waits.is_empty()) {
+            st.seen.sweep(now, w);
+            st.swept = now;
+        }
+        let table = st.table.as_ref().context("no table")?;
+        let removes = self.follow(node, table, now);
+        // (a build's own tables' removes commit too, though no row came)
+        let mremoves = self.named() && X::due(self, node, st, now);
+        let floors = !self.unsaid(node, table).is_empty();
+        // (rows wait: a watermark past skipped or copied sequences alone waits for the next file)
+        let due = st.since.is_some_and(|t| {
+            st.bytes >= self.cfg.target_file_bytes || now.saturating_sub(t) >= self.cfg.max_delay_ms
+        });
+        // (a deleted scope's files going: its ids too, `ids::Exporter::forget`)
+        if !removes.is_empty() && self.route.get().is_some() {
+            self.purge.store(true, Relaxed);
+        }
+        if !removes.is_empty() || mremoves || floors || due {
+            self.commit(node, st, removes, now).await?;
+        }
+        self.compact(node, st, now).await?;
+        self.purge(&st.prefix, st.table.as_mut(), now).await?;
+        if self.named() {
+            X::tidy(self, node, st, now).await?;
+        }
+        Ok(())
+    }
+
+    /// The table at `prefix` as its log says (`Table::apply`, every commit in order); one with
+    /// none is made (protocol and metaData, `PutMode::Create`) of `schema` and `layout`.
+    /// Refuses a table root that holds the other format's table: a table's format is fixed, and
+    /// a second table beside the first would export every event again.
+    pub(crate) async fn refuse_other_format(&self, prefix: &Path) -> Result<()> {
+        let (dir, other) = match self.cfg.format {
+            ExportFormat::Delta => ("metadata", ExportFormat::Iceberg),
+            ExportFormat::Iceberg => ("_delta_log", ExportFormat::Delta),
+        };
+        let listed = self.list_objects(&prefix.clone().join(dir)).await?;
+        let found = listed.iter().any(|m| {
+            m.location.filename().is_some_and(|n| match other {
+                ExportFormat::Iceberg => n.starts_with('v') && n.ends_with(".metadata.json"),
+                ExportFormat::Delta => n.ends_with(".json"),
+            })
+        });
+        ensure!(
+            !found,
+            "export.format {:?} but {prefix} holds a {} table: a table's format is fixed",
+            self.cfg.format.name(),
+            other.name()
+        );
+        Ok(())
+    }
+
+    pub async fn replay(&self, prefix: &Path, schema: String, layout: Layout) -> Result<Table> {
+        let mut table = self.read_log_table(prefix).await?;
+        if table.next == 0 {
+            self.refuse_other_format(prefix).await?;
+            let first = [
+                Action {
+                    protocol: Some(Protocol {
+                        min_reader_version: 1,
+                        min_writer_version: 2,
+                    }),
+                    ..Default::default()
+                },
+                Action {
+                    meta: Some(Meta {
+                        id: format!("{:032x}", rand::random::<u128>()),
+                        name: None,
+                        description: None,
+                        format: Format {
+                            provider: "parquet".into(),
+                            options: BTreeMap::new(),
+                        },
+                        schema_string: schema,
+                        partition_columns: layout.columns(),
+                        configuration: BTreeMap::new(),
+                        created_time: Some(crate::now_ms()),
+                    }),
+                    ..Default::default()
+                },
+            ];
+            let bytes = encode(&first);
+            self.put_object(
+                &commit_path(prefix, 0),
+                bytes.clone().into(),
+                PutMode::Create,
+            )
+            .await?;
+            table.apply(&bytes)?;
+        }
+        Ok(table)
+    }
+
+    /// The object at `rel` under the table, its Hive escapes as they are (a `join` would escape
+    /// their `%` again).
+    /// Limitation: a file store (`file://`) takes an escape in a name as the byte it stands for,
+    /// so a stream named with `/` or another escaped byte nests its directory there; an object
+    /// store names it as it is
+    pub fn at(prefix: &Path, rel: &str) -> Result<Path> {
+        Ok(Path::parse(format!("{prefix}/{rel}"))?)
+    }
+
+    fn window<H: Host>(&self, node: &H) -> Option<u64> {
+        self.cfg.dedup_window_ms.or(node.window_ms())
+    }
+
+    /// The rows of the file an `add` names (its path, a URI).
+    pub async fn read_file(&self, prefix: &Path, path: &str, size: u64) -> Result<Vec<Row>> {
+        let at = Self::at(prefix, &un_uri(path).map_err(anyhow::Error::msg)?)?;
+        let (_, bytes) = (self.get_object(&at, size).await?)
+            .with_context(|| format!("{path}: a file of the table not in the store"))?;
+        rows_of(bytes).with_context(|| path.to_string())
+    }
+
+    /// The batches of `log` past where it stands, below `synced`, read into what waits: from
+    /// the node's disk, from `PCAP` where a tier class's left it, or (`tier: false`) counted as
+    /// skipped. Each event of a log not deleted, and not a copy within the window, is a row.
+    /// False: it stopped once what waits reached `target_file_bytes`, its end not read.
+    async fn read_log<H: Host>(
+        &self,
+        node: &H,
+        log: &LogId,
+        synced: leader0_storage::Lsn,
+        now: u64,
+        st: &mut State<X>,
+    ) -> Result<bool> {
+        let mark_at = match self.cfg.format {
+            ExportFormat::Delta => st
+                .table
+                .as_ref()
+                .and_then(|t| t.txns.get(&app_id(log)))
+                .copied()
+                .unwrap_or(0),
+            ExportFormat::Iceberg => st
+                .ice
+                .as_ref()
+                .and_then(|t| t.watermarks.get(&app_id(log)))
+                .copied()
+                .unwrap_or(0),
+        };
+        let (mut at, mut mark) = st.read.get(log).copied().unwrap_or((mark_at, mark_at));
+        // (a Delta txn's version is a long: a log's watermark goes no further, whether a batch or
+        // retention's skip would take it past, and the log is held, the rest of the table going on)
+        let last = match self.cfg.format {
+            ExportFormat::Delta => i64::MAX as u64,
+            ExportFormat::Iceberg => u64::MAX,
+        };
+        let (mut full, mut held) = (false, false);
+        while !full && !held {
+            let next = node.next(log, at, synced, READ_BYTES).await?;
+            let floor = next.floor.max(self.floor(node, &log.stream));
+            let got = match next.got {
+                Ok(got) => got,
+                Err(local) => {
+                    let to = local.min(last);
+                    self.stats.skipped.fetch_add(to - at, Relaxed);
+                    (at, mark) = (to, to);
+                    held = to < local;
+                    continue;
+                }
+            };
+            let got: Vec<(u64, Batch)> = (got.into_iter())
+                .filter(|(_, b)| b.end_seq() > at)
+                .map(|(t, b)| (self.accept_of(&b, t), b))
+                .collect();
+            if got.is_empty() {
+                break;
+            }
+            for (accept, b) in got {
+                if b.end_seq() > last {
+                    held = true;
+                    break;
+                }
+                // (a log its stream is deleted below: no rows)
+                let rows = (log.epoch >= floor)
+                    .then(|| self.rows_of(node, &b, at, accept, floor, now, st));
+                let back = rows.transpose()?.flatten();
+                // (read again from `back` (a trace-codec chain's root, or the event what waits
+                // is full before), or what waits is full)
+                at = back.unwrap_or(b.end_seq());
+                full = st.bytes >= self.cfg.target_file_bytes;
+                if back.is_some() || full {
+                    break;
+                }
+            }
+            mark = at;
+            // (a log read decoded commits where its reader resumes: never inside an event)
+            if let Some(r) = X::resume(&st.side, log) {
+                mark = r.min(at);
+            }
+        }
+        if held {
+            tracing::warn!(
+                "export: {log:?} held at {at}: what follows ends past a Delta txn's version, a long"
+            );
+        }
+        st.read.insert(log.clone(), (at, mark));
+        Ok(!full)
+    }
+
+    /// The root table's state (scope `_`), as a test reads it after a pass.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub async fn root(&self) -> tokio::sync::MappedMutexGuard<'_, State<X>> {
+        tokio::sync::MutexGuard::map(self.state.lock().await, |m| {
+            m.entry("_".into()).or_default()
+        })
+    }
+
+    test_pub! {
+    /// When batch `b` was accepted: as the store (`t`) or the batch says, else (none on
+    /// record: a `PCAP` chunk from before the node kept them) its newest event's time, counted.
+    fn accept_of(&self, b: &Batch, t: Option<u64>) -> u64 {
+        t.or(b.accept_ms).unwrap_or_else(|| {
+            self.stats.untimed.fetch_add(1, Relaxed);
+            b.events()
+                .map(|e| e.event_time_us / 1000)
+                .max()
+                .unwrap_or(0)
+        })
+    }
+    }
+
+    test_pub! {
+    /// Batch `b`'s events at or past `at` as rows of what waits. `Some(seq)`: the log is read
+    /// again from `seq`, and the rest of the batch is not read.
+    #[allow(clippy::too_many_arguments)]
+    fn rows_of<H: Host>(
+        &self,
+        node: &H,
+        b: &Batch,
+        at: u64,
+        accept: u64,
+        floor: u64,
+        now: u64,
+        st: &mut State<X>,
+    ) -> Result<Option<u64>> {
+        let log = &b.id.log;
+        let mut rows: Vec<Row> = vec![];
+        // (a log of events the build stores encoded, decoded: its reader may go back to read
+        // one it starts inside, and resumes there, `Ext::resume`)
+        let class = node.class(&log.stream).unwrap_or_default();
+        // (decoded as far as what waits is a file's bytes: at least an event)
+        let room = (self.cfg.target_file_bytes.saturating_sub(st.bytes)).max(1) as usize;
+        if let Some((events, back)) = X::decode(&mut st.side, b, at, &class, room) {
+            for e in events {
+                let (t, p) = (e.event_time_us, e.payload.to_vec());
+                rows.push(row(log, e.seq, t, accept, vec![], p));
+            }
+            self.hold(rows, now, st);
+            return Ok(back);
+        }
+        // (a compacted stream's keys are no dedup ids: each put of one is a row)
+        let w = self.window(node).filter(|_| !node.compacts(&log.stream));
+        // (a batch that starts before `at`: its events from `at` on)
+        for (seq, t, key, payload) in b.keyed()?.into_iter().filter(|e| e.0 >= at) {
+            if let Some(w) = w.filter(|_| !key.is_empty())
+                && !(st.seen).admit(&log.stream, &key, (log.epoch, floor), accept, w)
+            {
+                self.stats.late_copies.fetch_add(1, Relaxed);
+                continue;
+            }
+            rows.push(row(log, seq, t, accept, key, payload.to_vec()));
+        }
+        self.hold(rows, now, st);
+        Ok(None)
+    }
+    }
+
+    fn promote(&self, r: &mut Row, doc: Option<&serde_json::Value>) {
+        r.cols = (self.cfg.columns.iter())
+            .map(|c| {
+                let v = match &c.from {
+                    Source::Named(n) => X::take(n, doc?).filter(|v| !v.is_null()),
+                    from => from.take(&r.key, doc),
+                }?;
+                match c.kind {
+                    Kind::List => Some(Val::List(X::list(&v))),
+                    k => k.of(&v),
+                }
+            })
+            .collect();
+    }
+
+    test_pub! {
+    /// `rows` waiting for their files, each with its promoted columns, in its partition: its
+    /// key's value, its event time's day and hour (its accept time where it has none); the
+    /// model's `cap` and `overflow`: one that would open a partition past `max_open_partitions`
+    /// this commit goes to `_other` (keyed) of the day and hour it was accepted.
+    fn hold(&self, rows: Vec<Row>, now: u64, st: &mut State<X>) {
+        // (every source but the dedup key reads the payload as JSON)
+        let json = |s: &Source| !matches!(s, Source::DedupKey);
+        let parse = self.cfg.columns.iter().any(|c| json(&c.from))
+            || self.cfg.key.as_ref().is_some_and(|k| json(&k.from));
+        for mut r in rows {
+            let doc: Option<serde_json::Value> = parse
+                .then(|| serde_json::from_slice(&r.payload).ok())
+                .flatten();
+            self.promote(&mut r, doc.as_ref());
+            if self.named() {
+                X::split(&self.cfg, &mut r, doc.as_ref());
+            }
+            // (a row of very many small values can be charged past what a file may decode to:
+            // one charged past what a file's events are held to is left out, as a sequence
+            // skipped, on the safe side. Before its partition, which it then takes no place
+            // of)
+            let charged = bounds::events_bytes(std::slice::from_ref(&r), &self.cfg.columns);
+            if charged > self.row_bytes.load(Relaxed) {
+                tracing::warn!(
+                    "export: {}: event {} of writer {} epoch {} left out: {charged} bytes of \
+                     row, more than a file of the table may hold",
+                    r.stream,
+                    r.seq,
+                    r.writer,
+                    r.epoch
+                );
+                self.stats.skipped.fetch_add(1, Relaxed);
+                continue;
+            }
+            let us = if r.event_time_us > 0 {
+                r.event_time_us
+            } else {
+                r.accept_ms * 1000
+            };
+            let (dt, hr) = day_hour(us);
+            let mut part = Part {
+                topic: r.stream.clone(),
+                key: (self.cfg.key.as_ref())
+                    .map(|k| (k.name.clone(), k.value(&r.key, doc.as_ref()))),
+                dt,
+                hr: self.cfg.hour.then_some(hr),
+            };
+            // (a day and hour are a client's event time's: they count as a key's values do, and
+            // past the cap go to the day and hour the event was accepted)
+            if !st.rows.contains_key(&part) {
+                match st.open < self.cfg.max_open_partitions {
+                    true => st.open += 1,
+                    false => {
+                        if let Some((_, v)) = part.key.as_mut() {
+                            *v = Some(OTHER.into());
+                        }
+                        let (dt, hr) = day_hour(r.accept_ms * 1000);
+                        (part.dt, part.hr) = (dt, self.cfg.hour.then_some(hr));
+                    }
+                }
+            }
+            let held: usize = r.messages.iter().map(|m| m.content.len() + 64).sum();
+            st.bytes += (r.payload.len() + r.key.len() + 64 + held) as u64;
+            st.since.get_or_insert(now);
+            st.rows.entry(part).or_default().push(r);
+        }
+    }
+    }
+
+    /// The model's `deletes`, `expire` and `file_level`: the live files whose rows are all of
+    /// logs their stream is deleted below, or whose newest row is past its class's
+    /// `remote_retention_ms`.
+    pub fn follow<H: Host>(&self, node: &H, table: &Table, now: u64) -> Vec<String> {
+        let mut out = vec![];
+        for (path, f) in &table.files {
+            let deleted = self.floor(node, &f.topic) > f.max_epoch;
+            let keep = node.keeps_ms(&f.topic);
+            let expired = keep.is_some_and(|k| f.max_accept_ms.saturating_add(k) < now);
+            if deleted || expired {
+                out.push(path.clone());
+            }
+        }
+        out
+    }
+
+    /// The floors the node knows and the table does not say yet, of the streams it holds files
+    /// of: a compactor beside the nodes learns of a delete from the table alone (the
+    /// ExportCompactor model's `publish`). A Delta long at most: of a floor past it, which no
+    /// clock's epoch reaches, the compactor drops what is below that alone.
+    fn unsaid<H: Host>(&self, node: &H, table: &Table) -> Vec<(String, u64)> {
+        let topics: BTreeSet<&String> = table.files.values().map(|f| &f.topic).collect();
+        (topics.into_iter())
+            .map(|t| (t.clone(), self.floor(node, t).min(i64::MAX as u64)))
+            .filter(|(t, floor)| floor_said(table, t) < *floor)
+            .collect()
+    }
+
+    test_pub! {
+    /// What waits written, a file a partition, and committed with `removes` and the logs'
+    /// watermarks in one version (`atomic`), `PutMode::Create` (`create`): refused, another
+    /// writer took the version, and this one reads the versions it missed and commits at the
+    /// next (`catch_up`, the ExportShared model's `rebase`). Rows of a log deleted since they
+    /// were read, or past retention, are not written (`drop_deleted`, `expire`).
+    async fn commit<H: Host>(
+        &self,
+        node: &H,
+        st: &mut State<X>,
+        removes: Vec<String>,
+        now: u64,
+    ) -> Result<()> {
+        let v = st.table.as_ref().context("no table")?.next;
+        let mut parts = vec![];
+        for (part, rows) in std::mem::take(&mut st.rows) {
+            let keep = node.keeps_ms(&part.topic);
+            let floor = self.floor(node, &part.topic);
+            let rows: Vec<Row> = (rows.into_iter())
+                .filter(|r| r.epoch >= floor)
+                .filter(|r| keep.is_none_or(|k| r.accept_ms.saturating_add(k) >= now))
+                .collect();
+            parts.push((part, rows));
+        }
+        self.record(node, st, parts.iter().flat_map(|p| &p.1))
+            .await?;
+        // (what a build's tables take of these rows is committed before them: the
+        // ExportCompact model's `msg_first`)
+        if self.named() {
+            X::commit(self, node, st, &parts, &removes, now).await?;
+        }
+        let mut adds = vec![];
+        let limit = self.merge_bytes.load(Relaxed);
+        // (each partition's rows in files the node reads back, `bounds`)
+        let files = (parts.into_iter()).flat_map(|(part, mut rows)| {
+            if self.named() {
+                X::sort(&self.cfg, &mut rows);
+            }
+            (bounds::split(rows, &self.cfg.columns, limit).into_iter())
+                .map(move |rows| (part.clone(), rows))
+        });
+        for (n, (part, rows)) in files.enumerate() {
+            let (Some(min), Some(max)) = (
+                rows.iter().map(|r| r.event_time_us).min(),
+                rows.iter().map(|r| r.event_time_us).max(),
+            ) else {
+                continue;
+            };
+            let bytes = write_rows(&rows, &self.cfg.columns, self.level())?;
+            // (the model's `unique_names`: a name of its own, so a commit of an earlier attempt
+            // at this version that lands late names the file it put, not this one)
+            let r = rand::random::<u64>();
+            let name = format!(
+                "{}/{min}-{max}-{}-{v}_{n}-{r:016x}.parquet",
+                part.dir(),
+                node.id()
+            );
+            let size = bytes.len() as u64;
+            self.put_object(&Self::at(&st.prefix, &name)?, bytes.into(), PutMode::Create)
+                .await?;
+            let tags = BTreeMap::from([
+                (
+                    "maxAcceptMs".into(),
+                    rows.iter()
+                        .map(|r| r.accept_ms)
+                        .max()
+                        .unwrap_or(0)
+                        .to_string(),
+                ),
+                (
+                    "maxEpoch".into(),
+                    rows.iter().map(|r| r.epoch).max().unwrap_or(0).to_string(),
+                ),
+                (
+                    "minEpoch".into(),
+                    rows.iter().map(|r| r.epoch).min().unwrap_or(0).to_string(),
+                ),
+            ]);
+            self.stats.rows.fetch_add(rows.len() as u64, Relaxed);
+            self.stats.files.fetch_add(1, Relaxed);
+            adds.push(Action {
+                add: Some(Add {
+                    path: uri(&name),
+                    partition_values: part.values(),
+                    size,
+                    modification_time: now,
+                    data_change: true,
+                    tags,
+                }),
+                ..Default::default()
+            });
+        }
+        (st.bytes, st.since, st.open) = (0, None, 0);
+        // (what a build's tables took was chosen against them: none another writer removed
+        // since, the ExportCompact model's `recheck`; review of an earlier change)
+        if self.named() && !adds.is_empty() {
+            X::put(self, st).await?;
+        }
+        let (bytes, removed) = loop {
+            let table = st.table.as_ref().context("no table")?;
+            let mut actions = adds.clone();
+            // (a file another writer removed meanwhile is removed once)
+            let live = removes.iter().filter(|p| table.files.contains_key(*p));
+            let removed = live.clone().count();
+            for path in live {
+                actions.push(Action {
+                    remove: Some(Remove {
+                        path: path.clone(),
+                        deletion_timestamp: now,
+                        data_change: true,
+                    }),
+                    ..Default::default()
+                });
+            }
+            for (log, &(_, mark)) in &st.read {
+                // (a txn's version is a Delta long: one past it is not put where no replay
+                // would read it, `delta_long`)
+                ensure!(
+                    i64::try_from(mark).is_ok(),
+                    "export: {log:?}'s watermark {mark} is past a Delta long: its table cannot hold it"
+                );
+                if table.txns.get(&app_id(log)).copied().unwrap_or(0) != mark {
+                    actions.push(Action {
+                        txn: Some(Txn {
+                            app_id: app_id(log),
+                            version: mark,
+                            last_updated: Some(now),
+                        }),
+                        ..Default::default()
+                    });
+                }
+            }
+            for (stream, floor) in self.unsaid(node, table) {
+                actions.push(Action {
+                    txn: Some(Txn {
+                        app_id: floor_id(&stream),
+                        version: floor,
+                        last_updated: Some(now),
+                    }),
+                    ..Default::default()
+                });
+            }
+            if actions.is_empty() {
+                return Ok(());
+            }
+            let bytes = encode(&actions);
+            ensure!(
+                !std::mem::take(&mut self.faults.lock().fail_commit),
+                "a test's fault: no commit"
+            );
+            if self.land(&st.prefix, table, &bytes).await? {
+                break (bytes, removed);
+            }
+            // (another writer took the version: what it committed is read, and this commit goes
+            // at the next)
+            self.catch_up(st, true).await?;
+        };
+        st.table.as_mut().context("no table")?.apply(&bytes)?;
+        self.stats.commits.fetch_add(1, Relaxed);
+        self.stats.removed.fetch_add(removed as u64, Relaxed);
+        self.checkpointed(&st.prefix, st.table.as_ref(), now)
+            .await?;
+        // (a log read to its watermark is read next from the table's)
+        st.read.retain(|_, r| r.0 != r.1);
+        st.landed = st.swept;
+        Ok(())
+    }
+    }
+
+    /// The versions other writers committed past this node's table, applied (the ExportShared
+    /// model's `rebase`). Refused if one moved the watermark of a log this node read
+    /// (`txn_check`: another node exported it meanwhile, a takeover): what was read goes
+    /// (`pass`), and the table is read again with the logs from their watermarks there.
+    /// `need`: a version was refused, so at least one is there to read.
+    pub async fn catch_up(&self, st: &mut State<X>, need: bool) -> Result<()> {
+        let table = st.table.as_mut().context("no table")?;
+        let before = table.txns.clone();
+        self.missed(&st.prefix, table, need).await?;
+        for log in st.read.keys() {
+            let id = app_id(log);
+            ensure!(
+                table.txns.get(&id) == before.get(&id),
+                "export: {log:?} was committed by another node since this one read it; the \
+                 table is read again"
+            );
+        }
+        Ok(())
+    }
+
+    /// Commits `bytes` as the version after `table`'s, `PutMode::Create`: false if another
+    /// writer took it, which `missed` then reads. An error may be of a commit that landed: the
+    /// table read again says.
+    pub async fn land(&self, prefix: &Path, table: &Table, bytes: &[u8]) -> Result<bool> {
+        if self.past(prefix, table).await?.is_some() {
+            return Ok(false);
+        }
+        let at = commit_path(prefix, table.next);
+        match (self.put_object(&at, bytes.to_vec().into(), PutMode::Create)).await {
+            Ok(()) => Ok(true),
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The table as it is, if the log says a version past `table`'s (the ExportShared model's
+    /// `look`). Delta's cleanup deletes the commits a checkpoint covers, in any order, so the
+    /// version after `table`'s may be free though taken: any later file of the log says so,
+    /// and `table`'s last commit still there says nothing. None: `table` is the newest.
+    async fn past(&self, prefix: &Path, table: &Table) -> Result<Option<Table>> {
+        let (dir, last) = (prefix.clone().join("_delta_log"), table.next - 1);
+        let from = dir.clone().join(format!("{last:020}"));
+        let listed = self.list_after(&dir, &from).await?;
+        let newest = (listed.iter())
+            .filter_map(|m| m.location.filename()?.get(..20)?.parse().ok())
+            .max();
+        if newest == Some(last) {
+            return Ok(None);
+        }
+        let now = self.read_log_table(prefix).await?;
+        ensure!(
+            now.next > table.next && now.layout == table.layout && now.schema == table.schema,
+            "export: the table at {prefix} was made again since it was read"
+        );
+        Ok(Some(now))
+    }
+
+    /// The versions other writers committed past `table`, applied; `need`: one is there.
+    pub async fn missed(&self, prefix: &Path, table: &mut Table, need: bool) -> Result<()> {
+        let was = table.next;
+        while let Some((_, bytes)) =
+            (self.get_object(&commit_path(prefix, table.next), 1 << 30)).await?
+        {
+            table.apply(&bytes)?;
+        }
+        if table.next == was
+            && let Some(now) = self.past(prefix, table).await?
+        {
+            *table = now;
+        }
+        ensure!(
+            !need || table.next > was,
+            "export: version {was} is taken, and not there to read"
+        );
+        Ok(())
+    }
+
+    /// The files of `table` that hold rows of both sides of their stream's floor, by their tags
+    /// (the ExportCompactor model's `mixed`): a delete that came after they were written, or
+    /// merged, with a later writer's rows. `follow` removes none, the newest epoch being live:
+    /// each is written again without what is deleted, those left (`leave`) aside.
+    pub fn mixed(&self, table: &Table, floor: impl Fn(&str) -> u64) -> Vec<(String, File)> {
+        let unread = self.unread.lock();
+        (table.files.iter())
+            .filter(|(path, f)| two_sided(f.min_epoch, f.max_epoch, floor(&f.topic), path, &unread))
+            .map(|(path, f)| (path.clone(), f.clone()))
+            .collect()
+    }
+
+    /// The floor of `stream` where this node exports it, else 0 (nothing below it): the node that
+    /// writes a stream's rows is the one that writes its files again (`mixed`). Another would
+    /// not see what that one is about to commit.
+    pub fn own_floor<H: Host>(&self, node: &H, stream: &str) -> u64 {
+        match self.route.get().is_none_or(|r| r(stream).is_some()) {
+            true => self.floor(node, stream),
+            false => 0,
+        }
+    }
+
+    /// Leaves the file at `path` as it is from now on, deleted rows and all (`mixed`).
+    pub fn leave(&self, path: &str) {
+        self.unread.lock().insert(path.to_string());
+    }
+
+    /// Compaction (E5, the ExportCompact model): the files that hold deleted rows beside live
+    /// ones written again (`mixed`, whatever `compact_files` is), and each partition of the table holding
+    /// `compact_files` files under `target_file_bytes` has them merged into one (`picks`), and
+    /// committed as one version that removes them and adds it, `PutMode::Create` (`create`).
+    /// The merged file holds their rows less those of a log deleted below or past retention,
+    /// and is dropped if a delete came while it was written (`drop_deleted`); refused, it
+    /// commits on the versions missed only while every file it merges is live in them
+    /// (`live_check`).
+    pub async fn compact<H: Host>(&self, node: &H, st: &mut State<X>, now: u64) -> Result<()> {
+        let floor = |topic: &str| self.own_floor(node, topic);
+        let table = st.table.as_ref().context("no table")?;
+        if !self.mixed(table, floor).is_empty() {
+            // (a file another writer replaced since is none that does not read)
+            self.catch_up(st, false).await?;
+        }
+        let table = st.table.as_ref().context("no table")?;
+        for one in self.mixed(table, floor) {
+            let path = one.0.clone();
+            let dir = path.rsplit_once('/').map_or("", |d| d.0);
+            let r = self.merge(node, st, dir, vec![one], now).await;
+            self.or_left(&path, r)?;
+        }
+        let table = st.table.as_ref().context("no table")?;
+        for (dir, picked) in self.picks(table) {
+            self.merge(node, st, &dir, picked, now).await?;
+        }
+        Ok(())
+    }
+
+    /// What compaction merges of `table` (a build's own tables' too): each partition's files
+    /// under `target_file_bytes` where it holds `compact_files` of them, the smallest first up
+    /// to `target_file_bytes`, two at least.
+    /// Limitation: a merged file under `target_file_bytes` is merged again with the next ones, a
+    /// row rewritten about every `compact_files` commits of its partition; size tiers if that
+    /// rewriting costs
+    pub fn picks(&self, table: &Table) -> Vec<(String, Vec<(String, File)>)> {
+        self.picks_by(table, |_| 0)
+    }
+
+    /// `picks`, of a partition's files the ones of one `key` together.
+    fn picks_by(
+        &self,
+        table: &Table,
+        key: impl Fn(&File) -> u64,
+    ) -> Vec<(String, Vec<(String, File)>)> {
+        if self.cfg.compact_files < 2 {
+            return vec![];
+        }
+        let mut by: BTreeMap<(String, u64), Vec<(String, File)>> = BTreeMap::new();
+        for (path, f) in table
+            .files
+            .iter()
+            .filter(|(_, f)| f.size < self.cfg.target_file_bytes)
+            .filter(|(path, _)| !self.set_aside.lock().contains(*path))
+        {
+            let dir = path.rsplit_once('/').map_or("", |d| d.0);
+            by.entry((dir.to_string(), key(f)))
+                .or_default()
+                .push((path.clone(), f.clone()));
+        }
+        let mut out = vec![];
+        for ((dir, _), mut files) in by
+            .into_iter()
+            .filter(|(_, f)| f.len() >= self.cfg.compact_files)
+        {
+            files.sort_by_key(|(p, f)| (f.size, p.clone()));
+            let mut total = 0;
+            let picked: Vec<(String, File)> = (files.into_iter())
+                .take_while(|(_, f)| {
+                    total += f.size;
+                    total <= self.cfg.target_file_bytes
+                })
+                .collect();
+            if picked.len() >= 2 {
+                out.push((dir, picked));
+            }
+        }
+        out
+    }
+
+    test_pub! {
+    /// The zstd level of the table's files: a build's kind's, read far more than written, 9.
+    fn level(&self) -> i32 {
+        if self.named() { 9 } else { 1 }
+    }
+    }
+
+    /// Whether the next compaction is to be dropped as a delete overtook it (a test's fault,
+    /// `Faults::overtaken`), and whether the one now is to fail (`Faults::fail_compact`).
+    pub fn overtaken(&self) -> Result<bool> {
+        ensure!(
+            !std::mem::take(&mut self.faults.lock().fail_compact),
+            "a test's fault: no compaction"
+        );
+        let mut f = self.faults.lock();
+        let o = f.overtaken > 0;
+        f.overtaken = f.overtaken.saturating_sub(1);
+        Ok(o)
+    }
+
+    /// A compaction's next file, of `bytes` taken so far: its events to merge, `Some(None)`
+    /// where they wait for the next compaction, or None where the file is set aside. A file the
+    /// node cannot read, or one of more than half what a merge takes (no two such fit), stays
+    /// as it is, said in the log, and fails no pass and holds up no other file.
+    pub fn mergeable<T>(
+        &self,
+        path: &str,
+        file: Result<Vec<T>>,
+        bytes: &mut u64,
+        charge: impl FnOnce(&[T]) -> u64,
+    ) -> Option<Option<Vec<T>>> {
+        let limit = self.merge_bytes.load(Relaxed);
+        let why = match file {
+            Ok(file) => {
+                let n = charge(&file);
+                if n <= limit / 2 {
+                    if bytes.saturating_add(n) > limit {
+                        return Some(None);
+                    }
+                    *bytes += n;
+                    return Some(Some(file));
+                }
+                format!("{n} bytes of events, past half the {limit} a compaction takes")
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        tracing::warn!("export: {path} left out of compaction: {why}");
+        self.set_aside.lock().insert(path.to_string());
+        None
+    }
+
+    test_pub! {
+    /// The rows of the one file at `path` that is written again (`mixed`), as `read`: left from
+    /// now on if it does not read.
+    fn read_alone(&self, path: &str, read: Result<Vec<Row>>) -> Result<Vec<Row>> {
+        if read.as_ref().is_err_and(unreadable) {
+            self.leave(path);
+        }
+        read.with_context(|| format!("{path} holds deleted rows, and does not read"))
+    }
+    }
+
+    test_pub! {
+    /// What writing the file at `path` again came to: said in the log, and no failure of the
+    /// pass, where the file is left (`read_alone`): it would hold up every other row.
+    fn or_left(&self, path: &str, r: Result<()>) -> Result<()> {
+        match r {
+            Err(e) if self.unread.lock().contains(path) => {
+                tracing::warn!("export: left as it is: {e:#}");
+                Ok(())
+            }
+            r => r,
+        }
+    }
+    }
+
+    /// One compaction of `compact`: `picked`, files of the partition at `dir`, merged.
+    pub async fn merge<H: Host>(
+        &self,
+        node: &H,
+        st: &mut State<X>,
+        dir: &str,
+        picked: Vec<(String, File)>,
+        now: u64,
+    ) -> Result<()> {
+        let topic = picked[0].1.topic.clone();
+        let by = By {
+            id: node.id().to_string(),
+            keep: node.keeps_ms(&topic),
+            floor: &|_| self.floor(node, &topic),
+        };
+        self.merge_by(&by, st, dir, picked, now).await
+    }
+
+    test_pub! {
+    /// `merge`, by the node or by a compactor beside the nodes (`compactor`): one file alone is
+    /// written again without what is under the floor (the model's `repair`).
+    async fn merge_by(
+        &self,
+        by: &By<'_>,
+        st: &mut State<X>,
+        dir: &str,
+        picked: Vec<(String, File)>,
+        now: u64,
+    ) -> Result<()> {
+        let (keep, least) = (by.keep, picked.len().min(2));
+        let floor = (by.floor)(st.table.as_ref().context("no table")?);
+        let live = |accept: u64| keep.is_none_or(|k| accept.saturating_add(k) >= now);
+        let prefix = st.prefix.clone();
+        let (mut accept, mut epoch, mut rows, mut dropped) = (0, 0, vec![], false);
+        let mut oldest = u64::MAX;
+        let (mut bytes, mut taken) = (0, vec![]);
+        for (path, f) in picked {
+            let charge = |rows: &[Row]| bounds::events_bytes(rows, &self.cfg.columns);
+            let file = if least == 1 {
+                // (one file alone was put whole, within what a merge takes)
+                let read = self.read_file(&prefix, &path, f.size).await;
+                Some(Some(self.read_alone(&path, read)?))
+            } else {
+                let read = of_the_file(self.read_file(&prefix, &path, f.size).await)?;
+                self.mergeable(&path, read, &mut bytes, charge)
+            };
+            let Some(file) = file else { continue };
+            let Some(file) = file else { break };
+            for r in file {
+                match r.epoch >= floor && live(r.accept_ms) {
+                    true => {
+                        (accept, epoch) = (accept.max(r.accept_ms), epoch.max(r.epoch));
+                        oldest = oldest.min(r.epoch);
+                        rows.push(r);
+                    }
+                    false => dropped = true,
+                }
+            }
+            taken.push((path, f));
+        }
+        let picked = taken;
+        if picked.len() < least {
+            return Ok(());
+        }
+        let v = st.table.as_ref().context("no table")?.next;
+        let r = rand::random::<u64>();
+        if self.named() {
+            X::sort(&self.cfg, &mut rows);
+        }
+        let (min, max) = (
+            rows.iter().map(|r| r.event_time_us).min(),
+            rows.iter().map(|r| r.event_time_us).max(),
+        );
+        let bytes = write_rows(&rows, &self.cfg.columns, self.level())?;
+        let mut actions = vec![];
+        // (every row of the files dropped: their removes alone)
+        if let (Some(min), Some(max)) = (min, max) {
+            let dir = un_uri(dir).map_err(anyhow::Error::msg)?;
+            let name = format!("{dir}/{min}-{max}-{}-{v}_c-{r:016x}.parquet", by.id);
+            let size = bytes.len() as u64;
+            self.put_object(&Self::at(&prefix, &name)?, bytes.into(), PutMode::Create)
+                .await?;
+            let layout = self.cfg.layout();
+            let part = Part::of_path(&uri(&name), &layout).map_err(anyhow::Error::msg)?;
+            actions.push(Action {
+                add: Some(Add {
+                    path: uri(&name),
+                    partition_values: part.values(),
+                    size,
+                    modification_time: now,
+                    data_change: dropped,
+                    tags: BTreeMap::from([
+                        ("maxAcceptMs".into(), accept.to_string()),
+                        ("maxEpoch".into(), epoch.to_string()),
+                        ("minEpoch".into(), oldest.to_string()),
+                    ]),
+                }),
+                ..Default::default()
+            });
+        }
+        // (their grace runs from the merge, however long the pass took till here)
+        let now = now.max(crate::now_ms());
+        actions.extend(picked.iter().map(|(path, _)| Action {
+            remove: Some(Remove {
+                path: path.clone(),
+                deletion_timestamp: now,
+                // (a merge that dropped rows changed the table's data; review of an earlier change)
+                data_change: dropped,
+            }),
+            ..Default::default()
+        }));
+        if self.overtaken()? {
+            return Ok(());
+        }
+        let bytes = encode(&actions);
+        loop {
+            let table = st.table.as_mut().context("no table")?;
+            // (a delete since the files were read: the merged file may hold its rows; dropped. Of
+            // each version missed too, the ExportCompactor model's `floor_check`)
+            if (by.floor)(table) != floor {
+                return Ok(());
+            }
+            if picked.iter().any(|(p, _)| !table.files.contains_key(p)) {
+                return Ok(());
+            }
+            if self.land(&prefix, table, &bytes).await? {
+                table.apply(&bytes)?;
+                self.stats.compactions.fetch_add(1, Relaxed);
+                tracing::debug!("export: {} files of {dir} merged", picked.len());
+                return self.checkpointed(&prefix, Some(table), now).await;
+            }
+            // (refused: the versions missed read; the watermarks checked as a commit's)
+            self.catch_up(st, true).await?;
+        }
+    }
+    }
+
+    /// After a commit of version `v`: a checkpoint of the table at `v` every
+    /// `checkpoint_interval` commits, then `_last_checkpoint` naming it (a reader that finds the
+    /// checkpoint not named reads the newest one there instead; one named is whole). Its
+    /// tombstones are those within `compact_grace_ms` (Delta lets a checkpoint leave out
+    /// expired ones; review of an earlier change).
+    pub async fn checkpointed(&self, prefix: &Path, table: Option<&Table>, now: u64) -> Result<()> {
+        let (n, t) = (self.cfg.checkpoint_interval, table.context("no table")?);
+        let v = t.next - 1;
+        if n == 0 || v == 0 || v % n != 0 {
+            return Ok(());
+        }
+        let mut t = t.clone();
+        (t.removed).retain(|_, at| at.saturating_add(self.cfg.compact_grace_ms) > now);
+        let t = &t;
+        let bytes = checkpoint(t)?;
+        let log = prefix.clone().join("_delta_log");
+        let at = log.clone().join(format!("{v:020}.checkpoint.parquet"));
+        self.put_object(&at, bytes.into(), PutMode::Overwrite)
+            .await?;
+        let size = 2 + t.txns.len() + t.files.len() + t.removed.len();
+        let last = serde_json::json!({ "version": v, "size": size }).to_string();
+        let at = log.join("_last_checkpoint");
+        self.put_object(&at, last.into_bytes().into(), PutMode::Overwrite)
+            .await?;
+        self.stats.checkpoints.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
+    /// The removed files `compact_grace_ms` past their remove, deleted from the store, and their
+    /// tombstones let go: the table holds those of the grace alone, and so does a checkpoint
+    /// (review of an earlier change: they grew without bound, and every checkpoint wrote them all).
+    /// Limitation: a tombstone of a commit after the newest checkpoint is read again at a start
+    /// and its file deleted again (a 404, taken); a lifecycle rule on the bucket covers orphans
+    pub async fn purge(&self, prefix: &Path, table: Option<&mut Table>, now: u64) -> Result<()> {
+        let table = table.context("no table")?;
+        let due: Vec<String> = (table.removed.iter())
+            .filter(|(_, t)| t.saturating_add(self.cfg.compact_grace_ms) <= now)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in due {
+            let at = Self::at(prefix, &un_uri(&p).map_err(anyhow::Error::msg)?)?;
+            self.delete_object(&at).await?;
+            table.removed.remove(&p);
+        }
+        Ok(())
+    }
+
+    /// The export's series (the design notes).
+    pub fn metrics(&self, out: &mut String) {
+        type Of = fn(&Stats) -> &AtomicU64;
+        let series: [(&str, Of); 10] = [
+            ("rows", |s| &s.rows),
+            ("files", |s| &s.files),
+            ("commits", |s| &s.commits),
+            ("skipped", |s| &s.skipped),
+            ("late_copies", |s| &s.late_copies),
+            ("removed_files", |s| &s.removed),
+            ("failures", |s| &s.failures),
+            ("untimed", |s| &s.untimed),
+            ("compactions", |s| &s.compactions),
+            ("checkpoints", |s| &s.checkpoints),
+        ];
+        for (name, of) in series {
+            let v = of(&self.stats).load(Relaxed);
+            out.push_str(&format!(
+                "# TYPE leader0_export_{name}_total counter\nleader0_export_{name}_total {v}\n"
+            ));
+        }
+        let now = crate::now_ms();
+        let mine = |d: &&(LogId, u64)| self.route.get().is_none_or(|r| r(&d.0.stream).is_some());
+        let lag = match self.dirty.all().iter().filter(mine).map(|d| d.1).min() {
+            None => 0.0,
+            Some(since) => now.saturating_sub(since).max(1) as f64 / 1000.0,
+        };
+        out.push_str(&format!(
+            "# TYPE leader0_export_lag_seconds gauge\nleader0_export_lag_seconds {lag}\n"
+        ));
+    }
+}
+
+test_pub! {
+fn row(log: &LogId, seq: u64, t: u64, accept: u64, key: Vec<u8>, payload: Vec<u8>) -> Row {
+    Row {
+        stream: log.stream.clone(),
+        writer: log.writer.clone(),
+        epoch: log.epoch,
+        seq,
+        event_time_us: t,
+        accept_ms: accept,
+        key,
+        payload,
+        cols: vec![],
+        messages: vec![],
+    }
+}
+}
+
+/// The Parquet schema of a file: the envelope (Delta's `long` is a signed 64-bit integer),
+/// then the promoted columns, optional.
+fn schema(cols: &[Column]) -> String {
+    let mut s = String::from(
+        "message leader0 {
+    REQUIRED BYTE_ARRAY stream (UTF8);
+    REQUIRED BYTE_ARRAY writer (UTF8);
+    REQUIRED INT64 epoch;
+    REQUIRED INT64 seq;
+    REQUIRED INT64 event_time_us;
+    REQUIRED INT64 accept_ms;
+    REQUIRED BYTE_ARRAY key;
+    REQUIRED BYTE_ARRAY payload;
+",
+    );
+    for c in cols {
+        let t = match c.kind {
+            Kind::String => "BYTE_ARRAY",
+            Kind::Long => "INT64",
+            Kind::Double => "DOUBLE",
+            Kind::Map => {
+                s.push_str(&format!(
+                    "    OPTIONAL group {} (MAP) {{\n      REPEATED group key_value {{\n        \
+                     REQUIRED BYTE_ARRAY key (UTF8);\n        OPTIONAL BYTE_ARRAY value (UTF8);\n      \
+                     }}\n    }}\n",
+                    c.name
+                ));
+                continue;
+            }
+            Kind::List => {
+                s.push_str(&format!(
+                    "    OPTIONAL group {} (LIST) {{\n      REPEATED group list {{\n        \
+                     REQUIRED BYTE_ARRAY element (UTF8);\n      }}\n    }}\n",
+                    c.name
+                ));
+                continue;
+            }
+        };
+        let utf8 = if c.kind == Kind::String {
+            " (UTF8)"
+        } else {
+            ""
+        };
+        s.push_str(&format!("    OPTIONAL {t} {}{utf8};\n", c.name));
+    }
+    s.push('}');
+    s
+}
+
+/// The columns a table's files hold a Bloom filter of, where it has them: a query by one value
+/// skips the files without it.
+const BLOOMS: [&str; 3] = ["trace_id", "conversation_id", "hash"];
+
+/// A file's writer properties: zstd at `level`, a Bloom filter on each of `BLOOMS` the file
+/// has, sized to its `rows` (the default, a million values, is most of a megabyte a filter), no
+/// dictionary for the columns of a value a row (`unique`: a dictionary of them only costs).
+pub fn props(
+    names: &[&str],
+    rows: usize,
+    level: i32,
+    unique: &[&str],
+) -> Result<parquet::file::properties::WriterPropertiesBuilder> {
+    use parquet::basic::{Compression, ZstdLevel};
+    use parquet::schema::types::ColumnPath;
+    // (min and max a column chunk, no page index: a file of a few rows pays for every column's
+    // index in its footer, and the ids a query looks up have their Bloom filters)
+    let mut p = parquet::file::properties::WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(level)?))
+        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Chunk);
+    for &b in BLOOMS.iter().filter(|b| names.contains(b)) {
+        p = p
+            .set_column_bloom_filter_enabled(ColumnPath::from(b), true)
+            .set_column_bloom_filter_max_ndv(ColumnPath::from(b), rows.max(1) as u64);
+    }
+    for &u in unique.iter().filter(|u| names.contains(u)) {
+        p = p.set_column_dictionary_enabled(ColumnPath::from(u), false);
+    }
+    Ok(p)
+}
+
+/// `rows` as one Parquet file (one row group, zstd at `level`), their promoted columns
+/// `cols`' each.
+pub fn write_rows(rows: &[Row], cols: &[Column], level: i32) -> Result<Vec<u8>> {
+    write_with_metadata(rows, cols, level, None)
+}
+
+fn write_with_metadata(
+    rows: &[Row],
+    cols: &[Column],
+    level: i32,
+    metadata: Option<Vec<parquet::file::metadata::KeyValue>>,
+) -> Result<Vec<u8>> {
+    write_parquet(rows, cols, level, metadata, None)
+}
+
+fn write_parquet(
+    rows: &[Row],
+    cols: &[Column],
+    level: i32,
+    metadata: Option<Vec<parquet::file::metadata::KeyValue>>,
+    iceberg: Option<(&Part, &Layout)>,
+) -> Result<Vec<u8>> {
+    use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, Int64Type};
+    use parquet::file::writer::{SerializedColumnWriter, SerializedFileWriter};
+    let schema = Arc::new(match iceberg {
+        Some((part, layout)) => iceberg_parquet_schema(cols, part, layout)?,
+        None => parquet::schema::parser::parse_message_type(&schema(cols))?,
+    });
+    let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+    let props = props(&names, rows.len(), level, &["seq", "span_id"])?
+        .set_key_value_metadata(metadata)
+        .build();
+    let mut w = SerializedFileWriter::new(vec![], schema, Arc::new(props))?;
+    let mut g = w.next_row_group()?;
+    let bytes = |f: fn(&Row) -> &[u8]| -> Vec<ByteArray> {
+        rows.iter()
+            .map(|r| ByteArray::from(f(r).to_vec()))
+            .collect()
+    };
+    let longs = |f: fn(&Row) -> u64| -> Vec<i64> { rows.iter().map(|r| f(r) as i64).collect() };
+    let text = |c: &mut SerializedColumnWriter<'_>, v: Vec<ByteArray>, d: Option<&[i16]>| {
+        c.typed::<ByteArrayType>()
+            .write_batch(&v, d, None)
+            .map(drop)
+    };
+    let long = |c: &mut SerializedColumnWriter<'_>, v: Vec<i64>, d: Option<&[i16]>| {
+        c.typed::<Int64Type>().write_batch(&v, d, None).map(drop)
+    };
+    // (each leaf after the envelope's: its promoted column, and which of a map's two it is)
+    let leaves: Vec<(usize, bool)> = (cols.iter().enumerate())
+        .flat_map(|(i, c)| {
+            [(i, false)]
+                .into_iter()
+                .chain((c.kind == Kind::Map).then_some((i, true)))
+        })
+        .collect();
+    let mut n = 0;
+    while let Some(mut col) = g.next_column()? {
+        let c = &mut col;
+        match n {
+            0 => text(c, bytes(|r| r.stream.as_bytes()), None)?,
+            1 => text(c, bytes(|r| r.writer.as_bytes()), None)?,
+            2 => long(c, longs(|r| r.epoch), None)?,
+            3 => long(c, longs(|r| r.seq), None)?,
+            4 => long(c, longs(|r| r.event_time_us), None)?,
+            5 => long(c, longs(|r| r.accept_ms), None)?,
+            6 => text(c, bytes(|r| &r.key), None)?,
+            7 => text(c, bytes(|r| &r.payload), None)?,
+            leaf if leaf < 8 + leaves.len() => {
+                // (a promoted column: its values where a row has one, and each row's level)
+                let (i, values) = leaves[leaf - 8];
+                let vals = rows.iter().map(|r| r.cols.get(i).cloned().flatten());
+                let defs: Vec<i16> = vals.clone().map(|v| i16::from(v.is_some())).collect();
+                let d = Some(&defs[..]);
+                match cols[i].kind {
+                    Kind::String => text(c, vals.flatten().filter_map(Val::text).collect(), d)?,
+                    Kind::Long => long(c, vals.flatten().filter_map(Val::long).collect(), d)?,
+                    Kind::Double => {
+                        let v: Vec<f64> = vals.flatten().filter_map(Val::double).collect();
+                        c.typed::<DoubleType>().write_batch(&v, d, None)?;
+                    }
+                    Kind::Map => map_leaf(c, vals, values)?,
+                    Kind::List => list_leaf(c, vals)?,
+                }
+            }
+            leaf => {
+                // (an Iceberg file's partition column: constant for the file)
+                let (part, layout) = iceberg.expect("partition column in an iceberg file");
+                let cols = layout.columns();
+                let v = part.value(&cols[leaf - 8 - leaves.len()]);
+                let optional =
+                    layout.key.as_deref() == Some(cols[leaf - 8 - leaves.len()].as_str());
+                if v.is_some() {
+                    let bytes: Vec<ByteArray> = rows
+                        .iter()
+                        .map(|_| ByteArray::from(v.clone().unwrap_or_default().into_bytes()))
+                        .collect();
+                    if optional {
+                        let defs = vec![1i16; rows.len()];
+                        text(c, bytes, Some(&defs))?;
+                    } else {
+                        text(c, bytes, None)?;
+                    }
+                } else {
+                    let defs = vec![0i16; rows.len()];
+                    text(c, vec![], Some(&defs))?;
+                }
+            }
+        };
+        col.close()?;
+        n += 1;
+    }
+    ensure!(
+        iceberg.is_none() || n == 8 + leaves.len() + cols_count(iceberg),
+        "the Parquet file wrote {n} columns, not its schema's"
+    );
+    g.close()?;
+    Ok(w.into_inner()?)
+}
+
+fn cols_count(iceberg: Option<(&Part, &Layout)>) -> usize {
+    iceberg.map_or(0, |(_, l)| l.columns().len())
+}
+
+test_pub! {
+/// The Parquet schema of an Iceberg data file: the Iceberg field ids, the envelope required, the
+/// promoted columns optional, and each partition column (constant for the file).
+fn iceberg_parquet_schema(
+    cols: &[Column],
+    _part: &Part,
+    layout: &Layout,
+) -> Result<parquet::schema::types::Type> {
+    use parquet::basic::{ConvertedType, Repetition, Type as Physical};
+    use parquet::schema::types::{GroupTypeBuilder, Type};
+    let mut fields: Vec<Result<Arc<Type>, parquet::errors::ParquetError>> = vec![];
+    let add = |fields: &mut Vec<Result<Arc<Type>, parquet::errors::ParquetError>>,
+               name: &str,
+               physical: Physical,
+               rep: Repetition,
+               converted: ConvertedType,
+               id: i32| {
+        let mut b = Type::primitive_type_builder(name, physical)
+            .with_repetition(rep)
+            .with_id(Some(id));
+        if converted != ConvertedType::NONE {
+            b = b
+                .with_converted_type(converted)
+                .with_logical_type(Some(parquet::basic::LogicalType::String));
+        }
+        fields.push(b.build().map(Arc::new));
+    };
+    add(
+        &mut fields,
+        "stream",
+        Physical::BYTE_ARRAY,
+        Repetition::REQUIRED,
+        ConvertedType::UTF8,
+        1,
+    );
+    add(
+        &mut fields,
+        "writer",
+        Physical::BYTE_ARRAY,
+        Repetition::REQUIRED,
+        ConvertedType::UTF8,
+        2,
+    );
+    add(
+        &mut fields,
+        "epoch",
+        Physical::INT64,
+        Repetition::REQUIRED,
+        ConvertedType::NONE,
+        3,
+    );
+    add(
+        &mut fields,
+        "seq",
+        Physical::INT64,
+        Repetition::REQUIRED,
+        ConvertedType::NONE,
+        4,
+    );
+    add(
+        &mut fields,
+        "event_time_us",
+        Physical::INT64,
+        Repetition::REQUIRED,
+        ConvertedType::NONE,
+        5,
+    );
+    add(
+        &mut fields,
+        "accept_ms",
+        Physical::INT64,
+        Repetition::REQUIRED,
+        ConvertedType::NONE,
+        6,
+    );
+    add(
+        &mut fields,
+        "key",
+        Physical::BYTE_ARRAY,
+        Repetition::REQUIRED,
+        ConvertedType::NONE,
+        7,
+    );
+    add(
+        &mut fields,
+        "payload",
+        Physical::BYTE_ARRAY,
+        Repetition::REQUIRED,
+        ConvertedType::NONE,
+        8,
+    );
+    let mut id = 9;
+    for c in cols {
+        let (physical, converted) = match c.kind {
+            Kind::String => (Physical::BYTE_ARRAY, ConvertedType::UTF8),
+            Kind::Long => (Physical::INT64, ConvertedType::NONE),
+            Kind::Double => (Physical::DOUBLE, ConvertedType::NONE),
+            Kind::Map | Kind::List => {
+                bail!("export.format iceberg: map and list columns are not supported")
+            }
+        };
+        add(
+            &mut fields,
+            &c.name,
+            physical,
+            Repetition::OPTIONAL,
+            converted,
+            id,
+        );
+        id += 1;
+    }
+    for name in layout.columns() {
+        let optional = layout.key.as_deref() == Some(name.as_str());
+        add(
+            &mut fields,
+            &name,
+            Physical::BYTE_ARRAY,
+            if optional {
+                Repetition::OPTIONAL
+            } else {
+                Repetition::REQUIRED
+            },
+            ConvertedType::UTF8,
+            id,
+        );
+        id += 1;
+    }
+    let fields = fields.into_iter().collect::<Result<Vec<_>, _>>()?;
+    Ok(GroupTypeBuilder::new("leader0")
+        .with_fields(fields)
+        .build()?)
+}
+}
+
+/// A map column's leaf, its keys' or its `values`': a row's members repeat (level 1 after its
+/// first), defined to 0 for a null map, 1 an empty one, 2 a key (or a null value), 3 a value.
+fn map_leaf(
+    c: &mut parquet::file::writer::SerializedColumnWriter<'_>,
+    vals: impl Iterator<Item = Option<Val>>,
+    values: bool,
+) -> Result<()> {
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    let (mut out, mut defs, mut reps) = (Vec::<ByteArray>::new(), vec![], vec![]);
+    for v in vals {
+        let m = match v {
+            Some(Val::Map(m)) => Some(m),
+            _ => None,
+        };
+        match m.as_deref() {
+            None | Some([]) => {
+                defs.push(i16::from(m.is_some()));
+                reps.push(0);
+            }
+            Some(m) => {
+                for (j, (k, v)) in m.iter().enumerate() {
+                    reps.push(i16::from(j > 0));
+                    match (values, v) {
+                        (false, _) => (out.push(k.as_bytes().into()), defs.push(2)),
+                        (true, Some(v)) => (out.push(v.as_bytes().into()), defs.push(3)),
+                        (true, None) => ((), defs.push(2)),
+                    };
+                }
+            }
+        }
+    }
+    c.typed::<ByteArrayType>()
+        .write_batch(&out, Some(&defs), Some(&reps))?;
+    Ok(())
+}
+
+/// A list column's leaf: a row's elements repeat (level 1 after its first), defined to 0 for
+/// a null list, 1 an empty one, 2 an element.
+fn list_leaf(
+    c: &mut parquet::file::writer::SerializedColumnWriter<'_>,
+    vals: impl Iterator<Item = Option<Val>>,
+) -> Result<()> {
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    let (mut out, mut defs, mut reps) = (Vec::<ByteArray>::new(), vec![], vec![]);
+    for v in vals {
+        let l = match v {
+            Some(Val::List(l)) => Some(l),
+            _ => None,
+        };
+        match l.as_deref() {
+            None | Some([]) => {
+                defs.push(i16::from(l.is_some()));
+                reps.push(0);
+            }
+            Some(l) => {
+                for (j, e) in l.iter().enumerate() {
+                    out.push(e.as_bytes().into());
+                    defs.push(2);
+                    reps.push(i16::from(j > 0));
+                }
+            }
+        }
+    }
+    c.typed::<ByteArrayType>()
+        .write_batch(&out, Some(&defs), Some(&reps))?;
+    Ok(())
+}
+
+/// Each row of a Parquet file read from the store, as `each` takes it, or why it is none.
+///
+/// The `parquet` crate's reader panics on some damaged files (an assertion on a length one
+/// flipped byte changed: `props::every_bit_flip_of_a_data_file_is_refused_or_read`, and
+/// `a_damaged_checkpoint_panic_is_an_error`, the `delta_log` fuzz target's find). Its panic is
+/// this read's error, so the export's pass fails and the next one goes on, where its task
+/// ended for good. Sound: a release build unwinds (leader0-node's `panics`), the reader holds nothing
+/// but `bytes` and no lock, and once it panicked it is dropped, never asked again. Only the
+/// reader's own steps are inside: `each` is this module's code, and its panic stays a panic
+/// (the fuzz targets find it). The panic hook still reports the reader's panic in the log.
+/// Every reader of a table's Parquet files reads them here (a build's own tables too), under
+/// `bounds`.
+pub fn parquet_rows<T>(
+    bytes: Bytes,
+    each: impl FnMut(parquet::record::Row) -> Result<T>,
+) -> Result<Vec<T>> {
+    let limits = Limits {
+        page: bounds::PAGE_BOUND,
+        decoded: bounds::decoded_bound(bytes.len()),
+    };
+    parquet_rows_within(bytes, limits, each)
+}
+
+test_pub! {
+/// What `parquet_rows` holds a file to (`bounds`).
+struct Limits {
+    pub page: usize,
+    pub decoded: u64,
+}
+}
+
+test_pub! {
+fn parquet_rows_within<T>(
+    bytes: Bytes,
+    limits: Limits,
+    mut each: impl FnMut(parquet::record::Row) -> Result<T>,
+) -> Result<Vec<T>> {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use parquet::record::reader::RowIter;
+    // (the schema's elements bound how deep it nests: the `parquet` crate builds it by a
+    // recursion a level, on a thread whose stack holds `PARQUET_ELEMENTS` levels)
+    let (n, footer) = parquet_elements(&bytes)?;
+    ensure!(
+        n <= PARQUET_ELEMENTS,
+        "a Parquet schema of {n} elements, past the {PARQUET_ELEMENTS} it can have"
+    );
+    // (and each leaf's path is copied into it: at most its elements' names, the footer's bytes)
+    ensure!(
+        n.saturating_mul(footer) <= PARQUET_SCHEMA_BYTES,
+        "a Parquet schema of {n} elements in a footer of {footer} bytes, past the \
+         {PARQUET_SCHEMA_BYTES} its paths can take"
+    );
+    let file = bytes.clone();
+    let open = std::thread::scope(|s| {
+        let open = std::thread::Builder::new()
+            .stack_size(PARQUET_STACK)
+            .spawn_scoped(s, || parquet_step(|| SerializedFileReader::new(bytes)))?;
+        open.join()
+            .map_err(|_| anyhow::anyhow!("a Parquet file's reader ended"))
+    })??;
+    let r = open?;
+    // (no page is read before every page's header is held to its bounds)
+    bounds::check_pages(
+        &file,
+        r.metadata(),
+        limits.page,
+        &mut bounds::Budget::new(limits.decoded),
+    )?;
+    // (its readers of rows are built and read by a recursion a level too, on this thread)
+    let depth = parquet_depth(r.metadata().file_metadata().schema());
+    ensure!(
+        depth <= PARQUET_DEPTH,
+        "a Parquet schema nested {depth} levels, past the {PARQUET_DEPTH} it can be"
+    );
+    let mut rows = parquet_step(move || RowIter::from_file_into(Box::new(r)))?;
+    let mut out = vec![];
+    let mut budget = bounds::Budget::new(limits.decoded);
+    // (on a panic the reader is dropped at once: nothing reads its half-made state)
+    while let Some(row) = parquet_step(|| rows.next())? {
+        let row = row?;
+        budget.row(&row)?;
+        out.push(each(row)?);
+    }
+    Ok(out)
+}
+}
+
+/// The most elements a Parquet file's schema may have (this module's files have tens), and the
+/// stack its reader is opened on: the `parquet` crate builds a schema by a recursion a level of
+/// it, about 5 KB a level in a debug build, and a footer nesting 100000 groups (700 KB, within
+/// any bound on a file's size) overflowed the stack, which aborts the process: no panic for
+/// `parquet_step` to contain (code review of this change:
+/// `a_parquet_schema_nested_past_its_bound_is_refused_before_it_is_read`). A schema nests no
+/// deeper than its elements, so 4096 of them need about 20 MB; the stack is reserved, and only
+/// what a file's schema uses of it is touched.
+const PARQUET_ELEMENTS: usize = 4096;
+const PARQUET_STACK: usize = 64 << 20;
+/// What a schema's paths may take as the `parquet` crate builds it: it copies a leaf's whole
+/// path into the leaf, so a schema's elements times its footer's bytes (every name is in the
+/// footer) bound it (a second code review of this change:
+/// `a_parquet_schema_whose_paths_would_outgrow_its_bound_is_refused_before_it_is_built`; this
+/// module's files are tens of elements in footers of kilobytes).
+const PARQUET_SCHEMA_BYTES: usize = 256 << 20;
+/// How deep a schema may nest (this module's nest 4 deep): its readers of rows are built and
+/// read by a recursion a level too, on the caller's stack.
+const PARQUET_DEPTH: usize = 64;
+
+/// How many elements the schema in a Parquet file's footer has, read as the `parquet` crate
+/// reads it: the footer's `FileMetaData` (thrift's compact encoding) begins with its version
+/// (field 1, an i32) and then the schema (field 2, a list of structs), as every writer puts
+/// them; a footer that does not is refused. The crate reads the same bytes the same way, so its
+/// schema has these many elements.
+fn parquet_elements(file: &[u8]) -> Result<(usize, usize)> {
+    footer_elements(file).context(
+        "not a Parquet file, or one whose footer does not begin with its version and schema",
+    )
+}
+
+/// `parquet_elements`, by the bytes alone (no allocation: Kani's, `proofs`), with the
+/// footer's length.
+fn footer_elements(file: &[u8]) -> Option<(usize, usize)> {
+    let n = file.len();
+    if n < 12 || file[n - 4..] != *b"PAR1" || file[..4] != *b"PAR1" {
+        return None;
+    }
+    let len = u32::from_le_bytes([file[n - 8], file[n - 7], file[n - 6], file[n - 5]]) as usize;
+    let mut b = file.get((n - 8).checked_sub(len)?..n - 8)?.iter().copied();
+    let varint = |b: &mut dyn Iterator<Item = u8>| -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = b.next()?;
+            v |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    };
+    // (field 1, delta 1, an i32; field 2, delta 1, a list)
+    (b.next()? == 0x15).then_some(())?;
+    varint(&mut b)?;
+    (b.next()? == 0x19).then_some(())?;
+    let head = b.next()?;
+    // (a list of no elements, as some writers put it)
+    if head == 0 {
+        return Some((0, len));
+    }
+    // (of structs)
+    (head & 0x0f == 12).then_some(())?;
+    let n = match head >> 4 {
+        15 => usize::try_from(i32::try_from(varint(&mut b)?).ok()?).ok()?,
+        n => usize::from(n),
+    };
+    Some((n, len))
+}
+
+/// How deep a schema nests (its root 0, a leaf under it 1), walked without a recursion.
+fn parquet_depth(root: &parquet::schema::types::Type) -> usize {
+    let mut todo = vec![(root, 0)];
+    let mut deepest = 0;
+    while let Some((t, depth)) = todo.pop() {
+        deepest = deepest.max(depth);
+        if t.is_group() {
+            todo.extend(t.get_fields().iter().map(|f| (f.as_ref(), depth + 1)));
+        }
+    }
+    deepest
+}
+
+/// One step of the `parquet` crate's reader (`parquet_rows`), its panic an error.
+fn parquet_step<T>(step: impl FnOnce() -> T) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).map_err(|p| {
+        let why = (p.downcast_ref::<&str>().map(|s| s.to_string()))
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        anyhow::anyhow!("a damaged Parquet file: its reader failed ({why})")
+    })
+}
+
+/// The rows of a Parquet file this module wrote (`write_rows`), or why it is none.
+pub fn rows_of(bytes: Bytes) -> Result<Vec<Row>> {
+    rows_of_n(bytes, None)
+}
+
+/// The rows of a Parquet file, with at most `cols` promoted columns (Iceberg data files append
+/// partition columns after the promoted ones; a reader of the envelope keeps only the promoted
+/// columns).
+pub(crate) fn rows_of_n(bytes: Bytes, cols: Option<usize>) -> Result<Vec<Row>> {
+    use parquet::record::{Field, RowAccessor};
+    parquet_rows(bytes, |row| {
+        let s = |i| -> Result<String> { Ok(row.get_string(i)?.clone()) };
+        let b = |i| -> Result<Vec<u8>> { Ok(row.get_bytes(i)?.data().to_vec()) };
+        let l = |i| -> Result<u64> { Ok(row.get_long(i)? as u64) };
+        Ok(Row {
+            stream: s(0)?,
+            writer: s(1)?,
+            epoch: l(2)?,
+            seq: l(3)?,
+            event_time_us: l(4)?,
+            accept_ms: l(5)?,
+            key: b(6)?,
+            payload: b(7)?,
+            cols: (row.get_column_iter().skip(8))
+                .take(cols.unwrap_or(usize::MAX))
+                .map(|(_, f)| -> Result<Option<Val>> {
+                    Ok(match f {
+                        Field::Str(s) => Some(Val::Str(s.clone())),
+                        Field::Long(l) => Some(Val::Long(*l)),
+                        Field::Double(d) => Some(Val::Double(*d)),
+                        // (elements are strings in a file of this module's, `schema`: any
+                        // other is not one, and was rendered by the `parquet` crate, which panics
+                        // on a timestamp out of chrono's range)
+                        Field::ListInternal(l) => Some(Val::List(
+                            (l.elements().iter())
+                                .map(|e| match e {
+                                    Field::Str(s) => Ok(s.clone()),
+                                    other => bail!("a list element {other:?}, not a string"),
+                                })
+                                .collect::<Result<_>>()?,
+                        )),
+                        Field::MapInternal(m) => Some(Val::Map(
+                            (m.entries().iter())
+                                .map(|(k, v)| {
+                                    let text = |f: &Field| match f {
+                                        Field::Str(s) => Some(s.clone()),
+                                        _ => None,
+                                    };
+                                    (text(k).unwrap_or_default(), text(v))
+                                })
+                                .collect(),
+                        )),
+                        _ => None,
+                    })
+                })
+                .collect::<Result<_>>()?,
+            messages: vec![],
+        })
+    })
+}
+
+/// What a reader of the table at `url` reads: every live file's rows, each with the file's
+/// partition (a check, and the acceptance scenarios' reader where they do not run DuckDB).
+pub async fn scan(url: &str) -> Result<Vec<(Part, Row)>> {
+    let x = Exporter::open(&serde_json::from_value(serde_json::json!({ "url": url }))?)?;
+    let table = x.read_log_table(&x.prefix).await?;
+    let mut out = vec![];
+    for (path, f) in &table.files {
+        let layout = table.layout.as_ref().context("a table with no metaData")?;
+        let part = Part::of_path(path, layout).map_err(anyhow::Error::msg)?;
+        for r in x.read_file(&x.prefix, path, f.size).await? {
+            out.push((part.clone(), r));
+        }
+    }
+    Ok(out)
+}
+
+/// The live files of the table at `url`, by their paths in it (as its adds name them).
+pub async fn live_files(url: &str) -> Result<Vec<String>> {
+    let x = Exporter::open(&serde_json::from_value(serde_json::json!({ "url": url }))?)?;
+    Ok(x.read_log_table(&x.prefix)
+        .await?
+        .files
+        .into_keys()
+        .collect())
+}
+
+impl<X: Ext> Exporter<X> {
+    /// The table as its log says: from the newest checkpoint in `_delta_log/` (if any), then
+    /// each commit after it in order (`Table::apply`). `_last_checkpoint`, for other readers,
+    /// is not read: a writer of an older version may have put it last, or its checkpoint may be
+    /// gone (review of an earlier change).
+    pub async fn read_log_table(&self, prefix: &Path) -> Result<Table> {
+        let dir = prefix.clone().join("_delta_log");
+        let listed = self.list_objects(&dir).await?;
+        let mut versions: Vec<(u64, Path)> = vec![];
+        let mut checkpoints: Vec<(u64, Path)> = vec![];
+        let mut other: Vec<u64> = vec![];
+        for m in &listed {
+            let rel = (m.location.prefix_match(&dir))
+                .with_context(|| format!("{}: listed outside {dir}", m.location))?;
+            let rel: String = rel
+                .map(|p| p.as_ref().to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            match delta::parse_log_path(&rel) {
+                Some(delta::LogFile::Commit(v)) => versions.push((v, m.location.clone())),
+                Some(delta::LogFile::ClassicCheckpoint(v)) => {
+                    checkpoints.push((v, m.location.clone()))
+                }
+                Some(delta::LogFile::UuidCheckpoint(v))
+                | Some(delta::LogFile::MultipartCheckpoint(v)) => other.push(v),
+                Some(
+                    delta::LogFile::Crc(_)
+                    | delta::LogFile::StagedCommit(_)
+                    | delta::LogFile::CompactedCommit(_, _),
+                )
+                | None => {}
+            }
+        }
+        versions.sort();
+        checkpoints.sort();
+        let mut table = Table::default();
+        if let Some((v, at)) = checkpoints.pop() {
+            let (_, bytes) = (self.get_object(&at, 1 << 30).await?)
+                .with_context(|| format!("{at}: gone while read"))?;
+            table = Table::of_checkpoint(bytes, v).with_context(|| format!("{at}"))?;
+        }
+        let from = table.next;
+        // (a UUID or multi-part checkpoint is passed over where the commits it covers since the
+        // replay's start are all listed; else the replay would need it, and it is refused)
+        for &v in other.iter().filter(|&&v| v >= from) {
+            ensure!(
+                (from..=v).all(|n| versions.binary_search_by_key(&n, |(x, _)| *x).is_ok()),
+                "the Delta log at {prefix} has a UUID or multi-part checkpoint at version {v}, \
+                 and not every commit up to it: this node reads classic single-file checkpoints"
+            );
+        }
+        for (v, path) in versions.into_iter().filter(|(v, _)| *v >= from) {
+            ensure!(
+                v == table.next,
+                "the Delta log has no version {}",
+                table.next
+            );
+            let (_, bytes) = (self.get_object(&path, 1 << 30).await?)
+                .with_context(|| format!("{path}: gone while read"))?;
+            table.apply(&bytes).with_context(|| format!("{path}"))?;
+        }
+        Ok(table)
+    }
+}
+
+/// The codecs: a partition's directory, a Delta commit and a Parquet file read back as written,
+/// and damage refused.
+#[cfg(test)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Why (E3, mutants of an earlier change): the Bloom filter is the trace_id column's, a table promoting
+    /// it alone gets one, and a column of another name none.
+    #[test]
+    fn only_a_column_named_trace_id_gets_a_bloom_filter() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        for (name, bloom) in [("trace_id", true), ("span_id", false)] {
+            let col = Column {
+                name: name.into(),
+                from: Source::Json("/t".into()),
+                kind: Kind::String,
+            };
+            let row = Row {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+                seq: 0,
+                event_time_us: 0,
+                accept_ms: 0,
+                key: vec![],
+                payload: vec![],
+                cols: vec![Some(Val::Str("ab".into()))],
+                messages: vec![],
+            };
+            let bytes = Bytes::from(write_rows(&[row], &[col], 1).unwrap());
+            let r = SerializedFileReader::new(bytes).unwrap();
+            let schema = r.metadata().file_metadata().schema_descr();
+            let i = (0..schema.num_columns()).find(|&i| schema.column(i).name() == name);
+            let chunk = r.metadata().row_group(0).column(i.unwrap());
+            assert_eq!(chunk.bloom_filter_offset().is_some(), bloom, "{name}");
+        }
+    }
+
+    /// A key's partition value: any value as `key_value` says it, the overflow's, or null.
+    fn value() -> impl Strategy<Value = Option<String>> {
+        prop_oneof![
+            ".{0,8}".prop_map(|v| Some(key_value(&v))),
+            Just(Some(OTHER.to_string())),
+            Just(None),
+        ]
+    }
+
+    fn part() -> impl Strategy<Value = Part> {
+        (
+            ".{0,12}",
+            prop::option::of(value()),
+            "[0-9]{4}-[0-9]{2}-[0-9]{2}",
+            prop::option::of(0u8..24),
+        )
+            .prop_map(|(topic, key, dt, hr)| Part {
+                topic,
+                key: key.map(|v| ("sym".to_string(), v)),
+                dt,
+                hr,
+            })
+    }
+
+    fn layout(p: &Part) -> Layout {
+        Layout {
+            key: p.key.as_ref().map(|k| k.0.clone()),
+            hour: p.hr.is_some(),
+        }
+    }
+
+    fn config(l: &Layout) -> ExportConfig {
+        let mut c: ExportConfig =
+            serde_json::from_value(serde_json::json!({"url": "memory:///"})).unwrap();
+        c.hour = l.hour;
+        c.key = (l.key.clone()).map(|name| KeyConfig {
+            name,
+            from: Source::DedupKey,
+            hash: None,
+        });
+        c
+    }
+
+    /// Why (E4): an operator's `kind: map` column (on every build) is typed in the
+    /// table's schema as Delta's `map<string, string>` of nullable values, so a reader of the
+    /// table takes it as one; the table it makes is one this export fits.
+    #[test]
+    fn a_map_column_is_typed_as_delta_s_map() {
+        let mut o = config(&Layout {
+            key: None,
+            hour: false,
+        });
+        o.columns = vec![Column {
+            name: "m".into(),
+            from: Source::DedupKey,
+            kind: Kind::Map,
+        }];
+        let schema: serde_json::Value = serde_json::from_str(&o.schema_string()).unwrap();
+        let m = (schema["fields"].as_array().unwrap().iter())
+            .find(|f| f["name"] == "m")
+            .unwrap();
+        let want = serde_json::json!({
+            "type": "map", "keyType": "string", "valueType": "string", "valueContainsNull": true,
+        });
+        assert_eq!(m["type"], want);
+        let table = Table {
+            layout: Some(o.layout()),
+            schema: Some(o.schema_string()),
+            ..Table::default()
+        };
+        assert!(o.fits(&table).is_ok());
+    }
+
+    fn add() -> impl Strategy<Value = (Part, u64, u64, u64)> {
+        // (a size is a Delta long, `delta_long`)
+        (part(), 0..=i64::MAX as u64, any::<u64>(), any::<u64>())
+    }
+
+    fn add_of(p: &Part, n: usize, size: u64, accept: u64, epoch: u64) -> Action {
+        Action {
+            add: Some(Add {
+                path: uri(&format!("{}/0-1-0-{n}_0.parquet", p.dir())),
+                partition_values: p.values(),
+                size,
+                modification_time: 1,
+                data_change: true,
+                tags: BTreeMap::from([
+                    ("maxAcceptMs".into(), accept.to_string()),
+                    ("maxEpoch".into(), epoch.to_string()),
+                ]),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn first(l: &Layout) -> Vec<Action> {
+        vec![
+            Action {
+                protocol: Some(Protocol {
+                    min_reader_version: 1,
+                    min_writer_version: 2,
+                }),
+                ..Default::default()
+            },
+            Action {
+                meta: Some(Meta {
+                    id: "t".into(),
+                    name: None,
+                    description: None,
+                    format: Format {
+                        provider: "parquet".into(),
+                        options: BTreeMap::new(),
+                    },
+                    schema_string: config(l).schema_string(),
+                    partition_columns: l.columns(),
+                    configuration: BTreeMap::new(),
+                    created_time: None,
+                }),
+                ..Default::default()
+            },
+        ]
+    }
+
+    proptest! {
+        /// Why: a stream's name is a partition's directory, read back by every engine (and by
+        /// the node's replay, which refuses an add whose path is not its partition). Any name
+        /// round-trips, and a directory is read only in the form `escape` writes: anything
+        /// else (a needless or lower-case escape, one cut short, a byte no escape writes) is
+        /// refused, so one value has one directory.
+        #[test]
+        fn a_partition_value_round_trips_and_only_its_escape_reads(v in ".{0,16}", junk in "[%a-zA-Z0-9=/ .]{0,8}") {
+            prop_assert_eq!(unescape(&escape(&v)).unwrap(), v.clone());
+            if let Ok(back) = unescape(&junk) {
+                prop_assert_eq!(escape(&back), junk);
+            }
+        }
+
+        /// Why: an add's path says its partition, and the replay refuses one that does not:
+        /// any partition's path reads back as it, and a path damaged anywhere (a byte flipped
+        /// or cut) reads as no partition or as one whose own path it is.
+        #[test]
+        fn a_file_s_path_reads_back_as_its_partition_and_damage_is_refused(p in part(), at in any::<prop::sample::Index>(), x in 1u8..255) {
+            let l = layout(&p);
+            let path = uri(&format!("{}/1-2-0-3_0.parquet", p.dir()));
+            prop_assert_eq!(Part::of_path(&path, &l).unwrap(), p.clone());
+            let other_hour = Layout { hour: !l.hour, ..l.clone() };
+            prop_assert!(Part::of_path(&path, &other_hour).is_err());
+            let other_key = Layout { key: if l.key.is_some() { None } else { Some("sym".into()) }, ..l.clone() };
+            prop_assert!(Part::of_path(&path, &other_key).is_err());
+            let i = at.index(path.len());
+            let mut d = path.clone().into_bytes();
+            d[i] ^= x;
+            for bad in [String::from_utf8_lossy(&d).to_string(), path[..i].to_string()] {
+                if let Ok(q) = Part::of_path(&bad, &l) {
+                    prop_assert!(bad.starts_with(&format!("{}/", uri(&q.dir()))), "{} read as {:?}", bad, q);
+                }
+            }
+        }
+
+        /// Why: the table is its log, replayed at every start: the files, removes and
+        /// watermarks committed are what the replay holds, version by version.
+        #[test]
+        fn a_delta_log_replays_to_what_was_committed(adds in prop::collection::vec(add(), 0..6), gone in prop::collection::vec(any::<prop::sample::Index>(), 0..3), wms in prop::collection::vec(("[a-z]{1,3}", 0..=i64::MAX as u64), 0..4), hour: bool, keyed: bool) {
+            let l = Layout { key: keyed.then(|| "sym".to_string()), hour };
+            let mut t = Table::default();
+            t.apply(&encode(&first(&l))).unwrap();
+            let adds: Vec<_> = adds.into_iter().map(|(mut p, s, a, e)| {
+                p.hr = p.hr.filter(|_| hour).or(hour.then_some(7));
+                p.key = if keyed { Some(p.key.unwrap_or(("sym".into(), None))) } else { None };
+                (p, s, a, e)
+            }).collect();
+            let mut actions: Vec<Action> = adds.iter().enumerate().map(|(n, (p, s, a, e))| add_of(p, n, *s, *a, *e)).collect();
+            let mut want = BTreeMap::new();
+            for (n, (p, s, a, e)) in adds.iter().enumerate() {
+                let path = uri(&format!("{}/0-1-0-{n}_0.parquet", p.dir()));
+                want.insert(path, File { topic: p.topic.clone(), size: *s, max_accept_ms: *a, max_epoch: *e, min_epoch: 0 });
+            }
+            let mut next = 1;
+            if !actions.is_empty() {
+                t.apply(&encode(&actions)).unwrap();
+                next += 1;
+            }
+            actions.clear();
+            let mut removed = BTreeMap::new();
+            for g in &gone {
+                if want.is_empty() {
+                    break;
+                }
+                let path = want.keys().nth(g.index(want.len())).unwrap().clone();
+                want.remove(&path);
+                removed.insert(path.clone(), 9);
+                actions.push(Action { remove: Some(Remove { path, deletion_timestamp: 9, data_change: true }), ..Default::default() });
+            }
+            let mut txns = HashMap::new();
+            for (app, v) in &wms {
+                txns.insert(app.clone(), *v);
+                actions.push(Action { txn: Some(Txn { app_id: app.clone(), version: *v, last_updated: None }), ..Default::default() });
+            }
+            if !actions.is_empty() {
+                t.apply(&encode(&actions)).unwrap();
+                next += 1;
+            }
+            prop_assert_eq!(t.next, next);
+            prop_assert_eq!(t.layout, Some(l));
+            prop_assert_eq!(&t.files, &want);
+            prop_assert_eq!(&t.removed, &removed);
+            prop_assert_eq!(&t.txns, &txns);
+            for line in encode(&actions).split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
+                let back: Action = serde_json::from_slice(line).unwrap();
+                prop_assert!(actions.contains(&back));
+            }
+        }
+
+        /// Why: a commit damaged is refused whole, never applied in part: one cut anywhere but
+        /// at its end, an add whose path is not its partition or without its tags, a protocol
+        /// this node does not write, and a schema partitioned otherwise.
+        #[test]
+        fn a_damaged_commit_is_refused_whole(p in part(), cut in any::<prop::sample::Index>()) {
+            let mut t = Table::default();
+            let l = Layout { key: None, hour: false };
+            t.apply(&encode(&first(&l))).unwrap();
+            let p = Part { hr: None, key: None, ..p };
+            let good = encode(&[add_of(&p, 0, 1, 2, 3)]);
+            let i = cut.index(good.len() - 1);
+            prop_assert!(t.clone().apply(&good[..i]).is_err(), "cut at {}", i);
+            let mut wrong = add_of(&p, 0, 1, 2, 3);
+            wrong.add.as_mut().unwrap().partition_values.insert("dt".into(), Some("1999-01-01x".into()));
+            prop_assert!(t.clone().apply(&encode(&[wrong])).is_err());
+            let mut untagged = add_of(&p, 0, 1, 2, 3);
+            untagged.add.as_mut().unwrap().tags.clear();
+            prop_assert!(t.clone().apply(&encode(&[untagged])).is_err());
+            let mut newer = first(&l);
+            newer[0].protocol.as_mut().unwrap().min_reader_version = 3;
+            prop_assert!(Table::default().apply(&encode(&newer)).is_err());
+            prop_assert!(Table::default().apply(&encode(&first(&l)[1..])).is_err(), "no protocol first");
+            let (hourly, keyed) = (Layout { hour: true, ..l.clone() }, Layout { key: Some("sym".into()), ..l.clone() });
+            prop_assert!(t.clone().apply(&encode(&first(&hourly)[1..])).is_err());
+            prop_assert!(t.clone().apply(&encode(&first(&keyed)[1..])).is_err());
+            prop_assert!(Table::default().apply(&encode(&[add_of(&p, 0, 1, 2, 3)])).is_err(), "an add before metaData");
+            let before = t.clone();
+            let bad = [good.clone(), br#"{"add":1}"#.to_vec(), vec![b'\n']].concat();
+            prop_assert!(t.apply(&bad).is_err());
+            prop_assert_eq!(t, before);
+        }
+
+        /// Why: a file holds the envelope as read; any rows come back as written, and a file
+        /// cut short is refused.
+        #[test]
+        fn a_parquet_file_round_trips_and_a_cut_one_is_refused(rows in prop::collection::vec((".{0,6}", "[a-z]{0,4}", any::<u64>(), any::<u64>(), any::<u64>(), any::<u64>(), prop::collection::vec(any::<u8>(), 0..8), prop::collection::vec(any::<u8>(), 0..40), (prop::option::of(".{0,4}"), prop::option::of(any::<i64>()), prop::option::of(-1e9f64..1e9), prop::option::of(prop::collection::vec((".{0,4}", prop::option::of(".{0,4}")), 0..4)))), 1..20), cut in any::<prop::sample::Index>()) {
+            // (and a map column, E4's attributes: null, empty, or members whose values may be null)
+            let cols: Vec<Column> = [("s", Kind::String), ("l", Kind::Long), ("d", Kind::Double), ("m", Kind::Map)]
+                .map(|(n, kind)| Column { name: n.into(), from: Source::DedupKey, kind }).to_vec();
+            let rows: Vec<Row> = rows.into_iter().map(|(stream, writer, epoch, seq, event_time_us, accept_ms, key, payload, (s, l, d, m))| Row {
+                stream, writer, epoch, seq, event_time_us, accept_ms, key, payload,
+                cols: vec![s.map(Val::Str), l.map(Val::Long), d.map(Val::Double), m.map(Val::Map)],
+                messages: vec![],
+            }).collect();
+            let file = write_rows(&rows, &cols, 1).unwrap();
+            prop_assert_eq!(rows_of(Bytes::from(file.clone())).unwrap(), rows);
+            let i = cut.index(file.len());
+            prop_assert!(rows_of(Bytes::from(file[..i].to_vec())).is_err());
+        }
+    }
+
+    #[test]
+    fn a_damaged_checkpoint_panic_is_an_error() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let mut t = Table::default();
+        t.apply(&encode(&first(&l))).unwrap();
+        let part = Part {
+            topic: "t".into(),
+            key: None,
+            dt: "2020-01-01".into(),
+            hr: None,
+        };
+        t.apply(&encode(&[add_of(&part, 0, 10, 2, 1)])).unwrap();
+        let mut bytes = checkpoint(&t).unwrap();
+        assert_eq!(bytes[12], 0);
+        bytes[12] = 8;
+        assert!(Table::of_checkpoint(Bytes::from(bytes), 0).is_err());
+    }
+
+    /// Why (review of this change): a data file is read by the same Parquet reader as a
+    /// checkpoint (a compaction's merge), and a panic there
+    /// ended the export's task for good, the node exporting nothing until it restarted. Every
+    /// one-bit flip of a file is refused or read; none panics.
+    #[test]
+    fn every_bit_flip_of_a_data_file_is_refused_or_read() {
+        let rows = [Row {
+            stream: "t".into(),
+            writer: "w".into(),
+            epoch: 1,
+            seq: 0,
+            event_time_us: 0,
+            accept_ms: 2,
+            key: b"k".to_vec(),
+            payload: b"{}".to_vec(),
+            cols: vec![],
+            messages: vec![],
+        }];
+        let file = write_rows(&rows, &[], 1).unwrap();
+        assert_eq!(rows_of(Bytes::from(file.clone())).unwrap(), rows);
+        for i in 0..file.len() {
+            for bit in 0..8 {
+                let mut damaged = file.clone();
+                damaged[i] ^= 1 << bit;
+                let _ = rows_of(Bytes::from(damaged));
+            }
+        }
+    }
+
+    /// A file is Parquet by both its ends (`footer_elements`): the `parquet` crate reads only
+    /// its tail, so a file whose head is damaged is refused here, and one too short for both
+    /// ends and a footer's length.
+    #[test]
+    fn a_parquet_file_is_refused_unless_both_its_ends_say_par1() {
+        let file = nested_parquet(1);
+        assert!(parquet_elements(&file).is_ok());
+        for at in [0, 3, file.len() - 4, file.len() - 1] {
+            let mut damaged = file.clone();
+            damaged[at] ^= 1;
+            assert!(parquet_elements(&damaged).is_err(), "byte {at}");
+        }
+        assert!(parquet_elements(b"PAR1\0\0\0\0PAR1").is_err());
+        assert!(parquet_elements(b"PAR1PAR1").is_err());
+    }
+
+    /// A Parquet file of `schema`, one row group, each leaf column written by `leaf`.
+    fn parquet_of(
+        schema: &str,
+        mut leaf: impl FnMut(usize, &mut parquet::column::writer::ColumnWriter),
+    ) -> Vec<u8> {
+        let schema = Arc::new(parquet::schema::parser::parse_message_type(schema).unwrap());
+        let mut w =
+            parquet::file::writer::SerializedFileWriter::new(vec![], schema, Default::default())
+                .unwrap();
+        let mut g = w.next_row_group().unwrap();
+        let mut i = 0;
+        while let Some(mut col) = g.next_column().unwrap() {
+            leaf(i, col.untyped());
+            col.close().unwrap();
+            i += 1;
+        }
+        g.close().unwrap();
+        w.into_inner().unwrap()
+    }
+
+    /// Why (code review of this change): a row is rendered by the `parquet` crate
+    /// (`to_json_value`), which unwraps a timestamp out of chrono's range: a checkpoint of
+    /// another writer, or one whose footer's type was damaged, panicked past the reader's
+    /// boundary. It is refused.
+    #[test]
+    fn a_checkpoint_its_reader_cannot_render_is_refused() {
+        use parquet::column::writer::ColumnWriter;
+        let file = parquet_of(
+            "message m { REQUIRED INT64 t (TIMESTAMP_MILLIS); }",
+            |_, c| match c {
+                ColumnWriter::Int64ColumnWriter(c) => {
+                    c.write_batch(&[i64::MAX], None, None).unwrap();
+                }
+                _ => unreachable!(),
+            },
+        );
+        assert!(Table::of_checkpoint(Bytes::from(file), 0).is_err());
+    }
+
+    /// Why (code review of this change): a list column's elements were rendered by the
+    /// `parquet` crate (`to_json_value`, which panics on a timestamp out of chrono's range) and
+    /// kept where they rendered as text. This module writes a list's elements as strings
+    /// (`schema`); a file with any other is not one of its, and is refused.
+    #[test]
+    fn a_data_file_whose_list_holds_no_strings_is_refused() {
+        use parquet::column::writer::ColumnWriter;
+        use parquet::data_type::ByteArray;
+        let schema = "message m {
+            REQUIRED BYTE_ARRAY stream (UTF8); REQUIRED BYTE_ARRAY writer (UTF8);
+            REQUIRED INT64 epoch; REQUIRED INT64 seq; REQUIRED INT64 event_time_us;
+            REQUIRED INT64 accept_ms; REQUIRED BYTE_ARRAY key; REQUIRED BYTE_ARRAY payload;
+            OPTIONAL group l (LIST) { REPEATED group list {
+                REQUIRED INT64 element (TIMESTAMP_MILLIS); } }
+        }";
+        let file = parquet_of(schema, |i, c| match c {
+            ColumnWriter::ByteArrayColumnWriter(c) => {
+                c.write_batch(&[ByteArray::from("x")], None, None).unwrap();
+            }
+            ColumnWriter::Int64ColumnWriter(c) if i == 8 => {
+                c.write_batch(&[i64::MAX], Some(&[2]), Some(&[0])).unwrap();
+            }
+            ColumnWriter::Int64ColumnWriter(c) => {
+                c.write_batch(&[1], None, None).unwrap();
+            }
+            _ => unreachable!(),
+        });
+        assert!(rows_of(Bytes::from(file)).is_err());
+    }
+
+    /// Why (code review of this change): Delta types a file's size and times and a txn's
+    /// version as long. A commit with one past `i64::MAX` was accepted, written to the next
+    /// checkpoint as a negative long, and that checkpoint refused at every later start. It is
+    /// refused, the table as it was; at `i64::MAX` it reads, and its table checkpoints and reads
+    /// back (a checkpoint keeps no add's `modificationTime` or txn's `lastUpdated`: those two
+    /// are refused past a long on read alone). `metaData.createdTime` too (a second review).
+    #[test]
+    fn a_commit_number_past_a_long_is_refused_without_changing_the_table() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let part = Part {
+            topic: "t".into(),
+            key: None,
+            dt: "2020-01-01".into(),
+            hr: None,
+        };
+        let mut t = Table::default();
+        t.apply(&encode(&first(&l))).unwrap();
+        let mut add = add_of(&part, 0, 7771, 2, 1);
+        add.add.as_mut().unwrap().modification_time = 7772;
+        let txn = Action {
+            txn: Some(Txn {
+                app_id: "leader0:1:s:w:1".into(),
+                version: 7773,
+                last_updated: Some(7774),
+            }),
+            ..Default::default()
+        };
+        let mut live = t.clone();
+        live.apply(&encode(&[add_of(&part, 1, 10, 2, 1)])).unwrap();
+        let remove = Action {
+            remove: Some(Remove {
+                path: add_of(&part, 1, 10, 2, 1).add.unwrap().path,
+                deletion_timestamp: 7775,
+                data_change: true,
+            }),
+            ..Default::default()
+        };
+        let mut meta = first(&l).remove(1);
+        meta.meta.as_mut().unwrap().created_time = Some(7776);
+        let cases = [
+            (&t, &meta, "7776"),
+            (&t, &add, "7771"),
+            (&t, &add, "7772"),
+            (&t, &txn, "7773"),
+            (&t, &txn, "7774"),
+            (&live, &remove, "7775"),
+        ];
+        for (table, action, n) in cases {
+            let line = String::from_utf8(encode(std::slice::from_ref(action))).unwrap();
+            assert!(line.contains(n), "{line}");
+            for past in [u64::MAX, i64::MAX as u64 + 1] {
+                let mut got = table.clone();
+                let bad = line.replace(n, &past.to_string());
+                assert!(got.apply(bad.as_bytes()).is_err(), "{bad}");
+                assert_eq!(&got, table);
+            }
+            let mut got = table.clone();
+            got.apply(line.replace(n, &i64::MAX.to_string()).as_bytes())
+                .unwrap();
+            let back = Table::of_checkpoint(Bytes::from(checkpoint(&got).unwrap()), got.next - 1);
+            assert_eq!(back.unwrap(), got, "{n}");
+        }
+    }
+
+    /// A Parquet file whose footer's schema is a root and `depth` groups, one in the other,
+    /// around one INT32 leaf: thrift's compact encoding, written by hand (the `parquet`
+    /// crate's writer builds the schema by recursion too).
+    fn nested_parquet(depth: usize) -> Vec<u8> {
+        fn varint(out: &mut Vec<u8>, mut v: u64) {
+            while v >= 0x80 {
+                out.push(v as u8 | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        let mut f = vec![0x15, 0x02]; // 1: version 1
+        f.push(0x19); // 2: list<SchemaElement>
+        f.push(0xfc);
+        varint(&mut f, depth as u64 + 2);
+        f.extend([0x48, 0x01, b'm', 0x15, 0x02, 0x00]); // the root: 4 name, 5 one child
+        for _ in 0..depth {
+            // 3 REQUIRED, 4 name, 5 one child
+            f.extend([0x35, 0x00, 0x18, 0x01, b'g', 0x15, 0x02, 0x00]);
+        }
+        f.extend([0x15, 0x02, 0x25, 0x00, 0x18, 0x01, b'x', 0x00]); // 1 INT32, 3, 4
+        f.extend([0x16, 0x00, 0x19, 0x0c, 0x00]); // 3: no rows, 4: no row groups, stop
+        let mut file = b"PAR1".to_vec();
+        file.extend(&f);
+        file.extend((f.len() as u32).to_le_bytes());
+        file.extend(b"PAR1");
+        file
+    }
+
+    /// A Parquet file whose footer's schema is a root, one group named `name` bytes long, and
+    /// `leaves` INT32 leaves under it (`nested_parquet`'s encoding).
+    fn wide_parquet(name: usize, leaves: usize) -> Vec<u8> {
+        fn varint(out: &mut Vec<u8>, mut v: u64) {
+            while v >= 0x80 {
+                out.push(v as u8 | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        let mut f = vec![0x15, 0x02, 0x19, 0xfc];
+        varint(&mut f, leaves as u64 + 2);
+        f.extend([0x48, 0x01, b'm', 0x15, 0x02, 0x00]);
+        f.extend([0x35, 0x00, 0x18]);
+        varint(&mut f, name as u64);
+        f.extend(std::iter::repeat_n(b'g', name));
+        f.push(0x15);
+        varint(&mut f, (leaves as u64) << 1);
+        f.push(0x00);
+        for _ in 0..leaves {
+            f.extend([0x15, 0x02, 0x25, 0x00, 0x18, 0x01, b'x', 0x00]);
+        }
+        f.extend([0x16, 0x00, 0x19, 0x0c, 0x00]);
+        let mut file = b"PAR1".to_vec();
+        file.extend(&f);
+        file.extend((f.len() as u32).to_le_bytes());
+        file.extend(b"PAR1");
+        file
+    }
+
+    /// Why (a second code review of this change): the `parquet` crate copies a leaf's whole
+    /// path into it as it builds a schema, so a footer of 4000 leaves under one group of a
+    /// 100 KB name took 400 MB, and a 3 MB footer about 10 GB. A schema's elements times its
+    /// footer's bytes bound what that takes, and past `PARQUET_SCHEMA_BYTES` the file is refused
+    /// before the reader builds it; the same schema with a short name reads.
+    #[test]
+    fn a_parquet_schema_whose_paths_would_outgrow_its_bound_is_refused_before_it_is_built() {
+        let wide = rows_of(Bytes::from(wide_parquet(100_000, 3000)));
+        assert!(format!("{:#}", wide.unwrap_err()).contains("past the"));
+        assert!(
+            rows_of(Bytes::from(wide_parquet(10, 3000)))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Why (code review of this change): the `parquet` crate builds a file's schema by a
+    /// recursion a level a group, unbounded: a footer of groups nested 100000 deep (700 KB,
+    /// within any bound on a file's size) overflowed the stack, which aborts the process (no
+    /// panic for the reader's boundary to contain). A schema nested past `PARQUET_DEPTH` is
+    /// refused before the reader sees it; the same file nested a few levels reads.
+    #[test]
+    fn a_parquet_schema_nested_past_its_bound_is_refused_before_it_is_read() {
+        let deep = Bytes::from(nested_parquet(100_000));
+        assert!(rows_of(deep.clone()).is_err());
+        assert!(Table::of_checkpoint(deep, 0).is_err());
+        // (within the elements' bound, past the depth's: refused once the schema is built)
+        let past = format!(
+            "{:#}",
+            rows_of(Bytes::from(nested_parquet(1000))).unwrap_err()
+        );
+        assert!(past.contains("nested 1001 levels"), "{past}");
+        let file = nested_parquet(3);
+        assert_eq!(parquet_elements(&file).unwrap().0, 5);
+        let r = parquet::file::reader::SerializedFileReader::new(Bytes::from(file)).unwrap();
+        use parquet::file::reader::FileReader;
+        assert_eq!(parquet_depth(r.metadata().file_metadata().schema()), 4);
+    }
+
+    proptest! {
+        /// Why: the count of a footer's schema elements is what bounds the `parquet` crate's
+        /// recursion, so it must be the count the crate reads: a footer of any nesting counts
+        /// as its elements, one with a version past 64 bits or no list of structs after its
+        /// version counts as none, and an empty list as no elements.
+        #[test]
+        fn a_footer_s_schema_counts_as_the_parquet_crate_reads_it(depth in 0usize..300, cut in any::<prop::sample::Index>()) {
+            let file = nested_parquet(depth);
+            prop_assert_eq!(footer_elements(&file).map(|(n, _)| n), Some(depth + 2));
+            let r = parquet::file::reader::SerializedFileReader::new(Bytes::from(file.clone())).unwrap();
+            use parquet::file::reader::FileReader;
+            prop_assert_eq!(r.metadata().file_metadata().schema_descr().root_schema().get_fields().len(), 1);
+            prop_assert_eq!(parquet_depth(r.metadata().file_metadata().schema()), depth + 1);
+            let i = cut.index(file.len());
+            prop_assert!(footer_elements(&file[..i]).is_none_or(|_| i == file.len()));
+            let wrap = |footer: &[u8]| {
+                let mut f = b"PAR1".to_vec();
+                f.extend(footer);
+                f.extend((footer.len() as u32).to_le_bytes());
+                f.extend(b"PAR1");
+                f
+            };
+            let long = [vec![0x15], vec![0x80; 10], vec![0x01, 0x19, 0x1c]].concat();
+            prop_assert_eq!(footer_elements(&wrap(&long)), None);
+            prop_assert_eq!(footer_elements(&wrap(&[0x15, 0x02, 0x19, 0x00])), Some((0, 4)));
+            prop_assert!(parquet_rows(Bytes::from(wrap(&[0x15, 0x02, 0x19, 0x00])), Ok).is_err());
+            prop_assert_eq!(footer_elements(&wrap(&[0x15, 0x02, 0x19, 0x15])), None);
+            prop_assert_eq!(footer_elements(&wrap(&[0x15, 0x02, 0x16, 0x1c])), None);
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_at_the_last_version_is_refused() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let mut t = Table::default();
+        t.apply(&encode(&first(&l))).unwrap();
+        let bytes = checkpoint(&t).unwrap();
+        assert!(Table::of_checkpoint(Bytes::from(bytes), u64::MAX).is_err());
+    }
+
+    #[test]
+    fn a_commit_at_the_last_version_is_refused_without_changing_the_table() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let mut t = Table::default();
+        t.apply(&encode(&first(&l))).unwrap();
+        t.next = u64::MAX;
+        let before = t.clone();
+        let action = Action {
+            txn: Some(Txn {
+                app_id: "leader0:1:s:w:1".into(),
+                version: 1,
+                last_updated: None,
+            }),
+            ..Default::default()
+        };
+        assert!(t.apply(&encode(&[action])).is_err());
+        assert_eq!(t, before);
+    }
+
+    proptest! {
+        /// Why (E5): a checkpoint holds the table it was made of: a reader that starts from it
+        /// finds the files, the removed ones, the watermarks, the partitions and the schema one
+        /// that read every commit finds; one cut short is refused.
+        #[test]
+        fn a_checkpoint_reads_back_as_the_table_it_was_made_of(p in part(), adds in prop::collection::vec((0..i64::MAX as u64, any::<u64>(), any::<u64>()), 0..6), gone in prop::collection::vec(any::<bool>(), 6), txns in prop::collection::vec(("[a-z:]{1,6}", 0..i64::MAX as u64), 0..4), cut in any::<prop::sample::Index>(), flip in any::<prop::sample::Index>(), bit in 0u8..8) {
+            let l = layout(&p);
+            let mut t = Table::default();
+            t.apply(&encode(&first(&l))).unwrap();
+            let mut actions: Vec<Action> = (adds.iter().enumerate()).map(|(n, &(size, accept, epoch))| add_of(&p, n, size, accept, epoch)).collect();
+            actions.extend(txns.iter().map(|(app, v)| Action { txn: Some(Txn { app_id: app.clone(), version: *v, last_updated: None }), ..Default::default() }));
+            if !actions.is_empty() {
+                t.apply(&encode(&actions)).unwrap();
+            }
+            let removes: Vec<Action> = (0..adds.len()).filter(|&n| gone[n]).map(|n| Action {
+                remove: Some(Remove { path: uri(&format!("{}/0-1-0-{n}_0.parquet", p.dir())), deletion_timestamp: n as u64, data_change: true }),
+                ..Default::default()
+            }).collect();
+            if !removes.is_empty() {
+                t.apply(&encode(&removes)).unwrap();
+            }
+            let bytes = checkpoint(&t).unwrap();
+            let back = Table::of_checkpoint(Bytes::from(bytes.clone()), t.next - 1).unwrap();
+            prop_assert_eq!(&back, &t);
+            let i = cut.index(bytes.len());
+            prop_assert!(Table::of_checkpoint(Bytes::from(bytes[..i].to_vec()), t.next - 1).is_err());
+            let mut damaged = bytes.clone();
+            let i = flip.index(damaged.len());
+            damaged[i] ^= 1 << bit;
+            if let Ok(back) = Table::of_checkpoint(Bytes::from(damaged), t.next - 1) {
+                let encoded = checkpoint(&back).unwrap();
+                let again = Table::of_checkpoint(Bytes::from(encoded), t.next - 1).unwrap();
+                prop_assert_eq!(again, back);
+            }
+        }
+    }
+
+    proptest! {
+        /// Why: a writer log's watermark is a `txn` of its own: no two logs share an `appId`,
+        /// whatever `:` their names hold, or one's restart skips or repeats the other's rows.
+        #[test]
+        fn a_log_s_watermark_is_its_own(p in prop::collection::vec("[a:]{0,2}", 3), e in 0u64..2) {
+            // (the same text, cut into a stream and a writer at another `:`)
+            let log = |stream: String, writer: String| LogId { stream, writer, epoch: e };
+            let a = log(p[0].clone(), format!("{}:{}", p[1], p[2]));
+            let b = log(format!("{}:{}", p[0], p[1]), p[2].clone());
+            prop_assert_eq!(app_id(&a) == app_id(&b), a == b);
+        }
+
+        /// Why (E2): a key's value from an event is its partition's directory. No value
+        /// traverses (its directory is never `.` or `..` and holds no `/`), none collides with
+        /// another (one value one directory, read back as it), with the overflow's or with
+        /// Hive's null, and a hashed key is one of its buckets.
+        #[test]
+        fn a_key_value_s_directory_neither_traverses_nor_collides(a in ".{0,10}", b in ".{0,10}", n in 1u32..64) {
+            let (da, db) = (key_dir(Some(&key_value(&a))), key_dir(Some(&key_value(&b))));
+            for d in [&da, &db] {
+                let seg = format!("k={d}");
+                prop_assert!(!seg.contains('/') && seg != "." && seg != "..");
+                prop_assert!(d != OTHER && d != NULL_DIR);
+            }
+            prop_assert_eq!(da == db, a == b);
+            prop_assert_eq!(unescape(&da).unwrap(), key_value(&a));
+            let k = KeyConfig { name: "k".into(), from: Source::DedupKey, hash: Some(n) };
+            let v: u32 = k.value(a.as_bytes(), None).map_or(0, |v| v.parse().unwrap());
+            prop_assert!(a.is_empty() || v < n);
+        }
+
+        /// Why (E2): a value is taken from where the config says: the dedup key, a JSON pointer
+        /// into the payload, a stored span's attribute; a payload that is not JSON, or does not
+        /// hold it, gives none (null), and a column takes it as its type or is null.
+        #[test]
+        fn a_value_is_taken_where_its_source_says_or_is_null(sym in "[A-Z]{1,5}", price in -1e6f64..1e6, n: i64, key in "[a-z]{0,4}") {
+            let doc = serde_json::json!({"s": sym, "p": price, "n": n.to_string(), "attributes": {"service.name": sym}});
+            let take = |s: Source| s.take(key.as_bytes(), Some(&doc));
+            prop_assert_eq!(take(Source::Json("/s".into())), Some(sym.clone().into()));
+            prop_assert_eq!(take(Source::Json("/none".into())), None);
+            prop_assert_eq!(take(Source::DedupKey), (!key.is_empty()).then(|| key.clone().into()));
+            prop_assert_eq!(Source::Json("/s".into()).take(b"", None), None);
+            prop_assert_eq!(Kind::Double.of(&doc["p"]), Some(Val::Double(price)));
+            prop_assert_eq!(Kind::Long.of(&doc["n"]), Some(Val::Long(n)), "a number in a string");
+            prop_assert_eq!(Kind::Long.of(&doc["s"]), None);
+            prop_assert_eq!(Kind::String.of(&doc["p"]), Some(Val::Str(doc["p"].to_string())));
+            // (a map column: an object's members, each value as text, null as null; E4)
+            let m = serde_json::json!({"a": sym, "b": n, "c": null, "d": {"e": 1}});
+            let want = vec![("a".into(), Some(sym.clone())), ("b".into(), Some(n.to_string())), ("c".into(), None), ("d".into(), Some(r#"{"e":1}"#.into()))];
+            prop_assert_eq!(Kind::Map.of(&m), Some(Val::Map(want)));
+            prop_assert_eq!(Kind::Map.of(&doc["s"]), None);
+            let k = KeyConfig { name: "k".into(), from: Source::Json("/s".into()), hash: None };
+            prop_assert_eq!(k.value(b"", Some(&doc)), Some(sym));
+        }
+    }
+
+    /// Why (E2): names a column cannot take are refused at the start, and a table made with
+    /// another key, hour or columns is refused by its metaData, never written otherwise.
+    #[test]
+    fn a_config_s_columns_are_checked_and_fixed_for_a_table() {
+        // (E5's defaults, as the docs say them: a merge at 10 small files, a checkpoint every 10
+        // commits)
+        let d: ExportConfig =
+            serde_json::from_value(serde_json::json!({"url": "memory:///"})).unwrap();
+        assert_eq!((d.compact_files, d.checkpoint_interval), (10, 10));
+        // (review of an earlier change: a list of hashes names rows of a messages table, otel_traces' own)
+        let mut c = config(&Layout {
+            key: Some("sym".into()),
+            hour: false,
+        });
+        assert!(c.check().is_ok());
+        for bad in ["dt", "payload", "9x", "Sym", "a-b", ""] {
+            let mut d = c.clone();
+            d.key.as_mut().unwrap().name = bad.into();
+            assert!(d.check().is_err(), "{bad}");
+        }
+        c.columns.push(Column {
+            name: "sym".into(),
+            from: Source::DedupKey,
+            kind: Kind::Long,
+        });
+        assert!(c.check().is_err(), "a name twice");
+        c.columns[0].name = "price".into();
+        c.key.as_mut().unwrap().hash = Some(0);
+        assert!(c.check().is_err(), "no bucket");
+        c.key.as_mut().unwrap().hash = Some(8);
+        assert!(c.check().is_ok());
+        assert!(
+            c.schema_string()
+                .contains(r#""name":"price","nullable":true,"type":"long""#)
+        );
+        for (kind, t) in [(Kind::String, "string"), (Kind::Double, "double")] {
+            c.columns[0].kind = kind;
+            let field = format!(r#""name":"price","nullable":true,"type":"{t}""#);
+            assert!(c.schema_string().contains(&field), "{t}");
+        }
+        assert_eq!(c.layout().columns(), ["topic", "sym", "dt"]);
+        assert!(Layout::of_columns(&["topic".into(), "payload".into(), "dt".into()]).is_err());
+        let json = r#"{"url":"memory:///","key":{"name":"s","from":{"json":"/s"},"hash":4},"columns":[{"name":"p","from":"dedup_key","type":"double"}]}"#;
+        let parsed: ExportConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.key.unwrap().from, Source::Json("/s".into()));
+        assert_eq!(parsed.columns[0].kind, Kind::Double);
+        assert_eq!(parsed.max_open_partitions, 1024);
+        let d = (
+            parsed.timeout_ms,
+            parsed.interval_ms,
+            parsed.target_file_bytes,
+        );
+        assert_eq!(d, (10_000, 5_000, 128 << 20), "the documented defaults");
+        assert_eq!(
+            (parsed.max_delay_ms, parsed.compact_grace_ms),
+            (300_000, 60_000)
+        );
+        c.columns[0].name = "p_1".into();
+        assert!(c.check().is_ok(), "digits and _ after the first");
+        c.columns[0].from = Source::Json("price".into());
+        assert!(c.check().is_err(), "a JSON pointer that is not one");
+        c.columns[0].from = Source::Json("/price".into());
+        c.key.as_mut().unwrap().from = Source::Json("sym".into());
+        assert!(c.check().is_err(), "the key's too");
+    }
+
+    /// Why: a row's day and hour are its partition; the calendar is computed here, not taken
+    /// from a library: the epoch, leap days, a century not a leap year and one that is.
+    #[test]
+    fn a_day_and_hour_are_the_calendar_s() {
+        let us = |s: u64| s * 1_000_000;
+        assert_eq!(day_hour(0), ("1970-01-01".into(), 0));
+        assert_eq!(day_hour(us(951_782_400)), ("2000-02-29".into(), 0));
+        assert_eq!(day_hour(us(951_868_799)), ("2000-02-29".into(), 23));
+        assert_eq!(day_hour(us(4_107_542_400)), ("2100-03-01".into(), 0));
+        assert_eq!(
+            day_hour(us(1_796_428_800 + 3600 * 13)),
+            ("2026-12-05".into(), 13)
+        );
+        assert_eq!(version_of("00000000000000000012.json"), Some(12));
+        assert!(unescape("%41").is_err(), "a plain byte escaped");
+        assert_eq!(key_value("_other"), "__other", "no value is the overflow's");
+        assert_eq!(key_value("BTC"), "BTC");
+        // (an empty value is null, as every engine reads an empty partition value)
+        let k = KeyConfig {
+            name: "k".into(),
+            from: Source::Json("/s".into()),
+            hash: None,
+        };
+        assert_eq!(k.value(b"", Some(&serde_json::json!({ "s": "" }))), None);
+        let log = |s: &str, w: &str| LogId {
+            stream: s.into(),
+            writer: w.into(),
+            epoch: 1,
+        };
+        assert_ne!(
+            app_id(&log("x:y", "z")),
+            app_id(&log("x", "y:z")),
+            "one watermark a log"
+        );
+        let keyed = Layout {
+            key: Some("k".into()),
+            hour: false,
+        };
+        let path = |v: &str| format!("topic=s/k={v}/dt=2026-12-06/0.parquet");
+        assert!(
+            Part::of_path(&path("_x"), &keyed).is_err(),
+            "a value no partition writes"
+        );
+        assert!(
+            Part::of_path(&path("__x"), &keyed).is_ok()
+                && Part::of_path(&path(OTHER), &keyed).is_ok()
+        );
+        assert!(unescape("%2F").is_ok());
+        let p = Part {
+            topic: "s".into(),
+            key: Some(("k".into(), None)),
+            dt: "2026-12-06".into(),
+            hr: Some(7),
+        };
+        let v = |s: &str| Some(s.to_string());
+        let want = [
+            ("topic", v("s")),
+            ("k", None),
+            ("dt", v("2026-12-06")),
+            ("hr", v("07")),
+        ];
+        assert_eq!(p.values(), want.map(|(k, v)| (k.to_string(), v)).into());
+        let hourly = Layout {
+            key: None,
+            hour: true,
+        };
+        assert!(Part::of_path("topic=s/dt=2026-12-06/hr=07/0.parquet", &hourly).is_ok());
+        for bad in [
+            "hr=7/0.parquet",
+            "hr=+1/0.parquet",
+            "hr=24/0.parquet",
+            "hr=07/0.parquet/1.parquet",
+            "hr=07/0.txt",
+            "hr=07/a%20.parquet",
+        ] {
+            let path = format!("topic=s/dt=2026-12-06/{bad}");
+            assert!(Part::of_path(&path, &hourly).is_err(), "{bad}");
+        }
+        assert!(Layout::of_columns(&["x".into(), "dt".into()]).is_err());
+        for bad in [
+            "12.json",
+            "0000000000000000001x.json",
+            "00000000000000000012.crc",
+        ] {
+            assert_eq!(version_of(bad), None);
+        }
+    }
+
+    /// Why: Delta logs written by delta-rs omit the trailing newline, and checkpoint rows may
+    /// put adds before metaData (Kernel/delta-rs). Both are accepted; truncated or malformed
+    /// lines and protocol features this node cannot apply are refused whole.
+    #[test]
+    fn a_commit_without_a_final_newline_and_reordered_checkpoint_rows_read_back() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let p = Part {
+            topic: "s".into(),
+            key: None,
+            dt: "2026-12-06".into(),
+            hr: None,
+        };
+        let mut t = Table::default();
+        t.apply(&encode(&first(&l))).unwrap();
+        let add = add_of(&p, 0, 10, 20, 1);
+        let good = encode(std::slice::from_ref(&add));
+        assert_eq!(good.last(), Some(&b'\n'));
+        // (as delta-rs writes it: commitInfo first, no final newline)
+        let mut no_nl = b"{\"commitInfo\":{\"timestamp\":1}}\n".to_vec();
+        no_nl.extend_from_slice(&good[..good.len() - 1]);
+        let mut a = t.clone();
+        a.apply(&no_nl).unwrap();
+        let mut b = t.clone();
+        b.apply(&good).unwrap();
+        assert_eq!(a, b);
+        for i in 0..good.len() - 1 {
+            assert!(t.clone().apply(&good[..i]).is_err(), "cut at {i}");
+        }
+        // A commit with only commitInfo is a no-op version, not a parse error.
+        let mut c = a.clone();
+        c.apply(b"{\"commitInfo\":{\"timestamp\":1,\"operation\":\"WRITE\"}}\n")
+            .unwrap();
+        assert_eq!(c.next, a.next + 1);
+        assert_eq!(c.files, a.files);
+        // Checkpoint rows with adds/removes/txns before metaData and protocol.
+        let mut actions = checkpoint_table_actions(&a).unwrap();
+        let mut txn = Action {
+            txn: Some(Txn {
+                app_id: "app".into(),
+                version: 7,
+                last_updated: None,
+            }),
+            ..Default::default()
+        };
+        txn.txn.as_mut().unwrap().version = 7;
+        actions.push(txn.clone());
+        // Put protocol and metaData at the end (adds, txn, removes first).
+        actions.sort_by_key(|x| u8::from(x.protocol.is_some() || x.meta.is_some()));
+        let bytes = checkpoint_actions(&actions).unwrap();
+        let back = Table::of_checkpoint(Bytes::from(bytes), a.next - 1).unwrap();
+        assert_eq!(back.txns.get("app"), Some(&7));
+        assert_eq!(back.files, a.files);
+    }
+
+    /// Why: Delta Kernel and delta-rs write `"tags": null` and `"configuration": null` for
+    /// an absent map; serde's `default` does not cover an explicit null, so
+    /// the export failed on every pass over such a table.
+    #[test]
+    fn a_null_map_reads_as_an_empty_one() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let p = Part {
+            topic: "s".into(),
+            key: None,
+            dt: "2026-12-06".into(),
+            hr: None,
+        };
+        let mut meta = serde_json::to_value(&first(&l)[1]).unwrap();
+        meta["metaData"]["configuration"] = serde_json::Value::Null;
+        let mut t = Table::default();
+        let proto = serde_json::to_value(&first(&l)[0]).unwrap();
+        t.apply(format!("{proto}\n{meta}\n").as_bytes()).unwrap();
+        let mut add = serde_json::to_value(add_of(&p, 0, 10, 20, 1)).unwrap();
+        add["add"]["tags"] = serde_json::Value::Null;
+        // (read as no tags, not as a damaged line: this node's own files carry `maxAcceptMs`)
+        let e = t.apply(format!("{add}\n").as_bytes()).unwrap_err();
+        assert!(format!("{e:#}").contains("no maxAcceptMs"), "{e:#}");
+    }
+
+    /// Why: protocol features, deletion vectors and unknown actions/fields cannot be applied by
+    /// this reader; refusing them whole keeps a table from being read as if it lacked them.
+    #[test]
+    fn unsupported_delta_features_and_actions_are_refused() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let p = Part {
+            topic: "s".into(),
+            key: None,
+            dt: "2026-12-06".into(),
+            hr: None,
+        };
+        let mut t = Table::default();
+        t.apply(&encode(&first(&l))).unwrap();
+        let add = add_of(&p, 0, 10, 20, 1);
+        let line = |v: serde_json::Value| format!("{v}\n");
+        let add_json = |k: &str, v: serde_json::Value| {
+            let mut a = serde_json::to_value(&add).unwrap();
+            a["add"][k] = v;
+            line(a)
+        };
+        for bad in [
+            add_json(
+                "deletionVector",
+                serde_json::json!({"storageType":"u","pathOrInlineDv":"x","offset":1,"sizeInBytes":1}),
+            ),
+            add_json("baseRowId", serde_json::json!(1)),
+            add_json("defaultRowCommitVersion", serde_json::json!(1)),
+            add_json("clusteringProvider", serde_json::json!("liquid")),
+            add_json("unknownField", serde_json::json!(1)),
+            line(
+                serde_json::json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2,"readerFeatures":["deletionVectors"]}}),
+            ),
+            line(
+                serde_json::json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2,"writerFeatures":["rowTracking"]}}),
+            ),
+            line(
+                serde_json::json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2,"bogus":1}}),
+            ),
+            line(serde_json::json!({"cdc":{}})),
+            line(serde_json::json!({"add":add.add,"remove":{}})),
+            line(serde_json::json!({})),
+            line(serde_json::json!({"txn":{"appId":"a","version":1,"bogus":2}})),
+            line(
+                serde_json::json!({"remove":{"path":"x","deletionTimestamp":1,"dataChange":true,"bogus":1}}),
+            ),
+        ] {
+            let e = t.clone().apply(bad.as_bytes()).unwrap_err();
+            assert!(!format!("{e:#}").is_empty(), "{bad}");
+        }
+        let e = t
+            .clone()
+            .apply(
+                add_json(
+                    "deletionVector",
+                    serde_json::json!({"storageType":"u","pathOrInlineDv":"x"}),
+                )
+                .as_bytes(),
+            )
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("deletionVector"), "{e:#}");
+        // Configurations that enable unsupported features on metaData are refused.
+        let mut m = first(&l);
+        {
+            let meta = m[1].meta.as_mut().unwrap();
+            meta.configuration
+                .insert("delta.columnMapping.mode".into(), "name".into());
+        }
+        assert!(Table::default().apply(&encode(&m)).is_err());
+        let mut m = first(&l);
+        m[1].meta
+            .as_mut()
+            .unwrap()
+            .configuration
+            .insert("delta.feature.rowTracking".into(), "supported".into());
+        assert!(Table::default().apply(&encode(&m)).is_err());
+        // Allowed optional fields (stats, tags, parsed stats) and our fields still apply.
+        for ok in [
+            add_json("stats", serde_json::json!("{\"numRecords\":1}")),
+            add_json("stats_parsed", serde_json::json!({"numRecords":1})),
+            add_json("partitionValues_parsed", serde_json::json!({"topic":"s"})),
+            add_json("deletionVector", serde_json::Value::Null),
+        ] {
+            t.clone().apply(ok.as_bytes()).unwrap();
+        }
+        // Malformed action bodies, non-action JSON, and unsupported metadata formats are refused.
+        let meta_line = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut m = first(&l);
+            let mut v = serde_json::to_value(&m[1]).unwrap();
+            f(&mut v);
+            m[1] = serde_json::from_value(v).unwrap();
+            line(serde_json::to_value(&m[1]).unwrap())
+        };
+        let meta_json = |f: &dyn Fn(&mut serde_json::Value)| {
+            let m = first(&l);
+            let mut v = serde_json::to_value(&m[1]).unwrap();
+            f(&mut v);
+            v
+        };
+        for bad in [
+            line(serde_json::json!({"add": null})),
+            line(serde_json::json!({"add": 3})),
+            line(serde_json::json!([])),
+            line(serde_json::json!({"protocol":{"minReaderVersion":"1","minWriterVersion":2}})),
+            line(
+                serde_json::json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2,"readerFeatures":"x"}}),
+            ),
+            line(meta_json(&|m| {
+                m["metaData"]["unknown"] = serde_json::json!(1);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"].as_object_mut().unwrap().remove("format");
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"]["provider"] = serde_json::json!("json");
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"]["unknown"] = serde_json::json!(1);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"] = serde_json::json!(1);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"]["provider"] = serde_json::json!(1);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"]["options"] = serde_json::json!({"a":"b"});
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"]["options"] = serde_json::json!(1);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["format"]["options"] = serde_json::json!(null);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["configuration"] = serde_json::json!(1);
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["configuration"] =
+                    serde_json::json!({"delta.enableDeletionVectors":"TRUE"});
+            })),
+            line(meta_json(&|m| {
+                m["metaData"]["configuration"] = serde_json::json!({"delta.enableRowTracking":"1"});
+            })),
+            line(
+                serde_json::json!({"remove":{"path":"x","deletionTimestamp":1,"dataChange":true,"deletionVector":{"storageType":"u"}}}),
+            ),
+            line(
+                serde_json::json!({"remove":{"path":"x","deletionTimestamp":1,"dataChange":true,"baseRowId":1}}),
+            ),
+        ] {
+            assert!(t.clone().apply(bad.as_bytes()).is_err(), "accepted {bad}");
+        }
+        // Standard metadata fields Kernel writes (name/description, null or set), empty feature
+        // lists, disabled feature flags, columnMapping none and attribute-only metadata apply.
+        for ok in [
+            meta_line(&|m| {
+                m["metaData"]["name"] = serde_json::json!(null);
+                m["metaData"]["description"] = serde_json::json!(null);
+            }),
+            meta_line(&|m| {
+                m["metaData"]["name"] = serde_json::json!("table");
+                m["metaData"]["description"] = serde_json::json!("desc");
+            }),
+            meta_line(&|m| {
+                m["metaData"]["configuration"] = serde_json::json!({"delta.columnMapping.mode":"none","delta.enableDeletionVectors":"false","custom.key":"x"});
+            }),
+            line(
+                serde_json::json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2,"readerFeatures":[],"writerFeatures":[]}}),
+            ),
+        ] {
+            t.clone().apply(ok.as_bytes()).unwrap();
+        }
+        // Checkpoint action validation/refusal.
+        assert!(!json_present(&serde_json::json!(null)));
+        assert!(!json_present(&serde_json::json!([])));
+        assert!(json_present(&serde_json::json!([null, 1])));
+        assert!(!json_present(&serde_json::json!({"a":null})));
+        assert!(json_present(&serde_json::json!({"a":{"b":true}})));
+        assert!(json_present(&serde_json::json!(1)));
+        let row = serde_json::to_value(&add).unwrap();
+        assert!(checkpoint_action(&row).unwrap().is_some());
+        assert!(
+            checkpoint_action(&serde_json::json!({"commitInfo":{"timestamp":1}}))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            checkpoint_action(&serde_json::json!({"add":null,"remove":null}))
+                .unwrap()
+                .is_none()
+        );
+        assert!(checkpoint_action(&serde_json::json!(1)).is_err());
+        let mut bad = serde_json::to_value(&add).unwrap();
+        bad["add"]["deletionVector"] = serde_json::json!({"storageType":"u"});
+        assert!(checkpoint_action(&bad).is_err());
+        assert!(checkpoint_action(&serde_json::json!({"add":add.add,"cdc":{"path":"x"}})).is_err());
+        assert!(
+            checkpoint_action(&serde_json::json!({"add":add.add,"commitInfo":{"timestamp":1}}))
+                .is_err()
+        );
+        // Metadata name/description survive a checkpoint round trip.
+        let mut named = first(&l);
+        {
+            let m = named[1].meta.as_mut().unwrap();
+            m.name = Some("table".into());
+            m.description = Some("desc".into());
+        }
+        let mut nt = Table::default();
+        nt.apply(&encode(&named)).unwrap();
+        let bytes = checkpoint(&nt).unwrap();
+        let back = Table::of_checkpoint(Bytes::from(bytes), nt.next - 1).unwrap();
+        let m = back.meta.unwrap();
+        assert_eq!(m.name.as_deref(), Some("table"));
+        assert_eq!(m.description.as_deref(), Some("desc"));
+    }
+
+    /// Why (review): a line is parsed whole into its action, so a key twice in it is refused.
+    /// Read through a `serde_json::Value` first, the last copy won, and an `add` went silently.
+    /// Delta Kernel and delta-rs commits carry `commitInfo`; this node's own never omit their
+    /// final newline. A commit cut at a line's end (its newline gone) with no `commitInfo` is
+    /// one of this node's cut short, and refused, not applied in part.
+    #[test]
+    fn a_doubled_key_and_an_own_commit_cut_at_a_line_s_end_are_refused() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let p = Part {
+            topic: "s".into(),
+            key: None,
+            dt: "2026-12-06".into(),
+            hr: None,
+        };
+        let mut t = Table::default();
+        t.apply(&encode(&first(&l))).unwrap();
+        let (a, b) = (add_of(&p, 0, 10, 20, 1), add_of(&p, 1, 10, 20, 1));
+        let body = |x: &Action| serde_json::to_string(x.add.as_ref().unwrap()).unwrap();
+        let twice = format!("{{\"add\":{},\"add\":{}}}\n", body(&a), body(&b));
+        assert!(t.clone().apply(twice.as_bytes()).is_err(), "{twice}");
+        let inner = body(&a).replacen("{", "{\"path\":\"x.parquet\",", 1);
+        let path_twice = format!("{{\"add\":{inner}}}\n");
+        assert!(
+            t.clone().apply(path_twice.as_bytes()).is_err(),
+            "{path_twice}"
+        );
+        // (two adds and a watermark, cut after the first add's line, before its newline)
+        let txn = Action {
+            txn: Some(Txn {
+                app_id: "app".into(),
+                version: 2,
+                last_updated: None,
+            }),
+            ..Default::default()
+        };
+        let whole = encode(&[a.clone(), b.clone(), txn]);
+        let cut = whole.iter().position(|&c| c == b'\n').unwrap();
+        assert!(t.clone().apply(&whole[..cut]).is_err(), "applied in part");
+        let mut whole_t = t.clone();
+        whole_t.apply(&whole).unwrap();
+        assert_eq!(whole_t.files.len(), 2);
+        // (a commit as delta-rs writes it: commitInfo, its actions, no final newline)
+        let info = b"{\"commitInfo\":{\"timestamp\":1,\"operation\":\"WRITE\"}}\n";
+        let mut theirs = info.to_vec();
+        theirs.extend_from_slice(&whole[..whole.len() - 1]);
+        let mut t2 = t.clone();
+        t2.apply(&theirs).unwrap();
+        assert_eq!(t2.files.len(), 2);
+    }
+
+    /// Why (review): `delta.appendOnly` forbids the removes this node writes (deletes,
+    /// retention, compaction) and is legal under protocol (1, 2): refused by name.
+    #[test]
+    fn an_append_only_table_is_refused() {
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        for (v, ok) in [("true", false), ("TRUE", false), ("false", true)] {
+            let mut m = first(&l);
+            m[1].meta
+                .as_mut()
+                .unwrap()
+                .configuration
+                .insert("delta.appendOnly".into(), v.into());
+            let r = Table::default().apply(&encode(&m));
+            assert_eq!(r.is_ok(), ok, "{v}: {r:?}");
+            if !ok {
+                assert!(format!("{:#}", r.unwrap_err()).contains("delta.appendOnly"));
+            }
+        }
+    }
+
+    /// Why (review): a UUID or multi-part checkpoint the replay does not need (the commits after
+    /// the newest classic checkpoint are all there) is passed over, as an older reader does.
+    /// Refusing it whatever its version stopped a table for good once another writer put one.
+    #[tokio::test]
+    async fn a_checkpoint_of_another_kind_the_replay_does_not_need_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("_delta_log");
+        std::fs::create_dir_all(&log).unwrap();
+        let x = Exporter::open(
+            &serde_json::from_value(serde_json::json!({
+                "url": format!("file://{}", dir.path().display())
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let l = Layout {
+            key: None,
+            hour: false,
+        };
+        let p = Part {
+            topic: "s".into(),
+            key: None,
+            dt: "2026-12-06".into(),
+            hr: None,
+        };
+        std::fs::write(log.join(format!("{:020}.json", 0)), encode(&first(&l))).unwrap();
+        std::fs::write(
+            log.join(format!("{:020}.json", 1)),
+            encode(&[add_of(&p, 0, 10, 20, 1)]),
+        )
+        .unwrap();
+        std::fs::write(
+            log.join("00000000000000000001.checkpoint.0000000001.0000000002.parquet"),
+            b"x",
+        )
+        .unwrap();
+        let t = x.read_log_table(&x.prefix).await.unwrap();
+        assert_eq!((t.next, t.files.len()), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn uuid_and_multipart_checkpoints_are_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("_delta_log");
+        std::fs::create_dir_all(&log).unwrap();
+        let x = Exporter::open(
+            &serde_json::from_value(serde_json::json!({
+                "url": format!("file://{}", dir.path().display())
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let uuid = "3a0d65cd-4056-49b8-937b-95f9e3ee90e5";
+        for name in [
+            format!("00000000000000000001.checkpoint.{uuid}.parquet"),
+            format!("00000000000000000001.checkpoint.{uuid}.json"),
+            "00000000000000000001.checkpoint.0000000001.0000000002.parquet".into(),
+        ] {
+            std::fs::write(log.join(&name), b"x").unwrap();
+            let e = x.read_log_table(&x.prefix).await.unwrap_err();
+            assert!(
+                format!("{e:#}").contains("UUID or multi-part checkpoint"),
+                "{e:#}"
+            );
+            std::fs::remove_file(log.join(&name)).unwrap();
+        }
+        // Staged commits and nested non-log files are ignored, never read as a published commit.
+        let staged = log.join("_staged_commits");
+        let nested = log.join("nested");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            staged.join(format!("00000000000000000001.{uuid}.json")),
+            b"not json",
+        )
+        .unwrap();
+        std::fs::write(nested.join("00000000000000000001.json"), b"not json").unwrap();
+        assert_eq!(x.read_log_table(&x.prefix).await.unwrap(), Table::default());
+    }
+
+    /// Why: the window skips a copy of an id within it, by accept time, whichever came first;
+    /// one a window apart is another event, and an id held from a log deleted since (its
+    /// epoch below the floor) is no copy's.
+    #[test]
+    fn the_window_skips_a_copy_within_it_and_no_other() {
+        let mut s = Seen::default();
+        assert!(s.admit("s", b"k", (1, 0), 100, 10));
+        assert!(!s.admit("s", b"k", (1, 0), 105, 10));
+        assert!(
+            !s.admit("s", b"k", (1, 0), 95, 10),
+            "an earlier copy within it"
+        );
+        assert!(s.admit("t", b"k", (1, 0), 105, 10), "another stream's");
+        assert!(
+            s.admit("s", b"k", (2, 2), 106, 10),
+            "the first's log deleted"
+        );
+        assert!(s.admit("s", b"k", (2, 2), 200, 10), "a window apart");
+        // (a window apart exactly is apart, either way)
+        let mut s = Seen::default();
+        assert!(s.admit("s", b"k", (1, 0), 10, 10));
+        assert!(s.admit("s", b"k", (1, 0), 0, 10), "a window before");
+        // (every time of an id held: a copy of the older, read after the newer)
+        let mut s = Seen::default();
+        assert!(s.admit("s", b"k", (1, 0), 0, 10));
+        assert!(s.admit("s", b"k", (1, 0), 20, 10));
+        assert!(!s.admit("s", b"k", (1, 0), 9, 10), "a copy of the older");
+        // (a sweep lets go of what is a window before its bound, and of nothing else)
+        assert!(s.admit("s", b"j", (1, 0), 1, 10));
+        s.sweep(10, 10);
+        assert!(!s.admit("s", b"j", (1, 0), 5, 10), "kept");
+        assert!(s.admit("s", b"k", (1, 0), 1, 10), "let go");
+        s.sweep(100, 10);
+        assert!(s.ids.is_empty());
+    }
+}
+
+/// The partition value decoder of a path read from the store never panics, and reads only
+/// what `escape` writes.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// The key partition's sanitiser, a byte at a time (`escape`, `key_dir`): a byte's escape
+    /// holds no `/`, reads back as the byte, and starts with `%` exactly when it is one, so no
+    /// byte's is a prefix of another's: a value's directory is the value's alone. (The `_`
+    /// a reserved value gets, `key_value`, and the whole strings: `props`.)
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn a_byte_s_escape_reads_back_and_holds_no_slash() {
+        let c: u8 = kani::any();
+        let (e, n) = escaped(c);
+        assert!(!e[..n].contains(&b'/'));
+        assert!((n == 3) == (e[0] == b'%'));
+        assert!(unescaped(&e[..n]) == Ok((c, n)));
+    }
+
+    /// The count of a Parquet footer's schema elements (`footer_elements`, what bounds how
+    /// deep the `parquet` crate's recursion goes): it never panics on any file of up to 24
+    /// bytes, and counts only a file whose ends are `PAR1`, whose footer (the length it says,
+    /// within the file) begins with field 1, and whose count fits an i32. (That the count is
+    /// the crate's: `props::a_footer_s_schema_counts_as_the_parquet_crate_reads_it`.)
+    #[kani::proof]
+    #[kani::unwind(25)]
+    fn footer_elements_never_panics_and_counts_only_a_version_then_a_schema() {
+        let b: [u8; 24] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= b.len());
+        let f = &b[..len];
+        if let Some((n, footer)) = footer_elements(f) {
+            assert!(len >= 12 && f[..4] == *b"PAR1" && f[len - 4..] == *b"PAR1");
+            let at = len
+                - 8
+                - u32::from_le_bytes([f[len - 8], f[len - 7], f[len - 6], f[len - 5]]) as usize;
+            assert!(f[at] == 0x15);
+            assert!(n <= i32::MAX as usize && at + footer == len - 8);
+        }
+    }
+
+    /// The directory decoder (`unescape`, a byte at a time): it never panics, on any bytes,
+    /// and reads only what `escaped` writes, so one directory is one value.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn unescaped_never_panics_and_reads_only_what_escape_writes() {
+        let b: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= b.len());
+        if let Ok((v, n)) = unescaped(&b[..len]) {
+            let (e, m) = escaped(v);
+            assert!(n == m && n <= len && e[..m] == b[..n]);
+        }
+    }
+}

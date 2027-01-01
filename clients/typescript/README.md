@@ -1,7 +1,7 @@
 # Leader0 TypeScript client (native protocol)
 
 A TypeScript client for Leader0's native protocol: the same binary wire, batches and retry rules
-as the [Rust](../rust/README.md), [Go](../go/README.md) and [C](../c/README.md) clients, spoken
+as the [Rust](../rust/README.md) and [Go](../go/README.md) clients, spoken
 over TCP or TLS to every node of one cluster. It does not use the HTTP door. It is pure
 TypeScript on Node's `net`, `tls` and `zlib`: no native addon, no runtime dependency. ESM, with
 types.
@@ -67,24 +67,31 @@ const client = Client.connect(["tls://10.0.0.1:7000"], token, { ca: readFileSync
   to one of them, and a read asks them, the one read last first. A failed append goes to the
   next node, the same bytes (a retry the node takes as a duplicate), with backoff after each
   round, until `appendDeadlineMs` (30 s).
-- **Connections.** One multiplexed connection a node, opened on first use, many requests in
-  flight on it, each to its `rpcTimeoutMs` (1.5 s); any failure drops it, and the next request
-  dials again. A tail and a follow have connections of their own: close each. A connection holds
-  the process open only while something waits on it.
-- **Errors.** Every error is a `Leader0Error`, its `code` the C client's status, its class one of
-  the taxonomy every client shares ([`clients/ARCHITECTURE.md`](../ARCHITECTURE.md)):
+- **Following a leader.** Where the nodes say which leader they follow (R21), a producer starts at
+  the node that a node lists first. Its unanswered batches move, in their order and with the same
+  bytes, to the leader another node names once their own has been silent for about 75 ms, follows
+  nobody or is behind; and to the next node at once when the connection closes. This runs in the
+  event loop, also between `flush` and `sync`: a loop that is kept busy moves nothing.
+- **Connections.** One multiplexed connection a node, opened on first use, many requests in flight
+  on it, each to its `rpcTimeoutMs` (1.5 s); any failure drops it, and the next request dials
+  again. Where the nodes name a leader, a request that times out leaves one that its node is still
+  heard on as it is, and has another closed once no other request waits on it. A tail and a follow
+  have connections of their own: close each. A connection holds the process open only while
+  something waits on it.
+- **Errors.** Every error is a `Leader0Error`, its `code` a status name (`L0_REFUSED`, ...), its
+  class one of the taxonomy every client shares ([`clients/ARCHITECTURE.md`](../ARCHITECTURE.md)):
 
-  | TypeScript | Go | Rust | C |
+  | TypeScript | Go | Rust | `code` |
   |---|---|---|---|
   | `RefusedError` | `ErrRefused` | `Error::append_refused()` | `L0_REFUSED` |
   | `OutcomeUnknownError` | `ErrOutcomeUnknown` | `Error::outcome_unknown()` | `L0_OUTCOME_UNKNOWN` |
   | `StillInFlightError` (a producer's oldest batch, kept and sent again) | `ErrStillInFlight` | | `L0_OUTCOME_UNKNOWN`, or `L0_IO` if never sent |
-  | `NotSentError` (no node could be dialled: nothing was sent) | `notSent` | `NotSent` | `L0_IO` |
+  | `NotSentError` (no node could be dialled: nothing was sent) | `NotSent` | `Error::not_sent()` | `L0_IO` |
   | `OldProtocolError` | `ErrOldProtocol` | the hello's protocol error | `L0_OLD_PROTOCOL` |
   | `ClosedError` | `ErrClosed` | | `L0_CLOSED` |
-  | `RefusedError.reason`: `conflict`, `rejected` (an append's ack), `fenced`, `deleted` (an owner, with `epoch`), `malformed` | `*Refused` for an owner's | `Error::refused()` for an owner's | `L0_REFUSED` + `l0_owner_refusal` |
-  | `ReclaimError` (the owner's node holds its claim no more: claim again) | `*OwnerAnswer{reclaim}` | `Error::reclaim()` | `L0_REMOTE` + `"reclaim"` |
-  | `OwnerAnswerError` (`seq_mismatch`, with `at`) | `*OwnerAnswer` | `OwnerAnswer` | `L0_REMOTE` + `l0_owner_refusal` |
+  | `RefusedError.reason`: `conflict`, `rejected` (an append's ack), `fenced`, `deleted` (an owner, with `epoch`), `malformed` | `*Refused` for an owner's | `Error::refused()` for an owner's | `L0_REFUSED` |
+  | `ReclaimError` (the owner's node holds its claim no more: claim again) | `*OwnerAnswer{reclaim}` | `Error::reclaim()` | `L0_REMOTE` |
+  | `OwnerAnswerError` (`seq_mismatch`, with `at`) | `*OwnerAnswer` | `OwnerAnswer` | `L0_REMOTE` |
   | `TimeoutError`, `TransportError`, `ProtocolError`, `RemoteError`, `InvalidArgumentError`, `UnsupportedError` | | | `L0_TIMEOUT`, `L0_IO`, `L0_PROTOCOL`, `L0_REMOTE`, `L0_INVALID`, `L0_UNSUPPORTED` |
 
   A refusal after an attempt whose outcome was unknown is `OutcomeUnknownError` (its `refused`
@@ -107,12 +114,10 @@ const client = Client.connect(["tls://10.0.0.1:7000"], token, { ca: readFileSync
 - **Concurrency.** A producer's calls are queued in their order; a consumer, a tail, a follow
   and an owner are one caller's each. A client serves any number at once.
 
-**Not here (yet)**, which the Go and Rust SDKs have (as the C client has not): a producer's
-coalescing of flushes into one batch while acks are out, a client's window of appends waiting
-for one AppendMany frame, a reader's dedup window of ids it delivered, the fold of a cursor of
-more than 1024 writer logs (past 4096 a poll is refused), per-flush outcomes (`Reap`), and the
-control events' parser. A position's merge is the C client's (the higher generation's, else per
-log the furthest), not the Go SDK's by order.
+**Not here (yet)**, which the Go and Rust SDKs have: a producer's coalescing of flushes into one
+batch while acks are out, a client's window of appends waiting for one AppendMany frame, a
+reader's dedup window of ids it delivered, the fold of a cursor of more than 1024 writer logs
+(past 4096 a poll is refused), per-flush outcomes (`Reap`), and the control events' parser.
 
 ## The gateway's HTTP API and the agent helpers
 
@@ -288,7 +293,7 @@ The floors (`npm run coverage`, over every suite): 90% of the lines and function
 branches of `src/`.
 
 - `fixtures.test.ts`: the shared golden corpus (`clients/fixtures`) and `clients/conformance/damaged.json`
-  (every entry refused): every batch format reads as its entry says, today's encoder writes Rust's, Go's and C's bytes, frames and control requests
+  (every entry refused): every batch format reads as its entry says, today's encoder writes Rust's and Go's bytes, frames and control requests
   byte for byte, answers, timed batches cut anywhere refused, every bit of a batch flipped
   refused, the six odd zstd blocks refused, xxh3 and dedup keys.
 - `props.test.ts` (fast-check; `FC_SEED` replays, `FC_RUNS` sets the runs): batches of every codec

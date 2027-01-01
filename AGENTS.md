@@ -73,7 +73,7 @@ is checked, with which tool, to what bound, what is not and why.
    rule each check keeps), and give the code a model test against a reference that takes the same
    steps.
 6. **Run the gates before pushing**: the formal-coverage gate against the pull request's base
-   (Commands, below), `cargo run --release --locked -p leader0-models -- pr`, and the diff's
+   (docs/DEVELOPING.md), `cargo run --release --locked -p leader0-models -- pr`, and the diff's
    mutants (`scripts/mutants.sh`). It runs them from a checkout nothing else touches (a
    `git worktree` of its own): a branch switched under cargo-mutants makes mutants fail to
    build, which it reports as unviable, not as missed. Each mutant's killed tests leave their
@@ -85,26 +85,9 @@ is checked, with which tool, to what bound, what is not and why.
 Where a part cannot be verified this way, say so in `spec/README.md` (Not verified, and why) and
 in the pull request.
 
-## Commands
+## Commands and layout
 
-| What | Command |
-|---|---|
-| What CI would run, before it does | `scripts/ci-local.sh` (the committed branch against its merge base: lint, the tests of what the diff reaches, the formal gate, shuttle, the scenarios it reaches, the models where they changed; `--full` for every crate and scenario; `scripts/ci-local.sh lint tests` for some of it) |
-| Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` and `cargo clippy -p leader0-acceptance -p leader0-acceptance-agents --test acceptance -- -D warnings` (`--all-targets` leaves the acceptance suites out) |
-| Unit and integration tests | `cargo nextest run --workspace` (or `cargo test --workspace`) |
-| Acceptance scenarios | `scripts/acceptance.py` builds what they run against and runs every suite as CI does; `scripts/acceptance.py node` (or `cluster`, `agents`) one suite, `scripts/acceptance.py <file.feature>...` those files. By tag: `cargo test -p leader0-acceptance --test acceptance -- --tags '@storage'` after `scripts/acceptance.py --build`, again after each change of a node or a plain `cargo build` (`LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@node` and `@community` ones; the agents' are `-p leader0-acceptance-agents`) |
-| Config suite (other tools against a `dev` gateway; needs `uv`, Node 22) | `cargo build -p leader0-gateway-community && integrations/config-suite/run.py` (name tools to run some) |
-| Protocol models (`crates/models`) | `cargo run --release --locked -p leader0-models -- pr` (`nightly` for the bigger bounds) |
-| The real threads under shuttle | `RUSTFLAGS='-D warnings --cfg shuttle' cargo test -p leader0-storage -p leader0-node --lib model_shuttle` |
-| Kani proofs | `env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing` (also `-p leader0-wire`, `-p leader0-kafka -Z stubbing`, `-p leader0-cluster --lib`, `-p leader0-node --lib --features export`, `-p leader0-codec`, `-p leader0-object --lib`, `-p leader0-otlp --lib`; kani-verifier 0.68.0) |
-| Fuzz targets (nightly toolchain, cargo-fuzz) | `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60` (`cargo fuzz list`) |
-| Formal-coverage gate | `cargo llvm-cov nextest --workspace --exclude leader0-models -E 'test(/(^\|::)(props\|model)(_[a-z_]+)?::/)' --lcov --output-path formal.lcov && scripts/formal-gate.py formal.lcov origin/main` |
-| Coverage gate | `cargo llvm-cov nextest --workspace --lcov --output-path lcov.info && scripts/coverage-gate.sh lcov.info` |
-| Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cluster -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` job builds both sides (the merge base's kept per base) and runs every row; `--shard k/n` runs a part of them |
-| Mutants of a diff | `scripts/mutants.sh` (in a worktree of its own; result in `./mutants.out`; the tests' fsync is a no-op, `LEADER0_MUTANTS_SYNC=1` keeps it) |
-| Several pull requests merged as one | `scripts/train-check.sh <pr>...` (merges them onto main in order in a worktree of its own, compiles, runs the unit tests and the scenarios they reach, and names the first that breaks the rest) |
-| Whether a pull request's CI is still good after a merge of main | `scripts/green-since.sh <pr>` (its last green head, and whether main alone came in since; needs `gh`) |
-| Jepsen suite (Docker, privileged containers) | `jepsen/run.sh build && jepsen/run.sh up 5 && jepsen/run.sh test --workload append --nemesis partition,kill --time-limit 300` (`down` after; jepsen/README.md) |
+The commands of every gate and what each directory holds: [docs/DEVELOPING.md](docs/DEVELOPING.md).
 
 ## Invariants you must not break
 
@@ -113,14 +96,14 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 - **Ack means durable.** Nothing is acknowledged before the bytes are on stable storage: the
   storage group commit returns only after `fdatasync` succeeds. An fsync error is fatal: the log
   refuses all further writes (`Error::Fatal`), and the node must restart and recover. Never retry
-  an fsync and then ack. This covers the node's database (`streams.redb`: its checkpoint, the
-  owned streams' copies, the placement) as well as its log: a failed write of it fences the node
+  an fsync and then ack. This covers the one-node binary's database (`streams.redb`: its checkpoint,
+  the owned streams' copies) as well as its log: a failed write of it fences the node
   the same way (`summary::Db::fence_with`).
-  The one exception is opt-in write caching (`flush_delay_ms > 0`, Redpanda's
-  `write_caching_default`). A batch is acknowledged once written on
-  `target_copies` nodes, durability rests on the replicas until the deferred fsync (within the
-  delay, before a segment is sealed), and a failed deferred fsync is just as fatal. The default
-  (`0`) keeps the rule above.
+  Neither `leader0-node` nor `leader0-node-single` has an exception: both refuse write caching
+  (`flush_delay_ms > 0`). The store and the WAL still have its path, for a node opened as an
+  Enterprise one (`LocalNode::open_as`, which tests do): there a batch is acknowledged once
+  written, durable at the deferred fsync (within the delay, before a segment is sealed), and a
+  failed deferred fsync is just as fatal.
 - **Records are self-validating.** Every record carries magic, length, CRC-32C, the segment
   generation and the start offset of its group. Recovery truncates only a torn final group and
   fails closed on damage that is followed by a later group.
@@ -131,33 +114,6 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 - **A replicate request is accepted only from an authenticated peer** and never fans out further.
 - **Formats are versioned.** A change to the segment, index, manifest or wire format bumps its
   version constant. Old data either reads or is refused loudly, never silently truncated.
-
-## Layout
-
-| Path | What |
-|---|---|
-| `crates/storage` | `leader0-storage`: segment log, group commit, index files, manifest, recovery, retention |
-| `crates/object` | `leader0-object`: the object store (S3, a directory, memory) by the names the nodes call it; the other crates take it as `object_store` |
-| `crates/wire` | `leader0-wire`: the wire protocol, RPC framing, transport, the control plane's commands, and what a server of the protocol checks (`keys`, `serve`: its feature `serve`) |
-| `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup), the one-node binary `leader0-node-single` and the export's compactor beside the nodes, `leader0-export-compactor` |
-| `crates/wire-agents`, `crates/node-agents` | the agents' wire (context extents, forks) and their addon to the node (`Agents`: the extents class, the event read, forks, the traces export), with its binary `leader0-node-single-agents` (the clustered one is `leader0-node-core-agents`, `crates/cluster` with its feature `agents`) |
-| `crates/gateway` | `leader0-gateway`: the tenants' door to the nodes, in the nodes' frames, over HTTP and to Kafka clients; who may do what is its `admit::Admit` hook (`admit::Operator`: the operator's tokens) |
-| `crates/otlp`, `crates/proxy`, `crates/durable`, `crates/agents` | the gateway's products, each an `http::Adapter`: OTLP/HTTP, the model providers' proxy, Durable Streams, and MCP (with its tasks) and A2A; their tests open doors with leader0-gateway's `testkit` feature |
-| `crates/gateway-community` | the gateway's process: the products its doors serve (`PRODUCTS`), its arguments, `dev`, and the binary `leader0-gateway-community` |
-| `crates/router` | the agent trace router: a tenant's spans delivered to its OTLP/HTTP destinations (a library: a gateway starts it) |
-| `crates/cli` | the `leader0` command: the HTTP door from a shell |
-| `crates/acceptance` | `leader0-acceptance`: the acceptance suite: its scenarios (`features/`), their runner, World and steps; no dependency on `leader0-cluster` |
-| `crates/cluster` | `leader0-cluster`: replication, repair, placement, moves, the Raft control plane, the archive, and the clustered `leader0-node` |
-| `crates/acceptance-agents` | the agents' acceptance scenarios (`features/cluster`: the ones of several nodes), on that World and its steps |
-| `crates/kafka` | `leader0-kafka`: the experimental Kafka listener, a binary beside the nodes (docs/KAFKA-COMPATIBILITY.md) |
-| `crates/bench`, `bench/perf-gate` | `leader0-bench`, the driver of the wall-clock perf gate and of many streams, and the gate that compares a pull request with its merge base |
-| `bench/scale` | what a node of 500,000 streams is defined by, measured on one node or three (`scale.yml`, by hand) |
-| `bench/session`, `bench/agentflow`, `bench/traces-export` | benches run by hand: a session's requests stored as extents and a small writer beside large ones, an agent workflow platform on Leader0 and on PostgreSQL (a workspace of its own), and what the traces export stores of what it was sent |
-| `crates/models` | `leader0-models`: the protocol models and their checker |
-| `integrations/config-suite` | the tools that need configuration only, each run as `docs/integrations/` prints it and read back (its README) |
-| `clients/` | the SDKs (Rust, Go, C, C++, Python, TypeScript), the Rust SDK's agent features (`rust-agents`) and the trace codec (`codec`) |
-| `fuzz/`, `jepsen/` | fuzz targets; the Jepsen suite |
-| `spec/README.md` | what is verified, how, to what bound, and what is not |
 
 ## Pull requests
 

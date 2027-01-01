@@ -20,7 +20,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 leader0-client = { path = "../clients/rust" }
 leader0-wire = { path = "../crates/wire" }
-leader0-node = { path = "../crates/node", default-features = false, features = ["fuzz"] }
+leader0-export = { path = "../crates/export", features = ["fuzz"] }
 leader0-kafka = { path = "../crates/kafka" }
 leader0-wire-agents = { path = "../crates/wire-agents" }
 leader0-object = { path = "../crates/object", features = ["fuzz"] }

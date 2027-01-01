@@ -7,7 +7,7 @@
 # workflow, so cut-release calls this one), it publishes that tag's commit,
 # in two phases, so a failure before anything irreversible publishes nothing:
 #   1. check, build, crates, npm, python, go: the dry run; then, once all are green, draft: the
-#      GitHub release as a draft with the binaries' and the C/C++ clients' tarballs and SHA256SUMS;
+#      GitHub release as a draft with the binaries' tarballs and SHA256SUMS;
 #   2. images, crates-publish, npm-publish (only with the repository variable NPM_PUBLISH set to
 #      `true`: off by default, and off for v0.9.0), pypi-publish (each only once every job of phase 1 is
 #      green), then the draft made the latest release. A publish that fails leaves the release a
@@ -150,9 +150,8 @@ jobs:
           if [ $missing = 1 ]; then echo "::warning::a secret a release needs is not set (a pull request from a fork has none)"; fi
 
   # The binaries (x86_64, and aarch64 cross-compiled), the third-party licences of their crates
-  # (THIRD-PARTY.txt), their tarballs, the C and C++ clients' tarballs (each built and installed
-  # alone), SHA256SUMS, and both images for both platforms, each run (`--version`) and holding
-  # THIRD-PARTY.txt.
+  # (THIRD-PARTY.txt), their tarballs, SHA256SUMS, and both images for both platforms, each run
+  # (`--version`) and holding THIRD-PARTY.txt.
   build:
     needs: check
     if: needs.check.outputs.skip_build != 'true'
@@ -166,7 +165,7 @@ jobs:
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: release }
       - run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
-            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake pkg-config libssl-dev libzstd-dev
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
           rustup target add aarch64-unknown-linux-gnu
       - run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bin leader0-node --bin leader0-node-single
       - env:
@@ -177,8 +176,6 @@ jobs:
       - run: |
           scripts/release.sh third-party target/THIRD-PARTY.txt
           for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do scripts/release.sh binaries "$V" "$t" dist; done
-          scripts/release.sh c-tarballs "$V" dist
-          scripts/release.sh c-check "$V" dist
           scripts/release.sh sums dist
           echo "glibc the binaries need: $(objdump -T target/x86_64-unknown-linux-gnu/release/leader0-node | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
       # the images from the same binaries; nothing runs on the target platform but the check
@@ -223,7 +220,7 @@ jobs:
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: crates }
       # (both at once: cargo builds leader0-client against the leader0-wire it packages)
       - run: cargo publish --dry-run --locked -p leader0-wire -p leader0-client
-      # the testkit's default image is this release's (a feature no other job builds)
+      # the testkit's config is one this release's node accepts (a feature no other job builds)
       - run: cargo test --locked -p leader0-client --features testkit --lib testkit::props
 
   npm:

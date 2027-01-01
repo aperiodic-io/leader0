@@ -291,7 +291,8 @@ impl crate::AgentDoor {
         let bytes = rec.to_json();
         drop(rec);
         kept(&stream, &bytes)?;
-        let mut owner = self.task_claim(tenant, &stream).await?;
+        let nodes = self.client_for(tenant, &stream);
+        let mut owner = self.task_claim(tenant, nodes, &stream).await?;
         (self.task_store(tenant, &stream, &mut owner, &bytes)).await?;
         let mut created = fold(&[bytes]).expect("a task").detailed(&id);
         created["resultType"] = json!("task");
@@ -313,7 +314,7 @@ impl crate::AgentDoor {
         if t.gone(now) {
             // (its TTL passed after it ended: deleted by a writer, and expired to anyone)
             if writes_tasks(tenant) {
-                self.client
+                (self.client_for(tenant, &stream))
                     .delete(&stream)
                     .await
                     .map_err(|e| internal(owner_refusal(&e)))?;
@@ -346,7 +347,13 @@ impl crate::AgentDoor {
         // a cancel, a re-drive, an end past the TTL: the newest claim's, read as it stands
         // (the model's `Cancel` and `Redrive`): a claim of a task that has not ended takes it
         // over or ends it, never leaves it (`redrive_takes_over`: it fenced the driver)
-        let mut owner = self.task_claim(tenant, &stream).await.map_err(internal)?;
+        // (a get of a task whose driver went takes it over with the re-driver's token,
+        // `node_tokens`; a tenant's own cancel, and an end past the TTL, with the tenant's)
+        let nodes = match op == TaskOp::Get && t.redrive(now) {
+            true => &self.shared.redrive,
+            false => self.client_for(tenant, &stream),
+        };
+        let mut owner = (self.task_claim(tenant, nodes, &stream).await).map_err(internal)?;
         let held = owner.read(0, RECORDS_BYTES).await;
         let held = held.map_err(|e| internal(owner_refusal(&e)))?;
         let mut all: Vec<Vec<u8>> = held.into_iter().map(|(_, b)| b.to_vec()).collect();
@@ -424,10 +431,15 @@ impl crate::AgentDoor {
 
     /// A claim of task `stream`, at a new epoch: within the tenant's quotas and rate, as a
     /// claim through the door is.
-    async fn task_claim(&self, tenant: &Tenant, stream: &str) -> Result<Owner, Refusal> {
+    async fn task_claim(
+        &self,
+        tenant: &Tenant,
+        nodes: &leader0_client::Client,
+        stream: &str,
+    ) -> Result<Owner, Refusal> {
         self.admit(tenant, stream, leader0_gateway::http::CLAIM_BYTES)
             .await?;
-        self.client.own(stream).await.map_err(|e| owner_refusal(&e))
+        nodes.own(stream).await.map_err(|e| owner_refusal(&e))
     }
 
     /// `rec` appended to task `stream` by `owner`, in the door's room (`task_store`).
@@ -789,7 +801,7 @@ mod model {
     /// and by nobody else's token; a task this gateway did not give is not found.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_task_s_result_is_kept_in_its_stream() {
-        let (at, node, _dir) = door(|_| {}).await;
+        let (at, node) = door(|_| {}).await;
         let before = leader0_client::now_ms();
         let id = waits(at, "acme/t", 20_000).await;
         assert_eq!(get(at, "acme", &id).await["result"]["status"], "working");
@@ -821,7 +833,7 @@ mod model {
         );
         assert_eq!(t["result"]["isError"], false, "{t}");
         // another gateway, with nothing of the task in its memory
-        let (_other, at2) = door_to(node.cfg.listen_tcp.unwrap(), |_| {}).await;
+        let (_other, at2) = door_to(node.addr(), |_| {}).await;
         assert_eq!(get(at2, "acme", &id).await["result"], t);
         // not another tenant's, nor an id never given
         for (token, id) in [
@@ -862,7 +874,7 @@ mod model {
     /// first stays as it ended though a cancel comes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancel_racing_completion_ends_the_task_one_way() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let id = waits(at, "acme/c1", 20_000).await;
         let (status, said) = ask(at, "acme", "tasks/cancel", json!({"taskId": id})).await;
         assert_eq!(
@@ -889,7 +901,7 @@ mod model {
 
     /// The node's client, as a gateway's driver would be: to write a task's stream by hand.
     fn client(node: &leader0_gateway::testkit::Node) -> leader0_client::Client {
-        let at = format!("tcp://{}", node.cfg.listen_tcp.unwrap());
+        let at = node.url();
         leader0_client::Client::connect_with_timeout(&[at], "tok", Duration::from_secs(2)).unwrap()
     }
 
@@ -899,7 +911,7 @@ mod model {
     /// ended `failed`, and stays so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_task_whose_driver_went_is_driven_again_or_failed_past_its_ttl() {
-        let (at, node, _dir) = door(|_| {}).await;
+        let (at, node) = door(|_| {}).await;
         let c = client(&node);
         let now = leader0_client::now_ms();
         let left = |id: &str, at_ms: u64| {
@@ -977,13 +989,132 @@ mod model {
         );
     }
 
+    /// Why: with `forward_tokens` a task is created, read and deleted with its tenant's own
+    /// token, and a task whose driver went is taken over and driven again with the re-driver's
+    /// (`node_tokens.redrive`), which the operator scopes on the nodes to the tasks' streams
+    /// alone (hostile: it writes nothing else).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_is_the_tenant_s_and_one_driven_again_the_re_driver_s() {
+        let tokens = json!([{"token": "acme", "prefixes": ["acme/"]},
+                            {"token": "redrive", "prefixes": [format!("acme/{TASKS}")]}]);
+        let node = leader0_gateway::testkit::one_node()
+            .set("tokens", tokens)
+            .set("peer_token", "peers")
+            .start()
+            .await;
+        let (nodes, seen) = leader0_gateway::testkit::seen_by(node.addr()).await;
+        let cfg = json!({
+            "nodes": [nodes], "node_token": "tok", "forward_tokens": true,
+            "node_tokens": {"redrive": "redrive"},
+            "tokens": [{"token": "acme", "prefixes": ["acme/"]}],
+        });
+        let cfg = serde_json::from_value(cfg).unwrap();
+        let (http, _) = leader0_gateway::testkit::open_counted(&cfg, crate::PRODUCTS).unwrap();
+        let at = http.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+        let at = at.unwrap();
+        let id = waits(at, "acme/t", 200).await;
+        assert_eq!(ended(at, &id).await["status"], "completed");
+        // a tenant's own cancel, and its end past the TTL, are the tenant's
+        let id = waits(at, "acme/c", 5_000).await;
+        let (status, said) = ask(at, "acme", "tasks/cancel", json!({"taskId": id})).await;
+        assert_eq!(status, 200, "{said}");
+        assert_eq!(get(at, "acme", &id).await["result"]["status"], "cancelled");
+        let old = "00000000000000000000000000000003";
+        let now = leader0_client::now_ms();
+        let rec = Record::Created {
+            tool: "wait".into(),
+            arguments: json!({"stream": "acme/r", "timeout_ms": 200}),
+            at_ms: now - TTL_MS - 10,
+            ttl_ms: TTL_MS,
+            until_ms: now,
+        };
+        let mut o = client(&node)
+            .own(&stream_of("acme/", old).unwrap())
+            .await
+            .unwrap();
+        o.append(&[(0, &rec.to_json())]).await.unwrap();
+        o.told().await;
+        assert_eq!(get(at, "acme", old).await["result"]["status"], "failed");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["acme".to_string()].into(),
+            "created, read, cancelled and expired"
+        );
+        // a task left as a driver that went leaves it, written past the door
+        let gone = "00000000000000000000000000000001";
+        let now = leader0_client::now_ms();
+        let rec = Record::Created {
+            tool: "wait".into(),
+            arguments: json!({"stream": "acme/r", "timeout_ms": 200}),
+            at_ms: now - 10,
+            ttl_ms: TTL_MS,
+            until_ms: now - 9,
+        };
+        let mut o = client(&node)
+            .own(&stream_of("acme/", gone).unwrap())
+            .await
+            .unwrap();
+        o.append(&[(0, &rec.to_json())]).await.unwrap();
+        o.told().await;
+        assert_eq!(ended(at, gone).await["status"], "completed");
+        let both = ["acme".to_string(), "redrive".to_string()].into();
+        assert_eq!(*seen.lock().unwrap(), both, "driven again");
+        let mut p = http.shared.redrive.producer("acme/r", "w");
+        p.send(0, b"", b"x");
+        assert!(
+            p.sync().await.is_err(),
+            "the re-driver's token wrote past the tasks"
+        );
+    }
+
+    /// Why: the re-driver acts with its own token alone, so what the nodes give that token is all
+    /// it can do (hostile: one the operator scoped away from the tasks' streams takes no task
+    /// over, and the task stays as its driver left it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_re_driver_the_nodes_keep_from_the_tasks_takes_none_over() {
+        let tokens = json!([{"token": "acme", "prefixes": ["acme/"]},
+                            {"token": "redrive", "prefixes": ["elsewhere/"]}]);
+        let node = leader0_gateway::testkit::one_node()
+            .set("tokens", tokens)
+            .set("peer_token", "peers")
+            .start()
+            .await;
+        let cfg = json!({
+            "nodes": [format!("tcp://{}", node.addr())], "node_token": "tok",
+            "forward_tokens": true, "node_tokens": {"redrive": "redrive"},
+            "tokens": [{"token": "acme", "prefixes": ["acme/"]}],
+        });
+        let cfg = serde_json::from_value(cfg).unwrap();
+        let (http, _) = leader0_gateway::testkit::open_counted(&cfg, crate::PRODUCTS).unwrap();
+        let at = http.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+        let at = at.unwrap();
+        let gone = "00000000000000000000000000000001";
+        let now = leader0_client::now_ms();
+        let rec = Record::Created {
+            tool: "wait".into(),
+            arguments: json!({"stream": "acme/r", "timeout_ms": 200}),
+            at_ms: now - 10,
+            ttl_ms: TTL_MS,
+            until_ms: now - 9,
+        };
+        let mut o = client(&node)
+            .own(&stream_of("acme/", gone).unwrap())
+            .await
+            .unwrap();
+        o.append(&[(0, &rec.to_json())]).await.unwrap();
+        o.told().await;
+        let (_, said) = ask(at, "acme", "tasks/get", json!({"taskId": gone})).await;
+        assert!(said.get("error").is_some(), "driven again: {said}");
+        assert_eq!(records(at, gone).await.len(), 1, "as its driver left it");
+    }
+
     /// Why: a token that may not write its tasks' streams claims none (a
     /// read-only key cancelled tasks and re-ran their tools): its `tasks/get` of a task past its
     /// driver's deadline answers it as it stands, and its `tasks/cancel` is refused; the stream
     /// is left as it was, and a writer's `tasks/get` then drives it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_read_only_token_claims_no_task() {
-        let (at, node, _dir) = door(|_| {}).await;
+        let (at, node) = door(|_| {}).await;
         let now = leader0_client::now_ms();
         let id = "0000000000000000000000000000000a";
         let rec = Record::Created {
@@ -1015,7 +1146,7 @@ mod model {
     /// leaving it working for ever; a request too large to keep is the tool's error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_or_a_request_too_large_to_keep_is_said() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         append(at, "acme/big", &vec![b'a'; 4 << 20]).await;
         let id = waits(at, "acme/big", 20_000).await;
         let t = ended(at, &id).await;
@@ -1083,7 +1214,7 @@ mod model {
     /// A driver's deadline is its tool's own bound and a margin.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn no_task_is_given_that_cannot_be_kept() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let args = json!({"stream": "acme/s", "timeout_ms": 10});
         let (_, said) = ask(
             at,
@@ -1135,14 +1266,12 @@ mod model {
     /// is the tool's error (`most_owned`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_record_at_the_most_an_owner_keeps_is_kept_and_one_byte_more_is_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut cfg = leader0_gateway::testkit::one_node(dir.path());
-        cfg.listen_tcp = Some(node_at);
         // (segments that take the largest owner's event: a node takes no batch past its own)
-        cfg.segment_size = 16 << 20;
-        let node = leader0_gateway::testkit::Node::open_as(cfg).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = leader0_gateway::testkit::one_node()
+            .set("segment_size", 16 << 20)
+            .start()
+            .await;
+        let node_at = node.addr();
         let (_door, at) = door_to(node_at, |_| {}).await;
         let most = most_owned(&stream_of("acme/", &"0".repeat(32)).unwrap());
         // the record's length but for the padding (its times are 13 digits, as now's)
@@ -1183,12 +1312,8 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_task_holds_its_request_s_room_until_it_is_stored_and_no_longer() {
         use leader0_gateway::testkit::{holds, one_node, stalling};
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = leader0_gateway::testkit::Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let (via, stall) = stalling(node_at).await;
         let meter = leader0_wire::rpc::Meter::new(1 << 20);
         let own = meter.clone();

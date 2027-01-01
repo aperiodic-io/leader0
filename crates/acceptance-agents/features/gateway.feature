@@ -65,6 +65,18 @@ Feature: Tenants reach the node through the gateway and nothing else
     When the operator starts the service's gateway with only its HTTP door and tenant "acme"'s token given twice
     Then the gateway refuses to start, saying "a tenant's token is given twice", and nothing listens on its HTTP port
 
+  Scenario: A gateway in front of a node of a protocol too old answers that it cannot serve, and logs which
+    A gateway and its nodes are processes of their own and may be of different releases. One
+    that cannot speak to its node says so to whoever runs it, with the node's number, and tells
+    a client to come back: nothing of what it sent is taken for stored.
+    Given a 1-node cluster with 1 MiB segments
+    And the service's gateway where tenant "acme" holds a token for "acme/"
+    When a node that says peer protocol 17 takes the place of node 0
+    Then an event of tenant "acme" for stream "acme/session-1" is answered 503
+    And the gateway's log says "a node of peer protocol 17"
+    When node 0 is back in its place
+    Then an event of tenant "acme" for stream "acme/session-1" is answered 200
+
   Scenario: The gateway refuses what is not the tenant's
     Given a 1-node cluster with 1 MiB segments
     And a gateway where tenant "acme" holds a token for "acme/"
@@ -104,3 +116,13 @@ Feature: Tenants reach the node through the gateway and nothing else
     And the gateway sent SIGTERM exits with status 0 within 5 seconds
     When node 0 is started
     Then node 0 holds exactly the writer's 40 batches
+
+  @cluster
+  Scenario: A tenant's appends go on while the node the gateway sends them to is frozen
+    Given a 3-node cluster with 8 MiB segments
+    And a gateway where tenant "acme" holds a token for "acme/"
+    When the tenant "acme" appends 5 batches of 1000 bytes to stream "acme/session-1" with 2 copies
+    And the node the gateway asks first about stream "acme/session-1" is frozen
+    And the tenant "acme" appends 10 batches of 1000 bytes to stream "acme/session-1" with 2 copies
+    And the frozen nodes run again
+    Then the tenant "acme" reads 10 batches of stream "acme/session-1" from every node

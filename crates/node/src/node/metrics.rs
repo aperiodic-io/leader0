@@ -135,9 +135,6 @@ impl<A: Addon> LocalNode<A> {
         out.push_str(&format!(
             "# TYPE leader0_stream_deletes_total counter\nleader0_stream_deletes_total {deletes}\n"
         ));
-        if let Some(x) = self.ext() {
-            x.metrics(&mut out);
-        }
         if let Some(u) = self.uploads() {
             u.metrics(&mut out);
         }
@@ -149,8 +146,7 @@ impl<A: Addon> LocalNode<A> {
         // node keeps still holds bytes of (its disk), or has yet to be removed from (the
         // archive's destinations, the object store); 0: none
         let now = crate::store::now_ms();
-        let archive = (self.ext().and_then(|x| x.oldest_deleted()))
-            .or_else(|| self.uploads().and_then(|u| u.oldest_deleted()));
+        let archive = self.uploads().and_then(|u| u.oldest_deleted());
         out.push_str("# TYPE leader0_deleted_oldest_seconds gauge\n");
         for (copy, at) in [("disk", self.store.oldest_doomed()), ("archive", archive)] {
             let age = at.map_or(0.0, |t| now.saturating_sub(t).max(1) as f64 / 1000.0);
@@ -375,10 +371,6 @@ impl<A: Addon> LocalNode<A> {
                 }
             }
         }
-        // copies and peers
-        if let Some(x) = self.ext() {
-            x.peer_metrics(out);
-        }
         // the volume
         let dir = &self.cfg.data_dir;
         let _ = writeln!(
@@ -497,7 +489,6 @@ impl<A: Addon> LocalNode<A> {
             .split(' ')
             .nth(1)
             .unwrap_or("");
-        let unready = self.ext().and_then(|x| x.unready());
         let (code, body) = match path {
             "/metrics" => {
                 // (the walk holds its place to its end: a scrape cut short at
@@ -512,7 +503,6 @@ impl<A: Addon> LocalNode<A> {
             }
             // (`/live`: what a node answers while it recovers too, where `/health` does not)
             "/health" | "/live" if self.is_fatal() => (UNAVAILABLE, "storage fenced\n".into()),
-            "/health" if let Some(why) = unready => (UNAVAILABLE, format!("{why}\n")),
             "/health" | "/live" => ("200 OK", "ok\n".into()),
             _ => ("404 Not Found", String::new()),
         };

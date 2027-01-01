@@ -59,7 +59,7 @@ source = ["leader0_client"]
 branch = true
 
 [tool.coverage.report]
-# the floor: lines of src/ the suites reach, as the C and Go clients' (90)
+# the floor: lines of src/ the suites reach (90)
 fail_under = 90
 show_missing = true
 skip_covered = true
@@ -67,7 +67,6 @@ exclude_also = ["raise AssertionError", "if TYPE_CHECKING:"]
 
 [tool.mypy]
 strict = true
-python_version = "3.10"
 files = ["src", "tests"]
 
 [[tool.mypy.overrides]]
@@ -79,7 +78,7 @@ ignore_missing_imports = true
 module = ["claude_agent_sdk"]
 ignore_missing_imports = true
 
-# (not there on Python 3.10, which the lint is of)
+# (not installed on Python 3.10; the 3.10 lint run does not see them)
 [[tool.mypy.overrides]]
 module = ["langgraph.*", "langchain_core.*"]
 ignore_missing_imports = true

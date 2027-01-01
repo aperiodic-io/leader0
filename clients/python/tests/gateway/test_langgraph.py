@@ -282,6 +282,68 @@ class Saver(unittest.TestCase):
             put(a, "t", number(3), number(1), values={"x": (1, "x" * 2000)})
         self.assertEqual(self.saver().get_tuple(config("t")).checkpoint["channel_values"], {"x": "x" * 2000})
 
+    def test_a_process_that_held_a_thread_deleted_and_written_again_does_not_store_on_what_it_held(self):
+        # Why: a stream created again starts its offsets again, so the end this process read of the
+        # one deleted may be where the new one ends. Its records, judged against what it held, and
+        # its state record would go on the new one, and every reader would open the thread without
+        # what was written to it (model rule `producer`, checkpoint_saver/MC_saver_deleted_offset_alone).
+        self.tiny()
+        a, b = self.saver(), self.saver()
+        a.put_writes(config("t", id=number(1)), [("x", 0)], "t1")
+        b.delete_thread("t")
+        b.put_writes(config("t", id=number(5)), [("x", 0)], "t1")
+        a.put_writes(config("t", id=number(1)), [("x", 0)], "t1")
+        put(b, "t", number(5))
+        for each in (a, b, self.saver()):
+            self.assertEqual(each.get_tuple(config("t", id=number(5))).pending_writes, [("t1", "x", 0)])
+
+    def test_a_thread_deleted_and_written_again_after_a_process_read_it_before_it_appends_keeps_what_was_written(self):
+        # Why: reading the thread before each append does not close it: the stream may be deleted
+        # and written again between that read and the append (checkpoint_saver/MC_saver_deleted_read_first).
+        self.tiny()
+        a, b = self.saver(), self.saver()
+        a.put_writes(config("t", id=number(1)), [("x", 0)], "t1")
+        a.get_tuple(config("t"))
+
+        def again():
+            b.delete_thread("t")
+            b.put_writes(config("t", id=number(5)), [("x", 0)], "t1")
+
+        self.between(a, again)
+        a.put_writes(config("t", id=number(1)), [("x", 0)], "t1")
+        put(b, "t", number(5))
+        for each in (a, b, self.saver()):
+            self.assertEqual(each.get_tuple(config("t", id=number(5))).pending_writes, [("t1", "x", 0)])
+
+    def test_a_thread_copied_back_to_its_id_after_a_delete_is_written_again(self):
+        # Why: a copy is a fork, whose stream knows none of its source's producers, though it
+        # holds the source's records, and those of the thread before the delete under its own id.
+        # Its next record must not go on as their producer: refused for ever, nothing more would
+        # be stored on it (model rule `producer`).
+        a = self.saver()
+        put(a, "t", number(1))
+        a.copy_thread("t", "u")
+        a.delete_thread("t")
+        a.copy_thread("u", "t")
+        put(a, "t", number(2), number(1))
+        put(self.saver(), "t", number(3), number(2))
+        self.assertEqual(
+            [c.checkpoint["id"] for c in self.saver().list(config("t"))], [number(3), number(2), number(1)]
+        )
+
+    def test_a_bad_request_of_a_state_record_fails_the_put_and_is_not_taken_for_another_stream_s(self):
+        # Why: a 400 is the stream's having moved only when it is the door's answer to a producer
+        # it does not know. Any other, read as moved, would be dropped with the state record, a put
+        # told stored though every state record after it is refused the same way.
+        self.tiny()
+        a = self.saver()
+        put(a, "t", number(1))
+        self.door.faults = ["400"]
+        with self.assertRaises(Leader0Error) as e:
+            put(a, "t", number(2), number(1))
+        self.assertEqual((e.exception.status, type(e.exception)), (400, Leader0Error))
+        put(a, "t", number(2), number(1))
+
     def test_a_checkpoint_of_a_clock_that_is_behind_is_refused(self):
         # Why (model rule `newer`): the latest is the one with the greatest id, a time. An older
         # one stored on the latest would leave it the latest, and another run would go on from it too.

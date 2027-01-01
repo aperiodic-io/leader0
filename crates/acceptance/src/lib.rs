@@ -25,13 +25,13 @@ pub use std::time::{Duration, Instant};
 
 pub mod archive;
 pub mod churn;
+pub mod config;
 pub mod conns;
-pub mod copy;
 pub mod damage;
 pub mod drain;
 pub mod export;
 pub mod history;
-pub mod kafka;
+pub mod leader;
 pub mod lostwrites;
 pub mod memory;
 pub mod mesh;
@@ -40,6 +40,7 @@ pub mod owned;
 pub mod panics;
 #[cfg(feature = "export")]
 pub mod parquet;
+pub mod procs;
 pub mod suspend;
 pub mod tiered;
 
@@ -62,8 +63,8 @@ pub fn suite() -> &'static Suite {
     SUITE.get().expect("acceptance::run")
 }
 
-/// The repository whose scripts, deploy files and target directory the steps use (the previous
-/// release's build, the prober, the S3 stand-in's binary): `LEADER0_ACCEPTANCE_REPO`, as a
+/// The repository whose scripts, deploy files and target directory the steps use (the prober,
+/// the S3 stand-in's binary): `LEADER0_ACCEPTANCE_REPO`, as a
 /// repository that runs this suite from a dependency on this crate sets it, else this crate's.
 pub fn repo() -> PathBuf {
     std::env::var_os("LEADER0_ACCEPTANCE_REPO").map_or_else(
@@ -121,9 +122,9 @@ pub fn node_bin() -> &'static Path {
     &BIN
 }
 
-/// The `leader0-node` built beside this suite, next to `Suite::core_node`.
+/// The node built beside this suite: `Suite::core_node`.
 pub fn built_node() -> PathBuf {
-    suite().core_node.with_file_name("leader0-node")
+    suite().core_node.clone()
 }
 
 /// The service gateway's binary: `LEADER0_GATEWAY_BIN`, else `leader0-gateway` beside the node's.
@@ -158,9 +159,6 @@ pub struct WriterState {
     pub acked: u64,
     pub size: usize,
     pub copies: u8,
-    /// A producer of the release before batch format 3, begun beside its nodes: it writes
-    /// format 2 for its life, and a retry of its batch is of format 2.
-    pub format_2: bool,
     /// Each acknowledged batch's ack `nodes` (by its first_seq, the batch of one event at its
     /// index): the nodes that confirmed a durable copy when the client was answered. The
     /// copies past `copies` complete in the background (docs/ARCHITECTURE.md), so a node
@@ -183,14 +181,20 @@ pub struct Mesh {
     pub dir: Option<tempfile::TempDir>,
     pub n: usize,
     pub procs: Arc<Mutex<Vec<Option<Child>>>>,
+    /// The threads killing and starting nodes while a step runs (`killer`): the World's drop
+    /// stops them before it kills the nodes.
+    pub killers: procs::Killers,
+    /// The node a step stopped as a stream's first, second or third node, by stream and which:
+    /// the node a later step of that stream's node means while it is down (`its_node`).
+    pub its_down: HashMap<(String, String), usize>,
     pub client: Option<Arc<MeshClient>>,
+    /// What stands in front of the nodes for its clients (features/leader.feature).
+    pub relays: Arc<leader::Relays>,
     /// A reader's SDK client that resumed its group before the group was rewound.
     pub before_rewind: Option<leader0_client::Client>,
     /// A consumer that read its stream's first event, and keeps where the stream is.
     pub reading: Option<(String, leader0_client::Consumer)>,
     pub writers: Vec<WriterState>,
-    /// The nodes' public keys (node_keys.feature).
-    pub node_keys: Vec<String>,
     pub subs: Vec<(SubLog, Arc<AtomicBool>)>,
     /// A reader reading a stream from its start over and over (catch-up.feature): what stops
     /// it, and the events it read.
@@ -212,9 +216,9 @@ pub struct Mesh {
     pub floors: std::collections::HashMap<String, u64>,
     /// Where node 0's metrics listen, and a number of series a scenario noted.
     pub metrics_port: u16,
-    /// The streams of the operator's last demo, and the nodes each event's acknowledgement named.
-    pub demo_told: Vec<(String, Vec<Vec<usize>>)>,
     pub noted: usize,
+    /// The node that led, and its term, when a scenario noted them (`damage::leader_noted`).
+    pub led: Option<(usize, u64)>,
     /// The keys the operator's command printed, by id.
     pub keys: std::collections::HashMap<String, String>,
     /// The tenants the operator's command said it created.
@@ -232,13 +236,10 @@ pub struct Mesh {
     pub burst_before: u64,
     /// How long the last timed step took.
     pub took: Duration,
-    /// The median wait for an acknowledgement of the many writers and of the one beside them.
+    /// The longest wait for an acknowledgement and its p99, of the last step that timed them.
     pub waits: (Duration, Duration),
     /// The most appends of one producer that waited over a third of the client's timeout.
     pub slow_waits: usize,
-    /// How many writers the many were, and how many of their appends were acknowledged while
-    /// one of the one's waited, the median of its appends.
-    pub meanwhile: (u64, u64),
     /// The CA of a cluster that serves TLS, the nodes' addresses and the cluster's token.
     pub ca: Option<Ca>,
     pub addrs: Vec<Addr>,
@@ -246,16 +247,11 @@ pub struct Mesh {
     pub old_cert: Vec<u8>,
     /// The sizes of the large events a scenario sent.
     pub large: Vec<usize>,
-    /// Another cluster, and the token its prefix is suspended under (features/copy.feature).
-    pub other: Option<Box<Mesh>>,
-    pub token_there: Option<String>,
     /// The batch a writer appended, which a scenario sends again or forges against.
     pub appended: Option<Bytes>,
     /// The node a scenario killed, to start again.
     pub killed: Option<usize>,
-    /// What the operator's last forced `place` printed (features/moves.feature).
-    pub placed: String,
-    /// The node a scenario froze, to start again on this release (features/upgrade.feature).
+    /// The node a scenario froze, to start again.
     pub stopped: Option<usize>,
     /// The node's answer to an old standby collector's hash-only append (features/dedup.feature).
     pub refused: Option<Result<String, String>>,
@@ -263,10 +259,6 @@ pub struct Mesh {
     pub retrying: Option<leader0_client::Producer>,
     /// The epoch of a producer whose clock is ahead (features/writer-epochs.feature).
     pub ahead: u64,
-    /// The node a scenario killed that the cluster replaced (features/replace.feature).
-    pub replaced: Option<usize>,
-    /// The nodes the cluster began with: those past them were added.
-    pub began: usize,
     /// The memory scenarios' limits and what they measured (memory.rs).
     pub mem: memory::Limits,
     /// The requests of the session a scenario sent, and its producer.
@@ -291,25 +283,22 @@ pub struct Mesh {
     pub more_gateways: Vec<(Child, u16)>,
     /// The bytes acknowledged by a timed step, and its seconds.
     pub acked: (u64, u64),
+    /// The last append error of a timed step, which a step that finds nothing acknowledged names.
+    pub append_error: Arc<std::sync::Mutex<String>>,
     /// A tenant's feed of several streams: its client, the feed, and the streams it
     /// asked for, each with the sequence of the next batch a step appends.
     pub follow: Option<Follow>,
     /// A reader's live tail, the stream it follows and the first sequences it received.
     pub tail: Option<(leader0_wire::client::Tail, String)>,
     pub tailed: Vec<u64>,
-    /// The previous release's node binary, if the cluster began on it, and the nodes that
-    /// run this release's since (features/upgrade.feature).
+    /// Another build's node binary (the Community edition's, the build without agents), if the
+    /// cluster began on it, and the nodes that run the suite's own since.
     pub previous: Option<PathBuf>,
     pub upgraded: std::collections::HashSet<usize>,
-    /// `previous` is a release before batch format 3 (not a build of this one: the Community
-    /// node's, or another build): writers begun beside it write format 2.
-    pub older: bool,
     /// The nodes' filesystem loses unsynced writes at a power cut (features/lostwrites.feature),
     /// and the writes and directory entries the cuts so far took back.
     pub lossy: Option<lostwrites::Lose>,
     pub lost: (usize, usize),
-    /// Write caching: how long a node may acknowledge a batch before its fsync.
-    pub flush_delay_ms: u64,
     /// How long a node's feed of several streams waits after a wake before it reads.
     pub feed_wake_ms: u64,
     /// What the clients did and saw, for `crate::history::check`.
@@ -352,6 +341,8 @@ impl std::fmt::Debug for Mesh {
 
 impl Drop for Mesh {
     fn drop(&mut self) {
+        // (first: a killer may be starting a node again, which then is in its slot)
+        let _ = self.killers.stop();
         for s in &self.subs {
             s.1.store(true, Ordering::Release);
         }
@@ -359,7 +350,8 @@ impl Drop for Mesh {
             stop.store(true, Ordering::Release);
         }
         let mut gateway = self.gateway.lock().unwrap();
-        for c in (self.procs.lock().unwrap().iter_mut().flatten())
+        let mut procs = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+        for c in (procs.iter_mut().flatten())
             .chain(gateway.iter_mut())
             .chain(self.more_gateways.iter_mut().map(|g| &mut g.0))
         {
@@ -402,7 +394,7 @@ impl Mesh {
         if let Some(at) = self.panic_at.get(&i) {
             cmd.env("LEADER0_PANIC_AT", at).env("RUST_BACKTRACE", "0");
         }
-        self.procs.lock().unwrap()[i] = Some(serve(cmd, self.root(), i));
+        procs::put(&self.procs, i, || serve(cmd, self.root(), i));
     }
 
     /// The power goes at node `i`: the process dies, and so does what its disk was not told
@@ -485,7 +477,9 @@ impl Mesh {
             let deadline = Instant::now() + Duration::from_secs(20);
             let f = loop {
                 match self.client().call(i, Kind::Control, body.clone()).await {
-                    Err(e) if timed_out(&e) && Instant::now() < deadline => {}
+                    Err(e) if (timed_out(&e) || moving(&e)) && Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                     f => break f.expect("fetch"),
                 }
             };
@@ -500,8 +494,18 @@ impl Mesh {
         out
     }
 
+    /// Where node `i` keeps its log: a cell's `entries`, the mesh's and the one-node binary's
+    /// `log`.
+    pub fn log_dir(&self, i: usize) -> PathBuf {
+        let data = self.root().join(format!("n{i}"));
+        match data.join("entries") {
+            cell if cell.is_dir() => cell,
+            _ => data.join("log"),
+        }
+    }
+
     pub fn active_segment(&self, i: usize) -> PathBuf {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(self.root().join(format!("n{i}/log")))
+        let mut v: Vec<PathBuf> = std::fs::read_dir(self.log_dir(i))
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| {
@@ -523,10 +527,7 @@ impl Mesh {
             let seq = writer.next_seq;
             let p = payload(&ws.name, seq, ws.size);
             let invoked = clock();
-            // (a producer of the previous release, beside its nodes: it writes format 2,
-            // which nodes of either release read; nodes are rolled before producers)
             let b = writer.encode(&[(seq, &p[..])]).unwrap();
-            let b = if ws.format_2 { format_2(&b) } else { b };
             let r = writer
                 .append_encoded(&b, 1)
                 .await
@@ -549,18 +550,6 @@ impl Mesh {
             });
         }
     }
-}
-
-/// A batch of format 3 as a producer of a release before it writes it: format 2's magic and its
-/// identity field (0, its own) in 4 bytes, under its CRC again.
-pub fn format_2(b: &Bytes) -> Bytes {
-    let at =
-        4 + 2 + Batch::stream_of(b).unwrap().len() + 2 + Batch::writer_of(b).unwrap().len() + 20;
-    assert_eq!(&b[..4], b"PCB3", "an uncompressed batch of format 3");
-    let mut v = [&b"PCB2"[..], &b[4..at + 4], &b[at + 8..b.len() - 4]].concat();
-    let crc = crc32c::crc32c(&v);
-    v.extend_from_slice(&crc.to_le_bytes());
-    Bytes::from(v)
 }
 
 /// The history's clock: nanoseconds since the run began.
@@ -610,7 +599,7 @@ pub fn patch(path: &Path, offset: u64, bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 
 #[given(
-    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|the nodes give lists through the control plane's log|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a ((?:node|voter) unreachable for \d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
+    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned|extents)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|the nodes give lists through the control plane's log|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a ((?:node|voter) unreachable for \d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 pub async fn cluster(
@@ -705,6 +694,9 @@ pub async fn cluster(
         if dedup {
             v["dedup_window_ms"] = 300_000.into();
         }
+        // (the releases before's settings, which a cell refuses by name: written only for a node
+        // whose init writes them, the one-node binary's)
+        let old = v.get("repair_interval_ms").is_some();
         // (each "holds at most N ..." clause: the cap it names)
         for m in flags.split("holds at most ").skip(1) {
             let mut words = m.split(' ');
@@ -714,51 +706,50 @@ pub async fn cluster(
                 Some("batches") => "max_held_batches_per_feed",
                 _ => "compacted_stream_bytes_max",
             };
-            v[field] = max.into();
+            if old || field != "compacted_stream_bytes_max" {
+                v[field] = max.into();
+            }
         }
-        if dormant {
+        if caching && old {
+            v["flush_delay_ms"] = 50.into();
+        }
+        if flags.contains("its copies are not bounded") && old {
+            v["copy_ratio"] = 1e300.into();
+        }
+        if dormant && old {
             v["dormant_after_ms"] = 0.into();
         }
-        if let Ok(kib) = hot_kib.parse::<u64>() {
+        if let (Ok(kib), true) = (hot_kib.parse::<u64>(), old) {
             v["hot_streams_bytes"] = (kib << 10).into();
         }
-        if control {
+        if control && old {
             v["control"] = true.into();
         }
-        if flags.contains("give lists through the control plane's log") {
+        if flags.contains("give lists through the control plane's log") && old {
             v["place_through_log"] = true.into();
         }
         // (five: every node of a cluster of five, as a cluster before the fixed set had)
-        if flags.contains("every node votes in the control plane") {
+        if flags.contains("every node votes in the control plane") && old {
             v["control"] = true.into();
             v["control_voters"] = 5.into();
         }
         if audit {
             v["audit"] = true.into();
         }
-        if let Some((who, secs)) = replace_s.split_once(" unreachable for ") {
+        if let Some((who, secs)) = replace_s.split_once(" unreachable for ").filter(|_| old) {
             let field = match who {
                 "voter" => "replace_voters_after_ms",
                 _ => "replace_after_ms",
             };
             v[field] = (secs.parse::<u64>().unwrap() * 1000).into();
         }
-        if w.lossy.is_some() || flags.contains("only a scenario's repair runs") {
+        if old && (w.lossy.is_some() || flags.contains("only a scenario's repair runs")) {
             // a copy a node lost is not quietly brought back, nor a stream handed off or a
             // list settled under: only a scenario's repair runs
             v["repair_interval_ms"] = 3_600_000.into();
         }
-        if w.flush_delay_ms > 0 {
-            v["flush_delay_ms"] = w.flush_delay_ms.into();
-        }
-        if w.feed_wake_ms > 0 {
+        if w.feed_wake_ms > 0 && old {
             v["feed_wake_batch_ms"] = w.feed_wake_ms.into();
-        }
-        if caching {
-            v["flush_delay_ms"] = 50.into();
-        }
-        if flags.contains("its copies are not bounded") {
-            v["copy_ratio"] = 1e300.into();
         }
         // (scraped by the metrics scenarios)
         v["listen_metrics"] = format!("127.0.0.1:{}", base + metrics + i as u16).into();
@@ -773,7 +764,7 @@ pub async fn cluster(
             v["streams"] = serde_json::json!({ stream.clone(): { "copies": n } });
         }
         if !compacted.is_empty() {
-            // ("is compacted" or "is owned": the class's flag of that name)
+            // ("is compacted", "is owned" or "is extents": the class's flag of that name)
             v["streams"] = serde_json::json!({ stream.clone(): { compacted.clone(): true } });
         }
         if !tenant.is_empty() {
@@ -834,6 +825,16 @@ pub async fn cluster(
     }
 }
 
+/// The feeds a node opened, as its `/metrics` count them.
+#[then(regex = r"^node (\d+)'s metrics count (\d+) feeds? opened, and none refused$")]
+pub async fn feeds_opened(w: &mut Mesh, node: usize, n: u64) {
+    let series = |outcome: &str| {
+        format!(r#"leader0_requests_total{{kind="subscribe",outcome="{outcome}"}}"#)
+    };
+    assert_eq!(metric(w, node, &series("ok")).await, n);
+    assert_eq!(metric(w, node, &series("error")).await, 0);
+}
+
 #[given(regex = r"^a subscriber on node (\d+)( that does not read until told to)?$")]
 pub async fn subscriber(w: &mut Mesh, node: usize, waits: String) {
     // (a live feed from now: the stream's end, as the node holds it)
@@ -877,7 +878,6 @@ pub fn new_writer(w: &mut Mesh, size: usize, copies: u8) -> usize {
         acked: 0,
         size,
         copies,
-        format_2: w.older,
         held: vec![],
     });
     i
@@ -1091,10 +1091,9 @@ pub async fn append_with_kills(
     kills: u32,
 ) {
     let i = new_writer(w, size, copies);
-    let (stop, killer) = killer(w, node, kills);
+    killer(w, node, kills);
     w.append(i, n).await;
-    stop.store(true, Ordering::Release);
-    killer.join().unwrap();
+    w.killers.stop().unwrap();
     w.wait_ready(node).await;
 }
 
@@ -1110,19 +1109,32 @@ pub async fn append_many_with_kills(
     node: usize,
     kills: u32,
 ) {
-    let (stop, killer) = killer(w, node, kills);
+    killer(w, node, kills);
     append_many(w, k, n, size, copies, String::new(), String::new()).await;
-    stop.store(true, Ordering::Release);
-    killer.join().unwrap();
+    w.killers.stop().unwrap();
     w.wait_ready(node).await;
 }
 
-/// Node `node` killed `kills` times, spread over a run, until `stop` is set.
-pub fn killer(w: &Mesh, node: usize, kills: u32) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
-    let stop = Arc::new(AtomicBool::new(false));
-    let (procs, root, stop2) = (w.procs.clone(), w.root().to_path_buf(), stop.clone());
+/// Node `node` killed `kills` times, spread over a run, until the World's killers are stopped
+/// (`Mesh::killers`: by the step, or by the World's drop if the step panicked).
+pub fn killer(w: &Mesh, node: usize, kills: u32) {
+    let root = w.root().to_path_buf();
     // (on the binary it runs: a Community node's is not the Enterprise one)
     let bin = w.bin(node);
+    killer_with(w, node, kills, move || {
+        serve(Command::new(&bin), &root, node)
+    })
+}
+
+/// `killer`, starting the node again with `start`.
+pub fn killer_with(
+    w: &Mesh,
+    node: usize,
+    kills: u32,
+    mut start: impl FnMut() -> Child + Send + 'static,
+) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (procs, stop2) = (w.procs.clone(), stop.clone());
     // the killer: SIGKILL, restart, wait, repeat, spread over the run
     let killer = std::thread::spawn(move || {
         for _ in 0..kills {
@@ -1137,23 +1149,10 @@ pub fn killer(w: &Mesh, node: usize, kills: u32) -> (Arc<AtomicBool>, std::threa
             }
             // (the fault: the node stays down a moment before its restart)
             std::thread::sleep(Duration::from_millis(100));
-            procs.lock().unwrap()[node] = Some(serve(Command::new(&bin), &root, node));
+            procs::put(&procs, node, &mut start);
         }
     });
-    (stop, killer)
-}
-
-/// A node took its peers' replicates in frames of several (`Kind::ReplicateMany`): more
-/// replicates than frames (replicates that waited for a peer went to it together).
-#[then(regex = r"^the metrics of node (\d+) say its peers sent it several replicates a frame$")]
-pub async fn replicate_frames(w: &mut Mesh, node: usize) {
-    let frames = metric(w, node, "leader0_replicate_frames_total").await;
-    let ok = r#"leader0_requests_total{kind="replicate",outcome="ok"}"#;
-    let replicates = metric(w, node, ok).await;
-    assert!(
-        replicates > frames && frames > 0,
-        "{replicates} in {frames} frames"
-    );
+    w.killers.add(stop, killer);
 }
 
 /// A node took its clients' appends in frames of several (`Kind::AppendMany`): more appends
@@ -1281,7 +1280,7 @@ pub async fn token_prefix(w: &mut Mesh, i: usize, tenant: String, prefix: String
 }
 
 #[when(
-    regex = r#"^node (\d+)'s config asks for (?:(\d+) copies|(the control plane)|an object store (with a tenant's destination|with a takeover bound)), with a data directory that does not exist yet$"#
+    regex = r#"^node (\d+)'s config asks for (?:(\d+) copies|(the control plane)|an object store (with a tenant's destination|with a takeover bound)|the mesh's (replacement of nodes|replacement of voters|lists through a log|number of voters)), with a data directory that does not exist yet$"#
 )]
 pub async fn ask_enterprise(
     w: &mut Mesh,
@@ -1289,8 +1288,16 @@ pub async fn ask_enterprise(
     copies: String,
     control: String,
     archive: String,
+    mesh: String,
 ) {
     let (p, mut v) = node_config(w, i);
+    match mesh.as_str() {
+        "replacement of nodes" => v["replace_after_ms"] = 60_000.into(),
+        "replacement of voters" => v["replace_voters_after_ms"] = 60_000.into(),
+        "lists through a log" => v["place_through_log"] = true.into(),
+        "number of voters" => v["control_voters"] = 5.into(),
+        _ => {}
+    }
     if let Ok(n) = copies.parse::<u8>() {
         v["target_copies"] = n.into();
     }
@@ -1338,91 +1345,6 @@ pub async fn init_copies(w: &mut Mesh, nodes: u32, copies: u64) {
             serde_json::from_slice(&std::fs::read(dir.join(format!("node-{i}.json"))).unwrap())
                 .unwrap();
         assert_eq!(cfg["target_copies"], copies, "node {i}");
-    }
-}
-
-/// The operator's demo, each stream through a node of its own: what it says holds each event.
-#[when(
-    regex = r"^the operator's demo appends (\d+) events to each of (\d+) streams with (\d+) copies$"
-)]
-pub async fn demo_many(w: &mut Mesh, count: usize, streams: usize, copies: usize) {
-    w.demo_told = vec![];
-    for s in 0..streams {
-        let stream = format!("demo-{copies}-{s}");
-        let node = (w.n - 1 - s % w.n).to_string();
-        let out = Command::new(w.bin(0))
-            .args(["demo", "--copies", &copies.to_string()])
-            .args(["--count", &count.to_string()])
-            .args(["--stream", &stream, "--node", &node, "--cluster"])
-            .arg(w.root().join("cluster.json"))
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success(),
-            "{said}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // (each copy counted is named, the domains being a node each; at least those asked for:
-        // a node that confirms in time is counted past them)
-        let named: Vec<Vec<usize>> = (said.lines())
-            .filter_map(|l| {
-                let (of, nodes) = l.split_once(" copies ")?.1.split_once(" nodes ")?;
-                let nodes: Vec<usize> = serde_json::from_str(nodes).ok()?;
-                let of: usize = of.parse().ok()?;
-                (nodes.len() == of && of >= copies).then_some(nodes)
-            })
-            .collect();
-        assert_eq!(named.len(), count, "{said}");
-        w.demo_told.push((stream, named));
-    }
-}
-
-#[then(regex = r"^an acknowledgement names a node of id 32 or over$")]
-pub async fn told_past_32(w: &mut Mesh) {
-    let past = w
-        .demo_told
-        .iter()
-        .flat_map(|(_, named)| named)
-        .flatten()
-        .any(|&id| id >= 32);
-    assert!(past, "{:?}", w.demo_told);
-}
-
-/// Each node an acknowledgement named serves, from its own log, the events it named it for.
-#[then(regex = r"^every node an acknowledgement names serves what it names it for$")]
-pub async fn told_hold(w: &mut Mesh) {
-    let c = w.client();
-    for (s, named) in &w.demo_told {
-        for node in 0..w.n {
-            let want: Vec<u64> = (0..named.len() as u64)
-                .filter(|&e| named[e as usize].contains(&node))
-                .collect();
-            if want.is_empty() || w.procs.lock().unwrap()[node].is_none() {
-                continue;
-            }
-            let got = tenant_read(&c, node, s).await.unwrap();
-            assert!(
-                want.iter().all(|e| got.contains(e)),
-                "{s}, node {node}: {got:?}"
-            );
-        }
-    }
-}
-
-#[when(regex = r"^a node of id 32 or over that an acknowledgement names is killed$")]
-pub async fn kill_past_32(w: &mut Mesh) {
-    let mut named = w.demo_told.iter().flat_map(|(_, named)| named).flatten();
-    let node = *named.find(|&&id| id >= 32).expect("a node past 32");
-    w.kill(node);
-}
-
-#[then(regex = r"^every stream of the demo is read whole through node (\d+)$")]
-pub async fn told_read(w: &mut Mesh, node: usize) {
-    let c = w.client();
-    for (s, named) in &w.demo_told {
-        let got = tenant_read(&c, node, s).await.unwrap();
-        assert_eq!(got, (0..named.len() as u64).collect::<Vec<_>>(), "{s}");
     }
 }
 
@@ -1485,6 +1407,7 @@ pub fn terminate(mut c: Child, secs: u64) -> std::process::ExitStatus {
         }
         if Instant::now() > deadline {
             let _ = c.kill();
+            let _ = c.wait();
             panic!("still running {secs} seconds after SIGTERM");
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1508,7 +1431,7 @@ pub async fn sigterm(w: &mut Mesh, _who: String, node: String, secs: u64) {
 )]
 pub async fn sigterm_in_recovery(w: &mut Mesh, i: usize, secs: u64) {
     use std::os::unix::fs::OpenOptionsExt;
-    let manifest = w.root().join(format!("n{i}/log/MANIFEST"));
+    let manifest = w.log_dir(i).join("MANIFEST");
     let aside = manifest.with_extension("aside");
     std::fs::rename(&manifest, &aside).unwrap();
     assert!(
@@ -1557,7 +1480,7 @@ pub async fn append_more_within(w: &mut Mesh, n: u64, secs: u64) {
 #[then(regex = r"^node (\d+) has rolled past the segment whose index write is held$")]
 pub async fn rolled_past_held(w: &mut Mesh, i: usize) {
     use std::os::unix::fs::FileTypeExt;
-    let dir = w.root().join(format!("n{i}/log"));
+    let dir = w.log_dir(i);
     let held: Vec<PathBuf> = (std::fs::read_dir(&dir).unwrap())
         .map(|e| e.unwrap().path())
         .filter(|p| p.to_string_lossy().ends_with(".idx.tmp"))
@@ -1625,7 +1548,7 @@ pub async fn damage(w: &mut Mesh, i: usize) {
 
 /// Node `i`'s segment files, oldest first.
 pub fn segments(w: &Mesh, i: usize) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(w.root().join(format!("n{i}/log")))
+    let mut v: Vec<PathBuf> = std::fs::read_dir(w.log_dir(i))
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| {
@@ -1695,8 +1618,134 @@ pub async fn keyed_twice(w: &mut Mesh, a: String, b: String, key: String, stream
     }
 }
 
-/// The stream's first, second or third node, as the cluster says where the stream is.
+/// As `keyed_twice`, of a stream that takes no key: each append is refused, none stored.
+#[when(
+    regex = r#"^writers "(\w+)" and "(\w+)" each append an event with dedup key "(\w+)" to stream "([\w/-]+)", and each is refused$"#
+)]
+pub async fn keyed_twice_refused(w: &mut Mesh, a: String, b: String, key: String, stream: String) {
+    for writer in [a, b] {
+        let log = LogId {
+            stream: stream.clone(),
+            writer: writer.clone(),
+            epoch: 1,
+        };
+        let ev = [(0, key.as_bytes(), writer.as_bytes())];
+        let batch = Batch::encode_keyed(&log, 0, &ev).unwrap();
+        let e = w.client().append(0, &batch, 1).await.unwrap_err();
+        assert!(e.to_string().contains("Rejected"), "{e}");
+    }
+}
+
+/// An event appended to a stream that is refused, none stored.
+#[when(regex = r#"^a writer appends an event to stream "([\w/-]+)" and is refused$"#)]
+pub async fn append_refused(w: &mut Mesh, stream: String) {
+    let log = LogId {
+        stream,
+        writer: "late".into(),
+        epoch: 1,
+    };
+    let batch = Batch::encode(&log, 0, &[(0, &b"e"[..])]).unwrap();
+    let e = w.client().append(0, &batch, 1).await.unwrap_err();
+    assert!(e.to_string().contains("Rejected"), "{e}");
+}
+
+/// Events of the given sizes as an extents producer stores them (chunks of 100 kB, a chunk a batch): each
+/// event's bytes, the sequence number it starts at, and the batches of the log, in order.
+fn extents_events(lens: &[usize], log: &LogId) -> Vec<(Vec<u8>, u64, Vec<Bytes>)> {
+    use leader0_wire_agents::extents::{Encoder, Extents};
+    let mut enc = Encoder::new(Extents::default());
+    let (mut seq, mut out) = (0, vec![]);
+    for (i, len) in lens.iter().enumerate() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ i as u64;
+        let event: Vec<u8> = (0..*len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let stored = enc.encode(seq, &event).unwrap();
+        let first = seq;
+        let mut batches = vec![];
+        for chunk in leader0_wire::chunks::chunks(&stored, 100_000) {
+            batches.push(Batch::encode(log, seq, &[(seq, &chunk)]).unwrap());
+            seq += 1;
+        }
+        out.push((event, first, batches));
+    }
+    out
+}
+
+fn extents_log(stream: &str) -> LogId {
+    LogId {
+        stream: stream.into(),
+        writer: "w".into(),
+        epoch: 1,
+    }
+}
+
+/// Events written to an extents stream, a chunk a batch.
+#[when(regex = r#"^a writer appends events of ([\d, and]+) bytes to extents stream "([\w/-]+)"$"#)]
+pub async fn append_extents(w: &mut Mesh, lens: String, stream: String) {
+    let lens: Vec<usize> = lens
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    for (_, _, batches) in extents_events(&lens, &extents_log(&stream)) {
+        for b in batches {
+            w.client().append(0, &b, 1).await.unwrap();
+        }
+    }
+}
+
+/// One event asked for from the nodes in turn comes back as it was sent.
+#[then(
+    regex = r#"^a client reading one event of extents stream "([\w/-]+)" at a time gets each of the events of ([\d, and]+) bytes as it was sent, and is told of a place inside one that it is not an event's start$"#
+)]
+pub async fn read_extents(w: &mut Mesh, stream: String, lens: String) {
+    let lens: Vec<usize> = lens
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let log = extents_log(&stream);
+    let ask = |seq: u64| {
+        let c = Control::ReadEvent {
+            log: log.clone(),
+            seq,
+        };
+        Bytes::from(serde_json::to_vec(&c).unwrap())
+    };
+    let wait = std::time::Duration::from_secs(10);
+    let events = extents_events(&lens, &log);
+    for (event, first, _) in &events {
+        let f = w.client().read_event(0, ask(*first), wait).await.unwrap();
+        assert_eq!(f.kind, Kind::Batches, "the event at {first}");
+        assert_eq!(&f.body[..], &event[..], "the event at {first}");
+    }
+    let inside = events
+        .iter()
+        .find(|e| e.2.len() > 1)
+        .expect("an event of several chunks")
+        .1
+        + 1;
+    let f = w.client().read_event(0, ask(inside), wait).await.unwrap();
+    assert_eq!(f.kind, Kind::Error, "{f:?}");
+    assert!(
+        String::from_utf8_lossy(&f.body).contains("not the start of an event"),
+        "{f:?}"
+    );
+}
+
+/// The stream's first, second or third node, as the cluster says where the stream is; while
+/// a node a step stopped as that node is down, that node (the cluster may name another its
+/// `k`th node then, which a step starting it again would start a second time).
 pub async fn its_node(w: &Mesh, stream: &str, k: &str) -> usize {
+    if let Some(&i) = w.its_down.get(&(stream.to_string(), k.to_string()))
+        && !w.is_up(i)
+    {
+        return i;
+    }
     let nodes = w.client().nodes_of(stream, 0).await.unwrap();
     nodes[["first", "second", "third"]
         .iter()
@@ -1711,7 +1760,10 @@ pub async fn its_node(w: &Mesh, stream: &str, k: &str) -> usize {
 pub async fn its_node_is(w: &mut Mesh, k: String, stream: String, how: String) {
     let i = its_node(w, &stream, &k).await;
     match how.as_str() {
-        "stopped" => stop(w, i).await,
+        "stopped" => {
+            stop(w, i).await;
+            w.its_down.insert((stream, k), i);
+        }
         "started" => start(w, i).await,
         // (a node with peers acknowledges nothing till enough answered it, `restart_looks`)
         "started and has heard its peers" => {
@@ -1771,8 +1823,9 @@ pub async fn keyed_through(
 /// One batch of two events for two copies, sent once more for each step that says it: its
 /// producer's retry, the same bytes.
 #[when(
-    regex = r#"^writer "(\w+)" sends one batch of dedup keys "(\w+)" and "(\w+)" to stream "([\w/-]+)" through its (first|second) node, and it is (acknowledged|not acknowledged)$"#
+    regex = r#"^writer "(\w+)" sends one batch of dedup keys "(\w+)" and "(\w+)" to stream "([\w/-]+)" through (?:its (first|second) node|node (\d+)), and it is (acknowledged|not acknowledged)$"#
 )]
+#[allow(clippy::too_many_arguments)] // (its words)
 pub async fn keyed_batch_through(
     w: &mut Mesh,
     writer: String,
@@ -1780,9 +1833,13 @@ pub async fn keyed_batch_through(
     b: String,
     stream: String,
     k: String,
+    n: String,
     said: String,
 ) {
-    let i = its_node(w, &stream, &k).await;
+    let i = match n.parse() {
+        Ok(i) => i,
+        Err(_) => its_node(w, &stream, &k).await,
+    };
     let payload = [&a, &b].map(|key| format!("{key} of {writer}"));
     let log = LogId {
         stream,
@@ -2355,26 +2412,77 @@ pub async fn scrub(w: &mut Mesh, i: usize, damaged: String, restored: String) {
     }
 }
 
-#[then(regex = r"^a scrub of node (\d+) says it could not ask node (\d+) or node (\d+)$")]
-pub async fn scrub_unasked(w: &mut Mesh, i: usize, a: usize, b: usize) {
-    let Ok(ControlResp::Scrub { errors, .. }) = w.client().control(i, &Control::Scrub).await else {
-        panic!("node {i}: no scrub");
-    };
-    assert!(!errors.is_empty(), "node {i}: nothing said");
-    for e in &errors {
-        // (a peer down is no peer that does not hold the bytes)
-        assert!(!e.contains("no peer holds"), "node {i}: {e}");
-        for j in [a, b] {
+/// Of what the reads before it did not come upon (an entry of no batch: a leader's first, a change
+/// of members), the scrub restores each from a peer, however many.
+#[then(regex = r"^a scrub of node (\d+) restores every damaged entry it finds$")]
+pub async fn scrub_restores(w: &mut Mesh, i: usize) {
+    match w.client().control(i, &Control::Scrub).await {
+        Ok(ControlResp::Scrub {
+            checked,
+            damaged,
+            restored,
+            errors,
+        }) => {
+            assert!(checked > 0, "node {i} scrubbed nothing");
             assert!(
-                e.contains(&format!("node {j}: ")),
-                "node {i}, node {j}: {e}"
+                damaged == restored && errors.is_empty(),
+                "node {i}: {errors:?}"
             );
         }
+        other => panic!("node {i}: {other:?}"),
     }
 }
 
-#[when(regex = r"^retention has run on (?:node (\d+)|every node)$")]
-pub async fn retention_ran(w: &mut Mesh, node: String) {
+#[then(regex = r"^a scrub of node (\d+) says it could not ask node (\d+) or node (\d+)$")]
+pub async fn scrub_unasked(w: &mut Mesh, i: usize, a: usize, b: usize) {
+    let Ok(ControlResp::Scrub {
+        damaged,
+        restored,
+        errors,
+        ..
+    }) = w.client().control(i, &Control::Scrub).await
+    else {
+        panic!("node {i}: no scrub");
+    };
+    assert!(damaged > 0 && restored == 0, "node {i}: {errors:?}");
+    // (a peer down is no peer that does not hold the bytes)
+    for e in &errors {
+        assert!(!e.contains("no peer holds"), "node {i}: {e}");
+    }
+    for j in [a, b] {
+        let said = format!("node {j} was not asked");
+        let said = errors.iter().any(|e| e.starts_with(&said));
+        assert!(said, "node {i}, node {j}: {errors:?}");
+    }
+}
+
+/// The nodes that do not lead take a smaller cap than the leader's, and are restarted one at a
+/// time; the leader leads on. What they keep is the leader's to say, by its own cap (rule
+/// `drop_by_log`): their logs are past theirs, and stay so in a quiet cell.
+#[when(
+    regex = r#"^the nodes that do not lead are restarted, one at a time, with "retention_bytes" at (\d+) in their configs$"#
+)]
+pub async fn followers_capped(w: &mut Mesh, cap: u64) {
+    let l = drain::leader(w).await;
+    for i in (0..w.n).filter(|&i| i != l) {
+        let (p, mut v) = node_config(w, i);
+        v["retention_bytes"] = cap.into();
+        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        kill_restart(w, i).await;
+    }
+    assert_eq!(drain::leader(w).await, l, "the leader changed");
+}
+
+/// Each node that does not lead counts passes of retention that leave nothing to do.
+#[then(
+    regex = r"^every node that does not lead counts passes of retention that leave nothing to do$"
+)]
+pub async fn followers_retained(w: &mut Mesh) {
+    retention_ran(w, String::new(), "every node that does not lead".into()).await;
+}
+
+#[when(regex = r"^retention has run on (?:node (\d+)|every node|(every node that does not lead))$")]
+pub async fn retention_ran(w: &mut Mesh, node: String, follows: String) {
     // Retention has run when a whole pass, begun after this step was, cut and copied nothing
     // more: the node's `leader0_retention_*` counters held still while its pass count went up
     // by two. (A cap can take several passes to cut down to.)
@@ -2392,14 +2500,35 @@ pub async fn retention_ran(w: &mut Mesh, node: String) {
             .map(String::from)
             .collect()
     };
+    let led = match follows.is_empty() {
+        true => None,
+        false => Some(drain::leader(w).await),
+    };
     let nodes = node.parse().map_or(0..w.n, |i: usize| i..i + 1);
-    for i in nodes.filter(|&i| w.is_up(i)) {
+    for i in nodes.filter(|&i| w.is_up(i) && Some(i) != led) {
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut before = scrape(w, i).await;
         loop {
             let mut now = scrape(w, i).await;
             while passes(&now) < passes(&before) + 2.0 {
-                assert!(Instant::now() < deadline, "node {i}: no retention pass");
+                // (what the node says of its retention and its log, for whoever reads the failure)
+                if Instant::now() >= deadline {
+                    let log = w.node_log(i);
+                    let lines: Vec<_> = log.lines().collect();
+                    let tail = &lines[lines.len().saturating_sub(30)..];
+                    let said = |l: &&str| {
+                        [
+                            "leader0_retention",
+                            "leader0_segments",
+                            "leader0_control_leader",
+                            "leader0_log_",
+                        ]
+                        .iter()
+                        .any(|p| l.starts_with(p))
+                    };
+                    let series: Vec<_> = series_of(&now).into_iter().filter(said).collect();
+                    panic!("node {i}: no retention pass: {series:#?}\n{tail:#?}");
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 now = scrape(w, i).await;
             }
@@ -2416,13 +2545,6 @@ pub async fn retention_ran(w: &mut Mesh, node: String) {
             before = now;
         }
     }
-}
-
-/// One repair pass of node `i`, whatever it reports of the peers that are down.
-#[when(regex = r"^repair runs on node (\d+) with node \d+ down$")]
-pub async fn repair_on(w: &mut Mesh, i: usize) {
-    let ok = w.client().control(i, &Control::Repair).await;
-    assert!(matches!(ok, Ok(ControlResp::Repair { .. })), "{ok:?}");
 }
 
 /// Node `i` holds what the last writer had acknowledged, within `secs` seconds; `pass`: from the
@@ -2659,6 +2781,22 @@ pub async fn reads_on_past_retention(w: &mut Mesh, n: u64, i: usize) {
     assert_eq!(seqs, (first..ws.acked).collect::<Vec<_>>());
 }
 
+/// Its own view, which is the cell's once it has applied what the cell committed.
+#[then(regex = r"^within (\d+) seconds node (\d+) holds exactly the writer's (\d+) batches$")]
+pub async fn holds_exactly_soon(w: &mut Mesh, secs: u64, i: usize, n: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let s = w.status(i).await.unwrap();
+        let name = &w.writers.last().unwrap().name;
+        let f = s.logs.iter().find(|f| f.log.writer == *name);
+        if f.is_some_and(|f| (f.contiguous, f.high) == (n, n)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "node {i}: {:?}", s.logs);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[then(regex = r"^node (\d+) holds exactly the writer's (\d+|acknowledged) batches$")]
 pub async fn holds_exactly(w: &mut Mesh, i: usize, n: String) {
     let s = w.status(i).await.unwrap();
@@ -2680,7 +2818,7 @@ pub async fn holds_exactly(w: &mut Mesh, i: usize, n: String) {
 pub async fn damage_first(w: &mut Mesh, stream: String, i: usize) {
     let ws = w.writers.iter().rev().find(|x| x.stream == stream).unwrap();
     let want = payload(&ws.name, 0, ws.size);
-    let dir = w.root().join(format!("n{i}/log"));
+    let dir = w.log_dir(i);
     for e in std::fs::read_dir(&dir).unwrap() {
         let p = e.unwrap().path();
         let name = p.file_name().unwrap().to_string_lossy().to_string();
@@ -2775,22 +2913,6 @@ async fn reads_both(
     c.cursor().clone()
 }
 
-/// An SDK reader given node `i` first, while too few of the stream's nodes answer to hold a
-/// copy of every acknowledged batch: told so, not that it read everything (an empty poll).
-#[then(
-    regex = r#"^an SDK reader of stream "([\w/-]+)" that asks node (\d+) first is told too few of the stream's nodes answered$"#
-)]
-pub async fn sdk_too_few_answered(w: &mut Mesh, stream: String, i: usize) {
-    let mut nodes: Vec<String> = w.addrs.iter().map(|a| a.to_string()).collect();
-    nodes.rotate_left(i);
-    let client = leader0_client::Client::connect(&nodes, &w.token).unwrap();
-    let mut c = client.consumer_at(&stream, Default::default());
-    match c.poll(1 << 20).await {
-        Err(e) => assert!(format!("{e:#}").contains("answered"), "{e:#}"),
-        Ok(evs) => panic!("caught up with {} events read", evs.len()),
-    }
-}
-
 /// An SDK reader of a cluster whose one node up heard no peer since it started: it waits, and is
 /// not told it read everything (the list of nodes may have changed while that node was down).
 #[then(
@@ -2842,6 +2964,7 @@ pub async fn second_on_one_directory(w: &mut Mesh, i: usize, secs: u64, msg: Str
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
+            let _ = child.wait();
             panic!("the second node still runs after {secs} s");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2858,7 +2981,7 @@ pub async fn second_on_one_directory(w: &mut Mesh, i: usize, secs: u64, msg: Str
     regex = r"^node (\d+)'s (MANIFEST|first segment) is rewritten as format (\d+), under a valid checksum$"
 )]
 pub async fn rewrite_format(w: &mut Mesh, i: usize, file: String, version: u32) {
-    let dir = w.root().join(format!("n{i}/log"));
+    let dir = w.log_dir(i);
     let (path, at) = match file.as_str() {
         "MANIFEST" => (dir.join("MANIFEST"), vec![0, 64 << 10]),
         _ => (dir.join(format!("seg-{:016}.log", 1)), vec![0]),
@@ -2880,30 +3003,6 @@ pub async fn rewrite_format(w: &mut Mesh, i: usize, file: String, version: u32) 
     std::fs::write(&path, b).unwrap();
 }
 
-/// The first batch in node `i`'s log rewritten to say format `format` (its uncompressed magic,
-/// `PCB<format>`), its checksum and its record's made good again: a log whose oldest batch
-/// another release wrote (crates/storage/src/record.rs: magic, len, CRC-32C of
-/// what follows it, the magic in it).
-#[when(
-    regex = r"^the first batch in node (\d+)'s log is rewritten as format (\d+), under valid checksums$"
-)]
-pub async fn rewrite_batch_format(w: &mut Mesh, i: usize, format: u8) {
-    let path = w.root().join(format!("n{i}/log/seg-{:016}.log", 1));
-    let mut b = std::fs::read(&path).unwrap();
-    let (at, len) = records(&path).1[0];
-    let rec = &mut b[at as usize..at as usize + len];
-    let key = u16::from_le_bytes(rec[12..14].try_into().unwrap()) as usize;
-    let batch = &mut rec[record::HEADER + key..];
-    assert_eq!(&batch[..3], b"PCB", "an uncompressed batch");
-    batch[3] = b'0' + format;
-    let end = batch.len() - 4;
-    let crc = crc32c::crc32c(&batch[..end]);
-    batch[end..].copy_from_slice(&crc.to_le_bytes());
-    let crc = crc32c::crc32c(&rec[12..]) ^ record::MAGIC;
-    rec[8..12].copy_from_slice(&crc.to_le_bytes());
-    std::fs::write(&path, b).unwrap();
-}
-
 /// Node `i`'s MANIFEST with its first two segments listed the other way round in both slots,
 /// each slot's checksum made good again: damage its checksum misses (crates/storage/src/log.rs:
 /// a slot's 24-byte header, then 28 bytes and 49 a segment).
@@ -2911,7 +3010,7 @@ pub async fn rewrite_batch_format(w: &mut Mesh, i: usize, format: u8) {
     regex = r"^node (\d+)'s MANIFEST lists its first two segments the other way round, under a valid checksum$"
 )]
 pub async fn swap_manifest_segments(w: &mut Mesh, i: usize) {
-    let path = w.root().join(format!("n{i}/log/MANIFEST"));
+    let path = w.log_dir(i).join("MANIFEST");
     let mut b = std::fs::read(&path).unwrap();
     for o in [0, 64 << 10] {
         let n = u32::from_le_bytes(b[o + 16..o + 20].try_into().unwrap()) as usize;
@@ -3065,31 +3164,6 @@ pub async fn refuses(w: &mut Mesh, i: usize, msg: String) {
     );
 }
 
-#[then(
-    regex = r"^the log of node (\d+) (?:warns that its streams may retain (\d+)% of its cap|has no warning of what its streams retain)$"
-)]
-pub async fn retain_share_warned(w: &mut Mesh, i: usize, share: String) {
-    let log = w.node_log(i);
-    let warned = log.lines().find(|l| l.contains("streams may retain"));
-    match share.parse::<u64>() {
-        Ok(pct) => assert!(
-            warned.is_some_and(|l| l.contains(&format!("{pct}% of the node's cap"))),
-            "{log}"
-        ),
-        Err(_) => assert_eq!(warned, None),
-    }
-}
-
-#[then(
-    regex = r#"^the log of node (\d+) says once that it cut stream "([\w/*-]+)" short of its retention$"#
-)]
-pub async fn forced_cut_said(w: &mut Mesh, i: usize, stream: String) {
-    let log = w.node_log(i);
-    let said = format!("cut stream {stream} short of its retention");
-    let n = log.lines().filter(|l| l.contains(&said)).count();
-    assert_eq!(n, 1, "{log}");
-}
-
 #[when(regex = r"^the subscribers that waited read$")]
 pub async fn subscribers_read(w: &mut Mesh) {
     w.subs_wait.store(false, Ordering::Release);
@@ -3145,6 +3219,19 @@ pub fn tenant_batch(stream: &str, seq: u64, size: usize) -> Bytes {
 /// A call that timed out: the node said nothing, and a client asks again.
 pub fn timed_out(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains("rpc timeout")
+}
+
+/// The last `n` lines of `s`.
+fn tail(s: &str, n: usize) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// A cell's follower that has not applied the entry which opened the stream refuses it as moving
+/// (`leader0_cell::serve::MOVING`): a restore returns once the cell is open, not once every
+/// follower has caught up, so a read asks again.
+pub fn moving(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("the stream is being moved to another cell")
 }
 
 /// A node that has not yet confirmed its copy of the control plane's state.
@@ -3446,36 +3533,6 @@ pub async fn outcome_unknown(w: &mut Mesh, tenant: String) {
     );
 }
 
-#[then(regex = r#"^the operator creating tenant "(\w+)" is told it needs the Enterprise edition$"#)]
-pub async fn tenant_needs_enterprise(w: &mut Mesh, tenant: String) {
-    let (ok, said) = operator(w, &["tenant", "--id", &tenant]).await;
-    assert!(
-        !ok && said.contains("refused: ") && said.contains("needs the Enterprise edition"),
-        "{said}"
-    );
-}
-
-#[then(
-    regex = r#"^the operator initialising (\d+) nodes is told this binary runs one node, and nothing is written$"#
-)]
-pub async fn init_needs_a_cluster(w: &mut Mesh, n: u32) {
-    let dir = w.root().join("init-more");
-    let out = Command::new(w.bin(0))
-        .args(["init", "--nodes", &n.to_string(), "--dir"])
-        .arg(&dir)
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success()
-            && said.contains(
-                "--nodes 3: this binary runs one node; for a cluster run leader0-node (Core)"
-            ),
-        "{said}"
-    );
-    assert!(!dir.exists(), "init wrote {}", dir.display());
-}
-
 /// The Community binary: the node's, run against it (acceptance-community), or the one built
 /// beside it, with the workspace's `enterprise` feature (scripts/acceptance-bins.sh): the
 /// binary picks the edition, whatever its build.
@@ -3615,23 +3672,6 @@ pub async fn init_files_private(w: &mut Mesh) {
     }
 }
 
-#[then(
-    regex = r#"^the operator restoring tenant "(\w+)" to node 0 is told it needs the Enterprise edition$"#
-)]
-pub async fn restore_tenant_needs_enterprise(w: &mut Mesh, tenant: String) {
-    let out = Command::new(w.bin(0))
-        .args(["restore", "--config"])
-        .arg(w.root().join("node-0.json"))
-        .args(["--tenant", &tenant])
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success() && said.contains("needs the Enterprise edition"),
-        "{said}"
-    );
-}
-
 /// The Community binary's `args` for node `i`'s config, run to its end: success, and what
 /// it said on stdout and stderr.
 pub fn community_op(w: &Mesh, i: usize, args: &[&str]) -> (bool, String) {
@@ -3660,19 +3700,6 @@ pub async fn commit_at(w: &mut Mesh, group: String, seq: u64, i: usize) {
         missed: vec![],
     };
     w.client().control(i, &c).await.unwrap();
-}
-
-#[then(
-    regex = r#"^reader group "(\w+)"'s position in the writer's stream on node (\d+) is at batch (\d+)$"#
-)]
-pub async fn position_at(w: &mut Mesh, group: String, i: usize, seq: u64) {
-    let ws = w.writers.last().unwrap();
-    let q = Control::Position {
-        group,
-        stream: ws.stream.clone(),
-    };
-    let cursor = w.client().control(i, &q).await.unwrap().cursor();
-    assert_eq!(cursor, Some(vec![(ws.name.clone(), ws.epoch, seq)]));
 }
 
 /// The writer's stream's cursor at `seq` of the writer's log.
@@ -3760,163 +3787,9 @@ pub async fn reopens_at(w: &mut Mesh, group: String, i: usize, seq: u64) {
     assert_eq!(got, want);
 }
 
-#[then(
-    regex = r#"^the operator backing up node (\d+) while it runs is refused, saying "([^"]+)"$"#
-)]
-pub async fn backup_running(w: &mut Mesh, i: usize, msg: String) {
-    let to = w.root().join("running.backup");
-    let (ok, said) = community_op(w, i, &["backup", "--to", to.to_str().unwrap()]);
-    assert!(!ok && said.contains(&msg), "{said}");
-    assert!(!to.exists(), "a backup of a running node was written");
-}
-
-#[when(regex = r#"^the operator backs up node (\d+) to "([\w.-]+)"$"#)]
-pub async fn backup(w: &mut Mesh, i: usize, file: String) {
-    let to = w.root().join(file);
-    let (ok, said) = community_op(w, i, &["backup", "--to", to.to_str().unwrap()]);
-    assert!(ok, "{said}");
-}
-
-#[when(regex = r#"^node (\d+)'s snapshot of stream "([\w/-]+)" is damaged$"#)]
-pub async fn damage_snapshot(w: &mut Mesh, i: usize, stream: String) {
-    // (as a disk that acknowledged an fsync it did not keep leaves it: its length, no bytes;
-    // the row of its streams database that holds it, streams.redb 12)
-    let p = w.root().join(format!("n{i}/streams.redb"));
-    let db = leader0_node::summary::Db::open(&p, 1 << 20).unwrap();
-    let b = (db.snapshot(&stream).unwrap())
-        .unwrap_or_else(|| panic!("{}: no snapshot of {stream:?}", p.display()));
-    db.set_snapshots(&[(stream, vec![0u8; b.len()])]).unwrap();
-}
-
-#[when(regex = r"^node (\d+)'s data directory is moved aside$")]
-pub async fn move_aside(w: &mut Mesh, i: usize) {
-    let dir = w.root().join(format!("n{i}"));
-    std::fs::rename(&dir, w.root().join(format!("n{i}.aside"))).unwrap();
-}
-
-#[then(regex = r#"^node (\d+) answers the newest values of stream "([\w/-]+)" as (.+)$"#)]
-pub async fn node_newest(w: &mut Mesh, i: usize, stream: String, want: String) {
-    let want: Vec<(Vec<u8>, Vec<u8>)> = (want.split(", "))
-        .map(|kv| {
-            let (k, v) = kv.split_once(" = ").unwrap();
-            (vec![k.parse().unwrap()], vec![v.parse().unwrap()])
-        })
-        .collect();
-    match w
-        .client()
-        .control(i, &Control::Latest { stream })
-        .await
-        .unwrap()
-    {
-        ControlResp::Latest { mut entries, .. } => {
-            entries.sort();
-            assert_eq!(entries, want, "node {i}");
-        }
-        r => panic!("node {i}: {r:?}"),
-    }
-}
-
 #[when(regex = r"^node (\d+)'s data directory is wiped$")]
 pub async fn wipe(w: &mut Mesh, i: usize) {
     std::fs::remove_dir_all(w.root().join(format!("n{i}"))).unwrap();
-}
-
-#[when(regex = r#"^the operator restores node (\d+) from "([\w.-]+)"$"#)]
-pub async fn restore(w: &mut Mesh, i: usize, file: String) {
-    let from = w.root().join(file);
-    let (ok, said) = community_op(w, i, &["restore", "--from", from.to_str().unwrap()]);
-    assert!(ok, "{said}");
-}
-
-#[then(
-    regex = r#"^the operator restoring node (\d+) from "([\w.-]+)" is refused, saying "([^"]+)"$"#
-)]
-pub async fn restore_refused(w: &mut Mesh, i: usize, file: String, msg: String) {
-    let from = w.root().join(file);
-    let (ok, said) = community_op(w, i, &["restore", "--from", from.to_str().unwrap()]);
-    assert!(!ok && said.contains(&msg), "{said}");
-}
-
-#[then(
-    regex = r#"^the clustered node refuses to start on node (\d+)'s directory, saying "([^"]+)"$"#
-)]
-pub async fn enterprise_refuses_dir(w: &mut Mesh, i: usize, msg: String) {
-    // (the clustered node cargo built for the suite: the Community job's LEADER0_NODE_BIN is
-    // the Community one, and acceptance.tar holds this one at its path)
-    let bin = built_node();
-    let out = Command::new(&bin)
-        .args(["serve", "--config"])
-        .arg(w.root().join(format!("node-{i}.json")))
-        .env("RUST_BACKTRACE", "0")
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success() && said.contains(&msg),
-        "{}: {said}",
-        bin.display()
-    );
-}
-
-#[when(
-    regex = r#"^the operator's restore of node (\d+) from "([\w.-]+)" is killed after its first chunk$"#
-)]
-pub async fn restore_killed(w: &mut Mesh, i: usize, file: String) {
-    use std::io::BufRead;
-    let mut c = Command::new(community_bin())
-        .args(["restore", "--config"])
-        .arg(w.root().join(format!("node-{i}.json")))
-        .arg("--from")
-        .arg(w.root().join(file))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    // (past the log's lines on stdout)
-    let mut lines = std::io::BufReader::new(c.stdout.take().unwrap()).lines();
-    let first = lines.find_map(|l| l.ok().filter(|l| l.starts_with("restored chunk ")));
-    assert_eq!(
-        first.as_deref().and_then(|l| l.split(" of ").next()),
-        Some("restored chunk 1")
-    );
-    let _ = c.kill(); // SIGKILL
-    let st = c.wait().unwrap();
-    assert!(!st.success(), "the restore finished before it was killed");
-}
-
-#[then(regex = r#"^the backup files "([\w.-]+)" and "([\w.-]+)" are of one length$"#)]
-pub async fn backups_of_one_length(w: &mut Mesh, a: String, b: String) {
-    let len = |f: &str| std::fs::metadata(w.root().join(f)).unwrap().len();
-    assert_eq!(len(&a), len(&b));
-}
-
-/// The streams node `i` holds (but the node's own, `_`), sorted.
-#[then(regex = r#"^node (\d+) holds exactly the streams "([\w, -]+)"$"#)]
-pub async fn holds_streams(w: &mut Mesh, i: usize, want: String) {
-    let s = w.status(i).await.expect("a status");
-    let mut got: Vec<String> = (s.logs.iter().map(|f| f.log.stream.clone()))
-        .filter(|s| !s.starts_with('_'))
-        .collect();
-    got.sort();
-    got.dedup();
-    assert_eq!(got.join(", "), want);
-}
-
-#[when(
-    regex = r#"^the backup file "([\w.-]+)" (?:(has one byte of its last chunk changed)|is cut short by (\d+) bytes)$"#
-)]
-pub async fn damage_backup(w: &mut Mesh, file: String, flip: String, cut: String) {
-    let p = w.root().join(file);
-    let len = std::fs::metadata(&p).unwrap().len();
-    if !flip.is_empty() {
-        // (inside the last batch's payload: the chunk's own checksum is its last 4 bytes)
-        let at = len - 100;
-        let b = std::fs::read(&p).unwrap();
-        patch(&p, at, &[b[at as usize] ^ 0x5a]);
-    } else {
-        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
-        f.set_len(len - cut.parse::<u64>().unwrap()).unwrap();
-    }
 }
 
 #[then(regex = r#"^the operator is refused a second key "(\w+)" for tenant "(\w+)"$"#)]
@@ -4001,101 +3874,6 @@ pub async fn control_timing(w: &mut Mesh, heartbeat: u64, low: u64, high: u64) {
     }
 }
 
-/// The control plane's voters and learners as node `i` answers `leader0-node voters`
-/// (`Control::Voters`), None if it does not answer.
-async fn voters_of(w: &Mesh, i: usize, change: &[&str]) -> Result<(Vec<u64>, Vec<u64>), String> {
-    let node = i.to_string();
-    let mut args = vec!["voters", "--node", &node];
-    args.extend(change);
-    let (ok, said) = operator(w, &args).await;
-    if !ok {
-        return Err(said);
-    }
-    let v: serde_json::Value = serde_json::from_str(&said).map_err(|e| format!("{e}: {said}"))?;
-    let ids = |k: &str| -> Vec<u64> {
-        let mut ids: Vec<u64> = (v[k].as_array().into_iter().flatten())
-            .filter_map(|x| x.as_u64())
-            .collect();
-        ids.sort_unstable();
-        ids
-    };
-    Ok((ids("voters"), ids("learners")))
-}
-
-/// A node that runs, to ask.
-fn an_up_node(w: &Mesh) -> usize {
-    (0..w.n).find(|&i| w.is_up(i)).expect("a node that runs")
-}
-
-#[then(
-    regex = r"^within (\d+) seconds every node that is up says the control plane's voters are nodes ([\d, and]+) and its learners (?:are nodes ([\d, and]+)|none)$"
-)]
-pub async fn control_voters_are(w: &mut Mesh, secs: u64, voters: String, learners: String) {
-    let want = |s: &str| -> Vec<u64> {
-        let mut v: Vec<u64> = ids(s).into_iter().map(|i| i as u64).collect();
-        v.sort_unstable();
-        v
-    };
-    let want = (want(&voters), want(&learners));
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let mut seen = Vec::new();
-        for i in (0..w.n).filter(|&i| w.is_up(i)) {
-            seen.push((i, voters_of(w, i, &[]).await));
-        }
-        if seen.iter().all(|(_, v)| v.as_ref() == Ok(&want)) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "want {want:?}, the nodes say {seen:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
-/// Every node that runs confirmed its copy of the control plane since the step began: its
-/// leader answered a question that a majority of the voters answered it (`Consensus::confirm`,
-/// `leader0_control_confirm_age_seconds`), which no learner counts toward.
-#[then(
-    regex = r"^within (\d+) seconds every node that is up has confirmed its copy of the control plane$"
-)]
-pub async fn control_confirmed(w: &mut Mesh, secs: u64) {
-    let began = Instant::now();
-    let deadline = began + Duration::from_secs(secs);
-    loop {
-        let mut ages = Vec::new();
-        for i in (0..w.n).filter(|&i| w.is_up(i)) {
-            ages.push((i, gauge(w, i, "leader0_control_confirm_age_seconds").await));
-        }
-        let since = began.elapsed().as_secs_f64();
-        if ages.iter().all(|&(_, age)| age < since) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "not confirmed since the step began: {ages:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
-/// No node that runs confirmed its copy of the control plane in the last `secs` seconds: no
-/// leader had a majority of the voters answer it (a leader that lost its majority may still
-/// say it leads, `leader0_control_leader_known`, but answers no question).
-#[then(regex = r"^no node that is up confirms its copy of the control plane for (\d+) seconds$")]
-pub async fn control_unconfirmed(w: &mut Mesh, secs: u64) {
-    // (a confirmation under way at the step's start is a lease's at most)
-    tokio::time::sleep(Duration::from_secs(secs)).await;
-    for i in (0..w.n).filter(|&i| w.is_up(i)) {
-        let age = gauge(w, i, "leader0_control_confirm_age_seconds").await;
-        assert!(
-            age >= secs as f64 / 2.0,
-            "node {i} confirmed its copy {age} s ago"
-        );
-    }
-}
-
 #[when(regex = r"^the operator gives the nodes that are up the list of nodes ([\d, and]+)$")]
 pub async fn place_ids_up(w: &mut Mesh, which: String) {
     let said = run_place(w, members(w, ids(&which).into_iter()));
@@ -4104,30 +3882,6 @@ pub async fn place_ids_up(w: &mut Mesh, which: String) {
         said.contains(&format!("with {up} of {} nodes", w.n)),
         "{said}"
     );
-}
-
-#[when(regex = r"^the operator forces the list of nodes ([\d, and]+) on the nodes that are up$")]
-pub async fn place_ids_up_forced(w: &mut Mesh, which: String) {
-    let (ok, said, err) = try_place(w, members(w, ids(&which).into_iter()), true);
-    let up = (0..w.n).filter(|&i| w.is_up(i)).count();
-    assert!(
-        ok && said.contains(&format!("with {up} of {} nodes", w.n)),
-        "{said}{err}"
-    );
-}
-
-/// As docs/runbooks/replace-a-node.md has it, for a cluster that lost most of its voters.
-#[when(regex = r"^each node that is up is restarted without the control plane$")]
-pub async fn restart_without_control(w: &mut Mesh) {
-    for i in (0..w.n).filter(|&i| w.is_up(i)).collect::<Vec<_>>() {
-        let (p, mut v) = node_config(w, i);
-        v["control"] = false.into();
-        v["place_through_log"] = false.into();
-        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-        w.kill(i);
-        w.start(i);
-        w.wait_ready(i).await;
-    }
 }
 
 #[when(regex = r"^nodes ([\d, and]+) are killed$")]
@@ -4147,138 +3901,11 @@ pub async fn start_nodes(w: &mut Mesh, which: String) {
     }
 }
 
-#[when(
-    regex = r"^the operator (promotes node (\d+) to a voter|demotes voter (\d+) to a learner|replaces voter (\d+) with node (\d+)) of the control plane$"
-)]
-pub async fn change_voters(w: &mut Mesh, what: String) {
-    let said = voters_change(w, &what).await;
-    assert!(said.is_ok(), "{what}: {said:?}");
-}
-
-#[then(
-    regex = r#"^the operator is refused when it (promotes node (\d+) to a voter|demotes voter (\d+) to a learner|replaces voter (\d+) with node (\d+)), told "([^"]+)"$"#
-)]
-pub async fn change_voters_refused(w: &mut Mesh, what: String, told: String) {
-    let said = voters_change(w, &what).await;
-    assert!(
-        matches!(&said, Err(e) if e.contains(&told)),
-        "{what}: {said:?}"
-    );
-}
-
-/// `leader0-node voters` with the change a step names, through a node that runs.
-async fn voters_change(w: &Mesh, what: &str) -> Result<(Vec<u64>, Vec<u64>), String> {
-    let n: Vec<String> = (what.split(' '))
-        .filter(|t| t.parse::<u64>().is_ok())
-        .map(String::from)
-        .collect();
-    let args: Vec<&str> = match what.split(' ').next() {
-        Some("promotes") => vec!["--promote", &n[0]],
-        Some("demotes") => vec!["--demote", &n[0]],
-        _ => vec!["--replace", &n[0], "--with", &n[1]],
-    };
-    voters_of(w, an_up_node(w), &args).await
-}
-
-#[when(regex = r"^every node is restarted with (\d+) control-plane voters in its config$")]
-pub async fn restart_with_voters(w: &mut Mesh, voters: u64) {
-    for i in 0..w.n {
-        w.kill(i);
-        let (p, mut v) = node_config(w, i);
-        v["control_voters"] = voters.into();
-        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-    }
-    for i in 0..w.n {
-        w.start(i);
-    }
-    for i in 0..w.n {
-        w.wait_ready(i).await;
-    }
-}
-
 #[when(regex = r"^node (\d+)'s config has the control plane's elections at (\d+) to (\d+) ms$")]
 pub async fn control_elections(w: &mut Mesh, i: usize, low: u64, high: u64) {
     let (p, mut v) = node_config(w, i);
     v["control_election_ms"] = serde_json::json!([low, high]);
     std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-}
-
-#[when(
-    regex = r"^the operator gives every node the list without the node that leads the control plane$"
-)]
-pub async fn place_without_leader(w: &mut Mesh) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let leader = 'found: loop {
-        for i in (0..w.n).filter(|&i| w.is_up(i)) {
-            if gauge(w, i, "leader0_control_leader").await == 1.0 {
-                break 'found i;
-            }
-        }
-        assert!(Instant::now() < deadline, "no node leads the control plane");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
-    let said = run_place(w, members(w, (0..w.n).filter(|&i| i != leader)));
-    assert!(
-        said.contains(&format!("with {0} of {0} nodes", w.n)),
-        "{said}"
-    );
-}
-
-#[then(
-    regex = r"^within (\d+) seconds every node of the list says the control plane has (\d+) voters, all of the list$"
-)]
-pub async fn voters_of_the_list(w: &mut Mesh, secs: u64, count: usize) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let (mut listed, mut newest) = (Vec::new(), 0);
-        for i in (0..w.n).filter(|&i| w.is_up(i)) {
-            let r = w
-                .client()
-                .control(
-                    i,
-                    &Control::Placement {
-                        have: None,
-                        last: None,
-                    },
-                )
-                .await;
-            if let Ok(ControlResp::Placement { version, nodes, .. }) = r
-                && version > newest
-            {
-                (listed, newest) = (nodes.iter().map(|m| m.id as u64).collect(), version);
-            }
-        }
-        let mut seen = Vec::new();
-        for &i in &listed {
-            seen.push((i, voters_of(w, i as usize, &[]).await));
-        }
-        let good = |v: &[u64]| v.len() == count && v.iter().all(|id| listed.contains(id));
-        let all = (seen.iter()).all(|(_, v)| v.as_ref().is_ok_and(|v| good(&v.0)));
-        if !listed.is_empty() && all {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "list {newest} is of nodes {listed:?}, which say {seen:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
-#[when(regex = r"^the node that leads the control plane is killed$")]
-pub async fn kill_control_leader(w: &mut Mesh) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        for i in (0..w.n).filter(|&i| Some(i) != w.stopped) {
-            if gauge(w, i, "leader0_control_leader").await == 1.0 {
-                w.kill(i);
-                w.killed = Some(i);
-                return;
-            }
-        }
-        assert!(Instant::now() < deadline, "no node leads the control plane");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 }
 
 #[then(regex = r#"^the operator creates tenant "(\w+)" within (\d+) seconds$"#)]
@@ -4725,6 +4352,36 @@ pub async fn freeze(w: &mut Mesh, node: usize) {
     signal(w, node, "STOP");
 }
 
+/// A follower that is not `node`: by whom `node` says it follows, and each node's id.
+#[when(regex = r"^a node that neither leads nor is node (\d+) is frozen$")]
+pub async fn freeze_a_follower(w: &mut Mesh, node: usize) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ask = Control::Nodes {
+        stream: "any".into(),
+    };
+    let leader = loop {
+        let r = w.client().control(node, &ask).await;
+        if let Ok(ControlResp::Nodes {
+            follows:
+                Some(leader0_wire::proto::Follows {
+                    leader: Some(l), ..
+                }),
+            ..
+        }) = r
+        {
+            break l;
+        }
+        assert!(Instant::now() < deadline, "nobody leads: {r:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let mut ids = vec![];
+    for i in 0..w.n {
+        ids.push(w.status(i).await.map(|s| s.node_id));
+    }
+    let i = (0..w.n).find(|&i| i != node && ids[i] != Some(leader));
+    signal(w, i.expect("a follower that is not node {node}"), "STOP");
+}
+
 /// Producers that each send batch after batch, every one to `node` first (as the gateway
 /// does: `MeshClient::append`), with the shared client (its 1.5 s timeout); `w.waits` is
 /// the longest wait for an acknowledgement and the 99th percentile.
@@ -4867,6 +4524,8 @@ pub async fn follows_unread(w: &mut Mesh, stream: String) {
 #[when(regex = r"^that client reads its feed, (\d+) batches every millisecond$")]
 pub async fn reads_slowly(w: &mut Mesh, n: u64) {
     let (mc, mut many) = w.unread.take().expect("a client that does not read");
+    // (a scrape takes the longest holds of the store's lock: those after it are while it reads)
+    scrape(w, 0).await;
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     let task = tokio::spawn(async move {
@@ -4901,20 +4560,15 @@ pub async fn reads_slowly(w: &mut Mesh, n: u64) {
 /// raises this latency by 2 to 3.9 ms, too near a busy runner to fail here every time:
 /// `leader0-node`'s `a_cursor_read_is_read_off_the_thread_that_serves` fails on it. A median
 /// does not see stalls of under half the batches; the 99th percentile sees those of over 1 in
-/// 100 that are longer than the step's bound. That bound may also be a ratio of the feed alone's:
-/// 50 ms was crossed on CI (69 to 88 ms, four times) with nothing saying what the feed did without
-/// the reader, and never here (5 to 10 ms). The failure now says both.
+/// 100 that are longer than the step's bound, which is the runner's noise at most: on 4 cores
+/// kept busy by other work, a follower reading far behind takes cores that the live batches
+/// then wait for, 60 to 92 ms at the 99th percentile (15 to 17 ms before it; 10.7 ms with the
+/// cores free), as on CI (53 to 113 ms). What holds the node is held to its own step
+/// (`no_long_store_hold`).
 #[then(
-    regex = r"^batches appended to the followed stream for (\d+) seconds reach the feed, 99 of every 100 within (\d+) milliseconds(?: or (\d+) times as long as before the reader, whichever is more)?(?:, and half of them within (\d+) times as long as before the reader or (\d+) microseconds longer, whichever is more)?$"
+    regex = r"^batches appended to the followed stream for (\d+) seconds reach the feed, 99 of every 100 within (\d+) milliseconds(?:, and half of them within (\d+) times as long as before the reader or (\d+) microseconds longer, whichever is more)?$"
 )]
-pub async fn followed_within_p99(
-    w: &mut Mesh,
-    secs: u64,
-    ms: u64,
-    p99_times: String,
-    times: String,
-    us: String,
-) {
+pub async fn followed_within_p99(w: &mut Mesh, secs: u64, ms: u64, times: String, us: String) {
     let writer = w.client();
     let (_, many, streams) = w.follow.as_mut().unwrap();
     let (stream, seq) = streams.first_mut().unwrap();
@@ -4964,10 +4618,7 @@ pub async fn followed_within_p99(
             "half of them within {median:?}, against {before:?} before (at most {bound:?})"
         );
     }
-    let ms = Duration::from_millis(ms);
-    let bound = p99_times.parse::<u32>().map_or(ms, |times| {
-        ms.max(w.followed.expect("measured before the reader").1 * times)
-    });
+    let bound = Duration::from_millis(ms);
     assert!(
         p99 <= bound,
         "the 99th percentile: {p99:?} of {} (at most {bound:?}), half within {median:?}; (half, \
@@ -4978,13 +4629,23 @@ pub async fn followed_within_p99(
     w.followed = Some((median, p99));
 }
 
-#[then(regex = r"^every one of their appends was acknowledged within (\d+) seconds$")]
-pub async fn acked_within(w: &mut Mesh, secs: u64) {
-    let longest = w.waits.0;
-    assert!(
-        longest <= Duration::from_secs(secs),
-        "the longest wait: {longest:?}"
-    );
+/// Nothing held node `node`'s store (`leader0_lock_hold_max_seconds{lock="store"}`, whose
+/// scrape takes what it read) for `ms` or more since the reader began (`reads_slowly`): every
+/// append and every feed's read waits while one does. A feed far behind that read its
+/// stream's runs whole (`tail_picks`'s `RUN_READ`, unbounded) held it 136 to 295 ms a read
+/// here, on free cores and busy ones, while the 99th percentile of the live feed stayed at
+/// 11 to 43 ms on free cores: a latency bound did not see it. Reading from where it is, the
+/// longest hold of any caller was 14 ms, on 4 busy cores.
+#[then(regex = r"^while it read, nothing held node (\d+)'s store for (\d+) milliseconds or more$")]
+pub async fn no_long_store_hold(w: &mut Mesh, node: usize, ms: u64) {
+    let m = scrape(w, node).await;
+    let held = r#"leader0_lock_hold_max_seconds{lock="store","#;
+    let holds: Vec<(&str, f64)> = (series_of(&m).into_iter())
+        .filter_map(|l| l.strip_prefix(held)?.rsplit_once(' '))
+        .map(|(by, s)| (by, s.parse().unwrap()))
+        .collect();
+    let long = (holds.iter()).filter(|h| h.1 * 1000.0 >= ms as f64);
+    assert_eq!(long.count(), 0, "the longest holds, in seconds: {holds:?}");
 }
 
 /// The promise of a failover: no append waits out its client's timeout at a node that does not
@@ -5047,6 +4708,33 @@ pub async fn thaw(w: &mut Mesh) {
     (0..w.n)
         .filter(|&i| w.is_up(i))
         .for_each(|i| signal(w, i, "CONT"));
+}
+
+/// Every node is sent a read of `stream`, a frozen one too, which takes it before anything else as it
+/// runs again: what each answers holds no batch of it.
+#[then(
+    regex = r#"^every node, read as the frozen nodes run again, holds no batch of stream "([\w/-]+)"$"#
+)]
+pub async fn read_as_thawed(w: &mut Mesh, stream: String) {
+    let mc = w.client();
+    let reads: Vec<_> = (0..w.n)
+        .map(|i| {
+            let (mc, stream) = (mc.clone(), stream.clone());
+            tokio::spawn(async move { tenant_read(&mc, i, &stream).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    thaw(w).await;
+    for (i, r) in reads.into_iter().enumerate() {
+        let held = r.await.unwrap();
+        // (a node that cannot say yet shows nothing either)
+        if let Ok(held) = held {
+            assert!(
+                held.is_empty(),
+                "node {i} serves {held:?} of {stream} after its delete was answered"
+            );
+        }
+    }
 }
 
 #[then(regex = r#"^node (\d+)'s log says "([^"]+)"$"#)]
@@ -5197,19 +4885,6 @@ pub async fn delete_through(mc: &MeshClient, i: usize, stream: &str) -> anyhow::
     }
 }
 
-#[when(regex = r"^within (\d+) seconds node (\d+) has copied (\d+) batches or more past a delete$")]
-pub async fn rewritten(w: &mut Mesh, secs: u64, i: usize, n: u64) {
-    let end = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let got = metric(w, i, "leader0_retention_copied_batches_total").await as u64;
-        if got >= n {
-            return;
-        }
-        assert!(Instant::now() < end, "{got} batches copied");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 #[when(regex = r#"^stream "([\w./-]+)" is deleted through node (\d+)$"#)]
 pub async fn delete_stream(w: &mut Mesh, stream: String, node: usize) {
     let invoked = clock();
@@ -5283,6 +4958,78 @@ pub async fn tenant_delete_unknown(w: &mut Mesh, tenant: String, stream: String)
     let c = Control::Delete { stream };
     let e = mc.unwrap().control(0, &c).await.unwrap_err();
     assert!(format!("{e:#}").contains("outcome unknown"), "{e:#}");
+}
+
+/// A reader asks more than one node and takes what any of them has: once a delete is answered,
+/// every node is read at once, none of them asked again (`CellDeleteAck`, crates/models).
+#[then(
+    regex = r"^(\d+) streams, each written with (\d+) copies and deleted through node (\d+), hold no batch on any node as their deletes are answered$"
+)]
+pub async fn deleted_at_once(w: &mut Mesh, k: usize, copies: u8, node: usize) {
+    for n in 0..k {
+        let stream = format!("gone-at-once-{node}-{n}");
+        let i = new_writer(w, 200, copies);
+        w.writers[i].stream = stream.clone();
+        w.append(i, 3).await;
+        delete_stream(w, stream.clone(), node).await;
+        let mc = w.client();
+        let reads = (0..w.n).map(|i| tenant_read(&mc, i, &stream));
+        for (i, held) in futures::future::join_all(reads)
+            .await
+            .into_iter()
+            .enumerate()
+        {
+            // (a node that cannot answer yet shows nothing either)
+            if let Ok(held) = held {
+                assert!(
+                    held.is_empty(),
+                    "node {i} serves {held:?} of {stream} after its delete was answered"
+                );
+            }
+        }
+    }
+}
+
+/// A node heard, its disk full: it takes no entry (rule `floor`), so applies less than the others.
+#[then(
+    regex = r"^node (\d+) is up, its write gate closed for its disk, and it applied less than node (\d+)$"
+)]
+pub async fn full_and_behind(w: &mut Mesh, i: usize, other: usize) {
+    let disk = |name: &str| format!("{name}{{resource=\"disk\"}}");
+    // (its metrics are served: it is up)
+    assert_eq!(metric(w, i, &disk("leader0_write_gate_closed")).await, 1);
+    let (full, at) = (
+        metric(w, i, "leader0_applied_entry").await,
+        metric(w, other, "leader0_applied_entry").await,
+    );
+    assert!(full < at, "node {i} applied {full}, node {other} {at}");
+}
+
+/// Each delete answered within `ms`, at its first ask (a client's timeout: an answer later than that
+/// is an outcome it does not know), while a node is heard and applies nothing (`CellDeleteQuiet`).
+#[then(
+    regex = r"^(\d+) streams, each written with (\d+) copies and deleted through node (\d+), are each answered within (\d+) ms$"
+)]
+pub async fn deleted_in_time(w: &mut Mesh, k: usize, copies: u8, node: usize, ms: u64) {
+    let mut mc =
+        Arc::into_inner(MeshClient::new(w.addrs.clone(), w.token.clone()).unwrap()).unwrap();
+    mc.rpc_timeout = Duration::from_millis(ms);
+    for n in 0..k {
+        let stream = format!("gone-in-time-{node}-{n}");
+        let i = new_writer(w, 200, copies);
+        w.writers[i].stream = stream.clone();
+        w.append(i, 3).await;
+        let c = Control::Delete {
+            stream: stream.clone(),
+        };
+        let at = Instant::now();
+        let r = mc.control(node, &c).await;
+        let took = at.elapsed();
+        assert!(
+            r.as_ref().is_ok_and(|r| r.deleted().is_some()),
+            "the delete of {stream} after {took:?}: {r:?}"
+        );
+    }
 }
 
 #[then(regex = r#"^within (\d+) seconds stream "([\w/-]+)" holds no batch on any node$"#)]
@@ -5416,9 +5163,6 @@ pub fn batch_of(w: &Mesh, stream: &str, seq: u64) -> (Bytes, u8) {
         epoch: ws.epoch,
     };
     let b = Batch::encode(&log, seq, &[(seq, &payload(&ws.name, seq, ws.size)[..])]).unwrap();
-    // (as `Mesh::append` wrote it: of format 2 by a writer begun beside nodes of the previous
-    // release)
-    let b = if ws.format_2 { format_2(&b) } else { b };
     (b, ws.copies)
 }
 
@@ -5428,6 +5172,21 @@ pub async fn send_one(w: &mut Mesh, stream: String, seq: u64, copies: u8) {
     w.writers[i].stream = stream.clone();
     let (b, copies) = batch_of(w, &stream, seq);
     w.client().append(0, &b, copies).await.unwrap();
+}
+
+/// A batch past a gap in its writer's log, which a node holds unanswered till the gap fills.
+#[when(
+    regex = r#"^the writer of stream "([\w/-]+)" sends its batch (\d+) with (\d+) cop(?:y|ies), and it is not acknowledged yet$"#
+)]
+pub async fn send_held(w: &mut Mesh, stream: String, seq: u64, copies: u8) {
+    // (the stream's writer, if a step before made one: the batch is past a gap in its log)
+    if !w.writers.iter().any(|x| x.stream == stream) {
+        let i = new_writer(w, 1000, copies);
+        w.writers[i].stream = stream.clone();
+    }
+    let (b, copies) = batch_of(w, &stream, seq);
+    let r = w.client().append(0, &b, copies).await;
+    assert!(r.is_err(), "acknowledged past a gap: {r:?}");
 }
 
 /// Batches of the writer's log that land after a later one of it (a late batch, a repair's).
@@ -5644,23 +5403,28 @@ pub fn plain(log: &str) -> String {
 /// The lines of the node's last start in its log.
 pub fn last_start(log: &str) -> Vec<&str> {
     let lines: Vec<&str> = log.lines().collect();
-    // (a start's first line of its recovery: the log's segments)
-    let first = |l: &&str| l.contains(" recovered ") && field(l, "phase") == Some("log segments");
-    let from = lines.iter().rposition(first).unwrap_or(0);
+    // (a start's first line of its recovery: a cell's snapshot, the one-node binary's log
+    // segments)
+    let first = |phase| {
+        let is = |l: &&str| l.contains(" recovered ") && field(l, "phase") == Some(phase);
+        lines.iter().rposition(is)
+    };
+    let from = first("snapshot").or_else(|| first("log segments"));
+    let from = from.unwrap_or(0);
     lines[from..].to_vec()
 }
 
-#[then(regex = r"^node (\d+)'s log says how far each phase of its recovery was$")]
-pub async fn recovery_logged(w: &mut Mesh, i: usize) {
+#[then(regex = r"^node (\d+)'s log says how far each phase of its recovery from its snapshot was$")]
+pub async fn cell_recovery_logged(w: &mut Mesh, i: usize) {
+    phases_logged(w, i, &["snapshot", "log segments", "log replay"]);
+}
+
+/// A line for each of `phases` once it is done, with what it took, and lines on the way, which
+/// are returned.
+fn phases_logged(w: &Mesh, i: usize, phases: &[&str]) -> Vec<String> {
     let log = plain(&w.node_log(i));
     let lines = last_start(&log);
-    // a line a phase once it is done, with what it took
-    for phase in [
-        "log segments",
-        "index replay",
-        "compacted replay",
-        "dedup window",
-    ] {
+    for &phase in phases {
         let done =
             (lines.iter()).find(|l| l.contains(" recovered ") && field(l, "phase") == Some(phase));
         let done = done.unwrap_or_else(|| panic!("no line of {phase:?} done:\n{log}"));
@@ -5668,9 +5432,10 @@ pub async fn recovery_logged(w: &mut Mesh, i: usize) {
         assert!(n("steps").is_some() && n("ms").is_some(), "{done}");
     }
     // and lines on the way: the phase, how far of how much, and how fast
-    let on_the_way: Vec<_> = lines
+    let on_the_way: Vec<String> = lines
         .iter()
         .filter(|l| l.contains(" recovering "))
+        .map(|l| l.to_string())
         .collect();
     assert!(!on_the_way.is_empty(), "no line on the way:\n{log}");
     for l in &on_the_way {
@@ -5679,16 +5444,7 @@ pub async fn recovery_logged(w: &mut Mesh, i: usize) {
         assert!(field(l, "phase").is_some() && n("per_s").is_some(), "{l}");
         assert!(done <= total, "{l}");
     }
-    // the dedup window's records are all of the log here (written within it): a line of
-    // that phase on the way says so
-    let held = w.status(i).await.unwrap().batches;
-    if let Some(l) = (on_the_way.iter()).find(|l| field(l, "phase") == Some("dedup window")) {
-        assert_eq!(field(l, "unit"), Some("records"), "{l}");
-        assert!(
-            field(l, "total").unwrap().parse::<u64>().unwrap() >= held,
-            "{l}"
-        );
-    }
+    on_the_way
 }
 
 #[when(regex = r"^node (\d+) is killed (\d+) times while it starts$")]
@@ -5703,21 +5459,25 @@ pub async fn killed_starting(w: &mut Mesh, i: usize, times: u32) {
     }
 }
 
-#[then(regex = r"^node (\d+)'s last start replayed the index of fewer than (\d+) records$")]
-pub async fn replayed_fewer(w: &mut Mesh, i: usize, n: u64) {
+#[then(regex = r"^node (\d+)'s last start applied fewer than (\d+) log entries past its snapshot$")]
+pub async fn applied_fewer(w: &mut Mesh, i: usize, n: u64) {
     let log = plain(&w.node_log(i));
-    let lines = last_start(&log);
-    let replay = |l: &&&str| l.contains(" recovered ") && field(l, "phase") == Some("index replay");
-    let line = lines
-        .iter()
-        .find(replay)
-        .unwrap_or_else(|| panic!("no index replay:\n{log}"));
-    let steps: u64 = field(line, "steps").unwrap().parse().unwrap();
+    let snapshot = recovered_steps(&log, "snapshot");
+    let replay = recovered_steps(&log, "log replay");
     let held = w.status(i).await.unwrap().batches;
     assert!(
-        steps < n && n < held,
-        "{steps} records replayed of {held}: {line}"
+        snapshot > 0 && replay < n && n < held,
+        "{replay} entries replayed past snapshot {snapshot}, of {held} batches:\n{log}"
     );
+}
+
+/// The steps the last start's `phase` took.
+fn recovered_steps(log: &str, phase: &str) -> u64 {
+    let lines = last_start(log);
+    let is = |l: &&&str| l.contains(" recovered ") && field(l, "phase") == Some(phase);
+    let line = lines.iter().find(is);
+    let line = line.unwrap_or_else(|| panic!("no {phase}:\n{log}"));
+    field(line, "steps").unwrap().parse().unwrap()
 }
 
 /// One probe of the node: the status and body, or None while nothing listens.
@@ -5772,6 +5532,11 @@ pub async fn probes_said(w: &mut Mesh, _i: usize) {
     // while it recovers: alive (a liveness probe leaves it be), not serving (no traffic yet),
     // and both say how far it is
     let recovering = |p: &(&str, u16, String)| p.2.starts_with("recovering");
+    // (a node that has its log then waits for a leader, and to have all of its cell's: no
+    // traffic yet either)
+    let not_yet = |p: &(&str, u16, String)| {
+        recovering(p) || p.2.starts_with("no leader") || p.2.starts_with("behind")
+    };
     let live: Vec<_> = (w.probed.iter()).filter(|p| p.0 == "/live").collect();
     let health: Vec<_> = (w.probed.iter()).filter(|p| p.0 == "/health").collect();
     assert!(
@@ -5784,7 +5549,7 @@ pub async fn probes_said(w: &mut Mesh, _i: usize) {
     );
     let unready: Vec<_> = health.iter().filter(|p| p.1 == 503).collect();
     assert!(
-        !unready.is_empty() && unready.iter().all(|p| recovering(p)),
+        unready.iter().any(|p| recovering(p)) && unready.iter().all(|p| not_yet(p)),
         "{all}"
     );
     assert!(
@@ -5818,9 +5583,8 @@ pub async fn scrape(w: &Mesh, node: usize) -> String {
     current_names(body)
 }
 
-/// A scrape with its series under this release's names: a node of an earlier release (the
-/// upgrade scenarios' previous release) may name each
-/// series by an older prefix, which its `_build_info` series gives.
+/// A scrape with its series under this release's names: another build may name each series by
+/// another prefix, which its `_build_info` series gives.
 pub fn current_names(body: String) -> String {
     let prefix = body.lines().find_map(|l| {
         let name = l.strip_prefix("# TYPE ").unwrap_or(l);
@@ -6125,121 +5889,6 @@ pub async fn tenant_appends_through(
     w.took = start.elapsed();
 }
 
-#[when(
-    regex = r#"^(\d+) writers append batches of (\d+) KiB under "([\w/]+)" through node (\d+) for (\d+) seconds, beside one writer of (\d+) bytes under "([\w/]+)"$"#
-)]
-#[allow(clippy::too_many_arguments)]
-pub async fn neighbours_append(
-    w: &mut Mesh,
-    many: u64,
-    kib: usize,
-    theirs: String,
-    node: usize,
-    secs: u64,
-    size: usize,
-    its: String,
-) {
-    // each appends back to back, one in flight, until the time is up: `secs` from when the
-    // many are under way (a loaded machine takes longer to get them going than to measure)
-    let end = Arc::new(std::sync::OnceLock::<Instant>::new());
-    let acks = Arc::new(AtomicU64::new(0));
-    let (counted, ends) = (acks.clone(), end.clone());
-    let writer = move |mc: Arc<MeshClient>, stream: String, size: usize| {
-        let (acks, end) = (counted.clone(), ends.clone());
-        async move {
-            let log = LogId {
-                stream,
-                writer: "w".into(),
-                epoch: 1,
-            };
-            let (bytes, mut waits) = (vec![7u8; size], vec![]);
-            for seq in 0.. {
-                let b = Batch::encode(&log, seq, &[(seq, &bytes[..])]).unwrap();
-                let (t, before) = (Instant::now(), acks.load(Ordering::Acquire));
-                (mc.append(node, &b, 1).await).unwrap_or_else(|e| panic!("{log:?} {seq}: {e}"));
-                // (and the others' acknowledgements meanwhile: its own is counted after)
-                waits.push((t.elapsed(), acks.load(Ordering::Acquire) - before));
-                acks.fetch_add(1, Ordering::Release);
-                if end.get().is_some_and(|&e| Instant::now() >= e) {
-                    break;
-                }
-            }
-            waits
-        }
-    };
-    // (each has a connection of its own, as the one has: what each waits for is the node, not
-    // the others' requests on the way there. Over one connection the many's 16 MiB queued on
-    // it, and their waits were that queue's whatever the node did: the check held with the
-    // node's turns off, and with them on missed by a hair under CI's load)
-    let big: Vec<_> = (0..many)
-        .map(|i| {
-            let own = MeshClient::new(w.addrs.clone(), w.token.clone()).unwrap();
-            tokio::spawn(writer(own, format!("{theirs}{i}"), kib << 10))
-        })
-        .collect();
-    // (the one has a thread of its own too)
-    let (addrs, token) = (w.addrs.clone(), w.token.clone());
-    let small = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            // the many are under way first: as many acknowledgements as there are of them
-            let deadline = Instant::now() + Duration::from_secs(60);
-            loop {
-                let n = acks.load(Ordering::Acquire);
-                if n >= many {
-                    break;
-                }
-                if Instant::now() > deadline {
-                    let _ = end.set(Instant::now()); // (the many stop: the step fails, not hangs)
-                    panic!("the many have {n} acknowledgements of {many} after 60 s");
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let _ = end.set(Instant::now() + Duration::from_secs(secs));
-            let alone = MeshClient::new(addrs, token).unwrap();
-            writer(alone, format!("{its}0"), size).await
-        })
-    });
-    let mut all = vec![];
-    for t in big {
-        all.extend(t.await.unwrap().into_iter().map(|w| w.0));
-    }
-    // (its panic again here, so the step says what it was, not `Any { .. }`)
-    let small = tokio::task::spawn_blocking(|| small.join())
-        .await
-        .unwrap()
-        .unwrap_or_else(|p| std::panic::resume_unwind(p));
-    let median = |mut v: Vec<Duration>| {
-        v.sort();
-        v[v.len() / 2]
-    };
-    let mut meanwhile: Vec<u64> = small.iter().map(|w| w.1).collect();
-    meanwhile.sort();
-    w.waits = (median(all), median(small.iter().map(|w| w.0).collect()));
-    w.meanwhile = (many, meanwhile[meanwhile.len() / 2]);
-}
-
-/// The one's appends do not wait for the many's backlog: while one of them waited (the median),
-/// fewer of the many's appends were acknowledged than the many are writers, each with one in
-/// flight. Counted, not timed: on a runner short of CPU every wait is longer, the one's most
-/// (its thread's turn), and a ratio of waits missed on CI with the turns on. On a disk
-/// (`@disk`): two loaded cores, 20 to 30 with the turns on, 254 to 2,730 with them off
-/// (`QUANTUM` = 2^40), the one behind the whole backlog and more.
-#[then(
-    regex = r#"^the writer under "[\w/]+" was acknowledged ahead of the backlog of the writers under "[\w/]+"$"#
-)]
-pub async fn ahead_of_the_backlog(w: &mut Mesh) {
-    let ((writers, meanwhile), (many, one)) = (w.meanwhile, w.waits);
-    assert!(
-        meanwhile < writers,
-        "{meanwhile} of the {writers} writers' appends acknowledged while the one waited \
-         (it waited {one:?}, they {many:?})"
-    );
-}
-
 #[then(regex = r"^that took at least (\d+) ms$")]
 pub async fn took_at_least(w: &mut Mesh, ms: u128) {
     assert!(w.took.as_millis() >= ms, "{:?}", w.took);
@@ -6257,16 +5906,31 @@ pub async fn token_counter(w: &Mesh, node: usize, what: &str, token: &str) -> u6
         .unwrap()
 }
 
+/// What the nodes' metrics count of a token's rate, summed over the nodes: the node that counts
+/// a wait or a refusal is the one that took the append, and a client's appends leave the node
+/// they were sent through for the leader once it kept them 50 ms (R21), and take one it refused
+/// to the next node. Read at node 0 alone, a loaded runner's appends that all went to
+/// node 1 counted no wait (CI, twice: `[(0, 0, 0), (1, 3412470, 0), (2, 0, 0)]` here, under
+/// load). The failure names each node's.
 #[then(
-    regex = r#"^node (\d+)'s metrics count appends under "([\w/*]+)" that (waited for|were refused for|neither waited for nor were refused for) (?:its|a) rate$"#
+    regex = r#"^the nodes' metrics count appends under "([\w/*]+)" that (waited for|were refused for|neither waited for nor were refused for) (?:its|a) rate$"#
 )]
-pub async fn rate_counters(w: &mut Mesh, node: usize, token: String, what: String) {
-    let waited = token_counter(w, node, "rate_wait_microseconds_total", &token).await;
-    let refused = token_counter(w, node, "over_rate_total", &token).await;
+pub async fn rate_counters(w: &mut Mesh, token: String, what: String) {
+    let mut each = vec![];
+    for i in 0..w.n {
+        let waited = token_counter(w, i, "rate_wait_microseconds_total", &token).await;
+        each.push((
+            i,
+            waited,
+            token_counter(w, i, "over_rate_total", &token).await,
+        ));
+    }
+    let (waited, refused) = (each.iter()).fold((0, 0), |(a, b), &(_, w, r)| (a + w, b + r));
+    let each = format!("(node, waited µs, refused): {each:?}");
     match what.as_str() {
-        "waited for" => assert!(waited > 0),
-        "were refused for" => assert!(refused > 0),
-        _ => assert_eq!((waited, refused), (0, 0)),
+        "waited for" => assert!(waited > 0, "{each}"),
+        "were refused for" => assert!(refused > 0, "{each}"),
+        _ => assert_eq!((waited, refused), (0, 0), "{each}"),
     }
 }
 
@@ -6407,8 +6071,9 @@ pub async fn sdk_sends(w: &mut Mesh, sizes: String, stream: String, zstd: String
 
 /// Sent to that node alone, as a producer's that failed over there is.
 #[when(
-    regex = r#"^a chunked producer of writer "(\w+)" sends an event of (\d+) KiB with dedup id "(\w+)" to stream "([\w/-]+)" through its (first|second) node$"#
+    regex = r#"^a chunked producer of writer "(\w+)" sends an event of (\d+) KiB with dedup id "(\w+)" to stream "([\w/-]+)" through (?:its (first|second) node|node (\d+))$"#
 )]
+#[allow(clippy::too_many_arguments)] // (its words)
 pub async fn chunked_through(
     w: &mut Mesh,
     writer: String,
@@ -6416,8 +6081,12 @@ pub async fn chunked_through(
     id: String,
     stream: String,
     k: String,
+    n: String,
 ) {
-    let node = its_node(w, &stream, &k).await;
+    let node = match n.parse() {
+        Ok(i) => i,
+        Err(_) => its_node(w, &stream, &k).await,
+    };
     let client = leader0_client::Client::connect(&[w.addrs[node].to_string()], &w.token).unwrap();
     let mut p = client.producer(&stream, &writer);
     p.set_chunked(true);
@@ -6428,7 +6097,7 @@ pub async fn chunked_through(
 /// One consumer, then another that goes on from the first's cursor after its first event: the
 /// event of `chunked_through` whole, once, and its other copy skipped, by each.
 #[then(
-    regex = r#"^a chunked consumer of stream "([\w/-]+)" delivers the event of (\d+) KiB once and skips its other copy, and so does one restarted after it$"#
+    regex = r#"^a chunked consumer of stream "([\w/-]+)" delivers the event of (\d+) KiB once, and so does one restarted after it$"#
 )]
 pub async fn chunked_once(w: &mut Mesh, stream: String, kib: usize) {
     for restarted in [false, true] {
@@ -6451,7 +6120,7 @@ pub async fn chunked_once(w: &mut Mesh, stream: String, kib: usize) {
         }
         assert_eq!(
             (got.len(), c.duplicates_skipped()),
-            (1, 1),
+            (1, 0),
             "restarted: {restarted}"
         );
         assert!(
@@ -6474,18 +6143,12 @@ pub async fn chunked_begins_inside(w: &mut Mesh, group: String, writer: String, 
     assert!(chunked_resumes(w, &stream, &group, &end).await.is_empty());
 }
 
-/// Another process of `group`, twice: the first delivers what the group has yet to have.
+/// Another process of `group`: it began inside the event, and no other copy of it was stored.
 #[then(
-    regex = r#"^a chunked consumer of reader group "(\w+)" restarted on stream "([\w/-]+)" delivers the event of (\d+) KiB, and one restarted after it nothing$"#
+    regex = r#"^a chunked consumer of reader group "(\w+)" restarted on stream "([\w/-]+)" delivers nothing$"#
 )]
-pub async fn chunked_other_copy(w: &mut Mesh, group: String, stream: String, kib: usize) {
+pub async fn chunked_past_it(w: &mut Mesh, group: String, stream: String) {
     let end = sdk(w).end(&stream).await.unwrap();
-    let got = chunked_resumes(w, &stream, &group, &end).await;
-    assert_eq!(got.len(), 1);
-    assert!(
-        got[0].payload[..] == large_event(0, kib << 10)[..],
-        "not the event sent"
-    );
     assert!(chunked_resumes(w, &stream, &group, &end).await.is_empty());
 }
 
@@ -6587,30 +6250,42 @@ pub fn sdk_of(w: &Mesh, tenant: &str) -> leader0_client::Client {
     }
 }
 
+/// `w.took` is the longest that a batch waited for its acknowledgement.
+#[when(
+    regex = r"^(\d+) SDK producers start, each of a client and a stream of its own, and send (\d+) batches one after another$"
+)]
+pub async fn producers_start(w: &mut Mesh, producers: usize, batches: u64) {
+    let mut all = tokio::task::JoinSet::new();
+    for i in 0..producers {
+        let mut p = sdk(w).producer(&format!("starts/{i}"), "p");
+        all.spawn(async move {
+            let mut longest = Duration::ZERO;
+            for k in 0..batches {
+                let t = Instant::now();
+                p.send(k, b"", b"x");
+                p.sync().await.unwrap();
+                longest = longest.max(t.elapsed());
+            }
+            longest
+        });
+    }
+    w.took = all.join_all().await.into_iter().max().unwrap();
+}
+
+#[then(regex = r"^each of their batches was acknowledged within (\d+) milliseconds$")]
+pub async fn batches_took(w: &mut Mesh, ms: u64) {
+    assert!(
+        w.took <= Duration::from_millis(ms),
+        "the longest wait: {:?}",
+        w.took
+    );
+}
+
 #[when(regex = r#"^the SDK(?: of tenant "(\w+)")? puts key (\d+) = (\d+) to stream "([\w/-]+)"$"#)]
 pub async fn sdk_puts(w: &mut Mesh, tenant: String, k: u8, v: u8, stream: String) {
     let mut p = sdk_of(w, &tenant).producer(&stream, "sdk-putter");
     p.put(1, &[k], &[v]);
     p.sync().await.unwrap();
-}
-
-#[then(regex = r#"^the SDK is refused a put of key (\d+) = (\d+) to stream "([\w/-]+)"$"#)]
-pub async fn sdk_put_refused(w: &mut Mesh, k: u8, v: u8, stream: String) {
-    let mut p = sdk(w).producer(&stream, "sdk-putter-2");
-    p.put(1, &[k], &[v]);
-    assert!(p.sync().await.is_err(), "key {k} = {v} was taken");
-}
-
-#[then(
-    regex = r#"^asking node (\d+) for the newest values of stream "([\w/-]+)" is answered "([^"]+)"$"#
-)]
-pub async fn latest_answered(w: &mut Mesh, i: usize, stream: String, said: String) {
-    let e = w
-        .client()
-        .control(i, &Control::Latest { stream })
-        .await
-        .unwrap_err();
-    assert!(format!("{e:#}").contains(&said), "{e:#}");
 }
 
 #[then(
@@ -6629,42 +6304,6 @@ pub async fn sdk_newest(w: &mut Mesh, tenant: String, stream: String, want: Stri
         .map(|(k, v)| (k, v.to_vec()))
         .collect();
     assert_eq!(got, want);
-}
-
-/// While the stream's nodes have not settled.
-#[then(
-    regex = r#"^the SDK is told neither the newest values nor the end of stream "([\w/-]+)", as its nodes have not settled$"#
-)]
-pub async fn sdk_no_newest(w: &mut Mesh, stream: String) {
-    let sdk = sdk(w);
-    let said = [
-        sdk.latest(&stream).await.map(|v| v.len()),
-        sdk.end(&stream).await.map(|v| v.len()),
-    ];
-    for r in said {
-        let e = r.expect_err("an answer of nodes that have not settled");
-        // (the last node asked: one of the stream's, or one it has left)
-        let e = format!("{e:#}");
-        assert!(
-            e.contains("last settled") || e.contains("does not hold"),
-            "{e}"
-        );
-    }
-}
-
-#[then(
-    regex = r#"^within (\d+) seconds the SDK is told the newest values and the end of stream "([\w/-]+)" again$"#
-)]
-pub async fn sdk_newest_again(w: &mut Mesh, secs: u64, stream: String) {
-    let (sdk, until) = (sdk(w), Instant::now() + Duration::from_secs(secs));
-    loop {
-        let said = (sdk.latest(&stream).await, sdk.end(&stream).await);
-        if said.0.is_ok() && said.1.is_ok() {
-            return;
-        }
-        assert!(Instant::now() < until, "{said:?}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 }
 
 /// Every event a chunked reader gets from `cursor` on, and where it then stands.
@@ -7111,6 +6750,51 @@ pub async fn gateway(w: &mut Mesh, tenant: String, prefix: String) {
     w.tenants.insert(tenant, Arc::new(t));
 }
 
+/// Two Community gateways' HTTP doors before the nodes, each with `tenant`'s token for
+/// `prefix`, forwarding the token a tenant presents to the nodes (`forward_tokens`), as an
+/// operator writes their configs.
+#[given(
+    regex = r#"^two gateways before the nodes, each forwarding the token tenant "(\w+)" presents for "([\w/]+)"$"#
+)]
+pub async fn forwarding_gateways(w: &mut Mesh, tenant: String, prefix: String) {
+    w.community_gateway = true;
+    for (i, name) in ["gateway", "gateway-2"].into_iter().enumerate() {
+        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+        let cfg = serde_json::json!({
+            "listen_http": format!("127.0.0.1:{port}"),
+            "nodes": w.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "node_token": w.token,
+            "forward_tokens": true,
+            "tokens": [{"token": format!("tok-{tenant}"), "prefixes": [prefix]}],
+        });
+        let file = w.root().join(format!("{name}.json"));
+        std::fs::write(&file, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        if i == 0 {
+            w.http_port = Some(port);
+            w.start_gateway().await;
+            continue;
+        }
+        let log = std::fs::File::create(w.root().join(format!("{name}.log"))).unwrap();
+        let child = Command::new(community_gateway_bin())
+            .arg("--config")
+            .arg(file)
+            .env("RUST_LOG", "warn")
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .expect("spawn the second gateway");
+        w.more_gateways.push((child, port));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "the second gateway is not up");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 #[then(regex = r#"^the gateway's log warns that token prefix "([^"]+)" reaches past its name$"#)]
 pub async fn gateway_warns_prefix(w: &mut Mesh, prefix: String) {
     let log = std::fs::read_to_string(w.root().join("gateway.log")).unwrap();
@@ -7126,8 +6810,6 @@ pub async fn post_through_both(w: &mut Mesh, tenant: String, secs: u64) {
         .chain(w.more_gateways.iter().map(|g| g.1))
         .collect();
     assert_eq!(ports.len(), 2);
-    let file = w.root().join("event.bin");
-    std::fs::write(&file, vec![7u8; 1024]).unwrap();
     let end = Instant::now() + Duration::from_secs(secs);
     let acked = Arc::new(std::sync::atomic::AtomicU64::new(0));
     // four clients a gateway, each posting back to back to a stream of its own
@@ -7135,11 +6817,16 @@ pub async fn post_through_both(w: &mut Mesh, tenant: String, secs: u64) {
         (ports.iter().enumerate()).flat_map(|(g, port)| (0..4).map(move |c| (g, c, *port)));
     let threads: Vec<_> = posting
         .map(|(g, c, port)| {
+            let file = w.root().join(format!("event-{g}-{c}.bin"));
             let (acked, data) = (acked.clone(), format!("@{}", file.display()));
             let auth = format!("Authorization: Bearer tok-{tenant}");
             let url = format!("http://127.0.0.1:{port}/v1/streams/{tenant}/g{g}-c{c}/events");
             std::thread::spawn(move || {
                 while Instant::now() < end {
+                    // (bytes of its own each, which do not compress: a node counts a token's
+                    // rate in the bytes it stores)
+                    let event: Vec<u8> = (0..1024).map(|_| rand::random::<u8>()).collect();
+                    std::fs::write(&file, event).unwrap();
                     let out = Command::new("curl")
                         .args(["-sS", "-o", "/dev/null", "-w", "%{http_code}"])
                         .args(["--max-time", "10", "-H", &auth, "-X", "POST"])
@@ -7172,19 +6859,28 @@ pub async fn tenant_appends_through_two(
     let mc = w.tenants[&tenant].clone();
     let end = Instant::now() + Duration::from_secs(secs);
     let acked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    w.append_error = Arc::default();
+    let last = w.append_error.clone();
     // four writers a node, each appending back to back to a stream of its own; one refused
     // for the rate is retried by the client, on the node it names
     let writers = [a, b].into_iter().flat_map(|n| (0..4).map(move |c| (n, c)));
     let tasks: Vec<_> = writers
         .map(|(node, c)| {
             let (mc, acked, stream) = (mc.clone(), acked.clone(), format!("{tenant}/n{node}-{c}"));
+            let last = last.clone();
             tokio::spawn(async move {
                 let mut seq = 0;
                 while Instant::now() < end {
                     let b = tenant_batch(&stream, seq, 1000);
-                    if mc.append(node, &b, 2).await.is_ok() {
-                        acked.fetch_add(1000, Ordering::Relaxed);
-                        seq += 1;
+                    match mc.append(node, &b, 2).await {
+                        Ok(_) => {
+                            acked.fetch_add(1000, Ordering::Relaxed);
+                            seq += 1;
+                        }
+                        Err(e) => {
+                            *last.lock().unwrap() =
+                                format!("{stream} at {seq} through node {node}: {e:#}")
+                        }
                     }
                 }
             })
@@ -7208,10 +6904,20 @@ pub async fn held_to_one_rate(w: &mut Mesh, kib: u64) {
         bytes <= most,
         "{bytes} bytes in {secs} s at {rate} a second"
     );
-    assert!(
-        bytes >= rate * secs / 2,
-        "{bytes} bytes in {secs} s at {rate} a second"
-    );
+    if bytes < rate * secs / 2 {
+        // (what the writers last heard, and what each node said: a short count alone does not
+        // say whether the rate or the cluster held the tenant back)
+        let last = w.append_error.lock().unwrap().clone();
+        let logs: String = (0..w.n)
+            .map(|i| {
+                format!(
+                    "--- node {i} log (tail) ---\n{}\n",
+                    tail(&w.node_log(i), 60)
+                )
+            })
+            .collect();
+        panic!("{bytes} bytes in {secs} s at {rate} a second; last append error: {last}\n{logs}");
+    }
 }
 
 #[when(
@@ -8027,38 +7733,8 @@ impl Mesh {
     }
 }
 
-#[then(regex = r#"^stream "([\w/*-]+)" is stored on exactly (\d+) nodes$"#)]
-pub async fn stored_on(w: &mut Mesh, stream: String, n: usize) {
-    let ws = w.writers.iter().find(|x| x.stream == stream).unwrap();
-    let seqs: Vec<u64> = (0..ws.acked).collect();
-    let mut held = vec![];
-    // (of the nodes that are up: a node killed for good holds what it held)
-    let up: Vec<usize> = (0..w.n).filter(|&i| w.is_up(i)).collect();
-    for &i in &up {
-        held.push(w.fetch(i, ws, &seqs).await.len() as u64);
-    }
-    // every batch on each of its nodes, and nothing of it on the others
-    let on = held.iter().filter(|&&h| h == ws.acked).count();
-    let off = held.iter().filter(|&&h| h == 0).count();
-    assert_eq!(
-        (on, off),
-        (n, up.len() - n),
-        "batches of {stream} by node: {held:?}"
-    );
-}
-
-#[when(regex = r#"^a node that (stores|does not store) stream "([\w/*-]+)" is killed$"#)]
-pub async fn kill_one_of(w: &mut Mesh, which: String, stream: String) {
-    let i = match which.as_str() {
-        "stores" => w.storing(&stream).await[0],
-        _ => w.not_storing(&stream).await,
-    };
-    w.kill(i);
-    w.killed = Some(i);
-}
-
 #[when(
-    regex = r#"^the operator (sets|removes) "(\w+)"(?: to (\d+|false))? (?:in|from) node (\d+)'s config$"#
+    regex = r#"^the operator (sets|removes) "(\w+)"(?: to (\d+|true|false))? (?:in|from) node (\d+)'s config$"#
 )]
 pub async fn set_flag(w: &mut Mesh, how: String, field: String, to: String, i: usize) {
     let p = w.root().join(format!("node-{i}.json"));
@@ -8070,39 +7746,6 @@ pub async fn set_flag(w: &mut Mesh, how: String, field: String, to: String, i: u
         _ => drop(v.as_object_mut().unwrap().remove(&field)),
     }
     std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-}
-
-/// One node at a time, each back with a leader before the next goes: a voter wiped or down with
-/// another would be two of three.
-#[when(regex = r#"^the nodes are restarted one by one with "(\w+)" (set to \d+|on|removed)$"#)]
-pub async fn rolling_setting(w: &mut Mesh, field: String, to: String) {
-    for i in (0..w.n).filter(|&i| w.is_up(i)).collect::<Vec<_>>() {
-        w.kill(i);
-        let (p, mut v) = node_config(w, i);
-        match to.strip_prefix("set to ") {
-            Some(n) => v[&field] = n.parse::<u64>().unwrap().into(),
-            None if to == "on" => v[&field] = true.into(),
-            None => drop(v.as_object_mut().unwrap().remove(&field)),
-        }
-        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-        w.start(i);
-        w.wait_ready(i).await;
-        control_confirmed(w, 60).await;
-    }
-}
-
-#[then(
-    regex = r"^the operator forcing the list of all \d+ nodes is refused, as nodes ([\d, and]+) give lists through the log and nodes ([\d, and]+) do not$"
-)]
-pub async fn place_two_modes(w: &mut Mesh, on: String, off: String) {
-    let (ok, said, err) = try_place(w, members(w, 0..w.n), true);
-    assert!(!ok, "{said}");
-    let named = format!(
-        "nodes {:?} give lists through the control plane's log (place_through_log) and nodes {:?} do not",
-        ids(&on),
-        ids(&off)
-    );
-    assert!(err.contains(&named), "{err}");
 }
 
 #[when(regex = r#"^the tenant "(\w+)" follows (\d+) streams under "([\w/-]+)" with one feed$"#)]
@@ -8218,8 +7861,10 @@ pub async fn gapped_writer(w: &mut Mesh, stream: String, n: u64) {
     let c = w.client();
     c.append(0, &batch("gapped", 0), 1).await.unwrap();
     for seq in 2..2 + n {
-        c.append(0, &batch("gapped", seq), 1).await.unwrap();
-        c.append(0, &batch("other", seq), 1).await.unwrap();
+        // (a batch past a gap is answered once the gap is filled, which this one never is)
+        let past = batch("gapped", seq);
+        let _ = tokio::time::timeout(Duration::from_millis(500), c.append(0, &past, 1)).await;
+        c.append(0, &batch("other", seq - 2), 1).await.unwrap();
     }
 }
 
@@ -8269,77 +7914,6 @@ pub async fn start_killed(w: &mut Mesh) {
     w.wait_ready(i).await;
 }
 
-#[then(
-    regex = r#"^a cursor reads every batch of stream "([\w/*-]+)" through a node that does not store it$"#
-)]
-pub async fn cursor_reads_through(w: &mut Mesh, stream: String) {
-    let i = w.not_storing(&stream).await;
-    let ws = w.writers.iter().find(|x| x.stream == stream).unwrap();
-    // one of the stream's nodes is down: the node asked passes the read to another, and what
-    // it answers with was acknowledged on two of them
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let got = tenant_read(&w.client(), i, &stream).await;
-        if got.as_ref().is_ok_and(|g| g.len() as u64 == ws.acked) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "node {i}: {got:?} of {}",
-            ws.acked
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
-#[then(
-    regex = r#"^the metrics of a node that does not store stream "([\w/*-]+)" count the requests it passed on$"#
-)]
-pub async fn counts_forwarded(w: &mut Mesh, stream: String) {
-    let i = w.not_storing(&stream).await;
-    let m = scrape(w, i).await;
-    let line = (series_of(&m).into_iter()).find(|l| l.starts_with("leader0_forwarded_total "));
-    let n: u64 = line
-        .and_then(|l| l.rsplit(' ').next()?.parse().ok())
-        .unwrap_or(0);
-    assert!(n > 0, "node {i}:\n{m}");
-}
-
-#[when(regex = r#"^the SDK sends (\d+) events to stream "([\w/-]+)" and reads them back$"#)]
-pub async fn sdk_round_trip(w: &mut Mesh, n: u64, stream: String) {
-    let client = sdk(w);
-    let mut p = client.producer(&stream, "sdk-writer");
-    for i in 0..n {
-        p.send(i, format!("event-{i}").as_bytes(), b"x");
-        if i % 8 == 7 {
-            p.flush().await.unwrap();
-        }
-    }
-    p.sync().await.unwrap();
-    let mut c = client.consumer_at(&stream, Default::default());
-    let mut got = 0;
-    loop {
-        let evs = c.poll(1 << 20).await.unwrap();
-        if evs.is_empty() {
-            break;
-        }
-        got += evs.len() as u64;
-    }
-    assert_eq!(got, n, "events of {stream} read back");
-    assert_eq!(client.end(&stream).await.unwrap().values().sum::<u64>(), n);
-}
-
-#[then(regex = r"^no node's metrics count a spare segment written with zeros$")]
-pub async fn no_spare_zeroed(w: &mut Mesh) {
-    for i in 0..w.n {
-        assert_eq!(
-            metric(w, i, "leader0_spares_zeroed_total").await,
-            0,
-            "node {i}"
-        );
-    }
-}
-
 #[then(regex = r"^node (\d+)'s metrics count spare segments written with zeros$")]
 pub async fn spares_zeroed(w: &mut Mesh, i: usize) {
     let t = Instant::now();
@@ -8353,52 +7927,6 @@ pub async fn spares_zeroed(w: &mut Mesh, i: usize) {
     }
 }
 
-#[then(regex = r"^no node's metrics count a request passed on$")]
-pub async fn none_forwarded(w: &mut Mesh) {
-    for i in 0..w.n {
-        assert_eq!(metric(w, i, "leader0_forwarded_total").await, 0, "node {i}");
-    }
-}
-
-#[then(
-    regex = r#"^the end of stream "([\w/*-]+)" is every acknowledged batch for an SDK client that was given only the nodes that do not store it$"#
-)]
-pub async fn end_through_others(w: &mut Mesh, stream: String) {
-    let on = w.storing(&stream).await;
-    let given: Vec<String> = (0..w.n)
-        .filter(|i| !on.contains(i))
-        .map(|i| w.addrs[i].to_string())
-        .collect();
-    assert_eq!(given.len(), w.n - 3, "{stream} is on {on:?}");
-    let ws = w.writers.iter().find(|x| x.stream == stream).unwrap();
-    let client = leader0_client::Client::connect(&given, &w.token).unwrap();
-    let end = client.end(&stream).await.unwrap();
-    assert_eq!(end.values().sum::<u64>(), ws.acked, "{end:?}");
-}
-
-#[when(regex = r#"^stream "([\w/*-]+)" is deleted through a node that does not store it$"#)]
-pub async fn delete_through_another(w: &mut Mesh, stream: String) {
-    let i = w.not_storing(&stream).await;
-    let floor = delete_through(&w.client(), i, &stream).await.unwrap();
-    w.floors.insert(stream, floor);
-}
-
-#[then(
-    regex = r#"^a feed of stream "([\w/*-]+)" opened on a node that does not store it carries every batch, and the next one appended$"#
-)]
-pub async fn feed_through(w: &mut Mesh, stream: String) {
-    let i = w.not_storing(&stream).await;
-    let mut sub = w.client().tail(i, &stream, vec![]).await.unwrap();
-    let wi = w.writers.iter().position(|x| x.stream == stream).unwrap();
-    let before = w.writers[wi].acked;
-    w.append(wi, 1).await;
-    for seq in 0..=before {
-        let next = tokio::time::timeout(Duration::from_secs(20), sub.next()).await;
-        let b = next.unwrap_or_else(|_| panic!("the feed is late at batch {seq}"));
-        assert_eq!(b.unwrap().unwrap().id.first_seq, seq, "node {i}");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Moves: the list of nodes changes
 
@@ -8406,55 +7934,6 @@ pub async fn feed_through(w: &mut Mesh, stream: String) {
 pub fn members(w: &Mesh, ids: impl Iterator<Item = usize>) -> serde_json::Value {
     let member = |i: usize| serde_json::json!({ "id": i, "domain": format!("domain-{i}"), "addr": w.addrs[i].to_string() });
     ids.map(member).collect()
-}
-
-#[when(regex = r"^(\d+) nodes? (?:is|are) added to the cluster$")]
-pub async fn add_nodes(w: &mut Mesh, k: usize) {
-    let (n, base) = (w.n, w.metrics_port - w.n.max(5) as u16);
-    w.began = n;
-    let root = w.root().to_path_buf();
-    let read = |f: &str| -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(root.join(f)).unwrap()).unwrap()
-    };
-    for i in n..n + k {
-        w.addrs.push(
-            format!("tcp://127.0.0.1:{}", base + i as u16)
-                .parse()
-                .unwrap(),
-        );
-    }
-    for i in n..n + k {
-        // as an operator writes it: a node's config, with the other nodes as its peers
-        let mut v = read("node-0.json");
-        v["id"] = i.into();
-        v["domain"] = format!("domain-{i}").into();
-        v["data_dir"] = root.join(format!("n{i}")).to_str().unwrap().into();
-        v["listen_tcp"] = format!("127.0.0.1:{}", base + i as u16).into();
-        v["listen_metrics"] = format!("127.0.0.1:{}", base + 5 + i as u16).into();
-        v["peers"] = members(w, (0..n + k).filter(|&j| j != i));
-        let file = root.join(format!("node-{i}.json"));
-        std::fs::write(file, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-    }
-    // clients are told of the new nodes too
-    let mut cf = read("cluster.json");
-    cf["nodes"] = w.addrs.iter().map(|a| a.to_string()).collect();
-    std::fs::write(
-        root.join("cluster.json"),
-        serde_json::to_vec_pretty(&cf).unwrap(),
-    )
-    .unwrap();
-    let mc = MeshClient::new(w.addrs.clone(), w.token.clone()).unwrap();
-    let mut mc = Arc::into_inner(mc).unwrap();
-    (mc.rpc_timeout, mc.append_deadline) = (Duration::from_millis(1500), Duration::from_secs(60));
-    w.client = Some(Arc::new(mc));
-    w.n = n + k;
-    w.procs.lock().unwrap().extend((0..k).map(|_| None));
-    for i in n..n + k {
-        w.start(i);
-    }
-    for i in n..n + k {
-        w.wait_ready(i).await;
-    }
 }
 
 /// Runs `leader0-node place` with `list` as its `--nodes` file: what it printed.
@@ -8482,86 +7961,6 @@ pub async fn place(w: &mut Mesh, all: String, without: String, copies: String, c
         said.contains(&format!("with {0} of {0} nodes", w.n)),
         "{said}"
     );
-}
-
-/// Each node's own key, as an operator makes it (`node-key`) and writes it in its config, and the
-/// list of every node with their public halves.
-#[when(regex = r"^the operator gives each node a key, and every node the list with their keys$")]
-pub async fn keys_given(w: &mut Mesh) {
-    for i in 0..w.n {
-        let out = std::process::Command::new(node_bin())
-            .arg("node-key")
-            .output();
-        let out = out.unwrap();
-        assert!(out.status.success(), "{out:?}");
-        let made: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        w.node_keys.push(made["public"].as_str().unwrap().into());
-        w.kill(i);
-        let p = w.root().join(format!("node-{i}.json"));
-        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        v["node_key"] = made["node_key"].clone();
-        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-        w.start(i);
-        w.wait_ready(i).await;
-    }
-    place_keys(w, None);
-}
-
-fn place_keys(w: &Mesh, without: Option<usize>) {
-    let keys = (0..w.n).filter(|&i| Some(i) != without);
-    let keys: serde_json::Map<_, _> = keys
-        .map(|i| (i.to_string(), w.node_keys[i].clone().into()))
-        .collect();
-    let list = serde_json::json!({ "nodes": members(w, 0..w.n), "target_copies": 3, "keys": keys });
-    let said = match without {
-        None => run_place(w, list),
-        // (it stays in the list, which the other nodes would refuse it by: the operator must mean it)
-        Some(i) => {
-            let (ok, said, err) = try_place(w, list.clone(), false);
-            assert!(!ok, "{said}");
-            let named = err.contains(&format!("no key of nodes [{i}]"));
-            assert!(named && err.contains("--force"), "{err}");
-            let (ok, said, err) = try_place(w, list, true);
-            assert!(ok, "{said}{err}");
-            said
-        }
-    };
-    assert!(
-        said.contains(&format!("with {0} of {0} nodes", w.n)),
-        "{said}"
-    );
-}
-
-#[when(regex = r"^the operator gives every node the list without node (\d+)'s key, by force$")]
-pub async fn key_revoked(w: &mut Mesh, i: usize) {
-    place_keys(w, Some(i));
-}
-
-#[then(
-    regex = r"^within (\d+) seconds an append through node (\d+) that asks for (\d+) copies is not acknowledged$"
-)]
-pub async fn append_alone(w: &mut Mesh, secs: u64, i: usize, copies: u8) {
-    let end = Instant::now() + Duration::from_secs(secs);
-    for epoch in 1.. {
-        let log = LogId {
-            stream: "refused".into(),
-            writer: "w".into(),
-            epoch,
-        };
-        let b = Batch::encode_keyed(&log, 0, &[(1, b"", b"x")]).unwrap();
-        let f = one_node_client(w)
-            .call(i, Kind::Append, encode_append(copies, &b))
-            .await;
-        let ack = f.map(|f| leader0_wire::proto::parse_frame_ack(&f).unwrap());
-        if !ack.is_ok_and(|a| a.is_success()) {
-            return;
-        }
-        assert!(
-            Instant::now() < end,
-            "node {i}'s peers still take its batches"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 /// A list of every node that makes a class of streams owned (`Rules::owned`, scheme 2), as an
@@ -8610,131 +8009,6 @@ pub async fn looked_within(w: &mut Mesh, node: usize, secs: u64) {
     }
 }
 
-/// A node added with a config whose list its peers do not go by says nothing more of no stream
-/// (Placement rule `config_agree`, `MC_move_join`): a cursor from each stream's start reads
-/// the stream's batches (passed on) or is told the node is behind, never that it holds nothing
-/// more; and it is behind on at least one, a stream its config's list places on it.
-#[then(
-    regex = r#"^node (\d+) says it is behind on, or reads, each of the streams ([\w", -]+), and holds nothing more of none$"#
-)]
-pub async fn added_says_behind(w: &mut Mesh, node: usize, streams: String) {
-    let mc = w.client.clone().unwrap();
-    let mut behind = 0;
-    for s in streams.split([',', ' ']).filter(|s| s.starts_with('"')) {
-        let stream = s.trim_matches('"');
-        let req = Control::ReadCursor {
-            stream: stream.into(),
-            cursor: vec![],
-            max_bytes: 1 << 20,
-            times: false,
-        };
-        let body = Bytes::from(serde_json::to_vec(&req).unwrap());
-        match mc.call(node, Kind::Control, body).await {
-            Err(e) if format!("{e:#}").contains("says nothing more") => behind += 1,
-            Err(e) => panic!("node {node}, stream {stream:?}: {e:#}"),
-            Ok(f) => assert!(
-                f.kind == Kind::Batches && !f.body.is_empty(),
-                "node {node} says it holds nothing more of stream {stream:?}"
-            ),
-        }
-    }
-    assert!(behind > 0, "node {node} is behind on none of {streams}");
-}
-
-/// A list of the nodes named: those it leaves out hand their streams to them.
-#[when(regex = r"^the operator gives every node the list of nodes ([\d, and]+)$")]
-pub async fn place_ids(w: &mut Mesh, which: String) {
-    let t = Instant::now();
-    let said = run_place(w, members(w, ids(&which).into_iter()));
-    println!("the list of nodes {which} was given in {:?}", t.elapsed());
-    assert!(
-        said.contains(&format!("with {0} of {0} nodes", w.n)),
-        "{said}"
-    );
-}
-
-/// A consumer from the stream's start while it moves: polls till a poll says it is caught up
-/// (an answer of "behind" is polled again), and has then delivered every acknowledged batch
-/// (Placement `EndCoversAckedMoved`: a node new to the stream, one passing the read on, one not
-/// yet settled, never makes it caught up short).
-#[then(
-    regex = r#"^a consumer of stream "([\w/-]+)" reading while the cluster settles is caught up only once it delivered every acknowledged batch$"#
-)]
-pub async fn consumer_while_settling(w: &mut Mesh, stream: String) {
-    let want: u64 = (w.writers.iter().filter(|x| x.stream == stream))
-        .map(|x| x.acked)
-        .sum();
-    let r = sdk(w).consumer_at(&stream, Default::default());
-    delivers_all(r, want).await;
-}
-
-/// A consumer open while what follows happens.
-#[when(regex = r#"^a consumer of stream "([\w/-]+)" reads its first event$"#)]
-pub async fn consumer_reads_first(w: &mut Mesh, stream: String) {
-    let mut r = sdk(w).consumer_at(&stream, Default::default());
-    assert_eq!(r.poll(1 << 20).await.unwrap().len(), 1);
-    w.reading = Some((stream, r));
-}
-
-#[then("that consumer is caught up only once it delivered every acknowledged batch")]
-pub async fn consumer_reads_all(w: &mut Mesh) {
-    let (stream, r) = w.reading.take().unwrap();
-    let want = (w.writers.iter().filter(|x| x.stream == stream)).map(|x| x.acked);
-    delivers_all(r, want.sum::<u64>() - 1).await;
-}
-
-/// `r`, polled till a poll says it is caught up, has then delivered `want` events.
-async fn delivers_all(mut r: leader0_client::Consumer, want: u64) {
-    let (mut got, deadline) = (0u64, Instant::now() + Duration::from_secs(120));
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "{got} of {want} delivered, and never caught up"
-        );
-        match r.poll(1 << 20).await {
-            Ok(evs) if evs.is_empty() => break,
-            Ok(evs) => got += evs.len() as u64,
-            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
-        }
-    }
-    assert_eq!(got, want, "caught up after {got} of {want}");
-}
-
-/// The last writer appends `n` more batches to a stream whose old and new nodes share fewer than
-/// its copies, while they settle: each is acknowledged at its first attempt (Placement rule
-/// `joint_fanout`: the node that takes it sends it to the nodes the stream leaves too, and
-/// `joint_ack`'s count by the old list is met with no wait for a settle).
-#[when(
-    regex = r"^the writer appends (\d+) more batches while the stream's nodes settle, each acknowledged at once$"
-)]
-pub async fn append_while_settling(w: &mut Mesh, n: u64) {
-    let c = w.client();
-    let ws = w.writers.last_mut().unwrap();
-    let mut writer = Writer::new(c, &ws.stream, &ws.name, ws.epoch, 0, ws.copies);
-    writer.next_seq = ws.acked;
-    for _ in 0..n {
-        let seq = writer.next_seq;
-        let p = payload(&ws.name, seq, ws.size);
-        let invoked = clock();
-        let b = writer.encode(&[(seq, &p[..])]).unwrap();
-        if let Err(e) = writer.append_encoded(&b, 1).await {
-            panic!("append {seq} was not acknowledged while the stream's nodes settle: {e:#}");
-        }
-        ws.acked = writer.next_seq;
-        let item = history::Item {
-            stream: ws.stream.clone(),
-            log: format!("{}/{}", ws.name, ws.epoch),
-            seq,
-            crc: crc32c::crc32c(&p) as u64,
-        };
-        w.history.push(history::Event {
-            op: history::Op::Append(item, history::Outcome::Acked),
-            invoked,
-            completed: clock(),
-        });
-    }
-}
-
 #[when(regex = r"^the operator gives the list of all (\d+) nodes while node (\d+) is down$")]
 pub async fn place_with_one_down(w: &mut Mesh, all: usize, down: usize) {
     assert_eq!(all, w.n);
@@ -8749,19 +8023,6 @@ pub async fn place_with_one_down(w: &mut Mesh, all: usize, down: usize) {
         said.contains(&format!("with {} of {} nodes", w.n - 1, w.n)),
         "{said}"
     );
-}
-
-#[when(regex = r"^the operator gives the list of all (\d+) nodes while the killed node is down$")]
-pub async fn place_with_killed_down(w: &mut Mesh, all: usize) {
-    let down = w.killed.expect("a node was killed");
-    place_with_one_down(w, all, down).await;
-}
-
-#[then(regex = r"^the operator forcing the list of all (\d+) nodes is told that no node took it$")]
-pub async fn place_taken_by_none(w: &mut Mesh, all: usize) {
-    assert_eq!(all, w.n);
-    let (ok, said, err) = try_place(w, members(w, 0..w.n), true);
-    assert!(!ok && err.contains("no node took the list"), "{said}{err}");
 }
 
 /// Runs `leader0-node place` with `list`, `--force` if `force`: whether it succeeded, and what
@@ -8784,73 +8045,6 @@ pub fn place_with(w: &Mesh, list: serde_json::Value, extra: &[&str]) -> (bool, S
         .unwrap();
     let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();
     (out.status.success(), text(&out.stdout), text(&out.stderr))
-}
-
-#[then(
-    regex = r"^the operator giving the list of the nodes other than node (\d+) is refused, as nodes ([\d, and]+) have not settled$"
-)]
-pub async fn place_unsettled(w: &mut Mesh, without: usize, waiting: String) {
-    let list = members(w, (0..w.n).filter(|&i| i != without));
-    let (ok, said, err) = try_place(w, list, false);
-    assert!(!ok, "{said}");
-    // the nodes that stand in the way, and what a list given now can lose
-    let named = format!("nodes {:?}", ids(&waiting));
-    assert!(err.contains(&named), "{err}");
-    assert!(err.contains("lose acknowledged events"), "{err}");
-    assert!(err.contains("--force"), "{err}");
-}
-
-#[when(regex = r"^the operator forces the list of the nodes other than node (\d+)$")]
-pub async fn place_forced(w: &mut Mesh, without: usize) {
-    let list = members(w, (0..w.n).filter(|&i| i != without));
-    let (ok, said, err) = try_place(w, list, true);
-    assert!(ok, "{said}{err}");
-    w.placed = said;
-}
-
-#[then(regex = r"^the command says a takeover of an owned stream may lose acknowledged events$")]
-pub async fn place_forced_says(w: &mut Mesh) {
-    assert!(w.placed.contains("--force"), "{}", w.placed);
-    assert!(
-        w.placed.contains("may lose acknowledged events"),
-        "{}",
-        w.placed
-    );
-}
-
-#[then(
-    regex = r"^the operator giving the list of nodes ([\d, and]+) is refused, as node (\d+) is down and node (\d+) is taken out with it$"
-)]
-pub async fn place_out_with_down(w: &mut Mesh, list: String, down: usize, other: usize) {
-    let (ok, said, err) = try_place(w, members(w, ids(&list).into_iter()), false);
-    assert!(!ok, "{said}");
-    // which is down, what the list takes out, what it can lose, and what to do instead
-    assert!(
-        err.contains(&format!("node {down} does not answer")),
-        "{err}"
-    );
-    let out = format!("{:?}", [other.min(down), other.max(down)]);
-    assert!(err.contains(&format!("takes out nodes {out}")), "{err}");
-    assert!(err.contains("lose acknowledged events"), "{err}");
-    assert!(err.contains("--force"), "{err}");
-}
-
-#[when(regex = r"^the operator forces the list of nodes ([\d, and]+)$")]
-pub async fn place_nodes_forced(w: &mut Mesh, list: String) {
-    let (ok, said, err) = try_place(w, members(w, ids(&list).into_iter()), true);
-    assert!(ok, "{said}{err}");
-    w.placed = said;
-}
-
-#[then(regex = r"^the command says acknowledged events may be lost, as node (\d+) is down$")]
-pub async fn place_nodes_forced_says(w: &mut Mesh, down: usize) {
-    let said = &w.placed;
-    assert!(
-        said.contains(&format!("node {down} does not answer")),
-        "{said}"
-    );
-    assert!(said.contains("--force"), "{said}");
-    assert!(said.contains("may lose acknowledged events"), "{said}");
 }
 
 #[then(regex = r"^every node up goes by list (\d+)$")]
@@ -8882,39 +8076,6 @@ pub fn ids(s: &str) -> Vec<usize> {
         .collect()
 }
 
-#[when(
-    regex = r#"^the operator gives the list of (?:all (\d+) nodes|nodes ([\d, and]+)), with (\d+) copies of the streams "([\w/*-]+)", while nodes ([\d, and]+) are down( and have not settled, forcing it)?$"#
-)]
-pub async fn place_with_down(
-    w: &mut Mesh,
-    all: String,
-    some: String,
-    copies: u8,
-    class: String,
-    down: String,
-    forcing: String,
-) {
-    let list: Vec<usize> = match all.parse() {
-        Ok(n) => (0..n).collect(),
-        Err(_) => ids(&some),
-    };
-    let list = serde_json::json!({ "nodes": members(w, list.into_iter()), "target_copies": 3, "copies": { class: copies } });
-    let (ok, said, err) = try_place(w, list, !forcing.is_empty());
-    assert!(ok, "{said}{err}");
-    // the nodes that are down are named, and the others have the list
-    let down = ids(&down);
-    for i in &down {
-        assert!(
-            said.contains(&format!("node {i} did not take the list")),
-            "{said}"
-        );
-    }
-    assert!(
-        said.contains(&format!("with {} of {} nodes", w.n - down.len(), w.n)),
-        "{said}"
-    );
-}
-
 /// The entries of a node's index of one kind (`leader0_index_entries`).
 pub async fn index_entries(w: &Mesh, node: usize, kind: &str) -> u64 {
     let m = scrape(w, node).await;
@@ -8922,47 +8083,6 @@ pub async fn index_entries(w: &Mesh, node: usize, kind: &str) -> u64 {
     let line = (series_of(&m).into_iter()).find(|l| l.split(' ').next() == Some(name.as_str()));
     let line = line.unwrap_or_else(|| panic!("node {node} has no {name}:\n{m}"));
     line.rsplit(' ').next().unwrap().parse().unwrap()
-}
-
-#[then(regex = r"^node (\d+)'s metrics count (\d+) writer logs and (\d+) batches in its index$")]
-pub async fn index_counts(w: &mut Mesh, node: usize, logs: u64, batches: u64) {
-    assert_eq!(index_entries(w, node, "writer_log").await, logs);
-    assert_eq!(index_entries(w, node, "batch").await, batches);
-    // nothing is sealed, in flight or superseded
-    for kind in ["log_segment", "stream_segment", "pending", "dead"] {
-        assert_eq!(index_entries(w, node, kind).await, 0, "{kind}");
-    }
-}
-
-#[then(
-    regex = r"^node (\d+)'s metrics count the waits for its store's lock and name what held it longest$"
-)]
-pub async fn lock_waits(w: &mut Mesh, node: usize) {
-    let m = scrape(w, node).await;
-    let of = |name: &str| -> Vec<(String, f64)> {
-        (series_of(&m).into_iter())
-            .filter(|l| l.starts_with(name))
-            .map(|l| l.rsplit_once(' ').unwrap())
-            .map(|(k, v)| (k.to_string(), v.parse().unwrap()))
-            .collect()
-    };
-    // (an append takes it twice: to reserve its batch and once it is durable)
-    let waits = of("leader0_lock_wait_seconds_count{lock=\"store\"}");
-    assert!(waits[0].1 >= 20_000.0, "{waits:?}");
-    let holds = of("leader0_lock_hold_max_seconds{lock=\"store\",caller=\"node/src/store/");
-    assert!(!holds.is_empty(), "no hold is named:\n{m}");
-    assert!(
-        holds.iter().all(|h| (0.001..10.0).contains(&h.1)),
-        "{holds:?}"
-    );
-}
-
-#[then(
-    regex = r"^node (\d+)'s metrics count no wait for a dedup lock, which it was not configured for$"
-)]
-pub async fn no_dedup_lock(w: &mut Mesh, node: usize) {
-    let m = scrape(w, node).await;
-    assert!(!m.contains("lock=\"dedup\""), "{m}");
 }
 
 /// Node `i`'s batches in RAM (`leader0_index_entries{kind="batch"}`) are `n` within `secs`: a
@@ -8983,7 +8103,6 @@ pub async fn batches_in_ram(w: &mut Mesh, secs: u64, i: usize, n: u64) {
     }
 }
 
-/// The commit delay's waits a node began since its start (`leader0_commit_delay_waits_total`).
 /// `leader0_logs_held_at_gap` of node `i` is `n` within `secs`.
 #[then(
     regex = r"^within (\d+) seconds node (\d+)'s metrics count (\d+) writer logs? held at a gap$"
@@ -9003,58 +8122,12 @@ pub async fn held_at_gap(w: &mut Mesh, secs: u64, i: usize, n: u64) {
     }
 }
 
-#[then(regex = r"^node (\d+)'s metrics count (no wait|waits) of the commit delay$")]
-pub async fn commit_delay_waits(w: &mut Mesh, node: usize, how: String) {
-    let n = metric(w, node, "leader0_commit_delay_waits_total").await;
-    assert_eq!(n > 0, how == "waits", "{n} waits");
-}
-
 /// A metric of a node without labels.
 pub async fn metric(w: &Mesh, node: usize, name: &str) -> u64 {
     let m = scrape(w, node).await;
     let line = (series_of(&m).into_iter()).find(|l| l.split(' ').next() == Some(name));
     let line = line.unwrap_or_else(|| panic!("node {node} has no {name}:\n{m}"));
     line.rsplit(' ').next().unwrap().parse().unwrap()
-}
-
-#[then(
-    regex = r#"^node (\d+) has copied forward no more than it took in, and its cap cut stream "([\w/*-]+)"$"#
-)]
-pub async fn copies_bounded(w: &mut Mesh, node: usize, stream: String) {
-    let copied = metric(w, node, "leader0_retention_copied_bytes_total").await;
-    let taken = metric(w, node, "leader0_wal_bytes").await - copied;
-    // (and its credit at the start besides: a cap's worth, 8 MiB here)
-    assert!(
-        copied > 0 && copied <= taken + (8 << 20),
-        "copied {copied} bytes, took in {taken}"
-    );
-    let cut = format!("leader0_retention_forced_total{{stream=\"{stream}\"}}");
-    assert!(metric(w, node, &cut).await > 0);
-}
-
-#[then(regex = r"^node (\d+) has copied at least (\d+) MiB forward$")]
-pub async fn copied_forward(w: &mut Mesh, node: usize, mb: u64) {
-    let bytes = metric(w, node, "leader0_retention_copied_bytes_total").await;
-    assert!(
-        bytes >= mb << 20,
-        "node {node} copied {bytes} bytes forward"
-    );
-}
-
-#[then(regex = r"^node (\d+) answered every append within (\d+) seconds?$")]
-pub async fn appends_within(w: &mut Mesh, node: usize, s: u64) {
-    let all = metric(w, node, r#"leader0_append_seconds_count{outcome="ok"}"#).await;
-    let within = format!(r#"leader0_append_seconds_bucket{{outcome="ok",le="{s}"}}"#);
-    let within = metric(w, node, &within).await;
-    assert!(all > 0, "node {node} counts no append");
-    let m = scrape(w, node).await;
-    let slow: Vec<&str> = (m.lines())
-        .filter(|l| l.contains(r#"_bucket{outcome="ok""#) || l.contains("_seconds_sum"))
-        .collect();
-    assert_eq!(
-        within, all,
-        "appends node {node} answered within {s} s: {slow:#?}"
-    );
 }
 
 #[when(regex = r"^the cluster has settled$")]
@@ -9082,40 +8155,6 @@ pub async fn settled(w: &mut Mesh) {
     }
 }
 
-#[then(regex = r"^a node that was added stores one of the streams$")]
-pub async fn added_stores(w: &mut Mesh) {
-    for ws in &w.writers {
-        let seqs: Vec<u64> = (0..ws.acked).collect();
-        for i in w.began..w.n {
-            if w.fetch(i, ws, &seqs).await.len() as u64 == ws.acked {
-                return;
-            }
-        }
-    }
-    panic!("the nodes added hold none of the streams");
-}
-
-#[then(regex = r"^node (\d+) stores none of the streams$")]
-pub async fn stores_none(w: &mut Mesh, node: usize) {
-    for ws in &w.writers {
-        let seqs: Vec<u64> = (0..ws.acked).collect();
-        let held = w.fetch(node, ws, &seqs).await.len();
-        assert_eq!(held, 0, "batches of {} on node {node}", ws.stream);
-    }
-}
-
-#[then(regex = r"^every node's metrics say it goes by list (\d+) and hands off no stream$")]
-pub async fn goes_by(w: &mut Mesh, version: u64) {
-    for i in 0..w.n {
-        assert_eq!(
-            metric(w, i, "leader0_placement_version").await,
-            version,
-            "node {i}"
-        );
-        assert_eq!(metric(w, i, "leader0_streams_leaving").await, 0, "node {i}");
-    }
-}
-
 // Re-sent context stored once, through the SDK
 
 #[then(regex = r#"^stream "([\w/-]+)" holds less than a tenth of the bytes the session sent$"#)]
@@ -9134,80 +8173,14 @@ pub async fn stored_a_tenth(w: &mut Mesh, stream: String) {
     assert!(stored > 0 && stored * 10 < sent, "{stored} of {sent}");
 }
 
-// ---------------------------------------------------------------------------
-// Upgrade and rollback (features/upgrade.feature)
-
-/// Nodes of release `tag`, for a promise about that release however many came after it.
-#[given(regex = r"^nodes of release (v\d+\.\d+\.\d+)$")]
-pub async fn tagged_release(w: &mut Mesh, tag: String) {
-    let out = Command::new(repo().join("scripts/previous-node.sh"))
-        .arg(&tag)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    w.previous = Some(String::from_utf8(out.stdout).unwrap().trim().into());
-    w.older = true;
-}
-
-#[given(regex = r"^nodes of the previous release$")]
-pub async fn previous_release(w: &mut Mesh) {
-    // (CI builds it in a step of its own and caches it; the script is a `test -x` then)
-    let out = Command::new(repo().join("scripts/previous-node.sh"))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    w.previous = Some(String::from_utf8(out.stdout).unwrap().trim().into());
-    w.older = true;
-}
-
-/// The release this one comes from, whose control plane's messages are this one's (a tagged
-/// release's may not be, and nodes of two versions of them exchange none, docs/ARCHITECTURE.md):
-/// the commit where this branch leaves main, or on main the commit before.
-#[given(regex = r"^nodes of the commit this release comes from$")]
-pub async fn base_release(w: &mut Mesh) {
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(repo())
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}");
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
-    };
-    let head = git(&["rev-parse", "HEAD"]);
-    let base = match git(&["merge-base", "HEAD", "origin/main"]) {
-        b if b == head => git(&["rev-parse", "HEAD^"]),
-        b => b,
-    };
-    let out = Command::new(repo().join("scripts/previous-node.sh"))
-        .arg(&base)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    w.previous = Some(String::from_utf8(out.stdout).unwrap().trim().into());
-    w.older = true;
-}
-
 /// The Core node, leader0-cluster's own binary (`LEADER0_CORE_NODE_BIN`, else `leader0-node`).
 pub fn core_bin() -> PathBuf {
     std::env::var_os("LEADER0_CORE_NODE_BIN")
         .map_or_else(|| suite().core_node.clone(), PathBuf::from)
 }
 
-/// `node N is restarted on the Core build`: the others stay on the node they were (features/
-/// upgrade.feature). `node N is restarted on the Enterprise edition` takes it back.
+/// `node N is restarted on the Core build`: the others stay on the node they were. `node N is
+/// restarted on the Enterprise edition` takes it back.
 #[when(regex = r"^node (\d+) is restarted on the Core build$")]
 pub async fn restart_on_core(w: &mut Mesh, i: usize) {
     w.kill(i);
@@ -9275,48 +8248,7 @@ pub async fn export_refused(w: &mut Mesh, i: usize, msg: String) {
     assert!(!to.exists(), "an export was written");
 }
 
-#[then(
-    regex = r#"^a reader resuming from reader group "(\w+)"'s position reads batches (\d+) to (\d+) of the writer's stream from node (\d+)$"#
-)]
-pub async fn resumes_from_position(w: &mut Mesh, group: String, from: u64, to: u64, i: usize) {
-    let stream = w.writers.last().unwrap().stream.clone();
-    let q = Control::Position {
-        group,
-        stream: stream.clone(),
-    };
-    let at = w
-        .client()
-        .control(i, &q)
-        .await
-        .unwrap()
-        .cursor()
-        .expect("a position");
-    let seqs = cursor_seqs_from(w, i, &stream, at).await;
-    assert_eq!(seqs, (from..=to).collect::<Vec<_>>(), "node {i}");
-}
-
-/// The writer's batch at `seq` under its identity with other bytes: a conflict, never a duplicate.
-#[then(
-    regex = r#"^a retry of batch (\d+) of stream "([\w/-]+)" with other bytes is refused by node (\d+)$"#
-)]
-pub async fn retry_other_bytes(w: &mut Mesh, seq: u64, stream: String, i: usize) {
-    let ws = w.writers.iter().rev().find(|x| x.stream == stream).unwrap();
-    let log = LogId {
-        stream: ws.stream.clone(),
-        writer: ws.name.clone(),
-        epoch: ws.epoch,
-    };
-    let other = vec![0xa5; ws.size];
-    let b = Batch::encode(&log, seq, &[(seq, &other[..])]).unwrap();
-    let r = w.client().append(i, &b, ws.copies).await;
-    let refused =
-        (r.as_ref().err()).and_then(|e| e.downcast_ref::<leader0_wire::client::Refused>());
-    assert!(
-        refused.is_some_and(|x| x.0.status == AckStatus::Conflict),
-        "node {i} took other bytes as batch {seq}, or not as a conflict: {r:?}"
-    );
-}
-
+/// Node `i` restarted on the suite's own build (`this`) or on `previous`, the other build.
 pub fn on_release(w: &mut Mesh, i: usize, release: &str) {
     w.kill(i);
     match release {
@@ -9324,150 +8256,6 @@ pub fn on_release(w: &mut Mesh, i: usize, release: &str) {
         _ => w.upgraded.remove(&i),
     };
     w.start(i);
-}
-
-/// `leader0-node demo` of either release, each node its writer's in turn: what it prints is the
-/// nodes the ack names (this release their ids; the one before a mask, a bit for each).
-#[then(
-    regex = r"^a client of (this|the previous) release appending with 3 copies is told nodes 0, 1 and 2 hold each batch, by every node$"
-)]
-pub async fn told_holders(w: &mut Mesh, release: String) {
-    let (bin, named) = match release.as_str() {
-        "this" => (node_bin().into(), ["nodes [0, 1, 2]"; 2]),
-        _ => (
-            w.previous.clone().expect("nodes of the previous release"),
-            ["nodes 0b111", "nodes [0, 1, 2]"],
-        ),
-    };
-    for i in 0..w.n {
-        let writer = format!("{}-{i}", release.replace(' ', "-"));
-        let out = Command::new(&bin)
-            .args(["demo", "--count", "5", "--copies", "3", "--stream", "told"])
-            .args(["--writer", &writer, "--node", &i.to_string(), "--cluster"])
-            .arg(w.root().join("cluster.json"))
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&out.stdout);
-        let told = |l: &&str| {
-            l.contains(&format!(" node {i} copies 3 ")) && named.iter().any(|n| l.ends_with(n))
-        };
-        assert!(
-            out.status.success() && said.lines().filter(told).count() == 5,
-            "through node {i}: {said}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-}
-
-/// A rollback across the log's MANIFEST 3, which a node writes once it has written with write
-/// caching: the previous release reads MANIFEST up to 2. Node `i`, restarted on it, exits,
-/// saying which it does not read, and leaves every file of its data directory but streams.redb
-/// as it was (its log above all); it is restarted on this release then.
-#[when(
-    regex = r"^node (\d+) is restarted on the previous release, which refuses its log loudly and changes nothing, and then on this release$"
-)]
-pub async fn rollback_refused(w: &mut Mesh, i: usize) {
-    let dir = w
-        .root()
-        .join(node_config(w, i).1["data_dir"].as_str().unwrap());
-    w.kill(i);
-    let before = files_of(&dir);
-    w.upgraded.remove(&i);
-    w.start(i);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let st = loop {
-        let st = w.procs.lock().unwrap()[i]
-            .as_mut()
-            .unwrap()
-            .try_wait()
-            .unwrap();
-        if let Some(st) = st {
-            break st;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the previous release serves a log of MANIFEST format 3"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    let log = w.node_log(i);
-    assert!(
-        !st.success(),
-        "the previous release exited successfully: {log}"
-    );
-    assert!(
-        log.contains("MANIFEST is format 3: this node reads format 2"),
-        "{log}"
-    );
-    // (but streams.redb: the previous release opens the database (redb's own recovery after
-    // the kill may write it) before it refuses the log; this release opens it
-    // again after, and the steps that follow read every batch through it)
-    let after = files_of(&dir);
-    let changed: Vec<_> = (before.keys().chain(after.keys()))
-        .filter(|p| !p.ends_with("streams.redb") && before.get(*p) != after.get(*p))
-        .collect();
-    assert!(
-        changed.is_empty(),
-        "the previous release changed the data directory: {changed:?}"
-    );
-    w.procs.lock().unwrap()[i] = None;
-    w.upgraded.insert(i);
-    w.start(i);
-    w.wait_ready(i).await;
-}
-
-/// Keyed events written as a client's batches are, one batch each, in the order given: in
-/// batch format 2, which both releases take.
-#[when(regex = r#"^a writer puts (.+) to stream "([\w/-]+)", a batch each$"#)]
-pub async fn puts_raw(w: &mut Mesh, kvs: String, stream: String) {
-    // (an epoch of its own each step, and times in the order given: the newest by its order)
-    let now = std::time::SystemTime::UNIX_EPOCH
-        .elapsed()
-        .unwrap()
-        .as_millis() as u64;
-    let log = LogId {
-        stream,
-        writer: "putter".into(),
-        epoch: now,
-    };
-    for (seq, kv) in kvs.split(", ").enumerate() {
-        let (k, v) = kv.split_once(" = ").unwrap();
-        let (k, v): (u8, u8) = (k.parse().unwrap(), v.parse().unwrap());
-        let (seq, time) = (seq as u64, now + seq as u64);
-        let batch = Batch::encode_keyed(&log, seq, &[(time, &[k][..], &[v][..])]);
-        w.client().append(0, &batch.unwrap(), 3).await.unwrap();
-    }
-}
-
-#[when(regex = r"^node (\d+) is restarted on (this|the previous) release$")]
-pub async fn restart_on(w: &mut Mesh, i: usize, release: String) {
-    on_release(w, i, &release);
-    w.wait_ready(i).await;
-}
-
-#[when(regex = r#"^the node that does not store stream "([\w/-]+)" is restarted on this release$"#)]
-pub async fn restart_not_storing(w: &mut Mesh, stream: String) {
-    let i = w.not_storing(&stream).await;
-    on_release(w, i, "this");
-    w.wait_ready(i).await;
-}
-
-#[when(
-    regex = r#"^a reader tails stream "([\w/-]+)" from its start through a node of the previous release$"#
-)]
-pub async fn tail_through_previous(w: &mut Mesh, stream: String) {
-    let i = (0..w.n)
-        .find(|i| !w.upgraded.contains(i))
-        .expect("a node of the previous release");
-    tail_from_start(w, stream, i).await;
-}
-
-#[when(regex = r#"^the nodes that store stream "([\w/-]+)" are restarted on this release$"#)]
-pub async fn restart_storing(w: &mut Mesh, stream: String) {
-    for i in w.storing(&stream).await {
-        on_release(w, i, "this");
-        w.wait_ready(i).await;
-    }
 }
 
 /// The two nodes that hold the first record of tenant `tenant`'s audit stream (kept on 2
@@ -9569,20 +8357,6 @@ pub async fn restart_frozen(w: &mut Mesh) {
     w.wait_ready(i).await;
 }
 
-/// The node neither killed nor frozen, which stores none of the tenant's audit stream (its
-/// two nodes are those), restarted on this release.
-#[when(
-    regex = r#"^the node that does not store tenant "(\w+)"'s audit stream is restarted on this release, with the control plane's elections at (\d+) to (\d+) ms$"#
-)]
-pub async fn restart_not_storing_audit(w: &mut Mesh, _tenant: String, low: u64, high: u64) {
-    let i = (0..w.n)
-        .find(|&i| Some(i) != w.killed && Some(i) != w.stopped)
-        .unwrap();
-    control_elections(w, i, low, high).await;
-    on_release(w, i, "this");
-    w.wait_ready(i).await;
-}
-
 #[then(
     regex = r"^the metrics of the node that leads the control plane say an audit record is pending$"
 )]
@@ -9604,23 +8378,6 @@ pub async fn audit_pending_on_leader(w: &mut Mesh) {
     }
 }
 
-/// A node of this release leads the control plane, and has had time to build the record
-/// again and append it.
-#[then(regex = r"^the node of this release leads the control plane$")]
-pub async fn upgraded_leads(w: &mut Mesh) {
-    let i = *w.upgraded.iter().next().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while gauge(w, i, "leader0_control_leader").await != 1.0 {
-        assert!(
-            Instant::now() < deadline,
-            "node {i} does not lead the control plane"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    // (passes of its audit drain: it appends every `AUDIT_MS`, 250 ms, while one is pending)
-    tokio::time::sleep(Duration::from_secs(2)).await;
-}
-
 #[then(regex = r"^the metrics of every node say no audit record was dropped$")]
 pub async fn no_audit_dropped(w: &mut Mesh) {
     for i in 0..w.n {
@@ -9630,149 +8387,6 @@ pub async fn no_audit_dropped(w: &mut Mesh) {
             "node {i}"
         );
     }
-}
-
-/// The read an SDK of this release sends, over TCP to that node: answered with its times (the
-/// node in between, of peer protocol 9, takes them), and a second time on the same connection.
-#[then(
-    regex = r#"^a read of stream "([\w/-]+)" that asks for the nodes' times, sent to a node of the previous release that does not store it, is answered with every batch, twice$"#
-)]
-pub async fn timed_read_through_previous(w: &mut Mesh, stream: String) {
-    let on = w.storing(&stream).await;
-    let i = (0..w.n)
-        .find(|i| !w.upgraded.contains(i) && !on.contains(i))
-        .expect("a node of the previous release that does not store the stream");
-    let ws = w.writers.iter().find(|x| x.stream == stream).unwrap();
-    let read = Control::ReadCursor {
-        stream: stream.clone(),
-        cursor: vec![],
-        max_bytes: 1 << 20,
-        times: true,
-    };
-    let c = w.client();
-    for round in 0..2 {
-        let body = Bytes::from(serde_json::to_vec(&read).unwrap());
-        let f = c.call(i, Kind::Control, body).await.unwrap();
-        assert_eq!(f.kind, Kind::TimedBatches, "round {round}");
-        let (times, all) = decode_timed_batches(f.body).unwrap();
-        assert_eq!(times.len() as u64, ws.acked, "round {round}");
-        let mut body = &all[..];
-        let mut n = 0;
-        while body.len() >= 4 {
-            let len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
-            body = &body[4 + len..];
-            n += 1;
-        }
-        assert_eq!(n as u64, ws.acked, "round {round}");
-    }
-}
-
-/// A rollout as an operator does it, with a client writing all the while. While a node is
-/// down every acknowledged batch is served by a node that is up (in the writer's order, once);
-/// once it is back and repair has run, by every node.
-#[when(
-    regex = r"^(each node in turn|node (\d+)) is restarted on (this release|the previous release) while a writer appends with (\d+) copies$"
-)]
-pub async fn roll(w: &mut Mesh, _which: String, node: String, release: String, copies: u8) {
-    let release = match release.as_str() {
-        "this release" => "this",
-        _ => "previous",
-    };
-    let i = match w.writers.last() {
-        Some(_) => w.writers.len() - 1,
-        None => new_writer(w, 1000, copies),
-    };
-    let (ws, c) = (&w.writers[i], w.client());
-    let (name, size, epoch, from, old) =
-        (ws.name.clone(), ws.size, ws.epoch, ws.acked, ws.format_2);
-    let acked = Arc::new(std::sync::atomic::AtomicU64::new(from));
-    let stop = Arc::new(AtomicBool::new(false));
-    let (a, s) = (acked.clone(), stop.clone());
-    let mut writer = tokio::spawn(async move {
-        let mut wr = Writer::new(c, "s", &name, epoch, 0, copies);
-        wr.next_seq = from;
-        while !s.load(Ordering::Acquire) {
-            let seq = wr.next_seq;
-            let p = payload(&name, seq, size);
-            let b = wr.encode(&[(seq, &p[..])]).unwrap();
-            let b = if old { format_2(&b) } else { b };
-            wr.append_encoded(&b, 1)
-                .await
-                .unwrap_or_else(|e| panic!("append {seq}: {e}"));
-            a.store(wr.next_seq, Ordering::Release);
-        }
-    });
-    let nodes = match node.parse::<usize>() {
-        Ok(i) => vec![i],
-        Err(_) => (0..w.n).collect(),
-    };
-    for i in nodes {
-        // the restart lands while the writer appends: once it has been acknowledged again
-        let (since, deadline) = (
-            acked.load(Ordering::Acquire),
-            Instant::now() + Duration::from_secs(30),
-        );
-        while acked.load(Ordering::Acquire) < since + 20 {
-            if writer.is_finished() {
-                // it ends only by panicking: its own error, not a timeout
-                let e = (&mut writer).await.expect_err("the writer stopped");
-                std::panic::resume_unwind(e.into_panic());
-            }
-            assert!(Instant::now() < deadline, "the writer is not acknowledged");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        on_release(w, i, release);
-        let told = acked.load(Ordering::Acquire);
-        let mut up = std::collections::BTreeSet::<u64>::new();
-        let mut serves = vec![];
-        for j in (0..w.n).filter(|&j| j != i) {
-            let got = tenant_read(&w.client(), j, "s").await.unwrap();
-            assert!(got.is_sorted_by(|a, b| a < b), "node {j} serves {got:?}");
-            up.extend(&got);
-            serves.push((j, got));
-        }
-        let lost: Vec<u64> = (0..told).filter(|s| !up.contains(s)).take(5).collect();
-        if let Some(&first) = lost.first() {
-            // (held and not served: behind a gap of the log, which repair closes. Held by none:
-            // lost. What is held is asked after the reads, and node `i` is starting again: a
-            // batch only it held may have been repaired from it since, if it answers by then)
-            let near: Vec<u64> = (first.saturating_sub(5)..told).take(20).collect();
-            let mut said = format!("node {i} down, {told} acknowledged: no node serves {lost:?}");
-            eprintln!("{said}"); // (a fetch that fails panics with its own error)
-            let ws = w.writers.last().unwrap();
-            for (j, got) in serves {
-                let held = w.fetch(j, ws, &near).await;
-                let held: Vec<u64> = held.iter().map(|b| b.id.first_seq).collect();
-                let got: Vec<u64> = got.into_iter().filter(|s| near.contains(s)).collect();
-                said += &format!("; of {near:?} node {j} served {got:?} and then held {held:?}");
-            }
-            let back = w.status(i).await.is_some();
-            said += &format!("; node {i} answers again by now: {back}");
-            panic!("{said}");
-        }
-        w.wait_ready(i).await;
-        let told = acked.load(Ordering::Acquire);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        for j in 0..w.n {
-            loop {
-                let got = tenant_read(&w.client(), j, "s").await.unwrap_or_default();
-                assert!(got.is_sorted_by(|a, b| a < b), "node {j} serves {got:?}");
-                if got.len() as u64 >= told {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "node {j}: {} of {told}",
-                    got.len()
-                );
-                let _ = w.client().control(j, &Control::Repair).await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-    }
-    stop.store(true, Ordering::Release);
-    writer.await.unwrap();
-    w.writers[i].acked = acked.load(Ordering::Acquire);
 }
 
 // ---------------------------------------------------------------------------
@@ -9793,11 +8407,6 @@ pub async fn lossy(w: &mut Mesh, part: String) {
 )]
 pub async fn feed_wake(w: &mut Mesh, ms: u64) {
     w.feed_wake_ms = ms;
-}
-
-#[given(regex = r"^nodes that acknowledge a write up to (\d+) ms before its fsync$")]
-pub async fn write_caching(w: &mut Mesh, ms: u64) {
-    w.flush_delay_ms = ms;
 }
 
 /// The shim checked against a process that is not a node: every call it stands in for, once
@@ -9885,76 +8494,133 @@ pub async fn append_with_power_cuts(
         true => (0..w.n).collect(),
         false => node.split(" and ").map(|k| k.parse().unwrap()).collect(),
     };
-    let lose = w.lossy.expect("a filesystem that loses unsynced writes");
-    let (procs, root, nodes2) = (w.procs.clone(), w.root().to_path_buf(), nodes.clone());
+    assert!(w.lossy.is_some(), "a filesystem that loses unsynced writes");
     let addrs: Vec<String> = (w.addrs.iter())
         .map(|a| a.to_string().trim_start_matches("tcp://").to_string())
         .collect();
-    let killer = std::thread::spawn(move || {
-        let mut lost = (0, 0);
-        for _ in 0..cuts {
-            // a cut lands under load: after the nodes are back and taking writes again
-            for &k in &nodes2 {
-                while std::net::TcpStream::connect(&addrs[k]).is_err() {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
-            // (the fault's timing, not a wait: when in the load the cut lands)
-            std::thread::sleep(Duration::from_millis(300 + rand::random::<u64>() % 700));
-            // the cut lands while a disk holds writes it was not told to keep: the processes
-            // stopped, then their journals read (a stopped process syncs nothing more)
-            let pids: Vec<i32> = (nodes2.iter())
-                .map(|&k| procs.lock().unwrap()[k].as_ref().unwrap().id() as i32)
-                .collect();
-            loop {
-                for &pid in &pids {
-                    let mut status = 0;
-                    // SAFETY: a signal to, and a wait for, a child process this test started
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
-                        assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
-                    }
-                }
-                if (nodes2.iter()).any(|k| lostwrites::unsynced(&root.join(format!("n{k}")))) {
-                    break;
-                }
-                for &pid in &pids {
-                    // SAFETY: a signal to a child process this test started
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        libc::kill(pid, libc::SIGCONT)
-                    };
-                }
-                // (the fault: the processes run on a moment before the next stop, not a wait)
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            // every process first, then what their disks had not been told to keep
-            for &k in &nodes2 {
-                if let Some(mut c) = procs.lock().unwrap()[k].take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-            }
-            for &k in &nodes2 {
-                let dir = root.join(format!("n{k}"));
-                let (writes, entries) = lostwrites::cut(&dir, lose);
-                lost = (lost.0 + writes, lost.1 + entries);
-                let mut cmd = Command::new(node_bin());
-                lostwrites::preload(&mut cmd, &dir);
-                procs.lock().unwrap()[k] = Some(serve(cmd, &root, k));
-            }
-        }
-        lost
+    let root = w.root().to_path_buf();
+    let (done, lost) = power_cuts(w, nodes.clone(), cuts, addrs, move |k| {
+        let mut cmd = Command::new(node_bin());
+        lostwrites::preload(&mut cmd, &root.join(format!("n{k}")));
+        serve(cmd, &root, k)
     });
     // at least `n` batches, and on until the last cut: every cut lands under load
-    while w.writers[i].acked < n || !killer.is_finished() {
+    while w.writers[i].acked < n || !done.load(Ordering::Acquire) {
         w.append(i, 10).await;
     }
-    let lost = killer.join().unwrap();
+    w.killers.stop().unwrap();
+    let lost = *lost.lock().unwrap();
     w.lost = (w.lost.0 + lost.0, w.lost.1 + lost.1);
     for k in nodes {
         w.wait_ready(k).await;
+    }
+}
+
+/// The cuts of `append_with_power_cuts`, in a thread of the World's killers (`Mesh::killers`):
+/// `cuts` times, once every node of `nodes` answers at its address in `addrs`, they lose power
+/// together (`Mesh::lossy`), and `start` starts each again. Returns what is set as the thread
+/// ends (its cuts made, or stopped), and the writes and directory entries the cuts took back.
+#[allow(clippy::type_complexity)]
+pub fn power_cuts(
+    w: &Mesh,
+    nodes: Vec<usize>,
+    cuts: u32,
+    addrs: Vec<String>,
+    mut start: impl FnMut(usize) -> Child + Send + 'static,
+) -> (Arc<AtomicBool>, Arc<Mutex<(usize, usize)>>) {
+    let lose = w.lossy.unwrap_or(lostwrites::Lose::All);
+    let root = w
+        .dir
+        .as_ref()
+        .map(|d| d.path().to_path_buf())
+        .unwrap_or_default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let lost = Arc::new(Mutex::new((0, 0)));
+    let (procs, stop2, done2, lost2) = (w.procs.clone(), stop.clone(), done.clone(), lost.clone());
+    let killer = std::thread::spawn(move || {
+        let stopped = || stop2.load(Ordering::Acquire);
+        cut_loop(
+            &procs, &root, &nodes, cuts, &addrs, lose, &mut start, &lost2, &stopped,
+        );
+        done2.store(true, Ordering::Release);
+    });
+    w.killers.add(stop, killer);
+    (done, lost)
+}
+
+/// `power_cuts`' thread: it returns early once `stopped`, but never between a cut's kill and
+/// its nodes' start (the step waits for them after it).
+#[allow(clippy::too_many_arguments)]
+fn cut_loop(
+    procs: &Mutex<Vec<Option<Child>>>,
+    root: &Path,
+    nodes: &[usize],
+    cuts: u32,
+    addrs: &[String],
+    lose: lostwrites::Lose,
+    start: &mut impl FnMut(usize) -> Child,
+    lost: &Mutex<(usize, usize)>,
+    stopped: &impl Fn() -> bool,
+) {
+    for _ in 0..cuts {
+        // a cut lands under load: after the nodes are back and taking writes again
+        for &k in nodes {
+            while std::net::TcpStream::connect(&addrs[k]).is_err() {
+                // (stopped: the World is going, and with it maybe the node)
+                if stopped() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        // (the fault's timing, not a wait: when in the load the cut lands)
+        std::thread::sleep(Duration::from_millis(300 + rand::random::<u64>() % 700));
+        // the cut lands while a disk holds writes it was not told to keep: the processes
+        // stopped, then their journals read (a stopped process syncs nothing more)
+        let pids: Vec<i32> = (nodes.iter())
+            .map(|&k| procs.lock().unwrap()[k].as_ref().unwrap().id() as i32)
+            .collect();
+        loop {
+            for &pid in &pids {
+                let mut status = 0;
+                // SAFETY: a signal to, and a wait for, a child process this test started
+                #[allow(unsafe_code)]
+                unsafe {
+                    assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+                    assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+                }
+            }
+            if (nodes.iter()).any(|k| lostwrites::unsynced(&root.join(format!("n{k}")))) {
+                break;
+            }
+            for &pid in &pids {
+                // SAFETY: a signal to a child process this test started
+                #[allow(unsafe_code)]
+                unsafe {
+                    libc::kill(pid, libc::SIGCONT)
+                };
+            }
+            if stopped() {
+                return;
+            }
+            // (the fault: the processes run on a moment before the next stop, not a wait)
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // every process first, then what their disks had not been told to keep
+        for &k in nodes {
+            if let Some(mut c) = procs.lock().unwrap()[k].take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        for &k in nodes {
+            let (writes, entries) = lostwrites::cut(&root.join(format!("n{k}")), lose);
+            let mut lost = lost.lock().unwrap();
+            *lost = (lost.0 + writes, lost.1 + entries);
+            drop(lost);
+            procs::put(procs, k, || start(k));
+        }
     }
 }
 
@@ -9972,23 +8638,9 @@ pub async fn all_lose_power(w: &mut Mesh) {
     }
 }
 
-#[when(regex = r"^node (\d+) loses power$")]
-pub async fn loses_power(w: &mut Mesh, i: usize) {
-    w.kill(i);
-    w.cut(i);
-}
-
 #[then(regex = r"^unsynced writes were lost$")]
 pub async fn writes_lost(w: &mut Mesh) {
     assert!(w.lost.0 > 0, "no power cut took a write back: {:?}", w.lost);
-}
-
-#[then(regex = r"^node (\d+) no longer holds every acknowledged batch$")]
-pub async fn lost_acked(w: &mut Mesh, i: usize) {
-    let ws = w.writers.last().unwrap();
-    let seqs: Vec<u64> = (0..ws.acked).collect();
-    let held = w.fetch(i, ws, &seqs).await.len() as u64;
-    assert!(held < ws.acked, "node {i} holds all {held}");
 }
 
 // ---------------------------------------------------------------------------
@@ -10050,7 +8702,7 @@ pub async fn restart_with_segments(w: &mut Mesh, mib: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// A full disk (features/diskfull.feature): the shim of lostwrites.rs refuses what would grow
+// A full disk (features/single-node.feature): the shim of lostwrites.rs refuses what would grow
 // a file while `<journal>.full` exists
 
 /// The shim's switch `flag` (`full`, `eio`) of node `i`'s disk.
@@ -10070,12 +8722,6 @@ pub async fn disk_fault(w: &mut Mesh, i: usize, what: String) {
         "disk fills up" | "fsync fails" => std::fs::write(disk_flag(w, i, flag), b"").unwrap(),
         _ => std::fs::remove_file(disk_flag(w, i, flag)).unwrap(),
     }
-}
-
-/// Node `i`'s fsyncs of `file` fail, its other files' work (`fsync works again` ends it).
-#[when(regex = r"^node (\d+)'s fsync of ([\w.]+) fails$")]
-pub async fn file_fsync_fails(w: &mut Mesh, i: usize, file: String) {
-    std::fs::write(disk_flag(w, i, "eio"), file).unwrap();
 }
 
 // The write gate (features/writegate.feature): the shim's disk of a size
@@ -10342,55 +8988,6 @@ pub async fn list_of(w: &Mesh, i: usize) -> (u64, Vec<u32>) {
     }
 }
 
-#[then(
-    regex = r"^within (\d+) seconds every node that is up goes by list (\d+), which leaves the killed node out$"
-)]
-pub async fn replaced_within(w: &mut Mesh, secs: u64, version: u64) {
-    let gone = w.killed.unwrap() as u32;
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let mut lists = vec![];
-        for i in (0..w.n).filter(|&i| w.is_up(i)) {
-            lists.push((i, list_of(w, i).await));
-        }
-        let done = |(_, (v, ids)): &(usize, (u64, Vec<u32>))| *v == version && !ids.contains(&gone);
-        if lists.iter().all(done) {
-            w.replaced = w.killed;
-            return;
-        }
-        assert!(Instant::now() < deadline, "lists by node: {lists:?}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
-#[then(regex = r"^every node that is up goes by list (\d+)$")]
-pub async fn up_go_by(w: &mut Mesh, version: u64) {
-    for i in (0..w.n).filter(|&i| w.is_up(i)) {
-        assert_eq!(list_of(w, i).await.0, version, "node {i}");
-    }
-}
-
-#[then(regex = r"^the metrics of the nodes count (\d+) nodes? replaced$")]
-pub async fn count_replaced(w: &mut Mesh, n: u64) {
-    let mut sum = 0;
-    for i in (0..w.n).filter(|&i| w.is_up(i)) {
-        sum += metric(w, i, "leader0_nodes_replaced_total").await;
-    }
-    assert_eq!(sum, n);
-}
-
-#[then(regex = r"^the killed node stores none of the streams and goes by list (\d+)$")]
-pub async fn replaced_node_is_out(w: &mut Mesh, version: u64) {
-    let i = w.replaced.unwrap();
-    stores_none(w, i).await;
-    let (v, ids) = list_of(w, i).await;
-    assert_eq!(v, version);
-    assert!(
-        !ids.contains(&(i as u32)),
-        "node {i} is back in the list: {ids:?}"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // The Enterprise edition's entitlement (features/entitlement.feature)
 
@@ -10647,4 +9244,285 @@ async fn repair_metrics(w: &mut Mesh) {
         dropped += skipped;
     }
     assert_eq!(dropped, 0.0);
+}
+
+/// (A node of a cell votes only once it heard every peer since it started, or went on without.)
+#[when(regex = r"^node (\d+) waits for no word of a peer, within (\d+) seconds$")]
+pub async fn waits_for_none(w: &mut Mesh, node: usize, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while metric(w, node, "leader0_waits_for_peers").await != 0 {
+        assert!(Instant::now() < deadline, "node {node} still waits");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The first batch of the last writer, fetched from node `i` and parsed as a client does: the
+/// parse's refusal, if there is one.
+pub async fn fetch_first_parse(w: &Mesh, i: usize) -> Result<(), String> {
+    let ws = w.writers.last().unwrap();
+    let id = BatchId {
+        log: LogId {
+            stream: ws.stream.clone(),
+            writer: ws.name.clone(),
+            epoch: ws.epoch,
+        },
+        first_seq: 0,
+    };
+    let body = Bytes::from(serde_json::to_vec(&Control::Fetch { ids: vec![id] }).unwrap());
+    let f = w
+        .client()
+        .call(i, Kind::Control, body)
+        .await
+        .expect("fetch");
+    assert_eq!(f.kind, Kind::Batches);
+    assert!(f.body.len() > 8, "no batch served: {:?}", f.body);
+    let n = u32::from_le_bytes(f.body[..4].try_into().unwrap()) as usize;
+    // (the batch served is the rewritten one, not an empty answer that fails to parse as well)
+    assert!(
+        n >= 4 && f.body.len() >= 4 + n && &f.body[4..7] == b"PCB",
+        "{:?}",
+        f.body
+    );
+    Batch::parse(f.body.slice_ref(&f.body[4..4 + n]))
+        .map(|_| ())
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// A cell does not look into the batches of its log when it starts: it serves them as stored, and
+/// a client's decoder refuses one of a format it does not read, naming the format.
+#[then(regex = r#"^the first batch node (\d+) serves is refused by a client, saying "([^"]+)"$"#)]
+pub async fn first_batch_refused(w: &mut Mesh, i: usize, said: String) {
+    let e = fetch_first_parse(w, i)
+        .await
+        .expect_err("a batch of another format");
+    assert!(e.contains(&said), "{e}");
+}
+
+/// The first batch in node `i`'s log rewritten to say format `format` (its uncompressed magic,
+/// `PCB<format>`), its checksum and its record's made good again: a log whose oldest batch
+/// another release wrote (crates/storage/src/record.rs: magic, len, CRC-32C of
+/// what follows it, the magic in it).
+#[when(
+    regex = r"^the first batch in node (\d+)'s log is rewritten as format (\d+), under valid checksums$"
+)]
+pub async fn rewrite_batch_format(w: &mut Mesh, i: usize, format: u8) {
+    let path = std::fs::read_dir(w.log_dir(i))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name().unwrap().to_string_lossy().starts_with("seg-")
+                && p.extension().is_some_and(|x| x == "log")
+        })
+        .min()
+        .unwrap();
+    let mut b = std::fs::read(&path).unwrap();
+    // (a cell's record holds an entry: the first record that holds a batch, the batch at its end)
+    let (at, len) = records(&path)
+        .1
+        .into_iter()
+        .find(|&(at, len)| {
+            let rec = &b[at as usize..at as usize + len];
+            rec.windows(4)
+                .any(|x| &x[..3] == b"PCB" && x[3].is_ascii_digit())
+        })
+        .expect("a record of a batch");
+    let rec = &mut b[at as usize..at as usize + len];
+    let from = rec
+        .windows(4)
+        .position(|x| &x[..3] == b"PCB" && x[3].is_ascii_digit())
+        .unwrap();
+    let batch = &mut rec[from..];
+    batch[3] = b'0' + format;
+    let end = batch.len() - 4;
+    let crc = crc32c::crc32c(&batch[..end]);
+    batch[end..].copy_from_slice(&crc.to_le_bytes());
+    let crc = crc32c::crc32c(&rec[12..]) ^ record::MAGIC;
+    rec[8..12].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&path, b).unwrap();
+}
+
+#[then(regex = r#"^the operator creating tenant "(\w+)" is told it needs the Enterprise edition$"#)]
+pub async fn tenant_needs_enterprise(w: &mut Mesh, tenant: String) {
+    let (ok, said) = operator(w, &["tenant", "--id", &tenant]).await;
+    assert!(
+        !ok && said.contains("refused: ") && said.contains("needs the Enterprise edition"),
+        "{said}"
+    );
+}
+
+#[then(
+    regex = r#"^the operator initialising (\d+) nodes is told this binary runs one node, and nothing is written$"#
+)]
+pub async fn init_needs_a_cluster(w: &mut Mesh, n: u32) {
+    let dir = w.root().join("init-more");
+    let out = Command::new(w.bin(0))
+        .args(["init", "--nodes", &n.to_string(), "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && said.contains(
+                "--nodes 3: this binary runs one node; for a cluster run leader0-node (Core)"
+            ),
+        "{said}"
+    );
+    assert!(!dir.exists(), "init wrote {}", dir.display());
+}
+
+#[then(
+    regex = r#"^the operator restoring tenant "(\w+)" to node 0 is told it needs the Enterprise edition$"#
+)]
+pub async fn restore_tenant_needs_enterprise(w: &mut Mesh, tenant: String) {
+    let out = Command::new(w.bin(0))
+        .args(["restore", "--config"])
+        .arg(w.root().join("node-0.json"))
+        .args(["--tenant", &tenant])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && said.contains("needs the Enterprise edition"),
+        "{said}"
+    );
+}
+
+#[then(
+    regex = r#"^reader group "(\w+)"'s position in the writer's stream on node (\d+) is at batch (\d+)$"#
+)]
+pub async fn position_at(w: &mut Mesh, group: String, i: usize, seq: u64) {
+    let ws = w.writers.last().unwrap();
+    let q = Control::Position {
+        group,
+        stream: ws.stream.clone(),
+    };
+    let cursor = w.client().control(i, &q).await.unwrap().cursor();
+    assert_eq!(cursor, Some(vec![(ws.name.clone(), ws.epoch, seq)]));
+}
+
+#[then(
+    regex = r#"^the operator backing up node (\d+) while it runs is refused, saying "([^"]+)"$"#
+)]
+pub async fn backup_running(w: &mut Mesh, i: usize, msg: String) {
+    let to = w.root().join("running.backup");
+    let (ok, said) = community_op(w, i, &["backup", "--to", to.to_str().unwrap()]);
+    assert!(!ok && said.contains(&msg), "{said}");
+    assert!(!to.exists(), "a backup of a running node was written");
+}
+
+#[when(regex = r#"^the operator backs up node (\d+) to "([\w.-]+)"$"#)]
+pub async fn backup(w: &mut Mesh, i: usize, file: String) {
+    let to = w.root().join(file);
+    let (ok, said) = community_op(w, i, &["backup", "--to", to.to_str().unwrap()]);
+    assert!(ok, "{said}");
+}
+
+#[when(regex = r#"^the operator restores node (\d+) from "([\w.-]+)"$"#)]
+pub async fn restore(w: &mut Mesh, i: usize, file: String) {
+    let from = w.root().join(file);
+    let (ok, said) = community_op(w, i, &["restore", "--from", from.to_str().unwrap()]);
+    assert!(ok, "{said}");
+}
+
+#[then(
+    regex = r#"^the operator restoring node (\d+) from "([\w.-]+)" is refused, saying "([^"]+)"$"#
+)]
+pub async fn restore_refused(w: &mut Mesh, i: usize, file: String, msg: String) {
+    let from = w.root().join(file);
+    let (ok, said) = community_op(w, i, &["restore", "--from", from.to_str().unwrap()]);
+    assert!(!ok && said.contains(&msg), "{said}");
+}
+
+#[when(
+    regex = r#"^the operator's restore of node (\d+) from "([\w.-]+)" is killed after its first chunk$"#
+)]
+pub async fn restore_killed(w: &mut Mesh, i: usize, file: String) {
+    use std::io::BufRead;
+    let mut c = Command::new(community_bin())
+        .args(["restore", "--config"])
+        .arg(w.root().join(format!("node-{i}.json")))
+        .arg("--from")
+        .arg(w.root().join(file))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // (past the log's lines on stdout)
+    let mut lines = std::io::BufReader::new(c.stdout.take().unwrap()).lines();
+    let first = lines.find_map(|l| l.ok().filter(|l| l.starts_with("restored chunk ")));
+    assert_eq!(
+        first.as_deref().and_then(|l| l.split(" of ").next()),
+        Some("restored chunk 1")
+    );
+    let _ = c.kill(); // SIGKILL
+    let st = c.wait().unwrap();
+    assert!(!st.success(), "the restore finished before it was killed");
+}
+
+#[then(regex = r#"^the backup files "([\w.-]+)" and "([\w.-]+)" are of one length$"#)]
+pub async fn backups_of_one_length(w: &mut Mesh, a: String, b: String) {
+    let len = |f: &str| std::fs::metadata(w.root().join(f)).unwrap().len();
+    assert_eq!(len(&a), len(&b));
+}
+
+/// The streams node `i` holds (but the node's own, `_`), sorted.
+#[then(regex = r#"^node (\d+) holds exactly the streams "([\w, -]+)"$"#)]
+pub async fn holds_streams(w: &mut Mesh, i: usize, want: String) {
+    let s = w.status(i).await.expect("a status");
+    let mut got: Vec<String> = (s.logs.iter().map(|f| f.log.stream.clone()))
+        .filter(|s| !s.starts_with('_'))
+        .collect();
+    got.sort();
+    got.dedup();
+    assert_eq!(got.join(", "), want);
+}
+
+#[when(
+    regex = r#"^the backup file "([\w.-]+)" (?:(has one byte of its last chunk changed)|is cut short by (\d+) bytes)$"#
+)]
+pub async fn damage_backup(w: &mut Mesh, file: String, flip: String, cut: String) {
+    let p = w.root().join(file);
+    let len = std::fs::metadata(&p).unwrap().len();
+    if !flip.is_empty() {
+        // (inside the last batch's payload: the chunk's own checksum is its last 4 bytes)
+        let at = len - 100;
+        let b = std::fs::read(&p).unwrap();
+        patch(&p, at, &[b[at as usize] ^ 0x5a]);
+    } else {
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_len(len - cut.parse::<u64>().unwrap()).unwrap();
+    }
+}
+
+#[when(regex = r"^within (\d+) seconds node (\d+) has copied (\d+) batches or more past a delete$")]
+pub async fn rewritten(w: &mut Mesh, secs: u64, i: usize, n: u64) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let got = metric(w, i, "leader0_retention_copied_batches_total").await as u64;
+        if got >= n {
+            return;
+        }
+        assert!(Instant::now() < end, "{got} batches copied");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(regex = r#"^the SDK is refused a put of key (\d+) = (\d+) to stream "([\w/-]+)"$"#)]
+pub async fn sdk_put_refused(w: &mut Mesh, k: u8, v: u8, stream: String) {
+    let mut p = sdk(w).producer(&stream, "sdk-putter-2");
+    p.put(1, &[k], &[v]);
+    assert!(p.sync().await.is_err(), "key {k} = {v} was taken");
+}
+
+#[then(
+    regex = r#"^asking node (\d+) for the newest values of stream "([\w/-]+)" is answered "([^"]+)"$"#
+)]
+pub async fn latest_answered(w: &mut Mesh, i: usize, stream: String, said: String) {
+    let e = w
+        .client()
+        .control(i, &Control::Latest { stream })
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains(&said), "{e:#}");
 }

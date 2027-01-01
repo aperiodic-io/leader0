@@ -25,8 +25,6 @@ rand = "0.9"
 serde_json = "1"
 
 [dev-dependencies]
-# (tests/: the in-process cluster on this addon; leader0-cluster holds its clustered binary, a dev-dependency back)
-leader0-cluster = { path = "../cluster" }
 # (go_fixtures: the Go client's golden bytes)
 crc32c = "0.6"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
@@ -36,7 +34,7 @@ leader0-client = { path = "../../clients/rust", default-features = false, featur
 leader0-client-agents = { path = "../../clients/rust-agents" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 leader0-node = { path = "../node", default-features = false, features = ["test-util", "export"] }
-leader0-codec = { path = "../../clients/codec", features = ["sessions"] }
+leader0-wire = { path = "../wire", default-features = false, features = ["codec-sessions"] }
 leader0-storage = { path = "../storage" }
 proptest = "1"
 tempfile = "3"

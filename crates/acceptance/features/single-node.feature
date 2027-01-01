@@ -1,11 +1,13 @@
-@community
+@core
 Feature: A single node keeps the promises a cluster keeps
-  Community Leader0 is one node with one copy of each batch. What a cluster promises a client
+  A one-node cell (`leader0-node init --nodes 1`) keeps one copy of each batch. What a cluster promises a client
   about its own reads, writes, deletes and restarts, one node promises as well, through its
   own kill and restart instead of a peer's. Each scenario here is a cluster scenario's
   promise on a node of its own, configured as an operator of one node writes it: no peers,
   no tokens, no control plane.
 
+  # (the one-node binary of the old engine itself, which goes with it: docs/SIMPLIFICATION.md, E6 and E7)
+  @community @node
   Scenario: The Community binary keeps its edition in any build: its init writes one copy, and its node serves
     Given a 1-node cluster with 1 MiB segments
     Then the Community binary's init writes a config of 1 copy, and the node it configures answers a status request
@@ -49,11 +51,14 @@ Feature: A single node keeps the promises a cluster keeps
     When node 0 is killed and restarted
     Then a cursor reads every batch of stream "session-1" from every node
 
+  # Its spare segments written with zeros (`fallocate_spares` false): a full disk fails a roll.
   @storage
   Scenario: A node whose disk fills up exits, does not stay up while full, and comes back whole
     Given a filesystem that can fill up
     And a 1-node cluster with 1 MiB segments
-    When a writer appends 20 batches of 4000 bytes with 1 copy
+    When the operator sets "fallocate_spares" to false in node 0's config
+    And node 0 is killed and restarted
+    And a writer appends 20 batches of 4000 bytes with 1 copy
     And node 0's disk fills up
     And the writer appends up to 300 more batches, while they are acknowledged
     Then node 0 exits with status 70 within 30 seconds
@@ -64,8 +69,8 @@ Feature: A single node keeps the promises a cluster keeps
     Then every acknowledged batch is held by all 1 nodes
     And the clients' history checks out against what every node serves
 
-  # Its spare segments' space reserved by `fallocate`, not zeros (`fallocate_spares`, false by
-  # default, as in the scenario before): a full disk still fails the roll, not a group commit.
+  # Its spare segments' space reserved by `fallocate`, not zeros (`fallocate_spares`, a cell's
+  # default, which its operator here names): a full disk still fails the roll, not a group commit.
   @storage
   Scenario: A node that reserves its spare segments with fallocate exits when its disk fills up, and comes back whole
     Given a filesystem that can fill up
@@ -98,35 +103,6 @@ Feature: A single node keeps the promises a cluster keeps
     Then every acknowledged batch is held by all 1 nodes
     And the clients' history checks out against what every node serves
 
-  @dormant
-  Scenario: Streams that come faster than their segment fills leave RAM all the same
-    Given a 1-node cluster with 4 MiB segments, where idle streams leave RAM, with 256 KiB for streams in RAM
-    When 2000 streams each get a batch of 300 bytes with 1 copies
-    Then node 0 holds at least 1500 streams only on disk
-    And every acknowledged batch is readable from node 0
-    When node 0 is killed and restarted
-    Then every acknowledged batch is readable from node 0
-
-  # Every tenant of a node shares its log and its group commit. The streams under a name's first
-  # part (`acme/...`) are one tenant's, and the groups are filled a tenant at a time, a share of
-  # bytes each: a tenant with more queued than a group holds waits for its own backlog, and the
-  # tenant beside it does not. A node's log, not a cluster's: a node passes an append on to the
-  # stream's nodes over its one connection to each, first come first served, so on three nodes a
-  # small writer's append waits behind a neighbour's frames there (and a client's hedges to the
-  # other nodes hid it: spec/README.md, Not verified).
-  # (a retention bound: on a tmpfs the writers fill the ~1,336 segments a log's manifest holds,
-  # 1.3 GiB of 1 MiB segments, within the 4 s, and the node then refuses new writes. 160
-  # writers of 100 KiB, each on a connection of its own: 16 MiB queued, more than a group
-  # holds. Counted, not timed: while the small writer waits, how many of the neighbour's
-  # appends are acknowledged, fewer than the neighbour's writers if it is not behind their
-  # backlog. @disk: on a disk, whose fsyncs make the log the bottleneck; on a tmpfs a runner
-  # short of CPU is bound by its intake, where no tenant has turns)
-  @fair @disk
-  Scenario: A small writer is acknowledged ahead of a neighbour's backlog of several groups
-    Given a 1-node cluster with 1 MiB segments and 256 MiB retention
-    When 160 writers append batches of 100 KiB under "big/" through node 0 for 4 seconds, beside one writer of 500 bytes under "small/"
-    Then the writer under "small/" was acknowledged ahead of the backlog of the writers under "big/"
-
   @metrics
   Scenario: Readers of a class's streams are one series, however many sessions there are
     Given a 1-node cluster with 1 MiB segments, where stream "acme/*" retains 2 MiB
@@ -154,8 +130,9 @@ Feature: A single node keeps the promises a cluster keeps
     Then every acknowledged batch is held by all 1 nodes
 
   @storage
+  # (a cell takes a batch of half a segment at most)
   Scenario: A batch stored under larger segments is acknowledged again once the segments are smaller
-    Given a 1-node cluster with 2 MiB segments
+    Given a 1-node cluster with 4 MiB segments
     Then a batch of 1100000 bytes with a dedup key and 1 copies is acknowledged within 20 seconds
     When every node is stopped and started again with 1 MiB segments
     Then a batch of 1100000 bytes with a dedup key and 1 copies is acknowledged within 20 seconds
@@ -189,6 +166,42 @@ Feature: A single node keeps the promises a cluster keeps
     Then the oldest batch of stream "other/session-2" is gone from every node
     And a cursor reads every batch of stream "acme/session-1" from every node
 
+  @storage
+  Scenario: A stream of an extents class outlives the node's age, and takes no dedup key
+    Given a 1-node cluster with 1 MiB segments, where stream "acme/*" is extents
+    When the operator sets "retention_ms" to 2000 in node 0's config
+    And node 0 is killed and restarted
+    And a writer appends 20 batches of 1000 bytes to stream "acme/session-1" with 1 copy
+    And a writer appends 20 batches of 1000 bytes to stream "other/session-2" with 1 copy
+    And 6 seconds pass
+    And retention has run on every node
+    Then the oldest batch of stream "other/session-2" is gone from every node
+    And a cursor reads every batch of stream "acme/session-1" from every node
+
+  @storage
+  Scenario: A class that becomes extents on a node that has trimmed other streams keeps what it is given, and refuses a stream that held batches
+    Given a 1-node cluster with 1 MiB segments, where stream "other/*" keeps 2 seconds
+    When the operator sets "retention_ms" to 2000 in node 0's config
+    And node 0 is killed and restarted
+    And a writer appends 20 batches of 1000 bytes to stream "other/session-2" with 1 copy
+    And a writer appends 20 batches of 1000 bytes to stream "acme/old" with 1 copy
+    And the operator writes "extents": true into the class "acme/*" of node 0's config
+    And node 0 is killed and restarted
+    And a writer appends 20 batches of 1000 bytes to stream "acme/session-1" with 1 copy
+    And a writer appends an event to stream "acme/old" and is refused
+    And 6 seconds pass
+    And retention has run on every node
+    Then the oldest batch of stream "other/session-2" is gone from every node
+    And a cursor reads every batch of stream "acme/session-1" from every node
+
+  @core
+  Scenario: A batch with a dedup key is refused by a stream of an extents class, and stored by any other
+    Given a 1-node cluster with 4 MiB segments, where stream "acme/*" is extents
+    When writers "a" and "b" each append an event with dedup key "t1" to stream "acme/raw", and each is refused
+    And writers "a" and "b" each append an event with dedup key "t1" to stream "raw"
+    Then stream "acme/raw" holds 0 events on node 0
+    And stream "raw" holds 2 events on node 0
+
   @tls
   Scenario: A certificate replaced on disk is served without a restart
     Given a 1-node cluster with 1 MiB segments, where the nodes serve TLS
@@ -197,3 +210,15 @@ Feature: A single node keeps the promises a cluster keeps
     Then every node serves the new certificate to its next connection
     When a writer appends 10 batches of 1000 bytes to stream "session-2" with 1 copy
     Then a cursor reads every batch of stream "session-2" from every node
+
+  @core
+  Scenario: An event of an extents stream is read back as it was sent
+    Given a 1-node cluster with 8 MiB segments, where stream "acme/*" is extents
+    When a writer appends events of 20000, 300000, 5 and 40000 bytes to extents stream "acme/s"
+    Then a client reading one event of extents stream "acme/s" at a time gets each of the events of 20000, 300000, 5 and 40000 bytes as it was sent, and is told of a place inside one that it is not an event's start
+
+  @core
+  Scenario: A node counts the feeds it opened in its metrics
+    Given a 1-node cluster with 1 MiB segments
+    And a subscriber on node 0
+    Then node 0's metrics count 1 feed opened, and none refused

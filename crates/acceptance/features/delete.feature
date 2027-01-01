@@ -17,8 +17,6 @@ Feature: A deleted stream is gone from every node, for good
     Then stream "session-1" holds no batch on node 0
     And stream "session-1" holds no batch on node 1
     When node 2 is started
-    Then node 2 still serves 40 batches of stream "session-1"
-    When repair has run on every node
     Then stream "session-1" holds no batch on any node
     And a retry of a batch of the deleted stream "session-1" is refused by every node
     And a cursor reads every batch of stream "session-2" from every node
@@ -27,7 +25,28 @@ Feature: A deleted stream is gone from every node, for good
     Then stream "session-1" holds no batch on any node
     And a cursor reads every batch of stream "session-2" from every node
 
-  @node
+  @cluster
+  Scenario: A deleted stream is shown by no node once its delete is answered
+    Given a 3-node cluster with 1 MiB segments
+    Then 30 streams, each written with 3 copies and deleted through node 0, hold no batch on any node as their deletes are answered
+    When a writer appends 3 batches of 200 bytes to stream "gone-behind" with 3 copies
+    And a node that neither leads nor is node 0 is frozen
+    And stream "gone-behind" is deleted through node 0
+    Then every node, read as the frozen nodes run again, holds no batch of stream "gone-behind"
+    And stream "gone-behind" holds no batch on any node
+
+  @cluster @storage
+  Scenario: A node whose disk is full holds no delete up
+    A node with no room takes no entry, so applies no delete, and is read by nobody: a delete is
+    answered once the others applied it, well within a client's timeout, not a lease later.
+    Given a filesystem that can fill up
+    And a 3-node cluster with 1 MiB segments
+    And node 2's disk holds 12 MiB
+    When a writer appends 600 batches of 20000 bytes to stream "fill" with 2 copies
+    Then node 2 is up, its write gate closed for its disk, and it applied less than node 0
+    And 10 streams, each written with 2 copies and deleted through node 0, are each answered within 1500 ms
+
+  @core
   Scenario: A tenant deletes its own streams and no one else's
     Given a 1-node cluster with 1 MiB segments, where tenant "acme" holds a token for "acme/" and peers have their own token
     When the tenant "acme" appends 10 batches of 500 bytes to stream "acme/session-1" with 1 copies

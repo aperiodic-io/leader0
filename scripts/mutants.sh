@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The mutants of a branch's diff (AGENTS.md, Formal verification 6), cleaned up after and with
+# The mutants of a branch's diff (AGENTS.md, Formal verification 6), a run for each workspace
+# the diff touches (the root's, and apps/: its results' merged lists name it), cleaned up after and with
 # its build kept for the next run:
 #   scripts/mutants.sh [base] [-- <cargo mutants args>]   # base: origin/main; result in ./mutants.out
 #     (its lists, and each of its two runs' groups' whole result: mutants.out/{node,rest}/<group>)
@@ -42,7 +43,7 @@ if [ "${1:-}" = test ]; then
 #!/usr/bin/env bash
 all="$*"
 echo "$all" >> "$STUB_ARGS"
-a=("$@"); for i in "${!a[@]}"; do [ "${a[$i]}" = --in-diff ] && [ -n "${STUB_DIFF:-}" ] && cp "${a[$((i+1))]}" "$STUB_DIFF"; done
+a=("$@"); for i in "${!a[@]}"; do [ "${a[$i]}" = --in-diff ] && [ -n "${STUB_DIFF:-}" ] && cp "${a[$((i+1))]}" "$STUB_DIFF" && cp "${a[$((i+1))]}" "$STUB_DIFF.$(basename "$PWD")"; done
 case "$*" in
   "mutants --list"*)
     # (STUB_REST_EMPTY: the rest's run lists nothing, as cargo-mutants prints for a diff with no
@@ -52,7 +53,12 @@ case "$*" in
       "function": {"function_name": "f"}, "span": {"start": {"line": 1}, "end": {"line": 1}}}]'
     exit 0 ;;
   "nextest list"*) echo '{"rust-suites": {"x": {"binary-path": "x"}}}'; exit 0 ;;
+  # (the node process of some packages' tests: scripts/test-node.sh)
+  "build "*"--bin leader0-node-single-agents"*)
+    mkdir -p "$CARGO_TARGET_DIR/debug" && touch "$CARGO_TARGET_DIR/debug/leader0-node-single-agents"
+    exit 0 ;;
   "nextest run"*)
+    [ ! -f "${LEADER0_NODE_BIN:-}" ] || echo "node process" >> "$STUB_ARGS"
     echo "cov ${RUSTC_WORKSPACE_WRAPPER:-} ${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER:-}" >> "$STUB_ARGS"
     echo "flags cov ${RUSTFLAGS:-}" >> "$STUB_ARGS"
     # (an fsync of a closed descriptor is refused by the kernel: the run's shim makes it succeed)
@@ -130,8 +136,9 @@ EOF
   [ ! -e "$t/target/debug/incremental" ] || fail "kept the incremental cache"
   # leader0-node's mutants built with `export` (export.rs compiles only with it), the rest apart
   ! grep -- 'drops CARGO_BIN_EXE_x-y' "$t/args" || fail "the coverage run's wrapper or runner drops an env var with a -"
-  grep -q -- '-p leader0-node --features export' "$t/args" || fail "node's run without export"
+  grep -q -- '-p leader0-node -p leader0-export --features export' "$t/args" || fail "node's run without export"
   grep -qF -- "-e crates/node/src/**" "$t/args" || fail "the rest's run took node's mutants too"
+  grep -qF -- "-e crates/export/src/**" "$t/args" || fail "the rest's run took the export crate's mutants"
   # (the acceptance suite's World and steps: test support the scenarios run, which no unit test kills)
   grep -qF -- "-e crates/acceptance/**" "$t/args" || fail "the rest's run took the acceptance suite's mutants"
   [ -s "$t/out/mutants.out/node/missed.txt" ] && [ -s "$t/out/mutants.out/rest/missed.txt" ] \
@@ -204,6 +211,12 @@ EOF
   [ "$c" = 2 ] || fail "a nightly package's narrowed miss exited $c"
   grep -qF 'replace f with ()' "$t/out/mutants.out/missed.txt" || fail "nor was reported missed"
   ! grep -qF -- '--cargo-test-arg=whole' "$t/args" || fail "and was run against every test"
+  # a package whose tests start a node process (scripts/test-node.sh) is given its binary, in each
+  # of the two runs (the first's directory had the name of the copy: the second's tests found none)
+  : > "$t/args"
+  (cd "$t/out" && PATH="$t/bin:$PATH" STUB_SAW="$t/saw" STUB_ARGS="$t/args" STUB_PACKAGE=leader0-kafka \
+    LEADER0_MUTANTS_TARGET="$t/target" TMPDIR="$t" "$self" HEAD) || true
+  [ "$(grep -cx 'node process' "$t/args")" = 2 ] || fail "tests that start a node were given no binary"
   # a file moved or copied is not new code: its diff names the move, not every line (a split of a
   # 2,000-line module was 176 mutants of lines it only moved, and hours of them)
   g=$t/repo
@@ -262,6 +275,34 @@ EOF
   ! grep -rq 'src/y.rs' "$t/out/mutants.out" || fail "a mutant of no group's was kept: $(grep -rl 'src/y.rs' "$t/out/mutants.out" | head -3 | tr '\n' ' ')"
   [ "$(sort -u "$t/out/mutants.out/missed.txt")" = "src/x.rs:1:1: replace f with ()" ] \
     || fail "the group's own mutant lost: $(sort -u "$t/out/mutants.out/missed.txt")"
+  # a second workspace (apps/, docs/proposals/one-node-binary.md): one diff of the whole
+  # repository, and each workspace it touches gets a run of its own, in its directory, with its
+  # part of the diff, its paths relative to it; a result of the apps' is named under apps/
+  w=$t/two
+  mkdir -p "$w/scripts" "$w/crates/x/src" "$w/apps/y/src"
+  cp "$self" "$(dirname "$self")"/mutants-select.py "$w/scripts/"
+  printf '[workspace]\n' > "$w/apps/Cargo.toml"
+  printf 'fn a() {}\n' > "$w/crates/x/src/a.rs"
+  printf 'fn b() {}\n' > "$w/apps/y/src/b.rs"
+  g() { git -C "$w" -c user.name=t -c user.email=t@t "$@"; }
+  g init -q && g add -A && g commit -q -m base
+  printf 'fn a() { one() }\n' > "$w/crates/x/src/a.rs"
+  printf 'fn b() { two() }\n' > "$w/apps/y/src/b.rs"
+  g commit -q -am head
+  # (a developer's own diff settings, which the split must not read)
+  g config diff.noprefix true && g config color.ui always
+  rm -rf "${t:?}/out" "$t/target" && mkdir -p "$t/out"
+  c=0
+  (cd "$t/out" && PATH="$t/bin:$PATH" STUB_SAW="$t/saw" STUB_ARGS="$t/args.two" STUB_DIFF="$t/diff" \
+    LEADER0_MUTANTS_TARGET="$t/target" TMPDIR="$t" "$w/scripts/mutants.sh" HEAD~1) || c=$?
+  [ "$c" = 2 ] || fail "two workspaces exited $c"
+  grep -qx 'b/crates/x/src/a.rs' <(sed -n 's/^+++ //p' "$t/diff.tree") || fail "the root's diff lacks its file"
+  ! grep -q apps "$t/diff.tree" || fail "the root's diff holds the apps' file"
+  [ "$(sed -n 's/^+++ //p' "$t/diff.apps")" = b/y/src/b.rs ] \
+    || fail "the apps' diff is not its own, relative to apps/: $(cat "$t/diff.apps")"
+  grep -qx 'apps/src/x.rs:1:1: replace f with ()' "$t/out/mutants.out/missed.txt" \
+    || fail "an apps mutant not named under apps/: $(cat "$t/out/mutants.out/missed.txt")"
+  [ -s "$t/out/mutants.out/apps/missed.txt" ] || fail "no result of the apps' run"
   echo "mutants.sh test: ok"
   exit 0
 fi
@@ -282,10 +323,33 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 git -C "$repo" worktree add -q --detach "$run/tree" HEAD
 # (-M -C: a file moved or copied is not new code, and its lines are not mutated as if they were)
-git -C "$repo" diff -M -C "$base"... -- '*.rs' > "$run/pr.diff"
+# (none of the developer's diff settings: the split below, and cargo-mutants, read these headers)
+git -C "$repo" -c core.quotePath=false diff --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ \
+  -M -C "$base"... -- '*.rs' > "$run/pr.diff"
+# The one diff, split by workspace (the root's, and apps/ once it is there): a file's part goes
+# where its new path is, the apps' with paths relative to apps/. (One diff of the whole
+# repository, so that a file moved between them is still a move.)
+python3 -c 'import re, sys
+whole, root, apps = sys.argv[1:]
+parts = {root: [], apps: []}
+for part in re.split(r"(?m)^(?=diff --git )", open(whole).read()):
+    m = re.match(r"diff --git a/\S+ b/(\S+)", part)
+    if not m:
+        if part:
+            sys.exit("mutants.sh: a part of the diff with no path to read: " + part.splitlines()[0])
+        continue
+    if not m[1].startswith("apps/"):
+        parts[root].append(part)
+        continue
+    head, sep, body = part.partition("\n@@")
+    head = re.sub(r"(?m)^(diff --git |--- |\+\+\+ |rename to |copy to )(.*)$",
+                  lambda l: l[1] + re.sub(r"(^|b/|a/)apps/", r"\1", l[2]), head)
+    parts[apps].append(head + sep + body)
+for path, p in parts.items():
+    open(path, "w").write("".join(p))' "$run/pr.diff" "$run/root.diff" "$run/apps.diff"
 mkdir -p "$run/tmp"
 # Two runs, each its result in $run/<name>: `node`, leader0-node's mutants with the
-# features nightly.yml's node shard builds (`export`: crates/node/src/export.rs compiles only
+# features nightly.yml's node shard builds (`export`: crates/export/src/export.rs compiles only
 # with it, so its mutants were never built and all went missed), and `rest`, every other one.
 # A feature named per package (`--features leader0-node/export`) is refused by the others.
 c=0
@@ -349,7 +413,7 @@ fi
 # first mutant).
 caps="${RUSTFLAGS:+$RUSTFLAGS }--cap-lints=warn"
 cargo_() {
-  (cd "$run/tree"
+  (cd "$run/tree/$ws"
     [ -z "$nosync" ] || export LD_PRELOAD="$nosync${LD_PRELOAD:+ $LD_PRELOAD}"
     TMPDIR=$run/tmp CARGO_TARGET_DIR=$target CARGO_INCREMENTAL=1 \
       CARGO_PROFILE_TEST_DEBUG=line-tables-only NEXTEST_PROFILE=mutants "$@")
@@ -366,7 +430,7 @@ cargo_() {
 #   and a timeout of three times theirs (`--baseline=skip`: the coverage run was it);
 # - then the mutants no test ran, and those a group's tests missed, against every test of their
 #   package: a mutant is missed only if the whole suite misses it, as before. A caught mutant is
-#   caught either way. A miss of leader0-{storage,cluster,node} is not run again: nightly.yml,
+#   caught either way. A miss of leader0-{storage,node} is not run again: nightly.yml,
 #   dispatched by hand, runs every mutant of theirs against every test, and a miss against the
 #   whole suite costs it whole (on an earlier change's diff, 33 missed of 151: 3.6 hours more, and the 23 of
 #   them re-run so far were all missed by the whole suite too).
@@ -394,7 +458,7 @@ group() {
   sweeper=$!
   cargo_ env "$runner=$run/tests" LEADER0_TESTS="$run/tmp/tests" \
     cargo mutants --no-config --test-tool=nextest --cap-lints=true --in-place \
-    --in-diff "$run/pr.diff" --no-shuffle --baseline=skip \
+    --in-diff "$diff" --no-shuffle --baseline=skip \
     --timeout="$t" "${build[@]/#/--cargo-arg=}" -o "$d/$k" \
     "${fa[@]}" "${ta[@]}" "$@" || y=$?
   kill "$sweeper" 2>/dev/null || true
@@ -417,10 +481,10 @@ for f in sys.argv[2:]:
 # tests left (the last mutant's, a build's) is no next one's
 emptied() { find "$run/tmp" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2> /dev/null || true; }
 mutate() {
-  local name=$1 features=$2 d=$run/$1 x=0 y k pk=()
+  local name=$1 features=$2 d=$run/$1 x=0 y k node pk=() ps=()
   shift 2
   mkdir -p "$d/cov"
-  cargo_ cargo mutants --list --json --in-diff "$run/pr.diff" "$@" > "$d/list.json" || x=$?
+  cargo_ cargo mutants --list --json --in-diff "$diff" "$@" > "$d/list.json" || x=$?
   [ "$x" = 0 ] || { [ "$x" -le "$c" ] || c=$x; return; }
   # (no mutants: cargo-mutants lists nothing, not `[]`)
   mapfile -t pk < <(python3 -c 'import json, sys
@@ -428,6 +492,21 @@ ms = json.loads(open(sys.argv[1]).read() or "[]")
 for p in sorted({m["package"] for m in ms}): print("-p\n" + p)' \
     "$d/list.json")
   [ "${#pk[@]}" -gt 0 ] || return 0
+  # (what leader0-node shares with the cell, crates/export, is tested by both: the node's models of
+  # the archive and the object store go through it)
+  [ "$name" != node ] || pk+=(-p leader0-node -p leader0-export)
+  mapfile -t ps < <(printf '%s\n' "${pk[@]}" | grep -vx -- -p)
+  # (the node process that some of their tests start, built before any mutant is: a copy, since a
+  # mutant of the node's own crates would be built in its place)
+  # (the apps' tests find their node themselves)
+  if [ -z "$ws" ] && [ -x "$run/tree/scripts/test-node.sh" ]; then
+    node=$(cargo_ env RUSTFLAGS="$caps" scripts/test-node.sh "${ps[@]}" -- "${build[@]}") || { c=4; return; }
+    unset LEADER0_NODE_BIN
+    if [ -n "$node" ]; then
+      cp "$node" "$run/node-process" || { c=4; return; }
+      export LEADER0_NODE_BIN=$run/node-process
+    fi
+  fi
   [ -z "$features" ] || pk+=(--features "$features")
   if ! cargo_ env RUSTFLAGS="$caps" RUSTC_WORKSPACE_WRAPPER="$run/wrap" "$runner=$run/runner" LEADER0_COV="$d/cov" \
       cargo nextest run --no-fail-fast "${pk[@]}" "${build[@]}" "${testargs[@]}" \
@@ -445,7 +524,7 @@ print("\n".join(s["binary-path"] for s in json.load(sys.stdin)["rust-suites"].va
     # (the binaries its tests start, whose profiles they hold too)
     find "$target/debug" -maxdepth 1 -type f -executable 2>/dev/null || true; } > "$d/cov/objects"
   # (one that fails, on blind coverage, ends this run alone: the other's results are kept)
-  if ! (cd "$run/tree" && "$select" "$d/list.json" "$d/cov" "$d/tests.txt" "$d/groups"); then
+  if ! (cd "$run/tree/$ws" && "$select" "$d/list.json" "$d/cov" "$d/tests.txt" "$d/groups"); then
     [ 4 -le "$c" ] || c=4
     return
   fi
@@ -468,8 +547,13 @@ print("\n".join(s["binary-path"] for s in json.load(sys.stdin)["rust-suites"].va
   done
   [ "$x" -le "$c" ] || c=$x
 }
-mutate node export -p leader0-node --features export "$@"
-mutate rest '' -e 'crates/node/src/**' -e 'crates/acceptance/**' "$@"
+ws= diff=$run/root.diff
+mutate node export -p leader0-node -p leader0-export --features export "$@"
+mutate rest '' -e 'crates/node/src/**' -e 'crates/export/src/**' -e 'crates/acceptance/**' "$@"
+if [ -s "$run/apps.diff" ]; then
+  ws=apps diff=$run/apps.diff
+  mutate apps '' -e 'acceptance/**' "$@"
+fi
 # mutants.out: each group's (mutants.out/<run>/<group>), and their lists together, a run's and
 # all; of a narrowed group's missed, those not run again against every test (a run that died
 # before its result keeps the last one)
@@ -489,7 +573,8 @@ if compgen -G "$run/*/*/mutants.out" > /dev/null; then
         grep -vxFf "$run/$name/again" "$g/$f.txt" || true
       else
         cat "$g/$f.txt"
-      fi | tee -a "$out/mutants.out/$name/$f.txt" >> "$out/mutants.out/$f.txt"
+      fi | tee -a "$out/mutants.out/$name/$f.txt" |
+        if [ "$name" = apps ]; then sed 's|^|apps/|'; else cat; fi >> "$out/mutants.out/$f.txt"
     done
   done
   [ ! -s "$out/mutants.out/missed.txt" ] || [ 2 -le "$c" ] || c=2

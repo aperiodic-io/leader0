@@ -1,5 +1,5 @@
 // Leader0's native protocol, in TypeScript: a client of every node of one cluster over TCP or
-// TLS, the wire format the Rust, Go and C clients speak (no HTTP door, no native addon).
+// TLS, the wire format the Rust and Go clients speak (no HTTP door, no native addon).
 export { Client } from "./client.ts";
 export type { AppendOptions, BatchIn, ClientOptions } from "./client.ts";
 export { Producer, MAX_BATCH_EVENTS, MAX_IN_FLIGHT, MAX_IN_FLIGHT_BYTES, MAX_PRODUCER_BYTES } from "./producer.ts";

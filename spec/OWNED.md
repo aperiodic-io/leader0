@@ -317,7 +317,7 @@ once settled; a list over a plain batch or one on its way, one that drops a clas
 `false`, and a scheme-1 list naming one refused), `model_coordinator::engine::a_stream_of_an_owned_class_is_claimed_by_a_majority_with_a_node_down`,
 and the scenarios "A stream of an owned class takes no plain writer, and is claimed by a
 majority with a node down" (`features/owned.feature`) and "With its topics' class owned, a
-topic is created and produced to while a node is down" (`features/kafka.feature`), each of
+topic is created and produced to while a node is down" (`features/cluster/kafka-listener.feature`), each of
 which failed first without the class ("a claim needs all 3 of its nodes' promises").
 
 *A node that lost its disk (rules `empty_asks`, `asks_twice`).* A claim no owner's log answered

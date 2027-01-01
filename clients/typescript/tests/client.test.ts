@@ -1,6 +1,6 @@
 // The client against fake nodes in the process (tests/fake.ts): every ack status, a node's
 // error, silence, a closed connection; AppendMany's acks; the producer's window; quorum reads;
-// tails and follows; deletes; owners. What each test pins is what the Go and C clients do.
+// tails and follows; deletes; owners. What each test pins is what the Go client does.
 import assert from "node:assert/strict";
 import { after, describe, test } from "node:test";
 
@@ -27,7 +27,7 @@ import {
 } from "../src/index.ts";
 import { epochNow } from "../src/clock.ts";
 import { K } from "../src/wire.ts";
-import { FakeNode, ack, oldAck, batches, deadPort, fakes, json, reply, type Req } from "./fake.ts";
+import { FakeNode, ack, batches, deadPort, fakes, json, reply, type Req } from "./fake.ts";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -82,14 +82,6 @@ describe("connect", () => {
     const c = client([n]);
     await assert.rejects(c.append("s", "w", 1n, 0n, [ev("x")]), OldProtocolError);
     assert.equal(n.of(K.Append).length, 0);
-  });
-
-  test("an ack in the layout before peer protocol 12 is read", async () => {
-    const [n] = await cluster(1, () => ({ kind: K.Ack, body: oldAck(0) }));
-    await client([n]).append("s", "w", 1n, 0n, [ev("x")]);
-    assert.equal(n.of(K.Append).length, 1);
-    n.handler = () => ({ kind: K.Ack, body: oldAck(2) });
-    await assert.rejects(client([n]).append("s", "w", 1n, 1n, [ev("y")]), RefusedError);
   });
 
   test("a token the node does not take: not sent, saying the token", async () => {
@@ -851,6 +843,22 @@ describe("reads", () => {
     assert.ok([7n, 9n, 5n].includes(p.get("a", 1n)!));
   });
 
+  // Why: a log a fold left out stays read, and generations past 2^53 are told apart.
+  test("a position's merge keeps what a fold left out, and compares generations as u64", async () => {
+    const ns = await cluster(3);
+    const ask = async (...texts: string[]) => {
+      let i = 0;
+      for (const n of ns) n.handler = () => ({ kind: K.ControlResp, body: enc.encode(texts[i++]) });
+      return (await client(ns).position("s", "g"))?.toJSON();
+    };
+    const old = '{"op":"cursor","cursor":[["w",1,5]],"generation":9007199254740992}';
+    const folded = (g: string) => `{"op":"cursor","cursor":[["w",2,18446744073709551615]],"generation":${g}}`;
+    const want = [["w", "2", "18446744073709551615"]];
+    assert.deepEqual(await ask(old, folded("9007199254740992")), want);
+    assert.deepEqual(await ask(folded("9007199254740992"), old), want);
+    assert.deepEqual(await ask(folded("9007199254740992"), old.replace("992}", "993}")), [["w", "1", "5"]]);
+  });
+
   test("latest merges enough nodes' answers: each key's newest, none below the floor", async () => {
     const ns = await cluster(3);
     const answers = [
@@ -1182,7 +1190,7 @@ describe("owner", () => {
 });
 
 describe("the error taxonomy (clients/ARCHITECTURE.md)", () => {
-  test("NotSent and Timeout are kinds of Transport; Reclaim of OwnerAnswer; each with its C code", async () => {
+  test("NotSent and Timeout are kinds of Transport; Reclaim of OwnerAnswer; each with its code", async () => {
     const { TransportError, NotSentError: NS, TimeoutError: TO, ReclaimError: RC, OwnerAnswerError: OA, RefusedError: RF, Leader0Error } = await import("../src/index.ts");
     const ns = new NS("x");
     const to = new TO("x");

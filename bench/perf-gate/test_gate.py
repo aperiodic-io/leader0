@@ -143,7 +143,7 @@ for c in cmds:
     assert arg(c, "--rate") in (None, "0"), f"a single-stream run must be unthrottled: {c}"
     assert "--pipelined" not in c, f"one append in flight, as an owner has: {c}"
 assert arg(cmds[1], "--copies") == "2" and "--latency" in cmds[1], cmds[1]
-assert all(c["flush_delay_ms"] == 0 for c in configs), configs
+assert all(c["flush_delay_ms"] == 0 for c in configs), "a cell refuses write caching"
 # a head whose ack is 3x slower fails its row; the same code's spread passes
 P99_BASE = [880.0, 910.0, 1250.0, 870.0, 905.0]
 P99_SAME = [900.0, 1400.0, 890.0, 915.0, 880.0]
@@ -151,7 +151,7 @@ assert not verdict(P99_BASE, [3 * x for x in P99_BASE], 0.5, lower=True)[0], "a 
 assert verdict(P99_BASE, P99_SAME, 0.5, lower=True)[0], "the same code's p99 spread must pass"
 print("perf-gate single-stream rows: ok")
 
-# Many streams on one node, four times what its budget keeps in RAM: the row drives the node of
+# Many streams on one node: the row drives the node of
 # its own side, with the head's bench where the base has no `streams` target, and reads the mix's
 # ack p99, not the load's.
 cmds.clear()
@@ -173,12 +173,11 @@ finally:
 assert got == 7.5, got
 [(cmd, cfg)] = cmds
 assert cmd[:2] == ["head-dir/leader0-bench", "streams"] and nodes[0][0] == "base-dir/leader0-node", (cmd, nodes)
-assert int(arg(cmd, "--streams")) >= 3 * cfg["hot_streams_bytes"] / 1600, "the streams must not fit in RAM"
-assert cfg["flush_delay_ms"] > 0, "an fsync before each ack hides what the row is for"
-# a node that swept the streams in RAM twice an eviction, against its base (alternating runs)
+assert not cfg.keys() & {"flush_delay_ms", "hot_streams_bytes"}, "a cell has neither"
+# a node half as slow again at its tail, against its base (alternating runs)
 ONCE = [15.4, 15.6, 15.9, 15.6, 11.8]
 TWICE = [22.0, 22.2, 23.3, 22.9, 22.6]
-assert not verdict(ONCE, TWICE, 0.25, lower=True)[0], "an eviction run twice must fail"
+assert not verdict(ONCE, TWICE, 0.25, lower=True)[0], "a slower tail must fail"
 assert verdict(ONCE, ONCE[::-1], 0.25, lower=True)[0], "the same build's spread must pass"
 print("perf-gate many streams row: ok")
 
@@ -195,3 +194,19 @@ for bad in ("3/3", "-1/3", "0/0", "0/15", "1", "a/b"):
     else:
         raise AssertionError(f"--shard {bad} must be refused")
 print("perf-gate shards: ok")
+
+
+# A run whose node refused writes for want of disk is no number: the gate says so and stops, as a
+# 0 msg/s that read as the head's was not (the 16-producer single-record row on a full runner).
+import tempfile as _tf  # noqa: E402
+with _tf.TemporaryDirectory() as d:
+    open(os.path.join(d, "n0.log"), "w").write("1 node 0 serves on 127.0.0.1:1\n")
+    _gate.refused_for_room(d)
+    open(os.path.join(d, "n1.log"), "w").write(
+        "2 clients' writes are refused till there is room: this node's disk has 5 bytes free\n")
+    try:
+        _gate.refused_for_room(d)
+        raise AssertionError("a run on a full disk was taken for a number")
+    except RuntimeError as e:
+        assert "n1.log" in str(e) and "disk filled" in str(e), e
+print("perf-gate refuses a run on a full disk: ok")

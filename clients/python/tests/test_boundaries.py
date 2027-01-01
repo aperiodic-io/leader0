@@ -15,7 +15,7 @@ from leader0_client.codec import EventIn
 
 
 def test_a_batch_ends_at_u64_at_most() -> None:
-    # (a batch's last event is first_seq + count - 1: the nodes, C and the decoder refuse an end
+    # (a batch's last event is first_seq + count - 1: the nodes and the decoder refuse an end
     # past u64; the encoder let first_seq + count == 2^64 through)
     b = codec.encode_batch("s", "w", codec.U64, codec.U64 - 1, [EventIn(1)])
     d = codec.decode_batch(b)
@@ -719,6 +719,11 @@ def test_a_groups_position_is_the_join_of_enough_nodes() -> None:
             # a higher generation's whole, whatever its logs; a node answering none counts
             ans[1] = {"op": "cursor", "cursor": [["z", 1, 1]], "generation": 3}
             assert await c.position(s, "g") == Cursor([("z", 1, 1)])
+            # a log a fold left out stays read, whichever node answers first
+            old = {"op": "cursor", "cursor": [["w", 1, 5]], "generation": 3}
+            folded = {"op": "cursor", "cursor": [["w", 2, codec.U64]], "generation": 3}
+            for ans[0], ans[1] in ((old, folded), (folded, old)):
+                assert await c.position(s, "g") == Cursor([("w", 2, codec.U64)])
             ans[0] = {"op": "cursor", "cursor": None}
             ans[1] = {"op": "other"}
             assert await c.position(s, "g") == Cursor([("a", 1, 99)])

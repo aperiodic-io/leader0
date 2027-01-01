@@ -6,7 +6,7 @@
 compile_error!("the leader0 node runs on Linux only (README.md); the client SDKs build anywhere");
 
 pub mod addon;
-pub mod archive;
+pub use leader0_export::archive;
 pub mod backup;
 pub mod community;
 pub use leader0_storage::clock;
@@ -14,22 +14,24 @@ pub use leader0_wire::chunks;
 pub use leader0_wire::client;
 pub mod dedup;
 #[cfg(feature = "export")]
-pub mod export;
+pub use leader0_export::export;
+#[cfg(feature = "export")]
+pub mod export_host;
+#[cfg(all(test, feature = "export"))]
+mod export_tests;
 pub mod gate;
-pub mod manifest;
-pub mod metrics;
+pub use leader0_export::metrics;
 pub mod node;
-pub mod node_key;
-pub mod obj;
+pub use leader0_export::obj;
 pub mod owned;
 pub mod owner;
 pub mod panics;
 mod smallmap;
+pub use leader0_export::sigterm;
 pub use leader0_wire::proto;
 pub use leader0_wire::rpc;
-pub mod sigterm;
 pub mod store;
-pub mod summary;
+pub use leader0_export::summary;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod tier;
@@ -37,36 +39,3 @@ pub mod timed;
 mod to_end;
 pub use leader0_wire::transport;
 pub mod wal;
-
-/// Allocations a call makes on this thread (`allocs::of`): what a test counts work by where
-/// time would be noise.
-#[cfg(test)]
-#[allow(unsafe_code)]
-pub(crate) mod allocs {
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
-
-    thread_local!(static N: Cell<u64> = const { Cell::new(0) });
-
-    struct Counting;
-    // SAFETY: each call is the system allocator's, with the caller's own arguments; only a
-    // counter is added
-    unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-            let _ = N.try_with(|n| n.set(n.get() + 1));
-            unsafe { System.alloc(l) }
-        }
-        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-            unsafe { System.dealloc(p, l) }
-        }
-    }
-
-    #[global_allocator]
-    static A: Counting = Counting;
-
-    pub fn of<T>(f: impl FnOnce() -> T) -> u64 {
-        let n = N.with(Cell::get);
-        drop(f());
-        N.with(Cell::get) - n
-    }
-}
