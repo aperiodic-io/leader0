@@ -1,0 +1,1 @@
+- The Rust agents SDK's `restore` is an error, not `None`, when it finds no checkpoint on a stream that retention has taken part of, so an agent is never restarted from nothing in silence. The client gains `Client::trimmed`.

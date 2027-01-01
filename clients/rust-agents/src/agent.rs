@@ -115,7 +115,8 @@ impl Checkpoint {
 pub trait Mailboxes {
     /// Agent `id`'s mailbox, from where its group (`id`) committed, else its start.
     async fn mailbox(&self, prefix: &str, id: &str) -> leader0_client::Result<Consumer>;
-    /// The newest checkpoint under `key` on the compacted `stream`, if any.
+    /// The newest checkpoint under `key` on the compacted `stream`, if any. An error, not none, when
+    /// there is none and retention has taken part of the stream: the checkpoint may be one it took.
     async fn restore(&self, stream: &str, key: &str) -> leader0_client::Result<Option<Checkpoint>>;
 }
 
@@ -129,8 +130,31 @@ impl Mailboxes for Client {
 
     // Limitation: reads every key of the stream; a keyed read if checkpoint streams grow large
     async fn restore(&self, stream: &str, key: &str) -> leader0_client::Result<Option<Checkpoint>> {
-        Ok(newest(self.latest(stream).await?, key)?)
+        let found = newest(self.latest(stream).await?, key)?;
+        // (nothing found is "never written" only where retention took nothing)
+        let trimmed = match found {
+            None => self.trimmed(stream).await?,
+            Some(_) => false,
+        };
+        Ok(restored(found, trimmed, stream, key)?)
     }
+}
+
+/// `found` as what `restore` says: none is said only of a stream retention took nothing of, else a
+/// checkpoint may be one it took, and a reader that starts from nothing would do its work twice.
+fn restored(
+    found: Option<Checkpoint>,
+    trimmed: bool,
+    stream: &str,
+    key: &str,
+) -> Result<Option<Checkpoint>> {
+    if found.is_none() && trimmed {
+        anyhow::bail!(
+            "no checkpoint under {key:?} on {stream}, and retention has taken part of the stream: \
+             the checkpoint may be gone. Keep checkpoints on a stream with no age limit"
+        );
+    }
+    Ok(found)
 }
 
 /// `key`'s checkpoint among a compacted stream's newest values.
@@ -209,6 +233,26 @@ mod props {
             event_time_us,
             payload,
         }
+    }
+
+    /// Why: an agent restarted from a stream that retention trimmed must not be told there was
+    /// never a checkpoint: it would read its inbox again from the start and answer twice.
+    #[test]
+    fn no_checkpoint_is_said_only_of_a_stream_retention_took_nothing_of() {
+        let cp = Checkpoint {
+            stream: "s".into(),
+            cursor: Default::default(),
+            missed: Missed::default(),
+            state: Bytes::from_static(b"x"),
+        };
+        assert!(restored(None, false, "c", "k").unwrap().is_none());
+        assert!(
+            restored(Some(cp.clone()), false, "c", "k")
+                .unwrap()
+                .is_some()
+        );
+        let e = restored(None, true, "c", "k").unwrap_err().to_string();
+        assert!(e.contains("may be gone"), "{e}");
     }
 
     /// Why: an agent and a session are found by these names, by every SDK and operator.

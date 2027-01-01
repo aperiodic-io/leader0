@@ -881,6 +881,14 @@ impl Client {
         Ok(out)
     }
 
+    /// Whether retention has taken anything of `stream` on a node of it: what a reader that finds
+    /// a value missing needs to know before it takes it for never written. An error if a node
+    /// does not answer.
+    pub async fn trimmed(&self, stream: &str) -> Result<bool> {
+        let answers = self.ends(stream).await.map_err(Error)?;
+        Ok(took_any(&answers))
+    }
+
     /// The newest epoch of `writer` the nodes of `stream` that answer name
     /// (`Control::Ends`): the epoch below which they take no batch of it. 0 if none answers.
     async fn newest(&self, stream: &str, writer: &str) -> u64 {
@@ -2256,6 +2264,13 @@ fn fold(cursor: &mut Cursor, stream: &str, answers: &[Ends]) {
             cursor.insert(log(mark), FOLDED);
         }
     }
+}
+
+/// Whether any node's answer says retention took something of a log (`trim` past the start).
+fn took_any(answers: &[Ends]) -> bool {
+    answers
+        .iter()
+        .any(|(logs, _)| logs.values().any(|&(trim, _)| trim > 0))
 }
 
 /// The logs `cursor` names above their writer's mark that retention took all of on every
@@ -7994,5 +8009,26 @@ mod model_chunked_read {
                 prop_assert_eq!(n, any as usize, "event {}", i);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod props_trimmed {
+    use super::*;
+
+    /// Why: a value missing from a stream that retention trimmed may be one it took; a reader
+    /// must be able to tell (`took_any`). A log nothing was taken of says no.
+    #[test]
+    fn retention_took_something_when_any_log_of_any_node_says_so() {
+        let log = |w: &str| LogId {
+            stream: "s".into(),
+            writer: w.into(),
+            epoch: 1,
+        };
+        let ends = |t: u64, e: u64| -> Ends { ([(log("w"), (t, e))].into(), Default::default()) };
+        assert!(!took_any(&[]));
+        assert!(!took_any(&[ends(0, 5), ends(0, 0)]));
+        assert!(took_any(&[ends(0, 5), ends(3, 5)]));
+        assert!(took_any(&[ends(5, 5)]));
     }
 }
