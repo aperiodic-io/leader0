@@ -128,6 +128,22 @@ Feature: An owned stream has one owner, who numbers its events densely
     And after 4 more seconds every node up still holds stream "session-7" from its checkpoint on
 
   @cluster
+  Scenario: A checkpoint survives the log's cap, in a stream whose class sets no limit of its own
+    The cap takes the log's oldest segments, whatever streams are in them. An owner that found
+    no checkpoint then would begin again from nothing, and not know that there was one.
+    Given a 3-node cluster with 1 MiB segments and 4 MiB retention
+    When owner "first" takes stream "session-8" over
+    And owner "first" appends 4 events to stream "session-8"
+    And owner "first" writes a checkpoint to stream "session-8"
+    And owner "first" appends 5 events to stream "session-8"
+    And a writer appends 6000 batches of 1000 bytes with 2 copies
+    Then within 30 seconds retention has taken the first 4 events of stream "session-8" from every node
+    And after 1 more seconds every node up still holds stream "session-8" from its checkpoint on
+    When node 2 is killed and restarted
+    And owner "second" takes stream "session-8" over
+    Then owner "second" is handed stream "session-8"'s checkpoint, and reads every acknowledged event from it on
+
+  @cluster
   Scenario: A handoff reaches every reader and the next owner, and fences no one
     An owner that hands its stream off writes a handoff naming who it hands to, with a note.
     Readers read it as the stream's last event, typed; whoever takes the stream over next is

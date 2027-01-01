@@ -1,0 +1,1 @@
+- The Rust agents SDK's `restore` is an error (`agent::MaybeTrimmed`, by `downcast_ref`), not `None`, when it finds no checkpoint on a stream that retention has taken part of, so an agent is never restarted from nothing in silence. An agent its caller knows to be new goes on from nothing on that error. The client gains `Client::trimmed`.

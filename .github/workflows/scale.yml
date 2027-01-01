@@ -1,6 +1,7 @@
 # What is too large for every pull request, by hand only (Actions tab): the acceptance scenarios that
 # need a memory cgroup or minutes, and the table that docs/proposals/500k-streams.md defines a node
-# of 500,000 streams by, on one node and on three.
+# of 500,000 streams by, on one node and on three; and the seeded faults of the cell's model tests at a
+# larger bound than a pull request's.
 name: scale
 on:
   workflow_dispatch:
@@ -26,6 +27,20 @@ jobs:
           sudo --preserve-env=HOME,RUSTFLAGS,CARGO_HOME,RUSTUP_HOME env "PATH=$PATH" LEADER0_MEMORY_CGROUP=require \
             cargo test --release --locked -p leader0-acceptance --test acceptance -- \
             --tags "(@memory or @stress or @nightly) and not @node"
+
+  # `no_node_shows_less_than_a_delete_that_was_answered_through_every_fault` (model_cell.rs) on 20,000
+  # seeds, where a pull request runs 96: about 4 minutes on a runner in release (600 seeds take 8 s).
+  # A seed that fails says how to run it again: `CELL_FROM=<seed> CELL_SEEDS=1`.
+  cell-delete-faults:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "false", shared-key: node-release }
+      - run: |
+          CELL_SEEDS=20000 cargo test --release --locked -p leader0-cell --lib \
+            no_node_shows_less_than_a_delete_that_was_answered_through_every_fault
 
   definition:
     runs-on: ubuntu-latest

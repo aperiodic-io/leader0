@@ -7,6 +7,7 @@
 //! `a_shared_node_says_what_the_node_says` is `Arc<H>`'s `Host` forwarding, tested on the
 //! cell's host.
 
+use super::rig::Rig;
 use super::*;
 use apache_avro::{Codec, DeflateSettings, Schema, Writer};
 use bytes::Bytes;
@@ -16,8 +17,7 @@ use leader0_export::export::iceberg::{
     MANIFEST_LIST_SCHEMA, ManifestFileAvro, read_manifest_list_bytes,
 };
 use leader0_export::export::{
-    Column, ExportConfig, Exporter, Host, Limits, Row, Source, Val, live_files, live_files_iceberg,
-    parquet_rows_within, rows_of, scan, scan_iceberg, un_uri, write_rows,
+    Column, Host, Limits, Row, Source, Val, parquet_rows_within, rows_of, scan, write_rows,
 };
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use proptest::prelude::*;
@@ -1023,150 +1023,6 @@ fn a_long_name_is_charged_the_row_and_each_value() {
     // (100 bytes and 20 of path past the 64 within a value's charge: 56)
     let more = events_bytes(&rows, &cols) - events_bytes(&rows, &[]);
     assert_eq!(more, 56 * (4 + 5 + 2 + 2));
-}
-
-// ---- a node's passes ----
-
-/// A cell's node with one exported stream `s`, its table of `format` in a directory of its
-/// own, and an exporter whose passes are made on demand: the host's asks are run by this
-/// thread (the node is its loop's), the pass by another.
-struct Rig<H> {
-    _dir: tempfile::TempDir,
-    table: tempfile::TempDir,
-    url: String,
-    n: Node,
-    to: To,
-    x: Exporter,
-    host: H,
-    asks: std::sync::mpsc::Receiver<crate::export::Ask>,
-    rt: tokio::runtime::Runtime,
-    format: String,
-}
-
-impl Rig<()> {
-    fn new(format: &str, compact_files: usize) -> Rig<impl Host> {
-        Rig::with(
-            format,
-            serde_json::json!({ "compact_files": compact_files }),
-        )
-    }
-
-    /// `extra`'s fields added to the export's config.
-    fn with(format: &str, extra: serde_json::Value) -> Rig<impl Host> {
-        let table = tempfile::tempdir().unwrap();
-        let url = format!("file://{}", table.path().display());
-        let mut x = serde_json::json!({
-            "url": url, "format": format, "max_delay_ms": 0, "interval_ms": 60_000,
-        });
-        x.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        let export: ExportConfig = serde_json::from_value(x).unwrap();
-        let class = StreamConfig {
-            export: true,
-            ..Default::default()
-        };
-        let (dir, n, to, _) = lone(|c| {
-            c.export = Some(export.clone());
-            c.streams = [("s".into(), class.clone())].into();
-        });
-        let db = leader0_export::summary::Db::open(&dir.path().join("a.redb"), 1 << 20).unwrap();
-        let (tx, asks) = std::sync::mpsc::channel::<crate::export::Ask>();
-        let tx = parking_lot::Mutex::new(tx);
-        let host = crate::export::host(
-            n.cfg.clone(),
-            db,
-            Box::new(move |f| tx.lock().send(f).is_ok()),
-        );
-        Rig {
-            x: Exporter::open(&export).unwrap(),
-            host,
-            _dir: dir,
-            table,
-            url,
-            n,
-            to,
-            asks,
-            rt: tokio::runtime::Runtime::new().unwrap(),
-            format: format.into(),
-        }
-    }
-}
-
-impl<H: Host> Rig<H> {
-    /// Runs `f` on another thread while this one serves the node's asks.
-    fn serve<T: Send>(
-        &mut self,
-        f: impl FnOnce(&tokio::runtime::Runtime, &Exporter, &H) -> T + Send,
-    ) -> T {
-        let (rt, x, host, n, asks) = (&self.rt, &self.x, &self.host, &self.n, &self.asks);
-        std::thread::scope(|s| {
-            let made = s.spawn(|| f(rt, x, host));
-            while !made.is_finished() {
-                if let Ok(a) = asks.recv_timeout(Duration::from_millis(5)) {
-                    a(n);
-                }
-            }
-            made.join().unwrap()
-        })
-    }
-
-    fn pass(&mut self) {
-        self.serve(|rt, x, host| {
-            rt.block_on(x.pass(host, leader0_wire::cursor::now_ms()))
-                .unwrap()
-        });
-    }
-
-    /// One batch of the stream `s` at `seq`, of an event of `payload`, exported at once.
-    fn append_of(&mut self, seq: u64, payload: &[u8]) {
-        let b = Batch::encode(&log("s", "w", 1), seq, &[(seq + 1, payload)]).unwrap();
-        self.put(&b, seq, 1);
-        self.pass();
-    }
-
-    fn put(&mut self, b: &Bytes, seq: u64, count: u64) {
-        self.to.put(Kind::Append, &encode_append(1, b)).unwrap();
-        let end = seq + count - 1;
-        let n = &mut self.n;
-        until("it is applied", || {
-            n.turn().unwrap();
-            n.core
-                .table
-                .get("s")
-                .is_some_and(|s| s.logs.iter().any(|l| l.next > end))
-        });
-    }
-
-    fn append(&mut self, seq: u64) {
-        self.append_of(seq, b"x");
-    }
-
-    /// The table's live files.
-    fn live(&self) -> Vec<String> {
-        match self.format.as_str() {
-            "delta" => self.rt.block_on(live_files(&self.url)).unwrap(),
-            _ => self.rt.block_on(live_files_iceberg(&self.url)).unwrap(),
-        }
-    }
-
-    /// The first live file's path in the table's directory.
-    fn first(&self) -> std::path::PathBuf {
-        let f = self.live().remove(0);
-        let f = if self.format == "delta" {
-            un_uri(&f).unwrap()
-        } else {
-            f
-        };
-        self.table.path().join(f)
-    }
-
-    fn rows(&self) -> usize {
-        match self.format.as_str() {
-            "delta" => self.rt.block_on(scan(&self.url)).unwrap().len(),
-            _ => self.rt.block_on(scan_iceberg(&self.url)).unwrap().len(),
-        }
-    }
 }
 
 /// Why: the compactor beside the nodes has its host behind an `Arc`: what it is told of the
