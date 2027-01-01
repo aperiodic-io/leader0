@@ -1,0 +1,305 @@
+//! Step T (docs/SIMPLIFICATION.md). CellBucket supplies a durable run once confirmed.
+//! Here the run holds two distinct one-byte batches of a busy stream and a neighbour's
+//! pack. A third append races the pass. It stays hot, outside that snapshot.
+//! A decided log entry survives an election. An unfinished pass can still reply to
+//! the old leader, but cannot publish its snapshot over a newer floor or tomb.
+
+use crate::checker::{Case, Model, check_safety};
+
+const DATA: [u8; 2] = [17, 29];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum Op {
+    Append,
+    Stored,
+    Expire,
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+struct State {
+    decided: Option<Op>,
+    appended: u8,
+    acked: bool,
+    late: bool,
+    changed: bool,
+    down: bool,
+    // One token per pass. A retry also needs a fresh token.
+    credit: bool,
+    putting: bool,
+    stored: bool,
+    disk: usize,
+    floor: usize,
+    tomb: bool,
+    // Version zero means no published run. Rewrites pack the surviving suffix
+    // starting at offset zero. The quiet stream starts in a stable pack.
+    version: u8,
+    base: usize, // sequence at byte zero of the current pack
+    pack: [u8; 2],
+    neighbour: u8,
+    lookup: Option<u8>,
+    failed: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Omit {
+    None,
+    Confirm,
+    StoredFirst,
+    Range,
+    RemoteFloor,
+    KeepCold,
+    Retry,
+    Ask,
+    Split,
+    OffPath,
+    Fence,
+    Recheck,
+    Dedup,
+}
+
+impl Model for Omit {
+    type State = State;
+
+    fn init(&self) -> Vec<State> {
+        vec![State::default()]
+    }
+
+    fn next(&self, s: &State, out: &mut Vec<State>) {
+        use Op::*;
+        let mut push = |t: State| out.push(t);
+        push(State {
+            down: !s.down,
+            ..*s
+        });
+        if !s.changed {
+            push(State {
+                changed: true,
+                late: s.putting,
+                putting: false,
+                ..*s
+            });
+        }
+        if s.appended > 0 && !s.acked && (*self != Self::OffPath || s.credit) {
+            push(State { acked: true, ..*s });
+        }
+        if !s.credit {
+            push(State { credit: true, ..*s });
+        }
+        if s.credit && !s.putting && !s.stored && !s.tomb {
+            push(State {
+                putting: true,
+                credit: false,
+                ..*s
+            });
+        }
+
+        // One slot for the committed but unapplied suffix. The next leader
+        // applies that too, before deciding a retry of the same request.
+        if let Some(op) = s.decided {
+            let mut t = State {
+                decided: None,
+                ..*s
+            };
+            match op {
+                Append => t.appended += 1,
+                Stored => t.stored = true,
+                Expire => t.floor += 1,
+                Delete => t.tomb = true,
+            }
+            push(t);
+        } else {
+            let decide = |op| State {
+                decided: Some(op),
+                ..*s
+            };
+            if !s.tomb {
+                if s.appended == 0 || *self == Self::Dedup {
+                    push(decide(Append));
+                }
+                if !s.down || *self == Self::Ask {
+                    push(decide(Delete));
+                }
+                if s.floor < s.disk {
+                    push(decide(Expire));
+                }
+            }
+            if s.late && !s.down {
+                if *self == Self::Fence {
+                    push(State {
+                        late: false,
+                        pack: DATA,
+                        version: 1,
+                        ..decide(Stored)
+                    });
+                } else {
+                    push(State { late: false, ..*s });
+                }
+            }
+            if s.putting {
+                // Timeout or failed read-back. Another pass can try again.
+                push(State {
+                    putting: false,
+                    ..*s
+                });
+                // A retry may have started while Stored was decided but unapplied.
+                if !s.down && !s.tomb && (!s.stored || *self == Self::Recheck) {
+                    let mut t = decide(Stored);
+                    t.putting = false;
+                    t.version = 1;
+                    t.pack = DATA;
+                    push(t);
+                    if *self == Self::Confirm {
+                        // A torn PUT with a plausible index.
+                        t.pack[1] = 0;
+                        push(t);
+                    }
+                }
+            }
+        }
+
+        if !s.tomb && s.disk < DATA.len() && (s.stored || *self == Self::StoredFirst) {
+            push(State {
+                disk: s.disk + 1,
+                ..*s
+            });
+        }
+        if s.stored && !s.down && s.version < 3 {
+            let mut t = *s;
+            t.version += 1;
+            // Compaction takes a suffix of the actual pack, including when
+            // this is the second rewrite. A shared pack moves both indexes.
+            t.base = if *self == Self::KeepCold {
+                s.disk
+            } else {
+                s.floor
+            };
+            let drop = t.base - s.base;
+            t.pack.copy_within(drop.., 0);
+            t.pack[DATA.len() - drop..].fill(0);
+            if drop > 0 && *self == Self::Split {
+                t.neighbour = t.version;
+            }
+            push(t);
+        }
+
+        // A start read resolves against the current floor at completion.
+        // On deletion it returns nothing, even with an outstanding GET.
+        if s.tomb || s.floor == DATA.len() {
+            return;
+        }
+        let start = if *self == Self::RemoteFloor {
+            s.disk
+        } else {
+            s.floor
+        };
+        if s.base > s.floor {
+            return;
+        }
+        if start != s.floor {
+            push(State {
+                failed: Some("Start"),
+                ..*s
+            });
+        } else if start < s.disk && !s.down {
+            match s.lookup {
+                None => push(State {
+                    lookup: Some(s.version),
+                    ..*s
+                }),
+                Some(v) if v != s.version => {
+                    let mut t = *s;
+                    if *self == Self::Retry {
+                        t.failed = Some("Readable");
+                    } else {
+                        t.lookup = Some(s.version);
+                    }
+                    push(t);
+                }
+                Some(_) => {
+                    let offset = if *self == Self::Range {
+                        start
+                    } else {
+                        start - s.base
+                    };
+                    let n = s.disk - start;
+                    let mut t = State { lookup: None, ..*s };
+                    if s.pack.get(offset..offset + n) != Some(&DATA[start..s.disk]) {
+                        t.failed = Some("Bytes");
+                    }
+                    push(t);
+                }
+            }
+        }
+    }
+
+    fn check_inv(&self, s: &State, _: bool) -> Result<(), &'static str> {
+        if let Some(e) = s.failed {
+            return Err(e);
+        }
+        if s.appended > 1 {
+            return Err("Once");
+        }
+        if s.neighbour != 0 {
+            return Err("Separate");
+        }
+        if s.disk > 0 && !s.stored {
+            return Err("Stored");
+        }
+        if s.base > s.floor {
+            return Err("Cold");
+        }
+        if s.stored && s.pack[..DATA.len() - s.base] != DATA[s.base..] {
+            return Err("Whole");
+        }
+        Ok(())
+    }
+
+    fn check_step(&self, before: &State, after: &State) -> Result<(), &'static str> {
+        if before.decided.is_none() && after.decided == Some(Op::Delete) && before.down {
+            return Err("Refuse");
+        }
+        if after.version < before.version || after.base < before.base {
+            return Err("Leader");
+        }
+        // Even when no more tokens arrive, an applied append can answer now.
+        if after.appended != 0 && !after.acked {
+            let mut steps = Vec::new();
+            self.next(after, &mut steps);
+            if !steps.iter().any(|t| t.acked) {
+                return Err("Ack");
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn cases() -> Vec<Case> {
+    macro_rules! case {
+        ($rule:ident, $expect:expr) => {
+            Case {
+                name: concat!("cell_tier/MC_", stringify!($rule)),
+                spec: "CellTier",
+                source_file: file!(),
+                expect: $expect,
+                nightly: false,
+                run: || check_safety(&Omit::$rule),
+            }
+        };
+    }
+    vec![
+        case!(None, None),
+        case!(Confirm, Some("Whole")),
+        case!(StoredFirst, Some("Stored")),
+        case!(Range, Some("Bytes")),
+        case!(KeepCold, Some("Cold")),
+        case!(RemoteFloor, Some("Start")),
+        case!(Retry, Some("Readable")),
+        case!(Ask, Some("Refuse")),
+        case!(Split, Some("Separate")),
+        case!(OffPath, Some("Ack")),
+        case!(Fence, Some("Leader")),
+        case!(Recheck, Some("Leader")),
+        case!(Dedup, Some("Once")),
+    ]
+}
