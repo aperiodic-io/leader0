@@ -20,8 +20,8 @@ use tokio::sync::mpsc::Receiver;
 pub const DIR: &str = ".leader0";
 /// The streams the dev token reaches.
 pub const PREFIX: &str = "dev/";
-/// The node `dev` starts: the one-node binary with the sessions' extents classes.
-pub const NODE: &str = "leader0-node-single-agents";
+/// The node `dev` starts: the cell's binary, as a cell of one node.
+pub const NODE: &str = "leader0-node";
 /// The lines of the node's log that `dev` prints when the node ends.
 const TAIL: usize = 20;
 
@@ -76,6 +76,8 @@ pub fn configs(
         "target_copies": 1,
         // (not the default 1 GiB, zero-filled at the first start and again for the spare)
         "segment_size": 64 << 20,
+        // (the cell refuses a stream with no age limit: a week of a dev run's streams)
+        "retention_ms": 7 * 24 * 3600 * 1000u64,
     });
     let cors: &[&str] = if http.ip().is_loopback() { &["*"] } else { &[] };
     let gw = serde_json::json!({

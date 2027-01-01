@@ -85,8 +85,9 @@ mod model {
 
     /// `service`, its gateway's config changed by `change`.
     async fn service_with(change: impl FnOnce(&mut Config)) -> Service {
-        // sessions under `aged/` are an extents class kept 6 s: a log idle 3 s is closed
-        let aged = serde_json::json!({"retention_ms": 6000, "extents": true});
+        // sessions under `aged/` are a class kept 6 s: a log idle 3 s is closed (an extents class is
+        // kept whole, never aged, on a cell)
+        let aged = serde_json::json!({"retention_ms": 6000});
         let node = leader0_testkit::node()
             .stream("aged/*", aged)
             .set("retention_interval_ms", 100)
