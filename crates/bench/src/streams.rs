@@ -445,13 +445,30 @@ mod tests {
     async fn the_steps_measure_a_node_and_hold_it_to_what_it_acknowledged() {
         use clap::Parser;
         let t = tempfile::tempdir().unwrap();
-        let (_held, at) = leader0_node::test_util::reserve();
-        let mut c = leader0_node::test_util::single(0, "d0", t.path().join("n"), "tok".into());
-        c.listen_tcp = Some(at);
-        let node = leader0_node::node::LocalNode::<leader0_node::addon::NoAddon>::open(c)
-            .await
-            .unwrap();
-        node.spawn_listeners().await.unwrap();
+        // (a one-node cell, in process as the fuzz targets run one; the port is held, bound and
+        // not listening, so no other test's is given it before the node binds it)
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.set_reuseaddr(true).unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let at = held.local_addr().unwrap();
+        let mut c =
+            leader0_export::config::NodeConfig::single(0, "d0", t.path().join("n"), "tok".into());
+        (c.disk_reserve_bytes, c.memory_reserve_bytes) = (Some(0), Some(0));
+        (c.listen_tcp, c.target_copies, c.segment_size) = (Some(at), 1, 8 << 20);
+        (c.retention_bytes, c.retention_ms) = (Some(1 << 30), Some(604_800_000));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ends = {
+            let stop = stop.clone();
+            move || match stop.load(Relaxed) {
+                true => leader0_cell::node::Stop::Drained,
+                false => leader0_cell::node::Stop::No,
+            }
+        };
+        let node = std::thread::spawn(move || {
+            let ended =
+                leader0_cell::node::run(c, Default::default(), ends, Arc::new(|| None), None);
+            assert!(matches!(ended, Ok(None)), "the node ended: {ended:?}");
+        });
         let line = "leader0-bench streams --copies 1 --streams 40 --active 4 --rate 200 --cold 20 \
                     --subscribers 4 --duration 2 --warmup 1 --in-flight 8";
         let cluster = t.path().join("cluster.json");
@@ -545,5 +562,7 @@ mod tests {
         .unwrap();
         args.steps = vec![Step::Ends];
         once(args).await.unwrap().unwrap();
+        stop.store(true, Relaxed);
+        node.join().unwrap();
     }
 }

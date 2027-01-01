@@ -1,0 +1,1 @@
+- A property test holds the rule that only a byte-identical retry is a duplicate and any other overlap a conflict (`read::same`).
