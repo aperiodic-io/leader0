@@ -114,6 +114,5 @@ request that wrote this file.
 |---|---|---|---|
 | G3 | Rust, Go | `Refused` says no `reason`: a conflict (ack 2) and a rejection (ack 4) read alike | #10 |
 | G9 | Rust, Go | no model test (a state machine against a reference under injected faults) of the producer's window, the mesh's retry and failover, or the reader's cursor (Go: no test of R12 at all) | #16 |
-| G10 | TypeScript, Python | a group's position merges by the higher generation, then the furthest per log, not as Go's `newestPosition` does; the root cause is the missing cursor fold (`normalPosition`, its marks), which only Go and Rust have | #17 |
 | G14 | Python | no LZ4 writer (PCZ6 is read): conformance scenario C07 runs the codecs the client writes and names `lz4` skipped | #21 |
 | G11 | Rust, Go | no acceptance suite enumerating `conformance/scenarios.json` | #18 |
