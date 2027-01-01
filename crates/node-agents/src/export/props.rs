@@ -5,7 +5,7 @@ use super::*;
 use leader0_node::export::{Ext, Faults, Message, live_files, rows_of, scan, version_of};
 use leader0_node::node::NodeConfig;
 use leader0_node::store::now_ms;
-use leader0_wire_agents::extents::{Encoder, Extents};
+use leader0_wire::extents::{Encoder, Extents};
 use proptest::prelude::*;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -132,7 +132,7 @@ proptest! {
         prop_assert!(!encoded(&plain));
         // (an event far from its chain's root: its `back` takes more than a byte)
         for back in [&[0x81, 0x01][..], &[0xff, 0xff, 0x03][..]] {
-            let p = [&[leader0_node::chunks::WHOLE, leader0_wire_agents::extents::VERSION][..], back, &[0x28, 0xb5, 0x2f, 0xfd, 0]].concat();
+            let p = [&[leader0_node::chunks::WHOLE, leader0_wire::extents::VERSION][..], back, &[0x28, 0xb5, 0x2f, 0xfd, 0]].concat();
             prop_assert!(encoded(&p), "{back:?}");
         }
     }
@@ -438,7 +438,7 @@ async fn a_class_without_extents_exports_the_events_the_gateway_stored_encoded()
         assert!(node.append(1, b).await.is_success());
         want.push(("gateway".to_string(), event));
     }
-    let raw = vec![0, leader0_wire_agents::extents::VERSION, 0, 1, 2, 3, 4, 5];
+    let raw = vec![0, leader0_wire::extents::VERSION, 0, 1, 2, 3, 4, 5];
     let b = Batch::encode(&log("raw"), 0, &[(1, &raw[..])]).unwrap();
     assert!(node.append(1, b).await.is_success());
     want.push(("raw".to_string(), raw));
