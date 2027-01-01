@@ -62,7 +62,12 @@ impl Model for Omit {
     type State = State;
 
     fn init(&self) -> Vec<State> {
-        vec![State::default()]
+        [false, true]
+            .map(|credit| State {
+                credit,
+                ..State::default()
+            })
+            .into()
     }
 
     fn next(&self, s: &State, out: &mut Vec<State>) {
@@ -302,4 +307,74 @@ pub fn cases() -> Vec<Case> {
         case!(Recheck, Some("Leader")),
         case!(Dedup, Some("Once")),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A counterexample alone cannot tell us that a transition has gone missing.
+    // Pin the breadth-first search up to each witness, as in cell_bucket.
+    #[test]
+    fn each_rule_has_its_counterexample_and_search_bound() {
+        a_pass_can_time_out_and_an_old_reply_is_discarded();
+        a_cold_read_finishes_unless_the_stream_has_been_deleted();
+        let cases = cases();
+        let bounds = [
+            20_040, 128, 24, 4_029, 321, 320, 944, 13, 902, 15, 716, 456, 141,
+        ];
+        assert_eq!(cases.len(), bounds.len());
+        for (case, bound) in cases.iter().zip(bounds) {
+            let result = (case.run)();
+            assert_eq!(result.violated, case.expect, "{}", case.name);
+            assert_eq!(result.distinct, bound, "{}", case.name);
+        }
+    }
+
+    fn steps(s: State) -> Vec<State> {
+        let mut out = Vec::new();
+        Omit::None.next(&s, &mut out);
+        out
+    }
+
+    // Other paths reach the same states, so counts alone cannot check these edges.
+    fn a_pass_can_time_out_and_an_old_reply_is_discarded() {
+        let idle = State::default();
+        let sending = State {
+            putting: true,
+            ..idle
+        };
+        assert!(steps(sending).contains(&idle));
+        let elected = State {
+            changed: true,
+            late: true,
+            ..idle
+        };
+        assert!(steps(sending).contains(&elected));
+        assert!(steps(elected).contains(&State {
+            late: false,
+            ..elected
+        }));
+    }
+
+    fn a_cold_read_finishes_unless_the_stream_has_been_deleted() {
+        let reading = State {
+            stored: true,
+            version: 1,
+            pack: DATA,
+            disk: DATA.len(),
+            lookup: Some(1),
+            ..State::default()
+        };
+        let done = State {
+            lookup: None,
+            ..reading
+        };
+        assert!(steps(reading).contains(&done));
+        let deleted = State {
+            tomb: true,
+            ..reading
+        };
+        assert!(!steps(deleted).contains(&State { tomb: true, ..done }));
+    }
 }
