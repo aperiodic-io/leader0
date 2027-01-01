@@ -444,7 +444,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_steps_measure_a_node_and_hold_it_to_what_it_acknowledged() {
         use clap::Parser;
-        let t = tempfile::tempdir().unwrap();
+        // (in memory where there is a /dev/shm: the counts below are of a node that keeps up with
+        // 200 a second, and a CI runner's disk, shared with the other tests, can stall its fsyncs
+        // for long enough that the mix passes over most appends)
+        let t = tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
         // (a one-node cell, in process as the fuzz targets run one; the port is held, bound and
         // not listening, so no other test's is given it before the node binds it)
         let held = tokio::net::TcpSocket::new_v4().unwrap();
