@@ -118,7 +118,6 @@ which is the old engine too.
 - `leader0-node`: `tokio-rustls`
 - `leader0-gateway`: `tempfile`
 - `leader0-agents`: `parking_lot`
-- `leader0-node-agents`: `futures`
 - `leader0-acceptance`: `redb`, `zstd`
 - `leader0-fuzz`: `leader0-wire`
 - `leader0-codec`: `anyhow`, `zstd`

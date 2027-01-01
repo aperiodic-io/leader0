@@ -2013,10 +2013,8 @@ name = "leader0-node-agents"
 version = "0.9.0"
 dependencies = [
  "anyhow",
- "blake3",
  "bytes",
  "crc32c",
- "futures",
  "leader0-client",
  "leader0-client-agents",
  "leader0-export-agents",
@@ -2027,7 +2025,6 @@ dependencies = [
  "leader0-wire-agents",
  "parquet",
  "proptest",
- "rand 0.9.5",
  "serde_json",
  "tempfile",
  "tokio",

@@ -6419,7 +6419,7 @@ other than two; partitions (`MC_move_end_cut`, above).
 
 ## The agents: context extents, forks and their protocols
 
-The agents' crates (`crates/wire-agents`, `crates/node-agents`, `clients/codec`,
+The agents' crates (`crates/wire-agents`, `crates/export-agents`, `crates/node-agents`, `clients/codec`,
 `clients/rust-agents`) implement hooks the node and the SDK define (`leader0_node::addon::Addon`,
 `export::Ext`, the SDK's `Transform` and `Rebuild`). `leader0-node` holds none of them, and
 refuses what needs them by name (`crates/acceptance-agents/features/no-agents.feature`).
