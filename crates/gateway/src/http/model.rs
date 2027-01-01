@@ -2788,7 +2788,7 @@ async fn an_owner_reads_its_claim_s_log() {
     }
     // a door that does not hold the claim's owner
     drop(door);
-    let (door, at) = door_to(node_at, |_| {}).await;
+    let (_door, at) = door_to(node_at, |_| {}).await;
     let (status, r) = read(at, epoch(&c2), "").await;
     assert_eq!((status, r["code"].as_str()), (409, Some("reclaim")), "{r}");
     // a cell keeps its owners in its log: a node that restarted still holds the claim, and reads and
