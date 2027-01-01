@@ -517,6 +517,32 @@ it, and then has it, is `who_makes_room_in_a_full_share_has_it_in_a_quiet_cell`,
 `who_is_full_may_write_what_makes_room` and
 `what_is_kept_counts_for_no_more_than_it_did_in_the_log`.
 
+## Tiered streams on a cell: `CellTier` (`crates/models/src/cell_tier.rs`)
+
+Step T of docs/SIMPLIFICATION.md, modelled before it is built: a tiered stream's batches stay in the
+cell's archive past the disk's age limit, until `remote_retention_ms`, and a read below the disk's
+floor is a ranged GET of the pack the table's index names. The old `Tiered` model's promises, on a
+replicated log: a floor, a pass's `Stored` op and a compaction's op are decided by the leader and
+applied later, after other ops, or dropped by a leader change; a node that no longer leads finishes
+in the bucket what it began; a follower is behind by any amount, and may be replaced empty and given
+the leader's snapshot; node 1's config says the tiered stream is not.
+
+| Model | Invariant | Rules (each off fails it) | Bound |
+|---|---|---|---|
+| `CellTier` | `Kept`, `Readable`, `NoResurrect`, `FromStart`, `Restores`, `OthersWhole`, `AckFree` | `stored_first` (`Kept`), `in_table` (`Readable`), `catch_up` (`Readable`), `retry_while` (`Readable`, 3 passes), `reap_after_apply` (`Kept`), `restate` (`Restores`), `cut_as_stored` (`Restores`), `cut_by_table` (`Kept`), `floors_gate` (`NoResurrect`), `start_at_remote` (`FromStart`), `split` (`OthersWhole`), `paced_pass` (`AckFree`) | two nodes, a tiered stream of 3 batches and a delete, 2 passes, 2 compactions, a leader change, a replacement, a cold read (1.6M states, 6 s); with a second stream of a batch and no delete (5.6M, 23 s); nightly: 3 passes (23.4M, 101 s) |
+
+What the model says the plan's design has more of than it needs: a delete need not ask the store,
+nor be refused while it does not answer (the old engine's node replaced empty knew nothing of a log
+the store held; a cell's table has every batch's place, and a delete is an op of its log); nor need
+the index be in a run's state (a restore reads every run's packs, as `CellBucket`'s does, and a
+restored cell archives what it was given again). What it says the code needs besides: a pass due for a
+floor's op alone (compaction cuts at what a stored state says, `cut_as_stored`); a read's look again
+after it has applied the log as far as the leader has it (`catch_up`); an old pack deleted only once
+the op naming its rewrite is applied, and its run's state put again first (`reap_after_apply`,
+`restate`). Not verified: a torn or lost put (`CellBucket`'s); an emptied run's state dropped (none
+is: a restore would see a gap); the store down; the disk's room while a restore's copy is stored
+again; a read racing a delete; more than one tiered stream.
+
 ## A node whose disk lost what it synced: `CellRewind`'s `keeps_match` (`crates/models/src/cell_rewind.rs`)
 
 A leader does not fill again a node whose log lacks what that leader counted as its and committed:

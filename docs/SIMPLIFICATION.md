@@ -278,9 +278,14 @@ keeps past the disk's age limit, until `remote_retention_ms`:
    the archive has it. A read from the start begins at the remote floor. A delete is refused,
    to be tried again, while the store does not answer. A busy stream's age limit leaves the other
    streams' packs whole. The upload cap never holds an append past its ack. Each rule gets a
-   switch and a config that fails without it. About 600 lines.
+   switch and a config that fails without it. About 600 lines. Done: `crates/models/src/cell_tier.rs`
+   (spec/README.md's `CellTier`). It finds two parts of this design not needed (a delete that asks
+   the store, the index in a run's state) and four the code needs (a pass for a floor's op alone, a
+   read that catches up before it looks again, the old pack reaped only once the op naming its
+   rewrite is applied, and its run's state put again first).
 2. **An index of what the archive holds of a tiered stream** (stream → run, pack, range). It is
-   kept in a run's `State`, so a node replaced empty finds it in the bucket. About 1 PR.
+   kept in the table, so a node given a snapshot has it (`CellTier`'s `in_table`); a run's `State`
+   need not carry it, for a restore reads every run's packs. About 1 PR.
 3. **The cold read:** a cursor read below the disk's floor is served by a ranged GET of the pack.
    A pack gone under the read is looked up again. 1 PR.
 4. **The archive's own retention:** compaction drops what is past `remote_retention_ms` for a
