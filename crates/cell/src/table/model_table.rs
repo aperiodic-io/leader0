@@ -2103,7 +2103,7 @@ proptest! {
 fn a_stream_whose_logs_went_keeps_whether_it_is_tiered() {
     for tier in [true, false] {
         let mut t = Table::new(1);
-        let mut put = |t: &mut Table, idx: u64, writer: &str, says: bool| {
+        let put = |t: &mut Table, idx: u64, writer: &str, says: bool| {
             let mut b = (100_000 + idx * 10).to_le_bytes().to_vec();
             let a = batch("x/s", writer, 1, 0, 1, 0);
             op::put_opening(&mut b, Kind::Append, (false, says), 0, idx, &[&a]);
