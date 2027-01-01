@@ -445,8 +445,8 @@ adds a feature. Each is checked against `main` again before it is started.
 | **S2** | The frames door splits `AppendMany` into one append per stream (a known limit, noted in the code). Forward it whole. | S | S1 | medium: partial failures answer per stream |
 | **S3** | Delete the protocol variants no one sends: `Kind::{Replicate, ReplicateMany, HashOnly, ReplicateTimed, Import}`, and the `Control` and `ControlResp` variants of the mesh (`Admit`, `Place`, `Voters`, `Lacks`, `Inventory`, `Fences`, `Promise`, `Own`, `Placement`, `Fetch`, `FetchLog`, `Repair`). Those the old engine or the gateway still match wait for E7; `Placement` needs `suspend` moved off it first. | M | partly E7 | low |
 | **S4** | The error text "this node is of a mesh" (`wire/src/proto.rs`) is wrong on a cell. | S | — | low |
-| **S5** | `Node::again` opens a throwaway core in `dir/none` to drop the old one. Hold the core as an `Option`. | S | — | medium: recovery path |
-| **S6** | `log_shares` is cut from the JSON and the config serialized again, and `object_store` is taken out before the node runs (`cell/src/main.rs`): make both fields of the cell's config. | S | E2's config (done) | low |
+| **S5** (done, #417) | `Node::again` holds the core as an `Option` (`CoreCell`) and drops the old one before it opens the new: no throwaway core in `dir/none`. | S | — | medium: recovery path |
+| **S6** (done, #417) | `log_shares` and `object_store` are fields of the cell's config: neither is cut out before the node runs. | S | E2's config (done) | low |
 | **G1** | `Http::has_owner` asks several nodes and counts majorities; on a cell one node answers. | S | E4 | medium: OTLP's ambiguous appends |
 | **G2** | `durable` polls up to 10 × 50 ms (`UNREAD_WAIT`) and the agents' tasks await `Owner::told()` for a plain reader to see an owned write. On a cell a committed write is visible once applied: remove the waits where a read through any node is shown to see it. | S | E4 | medium: read your writes through a follower |
 | **G3** (done) | The Kafka listener claimed every partition when a topic was created, for the mesh's fencing rule. It claims one at its first use. | S | K | low |
