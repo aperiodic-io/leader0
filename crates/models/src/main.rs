@@ -248,7 +248,7 @@ mod tests {
                 ("restore", restore::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("file_store", file_store::cases().len(), 9),
-                ("s3_put", s3_put::cases().len(), 5),
+                ("s3_put", s3_put::cases().len(), 6),
                 ("start_time", start_time::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),
                 ("cell_again", cell_again::cases().len(), 11),
