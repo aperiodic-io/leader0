@@ -1900,12 +1900,7 @@ fn a_community_node_answers_a_request_that_needs_the_enterprise_edition_by_sayin
             "{c:?}"
         );
     }
-    for k in [
-        Kind::Replicate,
-        Kind::ReplicateMany,
-        Kind::ReplicateTimed,
-        Kind::Raft,
-    ] {
+    for k in [Kind::Replicate, Kind::ReplicateTimed, Kind::Raft] {
         let e = edition_serves(k, None, false).unwrap_err();
         assert!(
             e.to_string()
@@ -2069,7 +2064,6 @@ fn every_control_command_and_frame_kind_names_the_edition_it_needs() {
         (Kind::Push, Community),
         (Kind::Raft, Cluster("a message of the control plane")),
         (Kind::SubscribeMany, Community),
-        (Kind::ReplicateMany, Cluster("a peer's replicate")),
         (Kind::ReplicateTimed, Cluster("a peer's replicate")),
         (Kind::TimedBatches, Community),
     ];

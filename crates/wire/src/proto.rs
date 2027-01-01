@@ -155,7 +155,7 @@ type RawEvent<'a> = (u64, &'a [u8], Option<&'a [u8]>);
 pub const MAX_KEY: usize = 1024;
 pub const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-/// The most appends (`Kind::AppendMany`) or batches (`Kind::ReplicateMany`) one frame carries:
+/// The most appends (`Kind::AppendMany`) or batches (`Kind::ReplicateTimed`) one frame carries:
 /// a frame of tiny parts held 3 million of them, each a slice, a task and an ack, and its
 /// answer was past `MAX_FRAME_BYTES`. A sender cuts its frames at it, and an answer whose acks
 /// each name every node of a cluster fits (`Ack::encode`).
@@ -804,21 +804,17 @@ pub enum Kind {
     /// version before it refuses the frame (an unknown kind), never serves it as a feed of
     /// every stream.
     SubscribeMany = 12,
-    /// Several replicates without their times in one frame, a peer's of protocol 6 alone: removed
-    /// in peer protocol 10 (`ReplicateTimed` took its place at 7), kept only so a node refuses it
-    /// by name (`REPLICATE_MANY_REMOVED`).
-    ReplicateMany = 13,
+    // 13: several replicates without their times, a peer's of protocol 6 alone, removed in peer
+    // protocol 10 (`ReplicateTimed` took its place at 7): refused by `from_u8`, naming it.
     /// Several appends to one node in one frame (the batched-appends plan, item 5;
     /// crates/models/src/append_many.rs), `encode_append_many`'s body, answered by one `Ack`
     /// frame of one ack per append, in order (`encode_acks`). Each append is served exactly as
     /// an `Append` of it would be: only the frame is shared. Every node speaks it: one whose
     /// hello answer says a `PEER_PROTOCOL` below 2 is refused (`peer_protocol`).
     AppendMany = 14,
-    /// An A/B standby collector's hash-only append (its events' dedup hashes alone), removed in
-    /// peer protocol 4: kept only so a node refuses it by name (`HASH_ONLY_REMOVED`) on its
-    /// req_id, rather than close the connection on an unknown kind. Its old answer, a want
-    /// (16), is reserved: a node of protocol 3 still sends one, so no kind may take its number.
-    HashOnly = 15,
+    // 15: an A/B standby collector's hash-only append (its events' dedup hashes alone), removed
+    // in peer protocol 4, and 16, its old answer (a want): refused by `from_u8`, naming them. No
+    // kind may take their numbers.
     /// A node's answer to a `ReadCursor` that asks for `times` (`encode_timed_batches`'s body):
     /// each batch's node time, then the batches as `Batches` holds them, one time a batch. Sent
     /// only to a reader that asked.
@@ -846,12 +842,12 @@ pub enum Kind {
 pub const OWNER_MOVED: &str = "forbidden: an owned stream's owner runs on a node since peer \
      protocol 11 (frame kind 19, `Kind::Owner`): upgrade the SDK";
 
-/// What a node answers a `Kind::ReplicateMany` frame.
+/// Why `Kind::from_u8` refuses frame kind 13.
 pub const REPLICATE_MANY_REMOVED: &str = "a frame of replicates without times (frame kind 13, a \
      peer's of peer protocol 6) was removed in peer protocol 10: this node takes no peer of a \
      release before its own";
 
-/// What a node answers a `Kind::HashOnly` frame.
+/// Why `Kind::from_u8` refuses frame kind 15.
 pub const HASH_ONLY_REMOVED: &str = "a hash-only append (an A/B standby collector's, frame kind \
      15) was removed in peer protocol 4: send the events in full, as an append";
 
@@ -870,9 +866,9 @@ impl Kind {
             10 => Kind::Push,
             11 => Kind::Raft,
             12 => Kind::SubscribeMany,
-            13 => Kind::ReplicateMany,
+            13 => bail!(REPLICATE_MANY_REMOVED),
             14 => Kind::AppendMany,
-            15 => Kind::HashOnly,
+            15 => bail!(HASH_ONLY_REMOVED),
             16 => bail!(
                 "frame kind 16 is reserved (an A/B standby's want, removed in peer protocol 4)"
             ),
@@ -3562,30 +3558,31 @@ mod props {
             let _ = decode_append_many(Bytes::from(junk));
         }
 
-        /// Why: A/B collectors were removed in peer protocol 4. An old standby's hash-only
-        /// append (kind 15) reads as `Kind::HashOnly`, which a node refuses by name on its
-        /// req_id, never as an append nor as an unknown kind that closes the connection; the
-        /// node's old answer to it, a want (16), is reserved, never another kind; every other byte reads as the kind
-        /// it was or none. A node of protocol 3, which still served them, was a peer all the
-        /// same while 4 was this one's (it rolled to 4 a node at a time); now the previous
-        /// release's is (`OLDEST_PEER_PROTOCOL`).
+        /// Why: a number a removed kind had is never read as another kind, nor as an append: a
+        /// frame of replicates without times (13, peer protocol 6), an A/B standby's hash-only
+        /// append (15, removed in peer protocol 4) and its old answer, a want (16), are refused
+        /// naming the removal; every other byte reads as the kind it was or none. No peer or
+        /// client that sends 13 or 15 gets past its hello (`OLDEST_PEER_PROTOCOL` is this
+        /// release's), so the frame closes the connection as an unknown kind would.
         #[test]
-        fn a_hash_only_append_reads_as_its_removed_kind_and_the_old_want_as_none(_x in 0u8..1) {
+        fn a_removed_kind_s_number_is_refused_naming_the_removal(_x in 0u8..1) {
             // (every byte: a random one hits 15 in a run only now and then)
             for v in 0..=u8::MAX {
                 match (v, Kind::from_u8(v)) {
-                    (15, k) => prop_assert_eq!(k.unwrap(), Kind::HashOnly),
+                    (13, k) => prop_assert_eq!(k.unwrap_err().to_string(), REPLICATE_MANY_REMOVED),
+                    (15, k) => prop_assert_eq!(k.unwrap_err().to_string(), HASH_ONLY_REMOVED),
                     // (reserved: a node of protocol 3 still answers a hash-only append with one, and
                     // a kind that took its number would be misread there)
                     (16, k) => prop_assert!(k.unwrap_err().to_string().contains("frame kind 16 is reserved")),
                     (_, Ok(k)) => prop_assert_eq!(k as u8, v),
-                    (_, Err(e)) => prop_assert!(!matches!(v, 1..=14 | 17..=20), "{}", e),
+                    (_, Err(e)) => prop_assert!(!matches!(v, 1..=12 | 14 | 17..=20), "{}", e),
                 }
             }
             prop_assert!(OLDEST_PEER_PROTOCOL <= PEER_PROTOCOL);
             prop_assert_eq!(peer_protocol(&OLDEST_PEER_PROTOCOL.to_le_bytes()).unwrap(), OLDEST_PEER_PROTOCOL);
             prop_assert!(peer_protocol(&(OLDEST_PEER_PROTOCOL - 1).to_le_bytes()).is_err());
             prop_assert!(HASH_ONLY_REMOVED.contains("hash-only append") && HASH_ONLY_REMOVED.contains("removed"));
+            prop_assert!(REPLICATE_MANY_REMOVED.contains("frame kind 13") && REPLICATE_MANY_REMOVED.contains("removed"));
         }
 
         /// Why: an append's ack names its batch by its own identity, and a node and the gateway

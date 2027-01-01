@@ -523,8 +523,6 @@ impl Node {
                 Ok(())
             }
             Kind::Raft => self.mover(to, f.body),
-            Kind::HashOnly => Err(anyhow::anyhow!(HASH_ONLY_REMOVED)),
-            Kind::ReplicateMany => Err(anyhow::anyhow!(REPLICATE_MANY_REMOVED)),
             k => Err(anyhow::anyhow!("a client sends no {k:?}")),
         };
         if let Err(e) = r {

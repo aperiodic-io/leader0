@@ -91,7 +91,6 @@ fn frame(a: Asks) -> Option<(Kind, Bytes)> {
                 Kind::SubscribeMany,
                 Kind::Raft,
                 Kind::Hello,
-                Kind::HashOnly,
             ];
             Some((kinds[k as usize % kinds.len()], b.into()))
         }
