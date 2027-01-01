@@ -496,3 +496,31 @@ async fn a_tail_reopened_from_its_cursor_loses_and_repeats_nothing() {
     let more = tokio::time::timeout(std::time::Duration::from_secs(1), tl.next()).await;
     assert!(more.is_err(), "the reopened tail gave more than was left");
 }
+
+/// Conformance C22 (rules R5, R9): a producer with a token the node refuses is StillInFlight at
+/// its deadline, as any producer's batch no node took: it is kept and sent again, and the resend
+/// could be stored, so it is not NotSent. The message names the refusal, and nothing is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_producer_with_a_refused_token_is_still_in_flight_naming_the_refusal() {
+    let c = try_cluster(1, &[0]).await;
+    let mut bad = Client::connect_with_timeout(
+        &c.nodes,
+        "not-the-token",
+        std::time::Duration::from_millis(500),
+    )
+    .unwrap();
+    bad.set_append_deadline(std::time::Duration::from_millis(1500))
+        .unwrap();
+    let mut p = bad.producer("auth.p", "w");
+    p.send(1, b"", b"x");
+    let e = p.sync().await.unwrap_err();
+    let said = format!("{e:#}");
+    assert!(e.still_in_flight() && !e.outcome_unknown(), "{said}");
+    assert!(said.contains("token") || said.contains("refused"), "{said}");
+    let client = Client::connect(&c.nodes, "tok").unwrap();
+    let mut r = client
+        .consumer("auth.p", "g", Start::Beginning)
+        .await
+        .unwrap();
+    assert!(r.poll(1 << 20).await.unwrap().is_empty());
+}
