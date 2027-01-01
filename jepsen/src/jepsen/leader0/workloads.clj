@@ -343,10 +343,9 @@
 (defn dd-checker
   "Through a consumer (its dedup window on): each id read at most once, every id with an
   acknowledged attempt read (lost ids that had a refused attempt too are reported apart, as
-  an earlier change's known ceiling), no refused attempt's payload read, no conflict acknowledged (under write
-  caching or a membership change it may be: reported) and none in a final read (before healing,
-  or under a membership change: reported),
-  and an acknowledged replay never a second copy. What the nodes store (dedup off) may hold a
+  an earlier change's known ceiling), no refused attempt's payload read, no conflict
+  acknowledged and none in a final read (one read before healing: reported), and an
+  acknowledged replay never a second copy. What the nodes store (dedup off) may hold a
   second feed's copy that a failover let in: counted, not invalid."
   []
   (reify checker/Checker
@@ -376,28 +375,18 @@
             ;; after healing none does, ReadsAckedSettled: spec/README "What readers are served")
             conflict-in (fn [rs] (distinct (for [r rs, ev (:events (:value r))
                                                  :let [p (parts ev)] :when (= "conflict" (get p 2))] p)))
-            ;; (NoConflictingAcks holds while no node lost a copy: under write caching a kill
-            ;; loses copies' unsynced tails, so a second variant may be acknowledged and settle)
-            cache?   (= :cache (:durability test))
-            ;; (a move to a node that lacks the identity does too: the reused identity's other
-            ;; bytes may be acknowledged and settle, MC_move_conflict, spec/README "A stream's nodes")
-            moved?   (contains? (set (:faults test)) :membership)
-            copy-lost? (or cache? moved?)
-            acked-conflict (set (for [c conflicts-ok] (str/split (:v (:event (:value c))) #"\|")))
-            final-conflict (remove #(or moved? (and cache? (acked-conflict (subvec % 0 2))))
-                                   (conflict-in (filter :final? reads)))]
+            final-conflict (conflict-in (filter :final? reads))]
         (result {:duplicated (vec (take 100 (mapcat dup-in (filter (comp :dedup :value) reads))))
                  :lost (vec (take 100 (remove refused-ids lost)))
                  :refused-attempt-read (vec (take 100 (distinct (filter #(refused (second %)) read-parts))))
                  ;; (one attempt's bytes twice: a replay or the SDK's own resend stored again)
                  :attempt-stored-twice (vec (take 100 same-attempt))
-                 :conflict-acked (if copy-lost? [] (vec (take 20 (map :value conflicts-ok))))
+                 ;; (NoConflictingAcks: under fsync an acknowledged batch is on its copies' disks)
+                 :conflict-acked (vec (take 20 (map :value conflicts-ok)))
                  :conflict-read (vec (take 20 final-conflict))}
                 {:acked-ids (count acked)
-                 :conflict-read-before-heal (vec (take 20 (remove (set (conflict-in (filter :final? reads)))
+                 :conflict-read-before-heal (vec (take 20 (remove (set final-conflict)
                                                                   (conflict-in (remove :final? reads)))))
-                 :conflict-acked-copy-lost (if copy-lost? (vec (take 20 (map :value conflicts-ok))) [])
-                 :conflict-moved (if moved? (vec (take 20 (conflict-in (filter :final? reads)))) [])
                  :not-in-event-time-order (count (read-order-errors reads))
                  :lost-726-ceiling (vec (take 100 (filter refused-ids lost)))
                  :stored-twice (count (mapcat dup-in (remove (comp :dedup :value) reads)))
