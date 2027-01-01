@@ -867,3 +867,47 @@ fn a_batch_that_does_not_read_is_not_said_whole() {
     assert_eq!(marks.get(&log("a")).copied().unwrap_or(0), 0);
     drop(first);
 }
+
+/// Why: a node whose log begins past what the table holds of it, retention having taken the
+/// start, says so, and does not take the log for one that holds nothing.
+#[test]
+fn a_node_reads_a_log_whose_start_retention_took() {
+    let mut first = node("delta");
+    for seq in 0..600 {
+        append_at(&mut first, "a", seq, b"");
+    }
+    copies(&mut first, 0);
+    let table = first.table.clone();
+    let mut n = Rig::open_with(
+        "delta",
+        serde_json::json!({ "dedup_window_ms": 60_000 }),
+        &["s"],
+        Some(&table),
+        |c| {
+            c.tail_cache_bytes = 0;
+            c.retention_interval_ms = 20;
+            c.segment_size = 16 << 10;
+            c.streams.get_mut("s").unwrap().retention_bytes = Some(1000);
+        },
+    );
+    for seq in 0..600 {
+        append_at(&mut n, "a", seq, b"k");
+    }
+    let t = std::time::Instant::now();
+    loop {
+        n.n.turn().unwrap();
+        let first = crate::read::View::of(&n.n.core.table, "s", |l| (0, l.next))
+            .and_then(|v| v.records(&n.n.core.segs).ok())
+            .and_then(|(r, _)| r.first().map(|r| r.first));
+        if first.is_some_and(|f| f > 0) {
+            break;
+        }
+        assert!(t.elapsed().as_secs() < 30, "retention took nothing");
+    }
+    let _full = filled(&n, true);
+    let (said, _on) = logs();
+    append_at(&mut n, "b", 0, b"k");
+    n.pass();
+    assert!(said.text().contains(BEGINS), "{}", said.text());
+    assert_eq!(export_ids(&n).1.get(&log("a")), Some(&600));
+}
