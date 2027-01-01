@@ -169,6 +169,20 @@ mod props {
         assert_eq!(Time::parse_iso("2013-05-01T00:00:00+00:00"), Some(day));
     }
 
+    /// Why: the last day of a 400-year cycle, a leap day of a year divisible by 400, is the
+    /// one day the era's arithmetic turns on: a signature dated on it is dated right.
+    #[test]
+    fn the_leap_day_of_a_400_year_cycle_is_its_own() {
+        for (iso, signed) in [
+            ("2000-02-29T12:00:00Z", "20000229T120000Z"),
+            ("2000-03-01T00:00:00Z", "20000301T000000Z"),
+            ("2400-02-29T23:59:59Z", "24000229T235959Z"),
+        ] {
+            let t = Time::parse_iso(iso).unwrap();
+            assert_eq!(t.sigv4(), signed, "{iso}");
+        }
+    }
+
     /// Why: only the forms a store sends are read; another is an error, not a guess.
     #[test]
     fn other_forms_are_refused() {

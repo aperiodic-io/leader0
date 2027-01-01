@@ -952,6 +952,23 @@ fn an_endpoint_is_read_or_refused() {
     let store = open(("aws_endpoint", "https://[::1]:9000")).unwrap();
     assert!(format!("{store:?}").contains("::1"), "{store:?}");
     assert!(open(("aws_endpoint", "https://[::1:9000")).is_err());
+    // (a colon or a bracket outside brackets is no host's, over plain HTTP too, where no
+    // certificate's name is checked)
+    for bad in ["http://a:b:80", "http://a]:80"] {
+        let o: BTreeMap<String, String> = [
+            ("aws_access_key_id", KEY_ID),
+            ("aws_secret_access_key", SECRET),
+            ("aws_allow_http", "true"),
+            ("aws_endpoint", bad),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let e = S3::open_with("bucket", [], &o, &|_| None)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(e.to_string().contains("not an endpoint"), "{bad}: {e}");
+    }
     assert!(open(("aws_endpoint", "https://[::1]")).is_ok());
     assert!(open(("aws_endpoint", "https://a:b:443")).is_err());
     let store = open(("aws_region", "eu-west-1")).unwrap();
