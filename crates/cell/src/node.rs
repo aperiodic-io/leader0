@@ -497,6 +497,8 @@ pub struct Count {
     pub frames: [u64; 2],
     /// Requests that are no appends, answered and refused.
     pub asked: [u64; 2],
+    /// Feeds opened and refused (`Kind::Subscribe`, `SubscribeMany`).
+    pub subscribed: [u64; 2],
     /// Batches refused for what the cell lost (`Refusal::Lost`).
     pub lost: u64,
     pub forwarded: u64,
@@ -3195,7 +3197,11 @@ impl Node {
             n.ok[1],
         );
         // (reads are control's too: no client sends today's frame for a read)
-        for (kind, of) in [("read", [0; 2]), ("control", n.asked)] {
+        for (kind, of) in [
+            ("read", [0; 2]),
+            ("control", n.asked),
+            ("subscribe", n.subscribed),
+        ] {
             for (outcome, n) in ["ok", "error"].iter().zip(of) {
                 let l = format!("{{kind=\"{kind}\",outcome=\"{outcome}\"}}");
                 put(&format!("leader0_requests_total{l}"), n);
