@@ -1,0 +1,1 @@
+- A cell serves one event of an extents stream (`Control::ReadEvent`): it rebuilds the event from its arena's stored events, as the one-node agents binary did, and answers that it is not held (never "gone": an extents stream is kept whole) for what it lacks.
