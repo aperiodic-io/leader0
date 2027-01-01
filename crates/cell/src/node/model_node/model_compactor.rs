@@ -424,7 +424,9 @@ fn a_table_it_cannot_compact_is_refused() {
 enum Op {
     /// An event of the epoch written now, or of the next.
     Export(bool),
-    /// The stream is deleted: what it held is below its floor.
+    /// An event of the next epoch, exported by a second node, told of no delete.
+    Late,
+    /// The first node's stream is deleted: every epoch below its floor, the second's too.
     Delete,
     Pass,
     /// Compactor `0` or `1` passes (each its own view), or starts again.
@@ -434,7 +436,8 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => any::<bool>().prop_map(Op::Export),
+        3 => any::<bool>().prop_map(Op::Export),
+        2 => Just(Op::Late),
         1 => Just(Op::Delete),
         1 => Just(Op::Pass),
         3 => (0..2usize).prop_map(Op::Compact),
@@ -446,31 +449,44 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 48, ..Default::default() })]
 
     /// Why: the reference is the set of events exported and not deleted. After every step
-    /// the table holds each of them once, and once all are done nothing deleted.
+    /// the table holds each of them once, and once all are done nothing deleted. What the
+    /// second node exports is of epochs on both sides of the first's floors, so files of both
+    /// are merged before the table says one, and are written again.
     #[test]
     fn the_table_is_a_reference_s(ops in prop::collection::vec(op(), 1..16)) {
         let table = tempfile::tempdir().unwrap();
         let t = table.path();
-        let mut n = node(t);
+        let (mut n, mut late) = (node(t), node(t));
         let open = || Compactor::open(&table_cfg(t, 2)).unwrap();
         let mut cs = [open(), open()];
-        let (mut epoch, mut floor, mut seq) = (1, 0, 0);
+        // (an epoch is one node's: `seq` is the next of `n`'s, if the newest is its)
+        let (mut epoch, mut floor, mut seq) = (0, 0, None);
+        let mut holds = false;
         let (mut want, mut held) = (vec![], vec![]);
         for op in ops {
             match op {
                 Op::Export(next) => {
-                    if next {
-                        (epoch, seq) = (epoch + 1, 0);
-                    }
-                    export(&mut n, epoch, seq);
-                    want.push((epoch, seq));
-                    seq += 1;
+                    let at = seq.filter(|_| !next).unwrap_or_else(|| {
+                        epoch += 1;
+                        0
+                    });
+                    export(&mut n, epoch, at);
+                    want.push((epoch, at));
+                    (seq, holds) = (Some(at + 1), true);
                 }
-                Op::Delete if !want.is_empty() => {
-                    // (above every epoch it held: its writers go on in the next)
+                Op::Late => {
+                    (epoch, seq) = (epoch + 1, None);
+                    export(&mut late, epoch, 0);
+                    want.push((epoch, 0));
+                }
+                Op::Delete if holds => {
                     floor = n.delete("s");
-                    (epoch, seq) = (floor, 0);
-                    want.clear();
+                    // (its writers go on at the floor or above)
+                    if epoch < floor {
+                        (epoch, seq) = (floor - 1, None);
+                    }
+                    want.retain(|w| w.0 >= floor);
+                    holds = false;
                 }
                 Op::Delete => {}
                 Op::Pass => n.pass(),
@@ -497,5 +513,6 @@ proptest! {
         }
         assert_eq!(rows(&n.rt, t), want, "nothing deleted is left");
         assert_eq!(n.x.stats.failures.load(Relaxed), 0);
+        assert_eq!(late.x.stats.failures.load(Relaxed), 0);
     }
 }
