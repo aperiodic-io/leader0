@@ -331,7 +331,7 @@ pub struct Packed {
 /// order, by the packs' indexes and marks as a restore judges them (`Stored::dead`); of a cell's,
 /// only a stored run's.
 pub fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
-    use leader0_node::archive::{Entry, Held, Stored, pack_index};
+    use leader0_export::archive::{Entry, Held, Stored, pack_index};
     let (mut packs, mut dirs) = (vec![], vec![dir.to_path_buf()]);
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -788,7 +788,7 @@ pub async fn lists<T: PartialEq + std::fmt::Debug>(
 /// A part of the control plane's state in the archive: a
 /// sealed object (`PCAC`, version 2) of the state's snapshot, its format's byte then its JSON.
 pub fn control_part(b: &[u8]) -> Option<(u8, serde_json::Value)> {
-    let snapshot = leader0_node::obj::unseal(b"PCAC", 2, b).ok()?;
+    let snapshot = leader0_export::obj::unseal(b"PCAC", 2, b).ok()?;
     let (&format, json) = snapshot.split_first()?;
     Some((format, serde_json::from_slice(json).ok()?))
 }
@@ -956,7 +956,7 @@ pub async fn forge_part(w: &mut Mesh, tenant: String, other: String) {
     });
     state["tenants"][&other] = planted;
     let snapshot = [vec![format], serde_json::to_vec(&state).unwrap()].concat();
-    std::fs::write(&path, leader0_node::obj::seal(b"PCAC", 2, &snapshot)).unwrap();
+    std::fs::write(&path, leader0_export::obj::seal(b"PCAC", 2, &snapshot)).unwrap();
 }
 
 #[then(regex = r#"^a restore of the tenants is refused, naming the part of tenant "(\w+)"$"#)]

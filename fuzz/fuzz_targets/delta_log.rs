@@ -1,6 +1,6 @@
 #![no_main]
 use bytes::Bytes;
-use leader0_node::export::{
+use leader0_export::export::{
     Action, ExportConfig, Format, Meta, Protocol, Table, checkpoint, encode,
 };
 use libfuzzer_sys::fuzz_target;

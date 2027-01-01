@@ -718,7 +718,7 @@ async fn an_append_that_asks_for_more_copies_than_the_cell_has_is_refused_unstor
 #[tokio::test]
 async fn a_cell_and_today_s_node_each_refuse_the_other_s_directory_by_name() {
     let base = common::ports(2);
-    use leader0_node::node::{LocalNode, NodeConfig};
+    use leader0_storage::log::{Config, Log};
     let files = |d: &Path| {
         let mut all = vec![];
         let mut todo = vec![d.to_path_buf()];
@@ -757,16 +757,17 @@ async fn a_cell_and_today_s_node_each_refuse_the_other_s_directory_by_name() {
     drop(dial(base));
     stop(n);
     let cfg = std::fs::read(dir.path().join("node-0.json")).unwrap();
-    let mut cfg: NodeConfig = serde_json::from_slice(&cfg).unwrap();
-    let was = files(&cfg.data_dir);
-    let e = LocalNode::open(cfg.clone()).await.err().unwrap();
+    let cfg: serde_json::Value = serde_json::from_slice(&cfg).unwrap();
+    let data = std::path::PathBuf::from(cfg["data_dir"].as_str().unwrap());
+    let was = files(&data);
+    // (a node of today's, which keeps its log at <data_dir>/log as the release before it did)
+    let e = Log::open(Config::new(data.join("log"))).err().unwrap();
     assert!(format!("{e:#}").contains("MANIFEST is format"), "{e:#}");
-    assert_eq!(files(&cfg.data_dir), was);
+    assert_eq!(files(&data), was);
 
     let old = dir.path().join("old");
-    cfg.data_dir = old.clone();
-    // (its threads done: one of them wrote on, now and then, after a mere drop)
-    LocalNode::open(cfg).await.unwrap().shutdown().await;
+    // (what a node of 0.10 leaves: its log, in the storage's format of then)
+    drop(Log::open(Config::new(old.join("log"))).unwrap());
     let was = files(&old);
     let to = old.clone();
     let mut n = node(dir.path(), base, move |v| {

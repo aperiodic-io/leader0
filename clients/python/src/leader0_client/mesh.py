@@ -493,12 +493,9 @@ class Mesh:
             except ProtocolError as e:
                 bad = e
                 continue
-            if best is None or g > gen:
-                best, gen = x, g
-            elif g == gen:  # (the join of one generation's: per writer log the further)
-                for w, ep, sq in x:
-                    if (w, ep) not in best or sq > best.get(w, ep):
-                        best.set(w, ep, sq)
+            # (the join of two of a group's positions: the higher generation's whole; of one, per
+            # writer log the further, in its normal form: Go's ``newestPosition``)
+            gen, best = codec.join_positions(g, x, g, x) if best is None else codec.join_positions(gen, best, g, x)
         if bad is not None:
             raise bad
         if answered == 0:

@@ -16,9 +16,9 @@ use bytes::Bytes;
 use leader0_export::config::NodeConfig;
 use leader0_export::config::StreamConfig;
 use leader0_export::export::{Host, Next};
-use leader0_node_agents::export::Traces;
+use leader0_export_agents::Traces;
 
-/// The cell's exporter: the envelope, and the agents' kind `otel_traces` (`leader0_node_agents::export::Traces`).
+/// The cell's exporter: the envelope, and the agents' kind `otel_traces` (`leader0_export_agents::Traces`).
 pub type Exporter = leader0_export::export::Exporter<Traces>;
 use leader0_export::pass::Unread;
 use leader0_export::summary::Db;
@@ -59,7 +59,7 @@ pub fn check(cfg: &NodeConfig) -> Result<()> {
     if let Some((k, _)) = k.filter(|_| cfg.export.is_none()) {
         anyhow::bail!("stream {k:?} export: that takes the node's export");
     }
-    leader0_node_agents::export::check(cfg)
+    leader0_export_agents::check(cfg)
 }
 
 /// What an operator is told of the export's streams whose log is kept for less than the dedup
