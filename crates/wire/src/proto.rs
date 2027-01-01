@@ -976,7 +976,8 @@ pub fn peer_protocol(answer: &[u8]) -> Result<u32> {
 
 /// The peer protocol a hello's body says, refused below `OLDEST_PEER_PROTOCOL`; one that says
 /// none (or does not read) is of this one, as there are no layouts of before to answer it in.
-/// One that names a cell is refused: a node of a cell shares no log with this one.
+/// One that names a cell is refused: a node of a cell shares no log with one of another, on a
+/// mesh node or a cell node alike; the operator peers nodes of the same cell only.
 pub fn hello_protocol(hello: &[u8]) -> Result<u32> {
     #[derive(Deserialize)]
     struct Cell {
@@ -986,7 +987,7 @@ pub fn hello_protocol(hello: &[u8]) -> Result<u32> {
         .ok()
         .and_then(|h| h.cell)
     {
-        bail!("a node of cell {cell}: this node is of a mesh and takes none of a cell's");
+        bail!("a node of cell {cell}: this node shares no log with another cell's; a peer must be of the same cell");
     }
     let hello = serde_json::from_slice::<Hello>(hello).ok();
     let Some(v) = hello.and_then(|h| h.protocol) else {
@@ -1509,7 +1510,7 @@ pub enum Control {
         prefix: String,
     },
     /// Admit `bytes` of the rate `key` names, at `rate` bytes a second: answered with how long
-    /// the append waits (`ControlResp::Admit`). One node counts a key for the cluster
+    /// the append waits. One node counts a key for the cluster
     /// (`Node::admit_rate`); `local`: asked by a node that found this one the first to answer,
     /// counted here and asked of no other. For the cluster's and the peers' tokens only.
     Admit {
@@ -1551,7 +1552,7 @@ pub enum Control {
     /// The list of the cluster's nodes this node goes by (`Node::adopt`).
     Placement {
         /// The list the asker goes by, as `Node::ask_list` keys it: a node that goes by that
-        /// very list answers `ControlResp::PlacementSame` in place of the list
+        /// very list answers briefly in place of the list
         /// (crates/models/src/list_pull.rs). None: the answer is the list. A node of a release
         /// before it ignores the field and answers its list, so it needs no `PEER_PROTOCOL`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1676,8 +1677,8 @@ pub enum Control {
     Owned {
         stream: String,
     },
-    /// The fences this node holds of owned streams, by name past `after`, `max` of them looked at:
-    /// `ControlResp::Fences`. A peer's that started with an empty data directory, and takes no
+    /// The fences this node holds of owned streams, by name past `after`, `max` of them looked at.
+    /// A peer's that started with an empty data directory, and takes no
     /// plain write of a stream before it knows whether an owner fenced it (OwnedWriter rule
     /// `empty_asks`); and one's that settles under a list, for the streams whose owner's log the
     /// peer has (OwnedSettle rule `asks_owned`): it does not settle on an error.
@@ -1915,7 +1916,7 @@ pub fn decode_owner<T: serde::de::DeserializeOwned>(b: &Bytes) -> Result<(T, Byt
 /// name are read to their end (`store::position`).
 pub type WireCursor = Vec<(String, u64, u64)>;
 
-/// A node's fence of an owned stream (`ControlResp::Fences`).
+/// A node's fence of an owned stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fence {
     pub stream: String,
@@ -1929,22 +1930,6 @@ pub struct Fence {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlResp {
-    /// `Control::Fences`: those of a page, a deleted stream's left out, and the name to ask past
-    /// for the next (None: the last page).
-    Fences {
-        fences: Vec<Fence>,
-        /// The nodes of the lists the node went by since it last settled: none, it settled. One
-        /// that has not may be new to a stream an owner holds, whose nodes these are: that it
-        /// names no fence of it says nothing till they were asked too.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        since: Vec<u32>,
-        /// The version of the list the node goes by, and a digest of its nodes and rules. One on
-        /// another list than the asker's, and no newer one, may be new to a stream by the
-        /// asker's, and does not say so.
-        list: (u64, u64),
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        next: Option<String>,
-    },
     Status(Status),
     Read {
         events: Vec<Event>,
@@ -2047,11 +2032,6 @@ pub enum ControlResp {
         streams: u64,
         bytes: u64,
     },
-    /// How long an admitted append waits for its rate (`Control::Admit`); None: longer than
-    /// an append may wait, and nothing was counted.
-    Admit {
-        wait_ns: Option<u64>,
-    },
     /// A stream's nodes (`Control::Nodes`). The node that answers knows its own address only
     /// from a list it adopted: under its config's list its `addr` is empty, and it is the
     /// address the asker reached it at.
@@ -2103,31 +2083,6 @@ pub enum ControlResp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<Box<ListBefore>>,
     },
-    /// To a `Control::Placement` that named the asker's list: this node goes by that very list.
-    /// `settled` and `waits` are `Placement`'s.
-    PlacementSame {
-        settled: bool,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        waits: Vec<u32>,
-        /// `Placement`'s, for an asker whose `last` is another (ListPull rule `before`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        before: Option<Box<ListBefore>>,
-    },
-    /// Whether the node took the list it was sent (it did not if its own is as new).
-    Placed {
-        adopted: bool,
-    },
-    /// The control plane's voters and learners, and the leader, as the node that answers has
-    /// them (`Control::Voters`), once the change asked for is committed.
-    Voters {
-        voters: Vec<u64>,
-        learners: Vec<u64>,
-        leader: Option<u64>,
-        /// The learners that are voters rejoining after their directory was lost: given up
-        /// with a demotion if the node is gone for good.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        rejoining: Vec<u64>,
-    },
     /// To `Control::Suspend`: why the state refused it, if it did.
     Suspended {
         refused: Option<String>,
@@ -2139,9 +2094,6 @@ pub enum ControlResp {
         node: u32,
         now: Option<crate::control::Suspension>,
         quiet: bool,
-    },
-    Lacks {
-        seqs: Vec<u64>,
     },
     /// No event for a `ReadEvent`. `gone`: retention took it for good; else this node does
     /// not hold all of it (another may).
@@ -2408,14 +2360,6 @@ impl ControlResp {
     pub fn cursor(self) -> Option<WireCursor> {
         match self {
             ControlResp::Cursor { cursor, .. } => cursor,
-            _ => None,
-        }
-    }
-
-    /// The sequences a node answered it lacks (`Control::Lacks`).
-    pub fn lacks(self) -> Option<Vec<u64>> {
-        match self {
-            ControlResp::Lacks { seqs } => Some(seqs),
             _ => None,
         }
     }
@@ -3817,6 +3761,26 @@ mod props {
         assert_eq!(hello_protocol(&hello(None)).unwrap(), PEER_PROTOCOL);
     }
 
+    /// Why: a hello that names a cell is refused on any node, a mesh node's or a cell's: the
+    /// error must not claim the receiver is of a mesh (wrong on a cell) and must tell the
+    /// operator what to do (peer only within one cell).
+    #[test]
+    fn a_hello_that_names_a_cell_is_refused_with_operator_guidance() {
+        let hello = serde_json::to_vec(&serde_json::json!({
+            "token": "t",
+            "protocol": PEER_PROTOCOL,
+            "cell": "cell-1"
+        }))
+        .unwrap();
+        let e = hello_protocol(&hello).unwrap_err().to_string();
+        assert!(e.contains("cell-1"), "{e}");
+        assert!(!e.contains("of a mesh"), "the receiver may be a cell node: {e}");
+        assert!(
+            e.contains("same cell"),
+            "the error says what the operator should do: {e}"
+        );
+    }
+
     proptest! {}
 
     proptest! {
@@ -3888,10 +3852,9 @@ mod props {
         }
     }
 
-    /// Why: a settled node's ask, and the answer to it, are as short as they were, and a list
-    /// before that is sent is read whole: the asker settles by its nodes.
+    /// Why: a settled node's ask is as short as it was.
     #[test]
-    fn the_list_before_is_asked_for_and_said_only_where_there_is_one() {
+    fn the_list_before_is_asked_for_only_where_there_is_one() {
         let ask = |last| serde_json::to_string(&Control::Placement { have: None, last }).unwrap();
         assert_eq!(ask(None), r#"{"op":"placement"}"#);
         let read = serde_json::from_str(&ask(Some((7, u64::MAX)))).unwrap();
@@ -3902,38 +3865,6 @@ mod props {
                 ..
             }
         ));
-        let rules = Rules {
-            zones: false,
-            groups: Default::default(),
-            scheme: 1,
-            target_copies: 2,
-            copies: Default::default(),
-            owned: Default::default(),
-            keys: Default::default(),
-        };
-        let nodes = vec![Member {
-            group: None,
-            id: 3,
-            domain: "d".into(),
-            addr: "tcp://a:1".into(),
-        }];
-        let list = ListBefore {
-            version: 7,
-            nodes,
-            rules,
-        };
-        for before in [None, Some(Box::new(list))] {
-            let (settled, waits) = (true, vec![]);
-            let sent = ControlResp::PlacementSame {
-                settled,
-                waits,
-                before: before.clone(),
-            };
-            let sent = serde_json::to_string(&sent).unwrap();
-            assert_eq!(sent.contains("before"), before.is_some(), "{sent}");
-            let read = serde_json::from_str(&sent).unwrap();
-            assert!(matches!(read, ControlResp::PlacementSame { before: b, .. } if b == before));
-        }
     }
 
     /// Why: a node counts another's streams by whose page it is, and asks the nodes of the lists
@@ -4069,15 +4000,6 @@ mod props {
             None
         );
         assert_eq!(ControlResp::Committed.cursor(), None);
-    }
-
-    #[test]
-    fn only_an_answer_to_what_a_node_lacks_names_sequences() {
-        // Why: a node gives a stream up on these answers. Any other answer (a node of
-        // another version) must read as no answer, never as "it lacks nothing".
-        assert_eq!(ControlResp::Lacks { seqs: vec![3] }.lacks(), Some(vec![3]));
-        assert_eq!(ControlResp::Lacks { seqs: vec![] }.lacks(), Some(vec![]));
-        assert_eq!(ControlResp::Committed.lacks(), None);
     }
 
     /// Blocks of `raw` that libzstd decompresses and a PCZ7 reader refuses (`go_fixtures.rs`
