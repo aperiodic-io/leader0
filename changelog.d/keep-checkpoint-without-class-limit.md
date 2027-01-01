@@ -1,0 +1,1 @@
+- An owner's newest checkpoint is kept when the log's cap takes its entries, whether or not the stream's class sets a limit of its own: a restarted owner no longer finds it gone.

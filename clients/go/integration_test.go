@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -986,6 +987,35 @@ func TestATokenRefusedStoresNothingAndALargeEventReadsBack(t *testing.T) {
 	op.Send(1, nil, over)
 	if err := op.Sync(ctx); err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("an event of 9 MiB: %v", err)
+	}
+}
+
+// Conformance C22 (rules R5, R9): a producer with a token the nodes refuse is StillInFlight at
+// its deadline, as any producer's batch no node took: the batch is kept and sent again, and the
+// resend could be stored, so it is not NotSent. Its message names the refusal, and nothing of it
+// is read.
+func TestAProducerWithARefusedTokenIsStillInFlightNamingTheRefusal(t *testing.T) {
+	c := startAny(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	bad, err := Connect(c.addrs, "not-the-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bad.Close()
+	bad.RPCTimeout, bad.AppendDeadline = 500*time.Millisecond, 1500*time.Millisecond
+	p := bad.Producer("auth.p", "w")
+	p.Send(1, nil, []byte("x"))
+	err = p.Sync(ctx)
+	if !errors.Is(err, ErrStillInFlight) || errors.Is(err, ErrOutcomeUnknown) || !regexp.MustCompile(`token|refused`).MatchString(err.Error()) {
+		t.Fatalf("a refused token's producer: %v; want StillInFlight naming the token or the refusal", err)
+	}
+	r, err := connect(t, c).Consumer(ctx, "auth.p", "g", Beginning())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := drain(t, ctx, r, 1<<20); len(got) != 0 {
+		t.Fatalf("read %d events of a refused token's", len(got))
 	}
 }
 

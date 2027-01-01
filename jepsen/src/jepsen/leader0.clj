@@ -52,13 +52,13 @@
       (update [this test ctx event] this))))
 
 (defn lose-policy
-  "Which killed nodes lose what they had not fsynced (`--lose`; all under fsync, one under write
-  caching). None when the disk fault runs on LazyFS: on a full disk LazyFS acknowledges an fsync
-  it cannot write back, and losing its unfsynced bytes then drops bytes the node was told were
-  durable (a snapshot read back as zeros: the node refused to start, a false failure). Disk-full
-  runs keep their kills, which lose nothing; kills that lose are the runs without the disk fault."
+  "Which killed nodes lose what they had not fsynced (`--lose`; default all). None when the disk
+  fault runs on LazyFS: on a full disk LazyFS acknowledges an fsync it cannot write back, and
+  losing its unfsynced bytes then drops bytes the node was told were durable (a snapshot read
+  back as zeros: the node refused to start, a false failure). Disk-full runs keep their kills,
+  which lose nothing; kills that lose are the runs without the disk fault."
   [opts]
-  (let [policy (or (:lose opts) (if (= :cache (:durability opts)) :one :all))]
+  (let [policy (or (:lose opts) :all)]
     (if (and (:lazyfs opts) (contains? (set (:faults opts)) :disk))
       (do (when (not= :none policy)
             (warn "--lose" (name policy) "becomes none: LazyFS acknowledges fsync on a full disk"))
@@ -80,9 +80,7 @@
   (let [workload ((w/workloads (:workload opts)) opts)
         db       (ddb/db)
         faults   (:faults opts)
-        cache?   (= :cache (:durability opts))
         opts     (assoc opts
-                        :flush-delay-ms (if cache? (:flush-delay-ms opts) 0)
                         :lose (lose-policy opts)
                         :faketime? (contains? faults :clock)
                         :client-skew-s (client-skew opts)
@@ -90,7 +88,7 @@
         nem      (dn/package (assoc opts :db db :interval (:nemesis-interval opts)))]
     (merge tests/noop-test
            opts
-           {:name      (str/join "-" [(name (:workload opts)) (name (:durability opts)) (name (:build opts))
+           {:name      (str/join "-" [(name (:workload opts)) (name (:build opts))
                                       (if (seq faults) (str/join "," (map name (sort faults))) "none")])
             :start-ms  (System/currentTimeMillis)
             :token     "jepsen"
@@ -128,17 +126,13 @@
 (def cli-opts
   [["-w" "--workload NAME" "append, set, order, dedup, owned or cursor"
     :default :append :parse-fn keyword :validate [w/workloads "unknown workload"]]
-   [nil "--nemesis FAULTS" "comma-separated: partition,kill,pause,clock,disk,membership,restart,wipe; all (every one but wipe, which is asked for by name and never beside kill, restart, membership, disk, pause or partition); none"
+   [nil "--nemesis FAULTS" "comma-separated: partition,kill,pause,clock,disk,restart,wipe; all (every one but wipe, which is asked for by name and never beside kill, restart, disk, pause or partition); none"
     :id :faults :default #{} :parse-fn parse-faults
     :validate [#(every? dn/known-faults %) "unknown fault"
-               #(nil? (dn/fault-conflict %)) "wipe cannot run with kill, restart, membership, disk, pause or partition: together they can take a majority of a stream's copies"]]
-   [nil "--durability MODE" "fsync (flush_delay_ms 0); a cell has no write caching yet"
-    :default :fsync :parse-fn keyword :validate [#{:fsync} "fsync (a cell has no write caching yet)"]]
-   [nil "--flush-delay-ms MS" "flush_delay_ms under --durability cache"
-    :default 100 :parse-fn parse-long]
+               #(nil? (dn/fault-conflict %)) "wipe cannot run with kill, restart, disk, pause or partition: together they can take a majority of a stream's copies"]]
    [nil "--build NAME" "leader0 or full"
     :default :leader0 :parse-fn keyword :validate [#{:leader0 :full} "leader0 or full"]]
-   [nil "--lose POLICY" "killed nodes that lose un-fsynced writes (LazyFS): all, one, none (default: all under fsync, one under cache)"
+   [nil "--lose POLICY" "killed nodes that lose un-fsynced writes (LazyFS): all, one, none (default all)"
     :parse-fn keyword :validate [#{:all :one :none} "all, one or none"]]
    [nil "--[no-]lazyfs" "data directories on LazyFS" :default true]
    [nil "--rate HZ" "operations a second, over all workers" :default 50 :parse-fn read-string]
@@ -165,7 +159,7 @@
   (let [workloads (or (:suite-workloads opts) (keys w/workloads))]
     (for [wl workloads
           faults standard-faults]
-      (leader0-test (assoc opts :workload wl :durability :fsync :faults faults)))))
+      (leader0-test (assoc opts :workload wl :faults faults)))))
 
 (defn -main [& args]
   (cli/run! (merge (cli/single-test-cmd {:test-fn leader0-test :opt-spec cli-opts})

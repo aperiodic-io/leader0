@@ -20,8 +20,8 @@ if [ "${1:-}" = test ]; then
   fail() { echo "test-node.sh test: $*" >&2; exit 1; }
   run() { PATH="$t/bin:$PATH" CARGO_TARGET_DIR="$t" "$t/scripts/test-node.sh" "$@"; }
   [ -z "$(run b)" ] && [ ! -e "$t/ran" ] || fail "a node for tests that start none"
-  [ "$(run a -- --config x)" = "$t/debug/leader0-node-single-agents" ] || fail "no path"
-  grep -q 'build .*--bin leader0-node-single-agents --config x$' "$t/ran" || fail "built with: $(cat "$t/ran")"
+  [ "$(run a -- --config x)" = "$t/debug/leader0-node" ] || fail "no path"
+  grep -q 'build .*--bin leader0-node --config x$' "$t/ran" || fail "built with: $(cat "$t/ran")"
   if run broken > /dev/null 2>&1; then fail "a look that fails was taken for none"; fi
   printf '#!/usr/bin/env bash\nexit 101\n' > "$t/bin/cargo"
   if run a > /dev/null 2>&1; then fail "a build that fails gave a path"; fi
@@ -35,5 +35,5 @@ while [ $# -gt 0 ] && [ "$1" != -- ]; do packages+=("$1"); shift; done
 [ $# -eq 0 ] || shift
 starts=$(scripts/ci-paths.py starts-a-node "${packages[@]}")
 [ -n "$starts" ] || exit 0
-cargo build --locked -p leader0-node-agents --bin leader0-node-single-agents "$@" >&2
-echo "$(realpath "${CARGO_TARGET_DIR:-target}")/debug/leader0-node-single-agents"
+cargo build --locked -p leader0-cell --bin leader0-node "$@" >&2
+echo "$(realpath "${CARGO_TARGET_DIR:-target}")/debug/leader0-node"
