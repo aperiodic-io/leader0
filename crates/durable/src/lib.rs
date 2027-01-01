@@ -740,10 +740,12 @@ async fn held(nodes: &Client, stream: &str) -> anyhow::Result<u64> {
     let c = leader0_wire::proto::Control::Owned {
         stream: stream.into(),
     };
-    match nodes.mesh().control(0, &c).await? {
-        leader0_wire::proto::ControlResp::Copy { held, .. } => Ok(held),
-        r => anyhow::bail!("{r:?} for the owner's copy"),
-    }
+    let r = nodes.mesh().control(0, &c).await?;
+    // (any other answer says none: the stream is not taken for the door's)
+    Ok(match r {
+        leader0_wire::proto::ControlResp::Copy { held, .. } => held,
+        _ => 0,
+    })
 }
 
 /// How long `ours` waits between two reads of a log whose events no reader is given yet, and
