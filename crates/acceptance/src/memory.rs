@@ -1023,19 +1023,3 @@ pub async fn restarting_writers(
         }
     }
 }
-
-#[when(regex = r#"^stream "([\w/-]+)" gets (\d+) keys with values of (\d+) bytes$"#)]
-pub async fn many_keys(w: &mut Mesh, stream: String, keys: usize, size: usize) {
-    let c = conn(w, 0).await;
-    let per = 500;
-    let v = vec![7u8; size];
-    let (ok, _) = pipeline(&c, keys.div_ceil(per), 16, 1, |j| {
-        let ks: Vec<[u8; 8]> = (j * per..((j + 1) * per).min(keys))
-            .map(|k| (k as u64).to_le_bytes())
-            .collect();
-        let evs: Vec<(u64, &[u8], &[u8])> = ks.iter().map(|k| (j as u64, &k[..], &v[..])).collect();
-        Batch::encode_keyed(&log_of(&stream, "w"), (j * per) as u64, &evs).unwrap()
-    })
-    .await;
-    assert_eq!(ok, keys.div_ceil(per), "every append is acknowledged");
-}
