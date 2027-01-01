@@ -116,3 +116,13 @@ Feature: Tenants reach the node through the gateway and nothing else
     And the gateway sent SIGTERM exits with status 0 within 5 seconds
     When node 0 is started
     Then node 0 holds exactly the writer's 40 batches
+
+  @cluster
+  Scenario: A tenant's appends go on while the node the gateway sends them to is frozen
+    Given a 3-node cluster with 8 MiB segments
+    And a gateway where tenant "acme" holds a token for "acme/"
+    When the tenant "acme" appends 5 batches of 1000 bytes to stream "acme/session-1" with 2 copies
+    And the node the gateway asks first about stream "acme/session-1" is frozen
+    And the tenant "acme" appends 10 batches of 1000 bytes to stream "acme/session-1" with 2 copies
+    And the frozen nodes run again
+    Then the tenant "acme" reads 10 batches of stream "acme/session-1" from every node

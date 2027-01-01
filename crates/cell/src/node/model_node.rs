@@ -4083,6 +4083,37 @@ fn a_config_it_cannot_keep_is_refused() {
     form(c, Shares::default()).unwrap();
 }
 
+/// Why: `object_store` is a field of the cell's config: the node, and the command that makes it a
+/// cell of one, take the operator's file with it in.
+#[test]
+fn a_config_with_an_object_store_is_the_node_s_own() {
+    crate::edition::model::of_the_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = NodeConfig::single(0, "d", dir.path().join("n"), "own".into());
+    (c.target_copies, c.retention_ms) = (1, Some(YEAR));
+    c.listen_tcp = Some(([127, 0, 0, 1], 0).into());
+    c.object_store = Some(
+        serde_json::from_value(serde_json::json!({
+            "url": format!("file://{}", dir.path().join("bucket").display()),
+        }))
+        .unwrap(),
+    );
+    // (the node's own check takes the config as it is, `object_store` in it)
+    assert!(check(&c).is_ok());
+    let n = Node::new(c.clone(), Shares::default(), Arc::new(|| None), None).unwrap();
+    assert!(
+        n.archive.is_some(),
+        "the archive is the config's, not the caller's"
+    );
+    assert_eq!(
+        n.core.cfg.archive,
+        c.object_store.as_ref().map(|s| s.interval_ms)
+    );
+    drop(n);
+    // (`leader0-node form` takes the same file: it was refused, for the archive in it)
+    form(c, Shares::default()).unwrap();
+}
+
 /// Why: after a sync that failed nothing more may be acknowledged, so the node ends; and what a
 /// torn write left at its log's end is cut, not served.
 #[test]
@@ -5901,6 +5932,25 @@ fn a_write_that_waits_as_a_node_starts_over_has_no_known_outcome() {
     });
     ids.sort_unstable();
     assert_eq!(ids, [7, 8]);
+}
+
+/// Why: a reopen (`Node::again`) drops the old core before opening the new one on the same
+/// directory: the old holds its lock, which the new waits for, so one that outlived the reopen would
+/// fail it. Nor is a second core opened in `dir/none` to take the old one's place meanwhile.
+#[test]
+fn a_reopen_drops_the_old_core_without_a_throwaway_one() {
+    let (_dir, mut n, _to, _t) = lone(|_| {});
+    let data_dir = n.cfg.data_dir.clone();
+    // (a file where a throwaway core's directory would go: the reopen makes none)
+    std::fs::write(data_dir.join("none"), b"not a directory").unwrap();
+    n.again().unwrap();
+    // (the node goes on serving on the same files, and the new core holds the directory's lock)
+    n.turn().unwrap();
+    assert!(
+        crate::core::lock(&data_dir).is_err(),
+        "the new core holds its directory"
+    );
+    assert!(!data_dir.join("none").is_dir());
 }
 
 /// Why: a leader puts no delete in the log whose asker was told that nobody knows. What it did before in the

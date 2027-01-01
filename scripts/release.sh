@@ -52,7 +52,6 @@ if py.exists():
     m = re.search(r'^__version__ = "([^"]+)"', init, re.M)
     if m:
         line("clients/python/src/leader0_client/__init__.py", m.group(1))
-line("clients/rust/src/testkit.rs IMAGE", re.search(r'pub const IMAGE: &str = "ghcr.io/aperiodic-io/leader0:([^"]+)"', (root / "clients/rust/src/testkit.rs").read_text()).group(1))
 EOF
 }
 
@@ -210,7 +209,6 @@ edit("clients/typescript/package.json", once(r'"version": "' + q + '"', '"versio
 edit("clients/typescript/package-lock.json", lambda t: re.sub(r'"version": "' + q + '"', '"version": "' + new + '"', t, count=2))
 edit("clients/python/pyproject.toml", once(r'^version = "' + q + '"', 'version = "' + new + '"', re.M))
 edit("clients/python/src/leader0_client/__init__.py", once(r'^__version__ = "' + q + '"', '__version__ = "' + new + '"', re.M))
-edit("clients/rust/src/testkit.rs", once(r'(ghcr\.io/aperiodic-io/leader0:)' + q + '"', r'\g<1>' + new + '"'))
 edit("clients/go/README.md", lambda t: t.replace("clients/go@v" + old, "clients/go@v" + new))
 # every version reference in the README: the install table and the quickstart's image tags
 def readme(t):
@@ -260,7 +258,7 @@ crates_to_publish() {
 
 # The files a version lives in (`manifests`, `set_version`), as a scratch copy holds them.
 VERSIONED="Cargo.toml Cargo.lock fuzz/Cargo.lock jepsen/sidecar/Cargo.lock clients/rust/Cargo.toml
-  clients/rust/src/testkit.rs clients/typescript/package.json clients/typescript/package-lock.json
+  clients/typescript/package.json clients/typescript/package-lock.json
   clients/python/pyproject.toml clients/python/src/leader0_client/__init__.py CHANGELOG.md README.md
   clients/go/README.md"
 

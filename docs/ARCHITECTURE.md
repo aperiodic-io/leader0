@@ -1576,8 +1576,10 @@ Limits.
   timeout, then is left alone for a moment.
 - **The gateway's frames door goes past a node that does not answer** (frozen: it takes the
   request and says nothing) within one RPC timeout, since a tenant's SDK waits that long for the
-  gateway. An append is hedged as the SDK's own, each node sent it once
-  (`MeshClient::append_round`). A read is asked of one more node for each third of the timeout
+  gateway. Each node is sent an append once (`MeshClient::append_round`). Where no node names a
+  leader it is hedged; where they name one it is not (each node passes it to that leader, which
+  would log it twice), and it moves off a silent node to the leader the others name, as the
+  SDK's own does. A read is asked of one more node for each third of the timeout
   it waits (`MeshClient::ask_in_turn`), so a read slower than that is served more than once. A
   feed's connection, and a delete's, is dialled the same way: a dial asks nothing of a node. A
   commit of a reader's position and a delete are on one node at a time: the first one after a
