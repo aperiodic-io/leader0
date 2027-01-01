@@ -117,9 +117,7 @@ const client = Client.connect(["tls://10.0.0.1:7000"], token, { ca: readFileSync
 **Not here (yet)**, which the Go and Rust SDKs have: a producer's coalescing of flushes into one
 batch while acks are out, a client's window of appends waiting for one AppendMany frame, a
 reader's dedup window of ids it delivered, the fold of a cursor of more than 1024 writer logs
-(past 4096 a poll is refused), per-flush outcomes (`Reap`), and the control events' parser. A
-position's merge is by the higher generation, else per log the furthest, not the Go SDK's by
-order.
+(past 4096 a poll is refused), per-flush outcomes (`Reap`), and the control events' parser.
 
 ## The gateway's HTTP API and the agent helpers
 

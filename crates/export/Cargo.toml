@@ -11,7 +11,7 @@ version.workspace = true
 # The derived Parquet + Delta Log export (`export`, leader0-node's `export`): the `parquet`
 # crate's writer, off by default (its build time and size); and the export's tables in the
 # node's database.
-export = ["dep:parquet", "dep:apache-avro", "dep:miniz_oxide", "dep:rand"]
+export = ["dep:parquet", "dep:apache-avro", "dep:miniz_oxide", "dep:rand", "dep:clap", "dep:tracing-subscriber"]
 # (the decoders of the export's Iceberg files, to the fuzz targets: `export::fuzz`)
 fuzz = ["export"]
 # (the export's database calls on the calling thread: leader0-node's `sim`)
@@ -26,6 +26,17 @@ test-sizes = []
 # (the Enterprise edition's defaults, leader0-node's `enterprise`: three copies of a stream,
 # `config::copies`)
 enterprise = []
+
+# The export's compactor, a process of its own beside the nodes (`export::compactor`)
+[[bin]]
+name = "leader0-export-compactor"
+path = "src/bin/leader0-export-compactor.rs"
+required-features = ["export"]
+
+# (the compactor's binary, what its exit says)
+[[test]]
+name = "compactor"
+required-features = ["export"]
 
 [dependencies]
 leader0-storage = { path = "../storage" }
@@ -49,6 +60,9 @@ apache-avro = { version = "0.22.0", default-features = false, optional = true }
 # (a deflated Avro block, inflated to a bound before `apache-avro` sees it)
 miniz_oxide = { version = "0.9.1", optional = true }
 rand = { version = "0.9", optional = true }
+# (the compactor's binary, `leader0-export-compactor`)
+clap = { version = "4", features = ["derive"], optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 # (a dedup id's digest, `seed`; the export's ids)
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 serde_json = "1"

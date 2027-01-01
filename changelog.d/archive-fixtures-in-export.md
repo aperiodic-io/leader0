@@ -1,0 +1,1 @@
+- The archive's golden-corpus test now lives in `leader0-export`, where the archive code is, so it survives the old engine's removal.
