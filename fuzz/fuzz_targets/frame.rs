@@ -5,9 +5,9 @@
 #![no_main]
 use arbitrary::Arbitrary;
 use bytes::BytesMut;
+use leader0_wire::proto::{Kind, MAX_FRAME_BYTES};
+use leader0_wire::rpc::{frame_len_ok, read_frame_max};
 use libfuzzer_sys::fuzz_target;
-use leader0_node::proto::{Kind, MAX_FRAME_BYTES};
-use leader0_node::rpc::{frame_len_ok, read_frame_max};
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncRead, ReadBuf};

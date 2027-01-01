@@ -1,10 +1,10 @@
 //! The derived Parquet + Delta Log export (features/export.feature): an export class as an
 //! operator writes it, and its table read as an engine reads it, by DuckDB's `delta_scan` or
-//! by the Delta log replayed and its live Parquet files read (`leader0_node::export::scan`),
+//! by the Delta log replayed and its live Parquet files read (`leader0_export::export::scan`),
 //! from the directory alone.
 
 use super::*;
-use leader0_node::export::{Row, escape, live_files_iceberg, scan, scan_iceberg};
+use leader0_export::export::{Row, escape, live_files_iceberg, scan, scan_iceberg};
 
 pub fn table(w: &Mesh) -> PathBuf {
     // (a cluster's nodes share the directory: on one host with no disk failing, as
@@ -23,7 +23,7 @@ pub fn table_of(w: &Mesh, stream: &str) -> PathBuf {
     let root = table(w);
     match root.join("_delta_log").exists() || root.join("metadata").exists() {
         true => root,
-        false => root.join(leader0_node::archive::scope(stream)),
+        false => root.join(leader0_export::archive::scope(stream)),
     }
 }
 
@@ -160,7 +160,7 @@ pub async fn duckdb_reads(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_micros() as u64;
-            let accepted = [now, now - 120_000_000].map(|t| leader0_node::export::day_hour(t).0);
+            let accepted = [now, now - 120_000_000].map(|t| leader0_export::export::day_hour(t).0);
             for r in &got {
                 let dt = r["dt"].as_str().unwrap();
                 match r["seq"].as_u64() {
@@ -219,7 +219,7 @@ pub async fn one_file(w: &mut Mesh, secs: u64, stream: String) {
     loop {
         let live = match format_of(&table(w)) {
             "iceberg" => live_files_iceberg(&url).await.unwrap(),
-            _ => leader0_node::export::live_files(&url).await.unwrap(),
+            _ => leader0_export::export::live_files(&url).await.unwrap(),
         };
         let of: Vec<&String> = live.iter().filter(|f| f.starts_with(&dir)).collect();
         let mut parts: Vec<&str> = of.iter().map(|f| f.rsplit_once('/').unwrap().0).collect();
@@ -540,7 +540,10 @@ pub async fn bomb_held(
     for (p, r) in &all {
         let doc: serde_json::Value = serde_json::from_slice(&r.payload).unwrap();
         let price = doc["price"].as_f64().unwrap();
-        assert_eq!(r.cols, vec![Some(leader0_node::export::Val::Double(price))]);
+        assert_eq!(
+            r.cols,
+            vec![Some(leader0_export::export::Val::Double(price))]
+        );
         let (key, v) = p.key.clone().unwrap();
         assert_eq!(key, name);
         let v = v.unwrap();
@@ -733,7 +736,7 @@ pub async fn duckdb_reads_iceberg(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_micros() as u64;
-            let accepted = [now, now - 120_000_000].map(|t| leader0_node::export::day_hour(t).0);
+            let accepted = [now, now - 120_000_000].map(|t| leader0_export::export::day_hour(t).0);
             for r in &got {
                 let dt = r["dt"].as_str().unwrap();
                 match r["seq"].as_u64() {

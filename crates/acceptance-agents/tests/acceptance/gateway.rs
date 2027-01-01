@@ -211,21 +211,6 @@ pub async fn http_refuses(
     }
 }
 
-/// A node the gateway does not ask first: it is one the node that takes a request asks.
-#[when(regex = r#"^a node the gateway does not ask first about stream "([\w/-]+)" is frozen$"#)]
-pub async fn freeze_another(w: &mut Mesh, stream: String) {
-    let first = leader0_gateway::frames::preferred(&stream, w.n);
-    signal(w, (first + 1) % w.n, "STOP");
-}
-
-/// Sent once: `the tenant deletes` sends it again until it is answered.
-#[when(regex = r#"^the tenant "(\w+)" deletes stream "([\w/-]+)" with one request$"#)]
-pub async fn delete_once(w: &mut Mesh, tenant: String, stream: String) {
-    let c = Control::Delete { stream };
-    let r = w.tenants[&tenant].control(0, &c).await;
-    assert!(r.expect("the delete's answer").deleted().is_some());
-}
-
 /// The answer of the tenant's append, sent again.
 #[derive(Default)]
 pub struct Again(pub Option<leader0_wire::proto::AckStatus>);
@@ -276,25 +261,6 @@ pub async fn told_stored(w: &mut Mesh) {
 #[when(regex = r#"^the node the gateway asks first about stream "([\w/-]+)" is frozen$"#)]
 pub async fn freeze_gateway_first(w: &mut Mesh, stream: String) {
     signal(w, leader0_gateway::frames::preferred(&stream, w.n), "STOP");
-}
-
-#[when(
-    regex = r#"^node (\d+), the one the gateway asks first about stream "([\w/-]+)", is stopped$"#
-)]
-pub async fn stop_gateway_first(w: &mut Mesh, i: usize, stream: String) {
-    assert_eq!(i, leader0_gateway::frames::preferred(&stream, w.n));
-    w.kill(i);
-}
-
-#[then(
-    regex = r#"^every node but the one the gateway asks first about stream "([\w/-]+)" still serves its (\d+) batches$"#
-)]
-pub async fn others_still_serve(w: &mut Mesh, stream: String, n: usize) {
-    let first = leader0_gateway::frames::preferred(&stream, w.n);
-    for i in (0..w.n).filter(|&i| i != first) {
-        let held = tenant_read(&w.client(), i, &stream).await.unwrap();
-        assert_eq!(held.len(), n, "node {i}");
-    }
 }
 
 #[when(regex = r"^the node the tenant's feed is on is killed$")]

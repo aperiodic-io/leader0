@@ -203,6 +203,26 @@ func TestATakeoverHoldsEveryAcknowledgedEventAndFencesTheOwnerItSupersedes(t *te
 		t.Fatalf("third's append: %d %v", seq, err)
 	}
 	reads(third, 16)
+	// (conformance C10: the next owner is handed the checkpoint and the handoff)
+	if seq, err := third.Checkpoint(ctx, 16, json.RawMessage(`{"turn":1}`)); err != nil || seq != 16 {
+		t.Fatalf("checkpoint: %d %v", seq, err)
+	}
+	if seq, err := third.Handoff(ctx, 17, "next", "done"); err != nil || seq != 17 {
+		t.Fatalf("handoff: %d %v", seq, err)
+	}
+	if err := third.Told(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fourth := ownOnceElected(t, connect(t, c), "session-1")
+	if at, ok := fourth.CheckpointSeq(); !ok || at != 16 || fourth.Len() != 18 {
+		t.Fatalf("fourth at %d, checkpoint %d %v", fourth.Len(), at, ok)
+	}
+	if seq, state, ok, err := fourth.ReadCheckpoint(ctx); err != nil || !ok || seq != 16 || string(state) != `{"turn":1}` {
+		t.Fatalf("read checkpoint: %d %s %v %v", seq, state, ok, err)
+	}
+	if seq, h, ok, err := fourth.LastHandoff(ctx); err != nil || !ok || seq != 17 || h.To != "next" || h.Note != "done" {
+		t.Fatalf("last handoff: %d %+v %v %v", seq, h, ok, err)
+	}
 }
 
 func TestAReadFromInsideABatchReadsFromThereAndLeavesOutASupersededOwnersBatch(t *testing.T) {

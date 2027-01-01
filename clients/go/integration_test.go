@@ -9,6 +9,7 @@ package leader0
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -759,6 +761,11 @@ func TestAClusterOverTLSIsWrittenAndRead(t *testing.T) {
 	if got := payloads(drain(t, ctx, r, 1<<20)); strings.Join(got, ",") != strings.Join(numbered(10), ",") {
 		t.Fatalf("%v", got)
 	}
+	// (conformance C20: without the CA, not sent, and the error names TLS)
+	none := connect(t, c)
+	if _, err := none.Delete(ctx, "tls-s"); !errors.As(err, new(NotSent)) || !strings.Contains(err.Error(), "tls") {
+		t.Fatalf("a client without the CA: %v; want not sent", err)
+	}
 }
 
 // Why: a reader of every event from a position had only Consumer.Poll, which answers at
@@ -972,6 +979,43 @@ func TestATokenRefusedStoresNothingAndALargeEventReadsBack(t *testing.T) {
 	got := drain(t, ctx, r, 1<<20)
 	if len(got) != 1 || !bytes.Equal(got[0].Payload, big) {
 		t.Fatalf("%d events", len(got))
+	}
+	// (conformance C06: one past 8 MiB, of bytes that do not compress, is refused here)
+	over := make([]byte, 9<<20)
+	_, _ = rand.Read(over)
+	op := cl.Producer("over.s", "w")
+	op.Send(1, nil, over)
+	if err := op.Sync(ctx); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("an event of 9 MiB: %v", err)
+	}
+}
+
+// Conformance C22 (rules R5, R9): a producer with a token the nodes refuse is StillInFlight at
+// its deadline, as any producer's batch no node took: the batch is kept and sent again, and the
+// resend could be stored, so it is not NotSent. Its message names the refusal, and nothing of it
+// is read.
+func TestAProducerWithARefusedTokenIsStillInFlightNamingTheRefusal(t *testing.T) {
+	c := startAny(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	bad, err := Connect(c.addrs, "not-the-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bad.Close()
+	bad.RPCTimeout, bad.AppendDeadline = 500*time.Millisecond, 1500*time.Millisecond
+	p := bad.Producer("auth.p", "w")
+	p.Send(1, nil, []byte("x"))
+	err = p.Sync(ctx)
+	if !errors.Is(err, ErrStillInFlight) || errors.Is(err, ErrOutcomeUnknown) || !regexp.MustCompile(`token|refused`).MatchString(err.Error()) {
+		t.Fatalf("a refused token's producer: %v; want StillInFlight naming the token or the refusal", err)
+	}
+	r, err := connect(t, c).Consumer(ctx, "auth.p", "g", Beginning())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := drain(t, ctx, r, 1<<20); len(got) != 0 {
+		t.Fatalf("read %d events of a refused token's", len(got))
 	}
 }
 

@@ -4,7 +4,7 @@
 
 import { u64 } from "./bytes.ts";
 import { Conn, parseAddr, type Addr, type DialOptions, type Frame } from "./conn.ts";
-import { Cursor } from "./cursor.ts";
+import { Cursor, joinPositions } from "./cursor.ts";
 import {
   ClosedError,
   TransportError,
@@ -671,18 +671,11 @@ export class Client {
       if (!Array.isArray(doc.cursor)) continue;
       const c = cursorFromJson(doc.cursor);
       // the join of two of a group's positions (`joinPositions`): the higher generation's whole;
-      // of one, per writer log the further
-      if (!found || g > gen) {
-        best = new Cursor();
-        gen = g;
-      }
+      // of one, per writer log the further, in its normal form (Go's `newestPosition`)
+      const j = found ? joinPositions(gen, best, g, c) : joinPositions(g, c, g, c);
+      best = j.cursor;
+      gen = j.generation;
       found = true;
-      if (g === gen) {
-        for (const e of c.entries()) {
-          const have = best.get(e.writer, e.epoch);
-          if (have === undefined || e.seq > have) best.set(e.writer, e.epoch, e.seq);
-        }
-      }
     }
     if (answered === 0) {
       throw new TransportError(`leader0: no node answered for the position of ${group} on ${stream}: ${(last as Error)?.message}`, { cause: last });
