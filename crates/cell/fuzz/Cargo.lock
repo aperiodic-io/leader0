@@ -1224,6 +1224,7 @@ dependencies = [
  "anyhow",
  "apache-avro",
  "bytes",
+ "clap",
  "crc32c",
  "futures",
  "leader0-object",
@@ -1239,6 +1240,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "xxhash-rust",
 ]
 

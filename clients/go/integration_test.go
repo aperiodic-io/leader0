@@ -9,6 +9,7 @@ package leader0
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -760,6 +761,11 @@ func TestAClusterOverTLSIsWrittenAndRead(t *testing.T) {
 	if got := payloads(drain(t, ctx, r, 1<<20)); strings.Join(got, ",") != strings.Join(numbered(10), ",") {
 		t.Fatalf("%v", got)
 	}
+	// (conformance C20: without the CA, not sent, and the error names TLS)
+	none := connect(t, c)
+	if _, err := none.Delete(ctx, "tls-s"); !errors.As(err, new(NotSent)) || !strings.Contains(err.Error(), "tls") {
+		t.Fatalf("a client without the CA: %v; want not sent", err)
+	}
 }
 
 // Why: a reader of every event from a position had only Consumer.Poll, which answers at
@@ -973,6 +979,14 @@ func TestATokenRefusedStoresNothingAndALargeEventReadsBack(t *testing.T) {
 	got := drain(t, ctx, r, 1<<20)
 	if len(got) != 1 || !bytes.Equal(got[0].Payload, big) {
 		t.Fatalf("%d events", len(got))
+	}
+	// (conformance C06: one past 8 MiB, of bytes that do not compress, is refused here)
+	over := make([]byte, 9<<20)
+	_, _ = rand.Read(over)
+	op := cl.Producer("over.s", "w")
+	op.Send(1, nil, over)
+	if err := op.Sync(ctx); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("an event of 9 MiB: %v", err)
 	}
 }
 
