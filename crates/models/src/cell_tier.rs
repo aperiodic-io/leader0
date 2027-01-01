@@ -16,6 +16,13 @@ enum Op {
     Delete,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct Get {
+    version: u8,
+    first: usize,
+    end: usize,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 struct State {
     decided: Option<Op>,
@@ -37,7 +44,7 @@ struct State {
     base: usize, // sequence at byte zero of the current pack
     pack: [u8; 2],
     neighbour: u8,
-    lookup: Option<u8>,
+    lookup: Option<Get>,
     failed: Option<&'static str>,
 }
 
@@ -56,6 +63,8 @@ enum Omit {
     Fence,
     Recheck,
     Dedup,
+    Tomb,
+    Refresh,
 }
 
 impl Model for Omit {
@@ -148,11 +157,17 @@ impl Model for Omit {
                     ..*s
                 });
                 // A retry may have started while Stored was decided but unapplied.
-                if !s.down && !s.tomb && (!s.stored || *self == Self::Recheck) {
+                if !s.down
+                    && (!s.tomb || *self == Self::Tomb)
+                    && (!s.stored || *self == Self::Recheck)
+                {
                     let mut t = decide(Stored);
                     t.putting = false;
                     t.version = 1;
                     t.pack = DATA;
+                    // Pack 0 belongs to the quiet stream alone. Without splitting,
+                    // its range shares pack 1 with the two busy batches.
+                    t.neighbour = if *self == Self::Split { t.version } else { 0 };
                     push(t);
                     if *self == Self::Confirm {
                         // A torn PUT with a plausible index.
@@ -182,59 +197,56 @@ impl Model for Omit {
             let drop = t.base - s.base;
             t.pack.copy_within(drop.., 0);
             t.pack[DATA.len() - drop..].fill(0);
-            if drop > 0 && *self == Self::Split {
+            if s.neighbour == s.version {
                 t.neighbour = t.version;
             }
             push(t);
         }
 
-        // A start read resolves against the current floor at completion.
-        // On deletion it returns nothing, even with an outstanding GET.
-        if s.tomb || s.floor == DATA.len() {
-            return;
-        }
-        let start = if *self == Self::RemoteFloor {
-            s.disk
-        } else {
-            s.floor
+        // A GET is for a fixed range. Revalidate it before serving a start
+        // read. Cancel on deletion, hand off to the hot path if caught up,
+        // or resolve the new cold prefix on the next lookup.
+        let current = Get {
+            version: s.version,
+            first: s.floor,
+            end: s.disk,
         };
-        if s.base > s.floor {
-            return;
-        }
-        if start != s.floor {
-            push(State {
-                failed: Some("Start"),
-                ..*s
-            });
-        } else if start < s.disk && !s.down {
-            match s.lookup {
-                None => push(State {
-                    lookup: Some(s.version),
-                    ..*s
-                }),
-                Some(v) if v != s.version => {
-                    let mut t = *s;
-                    if *self == Self::Retry {
-                        t.failed = Some("Readable");
-                    } else {
-                        t.lookup = Some(s.version);
-                    }
-                    push(t);
+        if let Some(get) = s.lookup {
+            let mut t = State { lookup: None, ..*s };
+            if s.tomb || get.first != s.floor || get.end != s.disk {
+                if *self == Self::Refresh {
+                    return;
                 }
-                Some(_) => {
-                    let offset = if *self == Self::Range {
-                        start
-                    } else {
-                        start - s.base
-                    };
-                    let n = s.disk - start;
-                    let mut t = State { lookup: None, ..*s };
-                    if s.pack.get(offset..offset + n) != Some(&DATA[start..s.disk]) {
-                        t.failed = Some("Bytes");
-                    }
-                    push(t);
+            } else if s.down {
+                return;
+            } else if get.version != s.version {
+                if *self == Self::Retry {
+                    t.failed = Some("Readable");
+                } else {
+                    t.lookup = Some(current);
+                }
+            } else {
+                let offset = if *self == Self::Range {
+                    get.first
+                } else {
+                    get.first - s.base
+                };
+                let n = get.end - get.first;
+                if s.pack.get(offset..offset + n) != Some(&DATA[get.first..get.end]) {
+                    t.failed = Some("Bytes");
                 }
             }
+            push(t);
+        } else if !s.tomb && s.floor < s.disk && !s.down {
+            let first = if *self == Self::RemoteFloor {
+                s.disk
+            } else {
+                s.floor
+            };
+            push(State {
+                lookup: Some(Get { first, ..current }),
+                ..*s
+            });
         }
     }
 
@@ -242,10 +254,22 @@ impl Model for Omit {
         if let Some(e) = s.failed {
             return Err(e);
         }
+        // An invalidated GET must be releasable even during an outage.
+        if let Some(get) = s.lookup
+            && (s.tomb || get.first != s.floor || get.end != s.disk)
+        {
+            let mut steps = Vec::new();
+            self.next(s, &mut steps);
+            if !steps.contains(&State { lookup: None, ..*s }) {
+                return Err("Stale");
+            }
+        }
         if s.appended > 1 {
             return Err("Once");
         }
-        if s.neighbour != 0 {
+        // Packs are immutable. Moving the quiet range to a rewrite (2 or 3)
+        // means we rewrote its bytes for another stream.
+        if s.neighbour > 1 {
             return Err("Separate");
         }
         if s.disk > 0 && !s.stored {
@@ -261,6 +285,12 @@ impl Model for Omit {
     }
 
     fn check_step(&self, before: &State, after: &State) -> Result<(), &'static str> {
+        if before.tomb && after.decided == Some(Op::Stored) {
+            return Err("Deleted");
+        }
+        if before.lookup.is_none() && after.lookup.is_some_and(|get| get.first != before.floor) {
+            return Err("Start");
+        }
         if before.decided.is_none() && after.decided == Some(Op::Delete) && before.down {
             return Err("Refuse");
         }
@@ -303,7 +333,9 @@ pub fn cases() -> Vec<Case> {
         case!(Ask, Some("Refuse")),
         case!(Split, Some("Separate")),
         case!(OffPath, Some("Ack")),
-        case!(Fence, Some("Leader")),
+        case!(Fence, Some("Deleted")),
+        case!(Tomb, Some("Deleted")),
+        case!(Refresh, Some("Stale")),
         case!(Recheck, Some("Leader")),
         case!(Dedup, Some("Once")),
     ]
@@ -318,10 +350,10 @@ mod tests {
     #[test]
     fn each_rule_has_its_counterexample_and_search_bound() {
         a_pass_can_time_out_and_an_old_reply_is_discarded();
-        a_cold_read_finishes_unless_the_stream_has_been_deleted();
+        a_cold_read_finishes_or_releases_its_lookup();
         let cases = cases();
         let bounds = [
-            20_040, 128, 24, 4_029, 321, 320, 944, 13, 902, 15, 716, 456, 141,
+            31_632, 128, 24, 4_701, 321, 190, 984, 13, 191, 15, 161, 110, 549, 458, 141,
         ];
         assert_eq!(cases.len(), bounds.len());
         for (case, bound) in cases.iter().zip(bounds) {
@@ -340,6 +372,23 @@ mod tests {
     // Other paths reach the same states, so counts alone cannot check these edges.
     fn a_pass_can_time_out_and_an_old_reply_is_discarded() {
         let idle = State::default();
+        let tomb = State { tomb: true, ..idle };
+        let late = State {
+            late: true,
+            changed: true,
+            ..tomb
+        };
+        let stale = State {
+            decided: Some(Op::Stored),
+            pack: DATA,
+            version: 1,
+            late: false,
+            ..late
+        };
+        let mut unfenced = Vec::new();
+        Omit::Fence.next(&late, &mut unfenced);
+        assert!(unfenced.contains(&stale));
+        assert_eq!(Omit::None.check_step(&late, &stale), Err("Deleted"));
         let sending = State {
             putting: true,
             ..idle
@@ -357,13 +406,17 @@ mod tests {
         }));
     }
 
-    fn a_cold_read_finishes_unless_the_stream_has_been_deleted() {
+    fn a_cold_read_finishes_or_releases_its_lookup() {
         let reading = State {
             stored: true,
             version: 1,
             pack: DATA,
             disk: DATA.len(),
-            lookup: Some(1),
+            lookup: Some(Get {
+                version: 1,
+                first: 0,
+                end: DATA.len(),
+            }),
             ..State::default()
         };
         let done = State {
@@ -371,10 +424,28 @@ mod tests {
             ..reading
         };
         assert!(steps(reading).contains(&done));
+        let expired = State {
+            floor: DATA.len(),
+            ..reading
+        };
+        assert!(steps(expired).contains(&State {
+            lookup: None,
+            ..expired
+        }));
+        let shifted = State {
+            floor: 1,
+            ..reading
+        };
+        assert!(steps(shifted).contains(&State {
+            lookup: None,
+            ..shifted
+        }));
         let deleted = State {
             tomb: true,
             ..reading
         };
-        assert!(!steps(deleted).contains(&State { tomb: true, ..done }));
+        assert_eq!(Omit::Refresh.check_inv(&deleted, true), Err("Stale"));
+        assert_eq!(Omit::Refresh.check_inv(&shifted, true), Err("Stale"));
+        assert!(steps(deleted).contains(&State { tomb: true, ..done }));
     }
 }
