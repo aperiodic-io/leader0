@@ -90,7 +90,7 @@ mod props_extents_class {
     /// One stored event of an extents producer, as far as the node reads it: whole, its
     /// arena `back` events back.
     fn event(back: u8) -> Vec<u8> {
-        vec![0, leader0_wire_agents::extents::VERSION, back, 0, 0]
+        vec![0, leader0_wire::extents::VERSION, back, 0, 0]
     }
 
     fn batch(log: &LogId, seq: u64, back: u8) -> Bytes {

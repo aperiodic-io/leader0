@@ -93,7 +93,7 @@ mod tasks;
 mod tiered;
 mod wal;
 
-// The agents' (crates/wire-agents, crates/node-agents, clients/codec, clients/rust-agents), and the
+// The agents' (crates/node-agents, clients/codec, clients/rust-agents), and the
 // protocols their gateway's doors speak.
 
 // (the models' `crate::checker`)

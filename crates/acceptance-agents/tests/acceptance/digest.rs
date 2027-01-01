@@ -22,7 +22,7 @@ async fn saves_digest(w: &mut Mesh, tenant: String, stream: String, events: u64)
 )]
 async fn posts_changed(w: &mut Mesh, stream: String, tenant: String, at: usize) {
     // the session's own writer log and keys (`http_posts_encoded`), one event's bytes other
-    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut enc = leader0_wire::extents::Encoder::new(Default::default());
     w.ext.get::<crate::gateway::Encoded>().0 = (w.session.iter().enumerate())
         .map(|(seq, e)| {
             let e = if seq == at {
