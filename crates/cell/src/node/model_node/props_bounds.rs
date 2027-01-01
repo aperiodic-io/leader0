@@ -1,17 +1,11 @@
 //! Bounds checks of the export's Parquet and Avro readers, ported from
 //! `crates/node/src/export_tests/props_bounds.rs` to the cell.
 //!
-//! The 29 tests that need no node, as they are there: they call `leader0_export::export`'s
-//! `bounds`, writer and readers directly. The other ten drive a `LocalNode`'s passes and are
-//! not ported yet (#383); a pass on demand here is `Exporter::pass`, as `props_ext` makes it:
-//! `a_shared_node_says_what_the_node_says`, `a_refused_file_is_named`,
-//! `a_compaction_takes_no_more_than_a_file_may_hold`,
-//! `a_commit_writes_no_file_past_what_one_may_hold`,
-//! `a_file_a_compaction_cannot_read_is_set_aside`,
-//! `files_too_big_to_merge_leave_the_others_to`,
-//! `a_compaction_merges_up_to_its_bound_exactly`,
-//! `a_row_no_file_may_hold_is_left_out_and_counted`,
-//! `a_row_left_out_takes_no_partition_s_place`, `a_row_at_its_bound_is_written`.
+//! All 39: the 29 that need no node call `leader0_export::export`'s `bounds`, writer and readers
+//! directly; the other ten drive a cell's node through `Rig`, which makes a pass on demand
+//! (`Exporter::pass`, as `props_ext` makes it) with the node's asks run by the test's thread.
+//! `a_shared_node_says_what_the_node_says` is `Arc<H>`'s `Host` forwarding, tested on the
+//! cell's host.
 
 use super::*;
 use apache_avro::{Codec, DeflateSettings, Schema, Writer};
@@ -22,7 +16,8 @@ use leader0_export::export::iceberg::{
     MANIFEST_LIST_SCHEMA, ManifestFileAvro, read_manifest_list_bytes,
 };
 use leader0_export::export::{
-    Column, Limits, Row, Source, Val, parquet_rows_within, rows_of, write_rows,
+    Column, ExportConfig, Exporter, Host, Limits, Row, Source, Val, live_files, live_files_iceberg,
+    parquet_rows_within, rows_of, scan, scan_iceberg, un_uri, write_rows,
 };
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use proptest::prelude::*;
@@ -1028,4 +1023,338 @@ fn a_long_name_is_charged_the_row_and_each_value() {
     // (100 bytes and 20 of path past the 64 within a value's charge: 56)
     let more = events_bytes(&rows, &cols) - events_bytes(&rows, &[]);
     assert_eq!(more, 56 * (4 + 5 + 2 + 2));
+}
+
+// ---- a node's passes ----
+
+/// A cell's node with one exported stream `s`, its table of `format` in a directory of its
+/// own, and an exporter whose passes are made on demand: the host's asks are run by this
+/// thread (the node is its loop's), the pass by another.
+struct Rig<H> {
+    _dir: tempfile::TempDir,
+    table: tempfile::TempDir,
+    url: String,
+    n: Node,
+    to: To,
+    x: Exporter,
+    host: H,
+    asks: std::sync::mpsc::Receiver<crate::export::Ask>,
+    rt: tokio::runtime::Runtime,
+    format: String,
+}
+
+impl Rig<()> {
+    fn new(format: &str, compact_files: usize) -> Rig<impl Host> {
+        Rig::with(
+            format,
+            serde_json::json!({ "compact_files": compact_files }),
+            |_| {},
+        )
+    }
+
+    /// `extra`'s fields added to the export's config.
+    fn with(
+        format: &str,
+        extra: serde_json::Value,
+        more: impl Fn(&mut NodeConfig),
+    ) -> Rig<impl Host> {
+        let table = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", table.path().display());
+        let mut x = serde_json::json!({
+            "url": url, "format": format, "max_delay_ms": 0, "interval_ms": 60_000,
+            "compact_grace_ms": 0,
+        });
+        x.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let export: ExportConfig = serde_json::from_value(x).unwrap();
+        let class = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        let (dir, n, to, _) = lone(|c| {
+            c.export = Some(export.clone());
+            c.streams = [("s".into(), class.clone())].into();
+            more(c);
+        });
+        let db = leader0_export::summary::Db::open(&dir.path().join("a.redb"), 1 << 20).unwrap();
+        let (tx, asks) = std::sync::mpsc::channel::<crate::export::Ask>();
+        let tx = parking_lot::Mutex::new(tx);
+        let host = crate::export::host(
+            n.cfg.clone(),
+            db,
+            Box::new(move |f| tx.lock().send(f).is_ok()),
+        );
+        Rig {
+            x: Exporter::open(&export).unwrap(),
+            host,
+            _dir: dir,
+            table,
+            url,
+            n,
+            to,
+            asks,
+            rt: tokio::runtime::Runtime::new().unwrap(),
+            format: format.into(),
+        }
+    }
+}
+
+impl<H: Host> Rig<H> {
+    /// Runs `f` on another thread while this one serves the node's asks.
+    fn serve<T: Send>(
+        &mut self,
+        f: impl FnOnce(&tokio::runtime::Runtime, &Exporter, &H) -> T + Send,
+    ) -> T {
+        let (rt, x, host, n, asks) = (&self.rt, &self.x, &self.host, &self.n, &self.asks);
+        std::thread::scope(|s| {
+            let made = s.spawn(|| f(rt, x, host));
+            while !made.is_finished() {
+                if let Ok(a) = asks.recv_timeout(Duration::from_millis(5)) {
+                    a(n);
+                }
+            }
+            made.join().unwrap()
+        })
+    }
+
+    fn pass(&mut self) {
+        self.serve(|rt, x, host| {
+            rt.block_on(x.pass(host, leader0_wire::cursor::now_ms()))
+                .unwrap()
+        });
+    }
+
+    /// One batch of the stream `s` at `seq`, of an event of `payload`, exported at once.
+    fn append_of(&mut self, seq: u64, payload: &[u8]) {
+        let b = Batch::encode(&log("s", "w", 1), seq, &[(seq + 1, payload)]).unwrap();
+        self.put(&b, seq, 1);
+        self.pass();
+    }
+
+    fn put(&mut self, b: &Bytes, seq: u64, count: u64) {
+        self.to.put(Kind::Append, &encode_append(1, b)).unwrap();
+        let end = seq + count - 1;
+        let n = &mut self.n;
+        until("it is applied", || {
+            n.turn().unwrap();
+            n.core
+                .table
+                .get("s")
+                .is_some_and(|s| s.logs.iter().any(|l| l.next > end))
+        });
+    }
+
+    fn append(&mut self, seq: u64) {
+        self.append_of(seq, b"x");
+    }
+
+    /// The table's live files.
+    fn live(&self) -> Vec<String> {
+        match self.format.as_str() {
+            "delta" => self.rt.block_on(live_files(&self.url)).unwrap(),
+            _ => self.rt.block_on(live_files_iceberg(&self.url)).unwrap(),
+        }
+    }
+
+    /// The first live file's path in the table's directory.
+    fn first(&self) -> std::path::PathBuf {
+        let f = self.live().remove(0);
+        let f = if self.format == "delta" {
+            un_uri(&f).unwrap()
+        } else {
+            f
+        };
+        self.table.path().join(f)
+    }
+
+    fn rows(&self) -> usize {
+        match self.format.as_str() {
+            "delta" => self.rt.block_on(scan(&self.url)).unwrap().len(),
+            _ => self.rt.block_on(scan_iceberg(&self.url)).unwrap().len(),
+        }
+    }
+}
+
+/// Why: the compactor beside the nodes has its host behind an `Arc`: what it is told of the
+/// node's logs, batches, holes and times is what the host itself says.
+#[test]
+fn a_shared_node_says_what_the_node_says() {
+    let mut r = Rig::new("delta", 2);
+    r.append(0);
+    r.append(1);
+    let l = log("s", "w", 1);
+    let both = std::sync::Arc::new(r.host);
+    let (one, both) = (&*both, &both);
+    let (n, asks) = (&r.n, &r.asks);
+    std::thread::scope(|s| {
+        let made = s.spawn(|| {
+            assert_eq!(Host::compacts(both, "s"), Host::compacts(one, "s"));
+            let of = |f: Vec<leader0_wire::proto::Frontier>| {
+                f.into_iter().map(|f| f.log).collect::<Vec<_>>()
+            };
+            let logs = of(Host::logs_of(both, "s").unwrap());
+            assert_eq!(logs, of(Host::logs_of(one, "s").unwrap()));
+            assert_eq!(logs, std::slice::from_ref(&l));
+            let got = Host::batches(both, &l, 0, 1 << 20).unwrap();
+            assert_eq!(got.len(), 2);
+            assert_eq!(got, Host::batches(one, &l, 0, 1 << 20).unwrap());
+            assert_eq!(Host::past_gone(both, &l, 0), Host::past_gone(one, &l, 0));
+            let at = Host::cursor_at(both, "s", 0).unwrap();
+            assert_eq!(at, Host::cursor_at(one, "s", 0).unwrap());
+        });
+        while !made.is_finished() {
+            if let Ok(a) = asks.recv_timeout(Duration::from_millis(5)) {
+                a(n);
+            }
+        }
+        made.join().unwrap();
+    });
+}
+
+/// Why: an error says which file, or an operator of a table of thousands finds it by hand.
+#[test]
+fn a_refused_file_is_named() {
+    let mut r = Rig::new("delta", 2);
+    r.append(0);
+    let file = r.first();
+    let name = file.file_name().unwrap().to_str().unwrap().to_string();
+    let body = zstd_frame(b"\x01\0\0\0x");
+    let pages = with(page(0, i64::from(i32::MAX), body.len() as i64, 1), &body);
+    std::fs::write(file, parquet(&pages, 1, false)).unwrap();
+    let err = format!("{:#}", r.rt.block_on(scan(&r.url)).unwrap_err());
+    assert!(err.contains(&name) && err.contains("past"), "{err}");
+}
+
+/// Why: a compaction holds its files' events and writes them as one, which the node must
+/// read back: files past what one may hold are left as they are.
+#[test]
+fn a_compaction_takes_no_more_than_a_file_may_hold() {
+    for format in ["delta", "iceberg"] {
+        let mut r = Rig::new(format, 3);
+        let one = events_bytes(&[row(b"x".to_vec(), vec![])], &[]);
+        r.x.merge_bytes.store(2 * one + 100, Relaxed);
+        for seq in 0..3 {
+            r.append(seq);
+        }
+        assert_eq!(r.live().len(), 2, "{format}: two of three merged");
+        assert_eq!(r.rows(), 3, "{format}");
+    }
+}
+
+/// Why (independent review): a commit had no bound, so `target_file_bytes` of gigabytes
+/// wrote a file the node then refused.
+#[test]
+fn a_commit_writes_no_file_past_what_one_may_hold() {
+    for format in ["delta", "iceberg"] {
+        let mut r = Rig::new(format, 100);
+        r.x.merge_bytes.store(1000, Relaxed);
+        let events: Vec<(u64, &[u8])> = (1..=10).map(|i| (i, &b"x"[..])).collect();
+        let b = Batch::encode(&log("s", "w", 1), 0, &events).unwrap();
+        r.put(&b, 0, 10);
+        r.pass();
+        let files = r.live().len();
+        assert!(files > 1, "{format}: {files}");
+        assert_eq!(r.rows(), 10, "{format}");
+    }
+}
+
+/// Why (independent review): a file a compaction could not read failed every pass after
+/// it, so nothing more was exported.
+#[test]
+fn a_file_a_compaction_cannot_read_is_set_aside() {
+    // (of two files, one unreadable: nothing to merge it with)
+    for (format, compact) in [("delta", 3), ("iceberg", 3), ("delta", 2), ("iceberg", 2)] {
+        let mut r = Rig::new(format, compact);
+        r.append(0);
+        std::fs::write(r.first(), b"junk").unwrap();
+        for seq in 1..5 {
+            r.append(seq);
+        }
+        let files = r.live().len();
+        assert!(files < 5, "{format}: the others merge: {files}");
+    }
+}
+
+/// Why (independent review): files too big to merge, smallest by their compressed size,
+/// were picked first at every pass, and nothing in their partition was ever merged.
+#[test]
+fn files_too_big_to_merge_leave_the_others_to() {
+    for format in ["delta", "iceberg"] {
+        let mut r = Rig::new(format, 4);
+        r.x.merge_bytes.store(50_000, Relaxed);
+        let noise: Vec<u8> = (0..3000u32).map(|_| rand::random()).collect();
+        let zeros = vec![0; 40_000];
+        for (seq, payload) in [&zeros, &zeros, &noise, &noise].into_iter().enumerate() {
+            r.append_of(seq as u64, payload);
+        }
+        for _ in 0..3 {
+            r.pass();
+        }
+        assert_eq!(r.live().len(), 3, "{format}: the two small ones merged");
+    }
+}
+
+/// Why: files merge up to exactly what a compaction takes, and any number of them.
+#[test]
+fn a_compaction_merges_up_to_its_bound_exactly() {
+    for format in ["delta", "iceberg"] {
+        let mut r = Rig::new(format, 3);
+        r.append(0);
+        let bytes = std::fs::read(r.first()).unwrap();
+        let one = events_bytes(&rows_of(bytes.into()).unwrap(), &[]);
+        // (three files of one event each: the bound holds exactly all three)
+        r.x.merge_bytes.store(3 * one, Relaxed);
+        r.append(1);
+        r.append(2);
+        assert_eq!(r.live().len(), 1, "{format}");
+        assert_eq!(r.rows(), 3, "{format}");
+    }
+}
+
+/// Why (independent review): a row of very many small values can be charged more than any
+/// file may decode to, and its file could then not be read: it is left out, counted.
+#[test]
+fn a_row_no_file_may_hold_is_left_out_and_counted() {
+    for format in ["delta", "iceberg"] {
+        let mut r = Rig::new(format, 100);
+        r.x.row_bytes.store(2000, Relaxed);
+        r.append_of(0, &[b'x'; 4000]);
+        r.append(1);
+        assert_eq!(r.rows(), 1, "{format}");
+        assert_eq!(r.x.stats.skipped.load(Relaxed), 1, "{format}");
+    }
+}
+
+/// Why (independent review): a row left out opens no partition, so it takes no other
+/// partition's place under `max_open_partitions`.
+#[test]
+fn a_row_left_out_takes_no_partition_s_place() {
+    let mut r = Rig::with(
+        "delta",
+        serde_json::json!({ "max_open_partitions": 1 }),
+        |_| {},
+    );
+    r.x.row_bytes.store(2000, Relaxed);
+    // (two days of event time: the first's row left out, the second's in its own)
+    let day = 86_400_000_000;
+    let big = [b'x'; 4000];
+    let b = Batch::encode(&log("s", "w", 1), 0, &[(1, &big[..]), (2 * day, b"x")]).unwrap();
+    r.put(&b, 0, 2);
+    r.pass();
+    let files = r.live();
+    assert!(files[0].contains("dt=1970-01-03"), "{files:?}");
+}
+
+/// Why: a row charged exactly what one may be is written.
+#[test]
+fn a_row_at_its_bound_is_written() {
+    let mut r = Rig::new("delta", 100);
+    r.append(0);
+    let bytes = std::fs::read(r.first()).unwrap();
+    let one = events_bytes(&rows_of(bytes.into()).unwrap(), &[]);
+    r.x.row_bytes.store(one, Relaxed);
+    r.append(1);
+    assert_eq!(r.rows(), 2);
+    assert_eq!(r.x.stats.skipped.load(Relaxed), 0);
 }
