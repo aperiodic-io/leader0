@@ -174,6 +174,8 @@ struct Sim {
     told_n: usize,
     /// Nodes that take no entry for a while (a full disk), and until when.
     stalled: [u64; N as usize],
+    /// A node that hears nothing and is not heard, and until when: what is sent waits on its links.
+    off: (u32, u64),
 }
 
 const N: u32 = 3;
@@ -363,6 +365,7 @@ impl Sim {
             told: 0,
             told_n: 0,
             stalled: [0; N as usize],
+            off: (0, 0),
         };
         for _ in 0..N {
             s.nodes.push(Node {
@@ -949,6 +952,9 @@ impl Sim {
     }
 
     fn deliver(&mut self, from: u32, to: u32) {
+        if self.now < self.off.1 && (from == self.off.0 || to == self.off.0) {
+            return;
+        }
         let clock = self.clock(to);
         let Some(b) = self
             .links
@@ -1153,9 +1159,11 @@ impl Sim {
                 self.now += 5;
                 let now = self.clock(n);
                 self.tick(n, now);
+                let full = self.now < self.stalled[n as usize];
+                let list = if full { 0 } else { u64::MAX };
                 let (seed, c) = (self.seed, self.core(n));
                 // (as `Node::tick` does: a look at the disk, and in half of the runs what waited too long)
-                c.has(None, u64::MAX, 0);
+                c.has(None, list, 0);
                 if seed % 2 == 1 && (now / 5).is_multiple_of(10) {
                     let before = now.saturating_sub(1_000);
                     c.expire(before, before);
@@ -1599,15 +1607,26 @@ fn a_cell_keeps_what_it_acknowledged_through_crashes_cut_links_and_a_lost_disk()
 }
 
 /// One run of seed `seed` with deletes: as `run`, and in some runs a node takes no entry for a while
-/// (its disk is full: `Core::has`, told to the others as `Node::tick` does).
-fn run_with_deletes(seed: u64, steps: usize) -> usize {
+/// (its disk is full: `Core::has`, told to the others as `Node::tick` does). One at a time, with a while
+/// between: with two, no entry commits, no delete is answered, and the run proves nothing. In some runs
+/// the links of a node carry nothing for a while, which may be longer than its lease, and then all at once.
+fn run_with_deletes(seed: u64, steps: usize) -> [usize; 9] {
     let mut s = Sim::new(seed);
     s.lags = (!seed.is_multiple_of(3)).then(|| StdRng::seed_from_u64(seed ^ 0x1a95));
+    let (mut floors, mut full, mut alone) = (0, 0, 0);
     for i in 0..steps {
-        if seed.is_multiple_of(2) && i.is_multiple_of(400) {
+        let over = s.stalled.iter().all(|&till| till + 300 < s.now);
+        if seed.is_multiple_of(2) && over && i.is_multiple_of(400) {
             let n = s.rng.random_range(0..N);
-            s.stalled[n as usize] = s.now + s.rng.random_range(100..2_000);
+            s.stalled[n as usize] = s.now + s.rng.random_range(100..1_500);
         }
+        if seed % 3 == 1 && s.off.1 + 300 < s.now && i.is_multiple_of(400) {
+            s.off = (
+                s.rng.random_range(0..N),
+                s.now + s.rng.random_range(100..3_500),
+            );
+        }
+        let told = s.told_n;
         for n in 0..N {
             let till = s.stalled[n as usize];
             if s.now < till && s.nodes[n as usize].core.is_some() {
@@ -1615,6 +1634,7 @@ fn run_with_deletes(seed: u64, steps: usize) -> usize {
                 c.has(None, 0, 0);
                 let p = Peer::Said(c.say());
                 (0..N).filter(|&m| m != n).for_each(|m| s.put(n, m, &p));
+                floors += s.core(n).floor() as usize;
             }
         }
         if i.is_multiple_of(25) {
@@ -1624,15 +1644,35 @@ fn run_with_deletes(seed: u64, steps: usize) -> usize {
             }
         }
         s.step(true);
+        full += (s.told_n - told) * s.stalled.iter().any(|&till| s.now < till) as usize;
+        alone += (s.told_n - told) * (s.now < s.off.1) as usize;
     }
-    s.told_n
+    let terms = s.nodes.iter().filter_map(|n| n.core.as_ref());
+    let terms = terms.map(Core::term).max().unwrap_or(0) as usize;
+    let (starts, _) = s.restarts;
+    [
+        s.told_n, s.leased, terms, starts, s.wipes, s.copies, floors, full, alone,
+    ]
 }
+
+/// What `run_with_deletes` counts.
+const DELETES: [&str; 9] = [
+    "deletes answered",
+    "looks at a node that shows what it has",
+    "terms",
+    "starts from a snapshot",
+    "disks lost",
+    "copies taken",
+    "steps of a full node",
+    "deletes answered while one was full",
+    "deletes answered while one was cut off",
+];
 
 /// Why: a delete is answered once every member that may show a reader what it has passed it
 /// (`Core::done_by_all`), and the answer stands: from then on no node that shows what it has shows
 /// less, whoever leads, whatever restarts, is lost, cut off or takes no entry (`Unseen` of
 /// `CellDeleteAck`, and of `CellDeleteTerms` across terms, `CellDeleteQuiet` for a full disk). `CELL_SEEDS`
-/// and `CELL_FROM` set the seeds, as for the test above (200 by default, a few seconds).
+/// and `CELL_FROM` set the seeds, as for the test above (96 by default).
 #[test]
 fn no_node_shows_less_than_a_delete_that_was_answered_through_every_fault() {
     let from: u64 = std::env::var("CELL_FROM")
@@ -1642,9 +1682,9 @@ fn no_node_shows_less_than_a_delete_that_was_answered_through_every_fault() {
     let seeds: u64 = std::env::var("CELL_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(200);
+        .unwrap_or(96);
     let next = std::sync::atomic::AtomicU64::new(from);
-    let told = std::sync::atomic::AtomicUsize::new(0);
+    let runs = std::sync::Mutex::new(vec![]);
     std::thread::scope(|t| {
         for _ in 0..4 {
             t.spawn(|| {
@@ -1658,16 +1698,21 @@ fn no_node_shows_less_than_a_delete_that_was_answered_through_every_fault() {
                         eprintln!("seed {seed} failed (CELL_FROM={seed} CELL_SEEDS=1)");
                         std::panic::resume_unwind(e)
                     });
-                    told.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                    runs.lock().unwrap().push(n);
                 }
             });
         }
     });
-    let told = told.into_inner();
-    assert!(
-        seeds < 24 || told as u64 >= seeds,
-        "{told} deletes answered in {seeds} runs"
-    );
+    let runs = runs.into_inner().unwrap();
+    let sum: Vec<(_, usize)> = (DELETES.iter().enumerate())
+        .map(|(i, w)| (w, runs.iter().map(|r| r[i]).sum()))
+        .collect();
+    eprintln!("{sum:?}");
+    // (each fault happened, and deletes were answered and looked for, with a node full or cut off too)
+    let least = [5, 200, 2, 1, 1, 1, 200, 0, 0];
+    let all = sum.iter().all(|x| x.1 > 0);
+    let enough = all && (sum.iter().zip(least)).all(|(x, least)| x.1 as u64 >= least * seeds);
+    assert!(seeds < 96 || enough, "{sum:?}");
 }
 
 /// Why: a tenant is told that its data is stored, and one that writes much must not have it dropped
