@@ -1048,21 +1048,15 @@ impl Rig<()> {
         Rig::with(
             format,
             serde_json::json!({ "compact_files": compact_files }),
-            |_| {},
         )
     }
 
     /// `extra`'s fields added to the export's config.
-    fn with(
-        format: &str,
-        extra: serde_json::Value,
-        more: impl Fn(&mut NodeConfig),
-    ) -> Rig<impl Host> {
+    fn with(format: &str, extra: serde_json::Value) -> Rig<impl Host> {
         let table = tempfile::tempdir().unwrap();
         let url = format!("file://{}", table.path().display());
         let mut x = serde_json::json!({
             "url": url, "format": format, "max_delay_ms": 0, "interval_ms": 60_000,
-            "compact_grace_ms": 0,
         });
         x.as_object_mut()
             .unwrap()
@@ -1075,7 +1069,6 @@ impl Rig<()> {
         let (dir, n, to, _) = lone(|c| {
             c.export = Some(export.clone());
             c.streams = [("s".into(), class.clone())].into();
-            more(c);
         });
         let db = leader0_export::summary::Db::open(&dir.path().join("a.redb"), 1 << 20).unwrap();
         let (tx, asks) = std::sync::mpsc::channel::<crate::export::Ask>();
@@ -1273,6 +1266,9 @@ fn a_file_a_compaction_cannot_read_is_set_aside() {
         }
         let files = r.live().len();
         assert!(files < 5, "{format}: the others merge: {files}");
+        // (not counted to `compact_files` once set aside: of three, a merge every other file)
+        let merges = r.x.stats.compactions.load(Relaxed);
+        assert_eq!(merges, if compact == 3 { 2 } else { 3 }, "{format}");
     }
 }
 
@@ -1330,11 +1326,7 @@ fn a_row_no_file_may_hold_is_left_out_and_counted() {
 /// partition's place under `max_open_partitions`.
 #[test]
 fn a_row_left_out_takes_no_partition_s_place() {
-    let mut r = Rig::with(
-        "delta",
-        serde_json::json!({ "max_open_partitions": 1 }),
-        |_| {},
-    );
+    let mut r = Rig::with("delta", serde_json::json!({ "max_open_partitions": 1 }));
     r.x.row_bytes.store(2000, Relaxed);
     // (two days of event time: the first's row left out, the second's in its own)
     let day = 86_400_000_000;
