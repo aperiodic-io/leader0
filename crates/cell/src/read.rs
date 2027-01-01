@@ -660,7 +660,7 @@ mod model {
         fn a_retry_is_a_duplicate_only_of_the_batch_it_repeats(
             held in prop::collection::vec((1u64..5, 0u64..3, 0u64..3, any::<bool>()), 0..6),
             pick in any::<prop::sample::Index>(),
-            (first, len, ident, exact) in (0u64..30, 1u64..9, 0u64..3, any::<bool>()),
+            (first, len, ident, kind) in (0u64..30, 1u64..9, 0u64..3, 0u8..3),
             reversed in any::<bool>(),
         ) {
             // the stored batches (disjoint, as one writer log holds them), some taken by retention
@@ -679,9 +679,14 @@ mod model {
             if reversed {
                 recs.reverse();
             }
-            // a retry: a repeat of a batch that was (or is) stored, or any range
-            let (first, end, ident) = match (exact, all.is_empty()) {
-                (true, false) => all[pick.index(all.len())],
+            // a retry: a repeat of a batch that was (or is) stored, its range with any bytes, or
+            // any range
+            let (first, end, ident) = match (kind, all.is_empty()) {
+                (0, false) => all[pick.index(all.len())],
+                (1, false) => {
+                    let (first, end, _) = all[pick.index(all.len())];
+                    (first, end, ident)
+                }
                 _ => (first, first + len, ident),
             };
             let want = if recs.iter().all(|r| r.end() <= first || end <= r.first) {

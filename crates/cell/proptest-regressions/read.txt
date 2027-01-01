@@ -4,4 +4,5 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
-cc a4482606478fef3cc2f44972496b685691bd2076a8512adff76dfa4bb80c275b # shrinks to held = [(2, 0, 0, false), (1, 2, 1, true)], pick = Index(0), (first, len, ident, exact) = (4, 2, 1, false), reversed = false
+cc 7b1a289c663e8f0b8cd85708921ca854130fdc2d6116ec41425b914a7195d682 # shrinks to held = [(2, 2, 0, false), (1, 1, 2, true)], pick = Index(0), (first, len, ident, kind) = (5, 2, 2, 2), reversed = false
+cc e94bc2e6baf6f1eed6caeea6239b3285b7481d1b6bc2665960b0fffdc4deddee # shrinks to held = [(1, 0, 0, false), (1, 0, 0, false), (1, 0, 0, true)], pick = Index(12297829382473034411), (first, len, ident, kind) = (0, 1, 1, 1), reversed = false
