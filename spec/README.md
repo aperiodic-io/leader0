@@ -597,7 +597,7 @@ The code's checks: the simulator's scene `deleted_everywhere` (`model_sim.rs`: a
 deleted and read of every node at once, thirty times, the leader's word late to one follower; it
 failed on every seed before), `cut_off_and_read` (a node cut off shows nothing after the answer),
 and `leased` in `core::model_cell` (no node that shows what it has applied less than another node
-says every member did, after every step of every seed). Why skipping a member by when the leader last heard it is safe under one-way loss: a
+says every member did, after every step of every seed), and `no_node_shows_less_than_a_delete_that_was_answered_through_every_fault` (the answer stands: once `done_by_all` reached a delete, no node that shows what it has applied less, through leader transfers, restarts, a lost disk and a replaced voter, cut and delayed links, a node whose links carry nothing for longer than a lease, and a node that takes no entry; it failed with the member check of `done_by_all` switched off, and with `SILENT` cut to 200 ms, and `CELL_SEEDS`/`CELL_FROM` widen it). Why skipping a member by when the leader last heard it is safe under one-way loss: a
 member's lease is only ever Raft's answer to its own ReadIndex, counted from when it asked (`Core::named`),
 so the leader heard every ask that gave one (rule `asks`; `MC_delete_ack_by_heartbeat` is a lease
 that the leader's word alone would give, and fails). Not in it: a change of leader, which is
