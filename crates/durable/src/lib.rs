@@ -4635,9 +4635,12 @@ mod model {
     }
 
     /// A relay to `node` that answers a question of what an owner holds (`Control::Owned`) with
-    /// no copy, a deleted stream's answer, and passes all else on.
-    async fn no_copy_of_owners(node: SocketAddr) -> SocketAddr {
-        use leader0_wire::proto::{Control, ControlResp, Frame, Kind};
+    /// `says`, or with an error where there is none, and passes all else on.
+    async fn no_copy_of_owners(
+        node: SocketAddr,
+        says: Option<leader0_wire::proto::ControlResp>,
+    ) -> SocketAddr {
+        use leader0_wire::proto::{Control, Frame, Kind};
         let bytes = |f: &Frame| {
             let mut b = Default::default();
             f.encode_into(&mut b);
@@ -4650,7 +4653,7 @@ mod model {
                 let to = TcpStream::connect(node).await.unwrap();
                 let ((mut fr, fw), (mut tr, mut tw)) = (from.into_split(), to.into_split());
                 let fw = Arc::new(tokio::sync::Mutex::new(fw));
-                let answers = fw.clone();
+                let (answers, says) = (fw.clone(), says.clone());
                 tokio::spawn(async move {
                     let mut buf = Default::default();
                     while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut tr, &mut buf).await {
@@ -4663,8 +4666,14 @@ mod model {
                         let owned = f.kind == Kind::Control
                             && matches!(serde_json::from_slice(&f.body), Ok(Control::Owned { .. }));
                         if owned {
-                            let no = ControlResp::Deleted { epoch: 0 }.encode().unwrap();
-                            let no = Frame::new(Kind::ControlResp, f.req_id, no.into());
+                            let no = match &says {
+                                Some(r) => Frame::new(
+                                    Kind::ControlResp,
+                                    f.req_id,
+                                    r.encode().unwrap().into(),
+                                ),
+                                None => Frame::new(Kind::Error, f.req_id, "no answer".into()),
+                            };
                             let _ = answers.lock().await.write_all(&bytes(&no)).await;
                             continue;
                         }
@@ -4674,6 +4683,21 @@ mod model {
             }
         });
         via
+    }
+
+    /// Why: a door that cannot learn what the owner's copy holds (each node asked fails) does not
+    /// guess: the request is answered as a node's failure, not as "not this door's", and nothing is
+    /// claimed, so the agent that claimed the stream is not fenced and its next append is taken.
+    #[tokio::test]
+    async fn a_door_that_cannot_ask_what_an_owner_holds_claims_nothing() {
+        let (node, _n) = node().await;
+        let (http, at) = door(no_copy_of_owners(node, None).await, |_| {}).await;
+        let mut agent = http.client.own("acme/claimed").await.unwrap();
+        let got = ask(at, "GET", "/v1/stream/claimed", "", "").await;
+        assert!(got.status >= 500, "{} {}", got.status, got.body);
+        let got = ask(at, "PUT", "/v1/stream/claimed", TEXT, "x").await;
+        assert!(got.status >= 500, "{} {}", got.status, got.body);
+        agent.append(&[(0, &b"step 1"[..])]).await.unwrap();
     }
 
     /// Why: a cell serves with one node of three down, so a door's look at a stream claimed and
@@ -4699,7 +4723,15 @@ mod model {
     #[tokio::test]
     async fn a_node_that_says_no_copy_leaves_a_claimed_stream_to_its_owner() {
         let (node, _n) = node().await;
-        let (http, at) = door(no_copy_of_owners(node).await, |_| {}).await;
+        let (http, at) = door(
+            no_copy_of_owners(
+                node,
+                Some(leader0_wire::proto::ControlResp::Deleted { epoch: 0 }),
+            )
+            .await,
+            |_| {},
+        )
+        .await;
         let mut agent = http.client.own("acme/claimed").await.unwrap();
         let got = ask(at, "GET", "/v1/stream/claimed", "", "").await;
         assert_eq!(got.status, 404, "{}", got.body);
