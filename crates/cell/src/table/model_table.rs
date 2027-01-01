@@ -266,7 +266,7 @@ impl Ref {
 
     /// The batches readers see: all after the newest that is past its age, or has as many bytes
     /// after it as the stream had at any time since it was written. One that is of an owner's
-    /// newest checkpoint on is neither, if it always was in a class since.
+    /// newest checkpoint on is neither.
     fn seen(&self) -> Vec<&Held> {
         let mut newer = 0;
         let mut out = vec![];
