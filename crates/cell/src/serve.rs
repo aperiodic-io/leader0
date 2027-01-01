@@ -515,6 +515,7 @@ impl Node {
                     }
                     _ => self.subscribe_many(to, &f.body),
                 };
+                self.count.subscribed[r.is_err() as usize] += 1;
                 // (who hears an error takes its feed for ended)
                 if let Err(e) = r {
                     self.end_feed(to, format!("{e:#}"));

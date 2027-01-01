@@ -10020,3 +10020,21 @@ fn a_cell_gives_back_each_event_of_an_extents_stream_as_it_was_sent() {
         assert!(matches!(r, ControlResp::Event { gone: false }), "{r:?}");
     }
 }
+
+/// Why: an operator (and a gateway's test) reads how many feeds a node opened from `/metrics`: a node's
+/// subscribe requests are counted by their outcome, as `append` and `control` are, and a feed a node refuses
+/// is an error, not an ok.
+#[test]
+fn a_node_counts_the_feeds_it_opened_and_the_ones_it_refused() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    let ok = "leader0_requests_total{kind=\"subscribe\",outcome=\"ok\"}";
+    let bad = "leader0_requests_total{kind=\"subscribe\",outcome=\"error\"}";
+    assert_eq!((cell.metric(0, ok), cell.metric(0, bad)), (0, 0));
+    to.subscribe("s", vec![]).unwrap();
+    until("it counted the feed", || cell.metric(0, ok) == 1);
+    // (a stream of a name that is none: the feed ends with why, and is counted)
+    to.subscribe("", vec![]).unwrap();
+    until("it counted the refusal", || cell.metric(0, bad) == 1);
+    assert_eq!(cell.metric(0, ok), 1);
+}
