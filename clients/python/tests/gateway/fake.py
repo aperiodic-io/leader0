@@ -71,6 +71,8 @@ class Fake:
         self.owners: dict[str, dict] = {}
         self.owned: list[dict] = []
         self.durable: dict[str, dict] = {}
+        # streams retention trimmed before they had a checkpoint: said gone, as a gateway does
+        self.trimmed: set[str] = set()
         # agents' mailboxes: each raw event's Leader0-Dedup-Id, as sent; groups' positions
         self.dedup_ids: list[str] = []
         self.groups: dict[tuple[str, str], str] = {}
@@ -158,6 +160,8 @@ class Fake:
             fault = self.faults.pop(0) if self.faults and h.command in ("POST", "DELETE") else None
             if fault in ("429", "503", "400", "401", "409", "413"):
                 return h.say(int(fault), {"code": "refused", "error": f"refused: {fault}"})
+            if s is None and name in self.trimmed:
+                return h.say(410, {"code": "error", "error": "the stream's start was let go by retention"})
             if s is None:
                 return h.say(404, {"code": "not_found", "error": "no such stream"})
             if h.command == "GET":
