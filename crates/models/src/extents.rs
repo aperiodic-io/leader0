@@ -5,12 +5,12 @@
 //! "arena" the names keep from the extents codec that the chains replaced (format version 1;
 //! nothing of the model changed with it).
 //!
-//! - ExtentsRead: `whole` is `leader0_wire_agents::extents::rebuild` refusing a chain with an event
+//! - ExtentsRead: `whole` is `leader0_wire::extents::rebuild` refusing a chain with an event
 //!   missing; `recheck` is the node's read (crates/node-agents/src/extents.rs) asking again,
 //!   after it read the chain, whether retention took its root; `resets` is `Encoder::encode`
 //!   starting a new chain after `Extents::reset_events` events.
 //! - ExtentsTrim: the node's `trim_arenas` (same file), which trims a log only at a root
-//!   (`leader0_wire_agents::extents::arena_start`).
+//!   (`leader0_wire::extents::arena_start`).
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 

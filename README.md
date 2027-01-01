@@ -312,7 +312,7 @@ Start with the [documentation home](https://leader0.com/docs/), then choose a pa
 | `crates/storage` | Segment log, group commit, indexes and crash recovery |
 | `crates/wire` | Wire protocol, RPC framing and transport, and what a server of the protocol checks |
 | `crates/kafka` | Experimental Kafka listener |
-| `crates/wire-agents`, `crates/export-agents`, `crates/node-agents` | Agent sessions: context extents, forks and the traces export, as an addon to the node |
+| `crates/export-agents`, `crates/node-agents` | Agent sessions: context extents, forks and the traces export, as an addon to the node |
 | `crates/gateway`, `crates/gateway-community` | The gateway: streams over HTTP, and its binary `leader0-gateway-community` |
 | `crates/otlp`, `crates/proxy`, `crates/durable`, `crates/agents` | What the gateway serves above streams: OTLP/HTTP, the model providers' proxy, Durable Streams, MCP and A2A |
 | `crates/router` | Agent trace router: spans delivered to OTLP/HTTP destinations |

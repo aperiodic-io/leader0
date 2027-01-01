@@ -2,14 +2,14 @@
 //! with the previous event as its prefix (re-exported here); what a node and a reader do with a
 //! log of its events is here: one event rebuilt (`rebuild`), and a stream read from anywhere
 //! (`Readers`).
-pub use leader0_wire::codec::*;
+pub use crate::codec::*;
 
 /// The chunk reader puts back together an event as large as the codec's bound.
-const _: () = assert!(leader0_wire::chunks::MAX_EVENT_BYTES == MAX_EVENT_BYTES);
+const _: () = assert!(crate::chunks::MAX_EVENT_BYTES == MAX_EVENT_BYTES);
 
+use crate::chunks::Assembly;
+use crate::proto::{Event, LogId};
 use anyhow::{Context, Result, bail, ensure};
-use leader0_wire::chunks::Assembly;
-use leader0_wire::proto::{Event, LogId};
 use std::collections::HashMap;
 /// A reader of a stream keeps at most about this many bytes of arenas and previous events, over
 /// all the stream's writer logs; past it the logs it read longest ago lose theirs, and go back
@@ -29,7 +29,7 @@ pub fn arena_start(first_chunk: &Event) -> Result<Option<u64>> {
     let Some((&tag, rest)) = first_chunk.payload.split_first() else {
         bail!("an event without a chunk tag");
     };
-    if tag != leader0_wire::chunks::WHOLE && tag != leader0_wire::chunks::FIRST {
+    if tag != crate::chunks::WHOLE && tag != crate::chunks::FIRST {
         return Ok(None);
     }
     let back = header(rest)?.0;
@@ -290,7 +290,7 @@ impl Readers {
 #[cfg(test)]
 mod model {
     use super::*;
-    use leader0_wire::codec::sessions::*;
+    use crate::codec::sessions::*;
     use proptest::prelude::*;
 
     /// One writer log as the broker holds it: its events (chunks), and per event sent where it
@@ -316,7 +316,7 @@ mod model {
             let first = chunks.len() as u64;
             let stored = enc.encode(first, &e).unwrap();
             sent.push((first, first - header(&stored).unwrap().0, e));
-            for payload in leader0_wire::chunks::chunks(&stored, max) {
+            for payload in crate::chunks::chunks(&stored, max) {
                 chunks.push(Event {
                     stream: id.stream.clone(),
                     writer: id.writer.clone(),
@@ -549,7 +549,7 @@ mod model {
         let bomb: Vec<Event> = (0..5)
             .map(|seq| {
                 let stored = enc.encode(seq, &zeros).unwrap();
-                let chunks: Vec<_> = leader0_wire::chunks::chunks(&stored, 1 << 20).collect();
+                let chunks: Vec<_> = crate::chunks::chunks(&stored, 1 << 20).collect();
                 let [chunk] = &chunks[..] else {
                     panic!("one chunk")
                 };

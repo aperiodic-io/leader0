@@ -174,6 +174,15 @@ def starts_a_node(names):
 # The files a crate compiles from outside its directory (`include!`), which its manifest does not say.
 INCLUDED = {"leader0-codec": ["crates/wire/src/codec.rs"]}
 
+# The crates that one gate of scripts/coverage-gate.sh counts together (its regexes' directories).
+GATES = (
+    ("crates/gateway/", "crates/otlp/", "crates/proxy/", "crates/durable/", "crates/agents/", "crates/router/"),
+    ("crates/node/", "crates/export/"),
+    ("crates/wire-agents/", "crates/node-agents/", "crates/export-agents/", "clients/rust-agents/"),
+    ("crates/gateway-community/", "crates/cli/"),
+)
+
+
 def packages(files):
     """The packages to test for a change: those whose build, their tests' too, compiles a changed
     crate's directory; every one for what decides them all. (Not the models: models.yml's.)"""
@@ -187,7 +196,13 @@ def packages(files):
         return sorted(names)
     node = closure([ITS_NODE])
     built = {n: [*closure([n], dev=[n]), *(node if starts_a_node([n]) else []), *INCLUDED.get(n, [])] for n in names}
-    return sorted(n for n in names if any(f.startswith(d) for d in built[n] for f in files))
+    hit = {n for n in names if any(f.startswith(d) for d in built[n] for f in files)}
+    # (a coverage gate over several crates is judged on all their lines: a change of one runs the
+    # tests of the others, or their lines would count as not run)
+    for group in GATES:
+        if any(f.startswith(group) for f in files):
+            hit |= {n for n, d in names.items() if d.startswith(group)}
+    return sorted(hit)
 
 
 # What no crate's unit tests run, and no change to it can break one: the other jobs' and
@@ -363,6 +378,10 @@ def main():
         # its dependents for its source, all for what decides them all or what is not known
         assert reach(["docs/x.md", "README.md", "changelog.d/a.md"]) == [] and ci_scope(["docs/x.md"])[0] == "mode=none"
         assert {"leader0-storage", "leader0-node", "leader0-cell"} <= set(reach(["crates/storage/src/log.rs"])) and "leader0-client" not in reach(["crates/otlp/src/lib.rs"]) and "leader0-storage" not in reach(["crates/otlp/src/lib.rs"])
+        # a gate over several crates (coverage-gate.sh) runs the tests of all of them
+        assert {"leader0-gateway", "leader0-otlp", "leader0-router", "leader0-durable"} <= set(reach(["crates/durable/src/lib.rs"]))
+        assert {"leader0-node", "leader0-export"} <= set(reach(["crates/export/src/lib.rs"]))
+        assert "leader0-kafka" not in reach(["crates/durable/src/lib.rs"])
         assert reach(["Cargo.lock"]) is None and reach(["Cargo.toml"]) is None and reach([".github/workflows/ci.yml"]) is None and reach(["scripts/x.sh"]) is None
         assert ci_scope(["Cargo.lock"])[:2] == ["mode=all", "cargo=--workspace --exclude leader0-models"]
         assert reach(["crates/models/src/wal.rs", "fuzz/Cargo.lock"]) == []
@@ -401,7 +420,7 @@ def main():
         assert [(p["name"], p["version"]) for p in locked("a", lock)] == [("a", "1"), ("b", "2"), ("c", "1")]
         # perf-gate.yml runs for what its binaries are built from, not for a crate's own tests (the
         # cell takes the Traces type from export-agents, and node-agents is built in till E7)
-        assert all(runs(perf, f) for f in ("crates/cell/src/lib.rs", "crates/node-agents/src/lib.rs", "crates/wire-agents/src/lib.rs", "crates/bench/src/main.rs", "bench/perf-gate/gate.py"))
+        assert all(runs(perf, f) for f in ("crates/cell/src/lib.rs", "crates/node-agents/src/lib.rs", "crates/bench/src/main.rs", "bench/perf-gate/gate.py"))
         assert not any(runs(perf, f) for f in ("crates/otlp/src/lib.rs", "crates/cell/tests/node.rs", "clients/codec/src/lib.rs"))
         # a job that does not ask whether the pull request is a draft is found, one that needs a
         # job that asks is not
