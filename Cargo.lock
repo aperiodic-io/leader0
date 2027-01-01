@@ -1706,6 +1706,7 @@ dependencies = [
  "bytes",
  "clap",
  "crc32c",
+ "futures",
  "hashbrown",
  "leader0-client",
  "leader0-export",

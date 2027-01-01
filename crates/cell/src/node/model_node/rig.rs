@@ -23,10 +23,12 @@ pub(super) struct Rig<H> {
     pub(super) asks: std::sync::mpsc::Receiver<crate::export::Ask>,
     pub(super) rt: tokio::runtime::Runtime,
     pub(super) format: String,
+    /// What it was opened of: the export's config, the streams' class and the streams.
+    cfg: (serde_json::Value, StreamConfig, Vec<String>),
 }
 
 impl Rig<()> {
-    pub(super) fn new(format: &str, compact_files: usize) -> Rig<impl Host> {
+    pub(super) fn new(format: &str, compact_files: usize) -> Rig<impl Host + use<>> {
         Rig::with(
             format,
             serde_json::json!({ "compact_files": compact_files }),
@@ -34,7 +36,7 @@ impl Rig<()> {
     }
 
     /// `extra`'s fields added to the export's config.
-    pub(super) fn with(format: &str, extra: serde_json::Value) -> Rig<impl Host> {
+    pub(super) fn with(format: &str, extra: serde_json::Value) -> Rig<impl Host + use<>> {
         Rig::open(format, extra, &["s"], None)
     }
 
@@ -45,7 +47,22 @@ impl Rig<()> {
         extra: serde_json::Value,
         streams: &[&str],
         at: Option<&std::path::Path>,
-    ) -> Rig<impl Host> {
+    ) -> Rig<impl Host + use<>> {
+        let class = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        Rig::open_as(format, extra, class, streams, at)
+    }
+
+    /// `open`, the streams of the class `class`.
+    pub(super) fn open_as(
+        format: &str,
+        extra: serde_json::Value,
+        class: StreamConfig,
+        streams: &[&str],
+        at: Option<&std::path::Path>,
+    ) -> Rig<impl Host + use<>> {
         let own = at.is_none().then(|| tempfile::tempdir().unwrap());
         let table = at.map_or_else(|| own.as_ref().unwrap().path().into(), |p| p.to_path_buf());
         let url = format!("file://{}", table.display());
@@ -55,12 +72,21 @@ impl Rig<()> {
         x.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let export: ExportConfig = serde_json::from_value(x).unwrap();
-        let class = StreamConfig {
-            export: true,
-            ..Default::default()
-        };
-        let (dir, n, to, conn) = lone(|c| {
+        let streams = streams.iter().map(|s| s.to_string()).collect();
+        Rig::build(tempfile::tempdir().unwrap(), own, table, x, class, streams)
+    }
+
+    /// A node on `dir` (its log, if it has one) of the export config `x`.
+    fn build(
+        dir: tempfile::TempDir,
+        own: Option<tempfile::TempDir>,
+        table: std::path::PathBuf,
+        x: serde_json::Value,
+        class: StreamConfig,
+        streams: Vec<String>,
+    ) -> Rig<impl Host + use<>> {
+        let export: ExportConfig = serde_json::from_value(x.clone()).unwrap();
+        let (dir, n, to, conn) = lone_in(dir, Shares::default(), |c| {
             c.export = Some(export.clone());
             c.streams = streams
                 .iter()
@@ -81,18 +107,42 @@ impl Rig<()> {
             _dir: dir,
             _own: own,
             conn,
+            url: format!("file://{}", table.display()),
+            format: x["format"].as_str().unwrap().into(),
             table,
-            url,
             n,
             to,
             asks,
             rt: tokio::runtime::Runtime::new().unwrap(),
-            format: format.into(),
+            cfg: (x, class, streams),
         }
     }
 }
 
 impl<H: Host> Rig<H> {
+    /// The node stopped and started again on its disk and the table, with `extra`'s fields
+    /// set in the export's config over what it had: its exporter knows nothing but what the
+    /// table and the log tell it.
+    pub(super) fn restart(self, extra: serde_json::Value) -> Rig<impl Host + use<H>> {
+        let Rig {
+            _dir,
+            _own,
+            table,
+            n,
+            to,
+            host,
+            x,
+            asks,
+            cfg: (mut json, class, streams),
+            ..
+        } = self;
+        drop((n, to, host, x, asks));
+        json.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        Rig::build(_dir, _own, table, json, class, streams)
+    }
+
     /// Runs `f` on another thread while this one serves the node's asks.
     pub(super) fn serve<T: Send>(
         &mut self,
@@ -111,10 +161,17 @@ impl<H: Host> Rig<H> {
     }
 
     pub(super) fn pass(&mut self) {
-        self.serve(|rt, x, host| {
-            rt.block_on(x.pass(host, leader0_wire::cursor::now_ms()))
-                .unwrap()
-        });
+        self.pass_at(leader0_wire::cursor::now_ms());
+    }
+
+    /// A pass, as of `now` ms.
+    pub(super) fn pass_at(&mut self, now: u64) {
+        self.try_pass_at(now).unwrap();
+    }
+
+    /// A pass, as of `now` ms, and what it says.
+    pub(super) fn try_pass_at(&mut self, now: u64) -> anyhow::Result<()> {
+        self.serve(|rt, x, host| rt.block_on(x.pass(host, now)).map(|_| ()))
     }
 
     /// One batch of the stream `s` at `seq`, of an event of `payload`, exported at once.

@@ -6,6 +6,10 @@ mod model_compactor;
 #[cfg(test)]
 mod model_export;
 #[cfg(test)]
+mod model_iceberg;
+#[cfg(test)]
+mod model_iceberg_review;
+#[cfg(test)]
 mod model_power;
 #[cfg(test)]
 mod props_bounds;
@@ -5203,7 +5207,15 @@ fn live_feeds_of_a_client_that_does_not_read_go_on_from_the_log() {
 }
 
 fn lone_of(shares: Shares, with: impl Fn(&mut NodeConfig)) -> (tempfile::TempDir, Node, To, usize) {
-    let dir = tempfile::tempdir().unwrap();
+    lone_in(tempfile::tempdir().unwrap(), shares, with)
+}
+
+/// `lone_of` on `dir`, which may hold what an earlier node of it left.
+fn lone_in(
+    dir: tempfile::TempDir,
+    shares: Shares,
+    with: impl Fn(&mut NodeConfig),
+) -> (tempfile::TempDir, Node, To, usize) {
     let mut c = NodeConfig::single(0, "d", dir.path().join("n"), "own".into());
     c.retention_ms = Some(YEAR);
     c.listen_tcp = Some(([127, 0, 0, 1], ports(1)[0]).into());
