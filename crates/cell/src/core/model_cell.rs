@@ -1604,7 +1604,7 @@ fn run_with_deletes(seed: u64, steps: usize) -> usize {
     let mut s = Sim::new(seed);
     s.lags = (!seed.is_multiple_of(3)).then(|| StdRng::seed_from_u64(seed ^ 0x1a95));
     for i in 0..steps {
-        if seed % 2 == 0 && i % 400 == 0 {
+        if seed.is_multiple_of(2) && i.is_multiple_of(400) {
             let n = s.rng.random_range(0..N);
             s.stalled[n as usize] = s.now + s.rng.random_range(100..2_000);
         }
@@ -1617,7 +1617,7 @@ fn run_with_deletes(seed: u64, steps: usize) -> usize {
                 (0..N).filter(|&m| m != n).for_each(|m| s.put(n, m, &p));
             }
         }
-        if i % 25 == 0 {
+        if i.is_multiple_of(25) {
             let n = s.rng.random_range(0..N);
             if s.nodes[n as usize].core.is_some() {
                 s.delete(n);
