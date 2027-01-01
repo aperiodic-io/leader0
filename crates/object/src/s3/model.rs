@@ -1307,16 +1307,49 @@ fn a_setting_that_is_not_taken_is_refused_and_no_key_is_shown() {
         assert!(e.to_string().to_uppercase().contains(name), "{e}");
     }
     // where to get credentials matters only to a node with none of its own: a pod of EKS or
-    // ECS has these whatever its store is
-    for name in [
-        "AWS_WEB_IDENTITY_TOKEN_FILE",
-        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-        "AWS_ROLE_ARN",
+    // ECS has these whatever its store is; without, one that cannot be used stops the start
+    for (name, value, why) in [
+        ("AWS_WEB_IDENTITY_TOKEN_FILE", "/t", "no aws_role_arn"),
+        (
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "x",
+            "not an endpoint: x",
+        ),
+        (
+            "AWS_METADATA_ENDPOINT",
+            "ftp://x",
+            "not an endpoint: ftp://x",
+        ),
+        (
+            "AWS_IMDSV1_FALLBACK",
+            "maybe",
+            "aws_imdsv1_fallback: neither",
+        ),
     ] {
-        open(&[(name, "x")], &options(&[])).expect(name);
-        let e = open(&[(name, "x")], &BTreeMap::new()).expect_err(name);
-        assert!(e.to_string().contains(name), "{e}");
+        open(&[(name, value)], &options(&[])).expect(name);
+        let e = open(&[(name, value)], &BTreeMap::new()).expect_err(name);
+        assert!(e.to_string().contains(why), "{e}");
     }
+    let half = open(&[("AWS_ACCESS_KEY_ID", KEY_ID)], &BTreeMap::new()).expect_err("half");
+    assert!(
+        half.to_string().contains("no aws_secret_access_key"),
+        "{half}"
+    );
+    let half = open(&[("AWS_SECRET_ACCESS_KEY", SECRET)], &BTreeMap::new()).expect_err("half");
+    assert!(half.to_string().contains("no aws_access_key_id"), "{half}");
+    // (a task's endpoint by its path alone, as ECS names it, is taken as an option too)
+    let mut relative = BTreeMap::new();
+    relative.insert(
+        "aws_container_credentials_relative_uri".to_string(),
+        "/v2/credentials/x".to_string(),
+    );
+    open(&[], &relative).expect("a relative uri");
+    // (with nothing said, the instance is asked, at the first request)
+    open(
+        &[("AWS_ROLE_ARN", "arn:aws:iam::1:role/r")],
+        &BTreeMap::new(),
+    )
+    .unwrap();
     // one turned off is not acted on, and what this store does anyway may be asked for
     let off = [
         ("AWS_SKIP_SIGNATURE", "false"),
@@ -1370,7 +1403,8 @@ fn a_setting_that_is_not_taken_is_refused_and_no_key_is_shown() {
     assert!(!format!("{store:?} {store}").contains(SECRET));
     assert!(format!("{store:?}").contains("https://s3.us-east-1.amazonaws.com/bucket"));
     assert!(open(&[], &options(&[("aws_skip_signatur", "x")])).is_err());
-    assert!(open(&[], &BTreeMap::new()).is_err());
+    // (no keys at all: the instance's, as the library's)
+    assert!(open(&[], &BTreeMap::new()).is_ok());
     let endpoints = [
         ("AWS_ENDPOINT", "https://generic.example"),
         ("AWS_ENDPOINT_URL_S3", "https://s3.example:9000/base/"),
@@ -1507,4 +1541,336 @@ async fn an_empty_token_ends_a_list_only_where_it_was_not_cut() {
     server.fail([listing(&cut)]);
     let refused: Result<Vec<_>> = store.list(None).try_collect().await;
     assert!(refused.is_err());
+}
+
+/// A request a source of keys saw: method, target (and body), the header that proves who asks.
+type Seen = (String, String, Option<String>);
+
+/// A source of keys: answers each request with the next of its answers, and keeps what was
+/// asked (method, target, and the header that proves who asks).
+#[derive(Clone)]
+struct Keeper {
+    answers: Arc<Mutex<VecDeque<(u16, String)>>>,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    port: u16,
+}
+
+impl Keeper {
+    async fn start(answers: impl IntoIterator<Item = (u16, String)>) -> Keeper {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k = Keeper {
+            answers: Arc::new(Mutex::new(answers.into_iter().collect())),
+            seen: Default::default(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let kept = k.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = listener.accept().await {
+                let k = kept.clone();
+                tokio::spawn(async move {
+                    while let Some((asked, target)) = read_request(&mut c).await {
+                        let proof = ["authorization", "x-aws-ec2-metadata-token"]
+                            .iter()
+                            .find_map(|h| asked.headers.get(*h).cloned());
+                        let body = String::from_utf8_lossy(&asked.body).into_owned();
+                        let target = if body.is_empty() {
+                            target
+                        } else {
+                            format!("{target} {body}")
+                        };
+                        k.seen.lock().unwrap().push((asked.method, target, proof));
+                        let next = k.answers.lock().unwrap().pop_front();
+                        let (status, body) = next.unwrap_or((500, String::new()));
+                        let out = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if c.write_all(out.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        k
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        std::mem::take(&mut self.seen.lock().unwrap())
+    }
+}
+
+/// Keys as a container or the instance answers with them, lapsing `in_s` seconds from now.
+fn keys_json(token: &str, in_s: i64) -> String {
+    #[allow(clippy::disallowed_methods)]
+    let at = Time::of(SystemTime::now()).0 + in_s * 1000;
+    format!(
+        r#"{{"Code":"Success","AccessKeyId":"{KEY_ID}","SecretAccessKey":"{SECRET}","Token":"{token}","Expiration":"{}"}}"#,
+        iso(at)
+    )
+}
+
+fn iso(ms: i64) -> String {
+    let s = Time(ms).sigv4();
+    format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &s[0..4],
+        &s[4..6],
+        &s[6..8],
+        &s[9..11],
+        &s[11..13],
+        &s[13..15]
+    )
+}
+
+/// The store on `server` with no static keys, and `more` saying where keys come from.
+fn keyless(server: &Server, more: &[(&str, String)]) -> Result<S3> {
+    let mut options = server.options();
+    options.remove("aws_access_key_id");
+    options.remove("aws_secret_access_key");
+    options.extend(more.iter().map(|(k, v)| (k.to_string(), v.clone())));
+    let store = S3::open_with("bucket", [], &options, &|_| None)?;
+    Ok(store.retrying(Retry {
+        attempts: 2,
+        budget: Duration::from_secs(20),
+        first: Duration::from_millis(1),
+        most: Duration::from_millis(2),
+    }))
+}
+
+/// Why: a node on EC2 with a role and no keys of its own gets its keys from the instance,
+/// asked with an IMDSv2 token, once while they are good (the library did so).
+#[tokio::test]
+async fn keys_come_from_the_instance_with_a_token_once_while_they_are_good() {
+    let server = Server::start().await;
+    let imds = Keeper::start([
+        (200, "imds-token".into()),
+        (200, "the-role\n".into()),
+        (200, keys_json("t1", 3600)),
+    ])
+    .await;
+    let store = keyless(&server, &[("aws_metadata_endpoint", imds.url())]).unwrap();
+    for n in ["a", "b"] {
+        put(&store, n, b"x", PutMode::Overwrite).await.unwrap();
+    }
+    assert_eq!(server.fake.lock().unwrap().tokens, ["t1", "t1"]);
+    let token = Some("imds-token".to_string());
+    assert_eq!(
+        imds.seen(),
+        [
+            ("PUT".into(), "/latest/api/token".into(), None),
+            (
+                "GET".into(),
+                "/latest/meta-data/iam/security-credentials/".into(),
+                token.clone()
+            ),
+            (
+                "GET".into(),
+                "/latest/meta-data/iam/security-credentials/the-role".into(),
+                token
+            ),
+        ]
+    );
+}
+
+/// Why: without IMDSv2 the instance is asked without a token only where the operator said
+/// so; otherwise the error says why, naming the source.
+#[tokio::test]
+async fn imdsv1_is_asked_only_if_the_operator_said_so() {
+    let server = Server::start().await;
+    let imds = Keeper::start([(403, String::new())]).await;
+    let store = keyless(&server, &[("aws_metadata_endpoint", imds.url())]).unwrap();
+    let e = put(&store, "a", b"x", PutMode::Overwrite)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("the instance's keys at http://127.0.0.1"), "{e}");
+    assert!(e.contains("no IMDSv2 token"), "{e}");
+    assert_eq!(server.requests(), 0, "nothing is sent without keys");
+    let imds = Keeper::start([
+        (404, String::new()),
+        (200, "r".into()),
+        (200, keys_json("t1", 3600)),
+    ])
+    .await;
+    let more = [
+        ("aws_metadata_endpoint", imds.url()),
+        ("aws_imdsv1_fallback", "true".into()),
+    ];
+    let store = keyless(&server, &more).unwrap();
+    put(&store, "a", b"x", PutMode::Overwrite).await.unwrap();
+    assert!(
+        imds.seen()
+            .iter()
+            .skip(1)
+            .all(|(_, _, proof)| proof.is_none())
+    );
+    // (an instance with no role, or a name that is no role's, has no keys)
+    for role in ["\n", "a/b\n"] {
+        let none = [(200, "t".into()), (200, role.into())];
+        let imds = Keeper::start([none.clone(), none].concat()).await;
+        let store = keyless(&server, &[("aws_metadata_endpoint", imds.url())]).unwrap();
+        let e = put(&store, "b", b"x", PutMode::Overwrite)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no role of the instance"), "{role:?}: {e}");
+    }
+}
+
+/// Why: a task of ECS or a pod of EKS Pod Identity gets its keys from the container's
+/// endpoint, with the token of its file.
+#[tokio::test]
+async fn keys_come_from_the_container_with_the_token_of_its_file() {
+    let server = Server::start().await;
+    let agent = Keeper::start([(200, keys_json("t2", 3600))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("token");
+    std::fs::write(&file, "pod-token\n").unwrap();
+    let more = [
+        (
+            "aws_container_credentials_full_uri",
+            format!("{}/v1/credentials", agent.url()),
+        ),
+        (
+            "aws_container_authorization_token_file",
+            file.display().to_string(),
+        ),
+    ];
+    put(
+        &keyless(&server, &more).unwrap(),
+        "a",
+        b"x",
+        PutMode::Overwrite,
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.fake.lock().unwrap().tokens, ["t2"]);
+    let asked = (
+        "GET".into(),
+        "/v1/credentials".into(),
+        Some("pod-token".into()),
+    );
+    assert_eq!(agent.seen(), [asked]);
+}
+
+/// Why: a pod of EKS with a service account's role (IRSA) trades its token file for keys at
+/// STS; the token is read again each time, as the kubelet turns it over.
+#[tokio::test]
+async fn keys_come_from_a_web_identity_at_sts() {
+    let server = Server::start().await;
+    #[allow(clippy::disallowed_methods)]
+    let at = iso(Time::of(SystemTime::now()).0 + 3_600_000);
+    let answer = format!(
+        "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials>\
+         <AccessKeyId>{KEY_ID}</AccessKeyId><SecretAccessKey>{SECRET}</SecretAccessKey>\
+         <SessionToken>t3</SessionToken><Expiration>{at}</Expiration></Credentials>\
+         </AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"
+    );
+    let sts = Keeper::start([(200, answer)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("token");
+    std::fs::write(&file, "jwt.of.pod\n").unwrap();
+    let more = [
+        ("aws_web_identity_token_file", file.display().to_string()),
+        ("aws_role_arn", "arn:aws:iam::1:role/r".into()),
+        ("aws_role_session_name", "node-7".into()),
+        ("aws_endpoint_url_sts", sts.url()),
+    ];
+    put(
+        &keyless(&server, &more).unwrap(),
+        "a",
+        b"x",
+        PutMode::Overwrite,
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.fake.lock().unwrap().tokens, ["t3"]);
+    let (method, target, _) = sts.seen().remove(0);
+    assert_eq!(method, "POST");
+    assert!(
+        target.contains("Action=AssumeRoleWithWebIdentity"),
+        "{target}"
+    );
+    assert!(
+        target.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A1%3Arole%2Fr"),
+        "{target}"
+    );
+    assert!(target.contains("RoleSessionName=node-7"), "{target}");
+    assert!(
+        target.contains("WebIdentityToken=jwt.of.pod&")
+            || target.ends_with("WebIdentityToken=jwt.of.pod"),
+        "{target}"
+    );
+    // (a token file that is not there is an error that names it)
+    std::fs::remove_file(&file).unwrap();
+    let e = put(
+        &keyless(&server, &more).unwrap(),
+        "b",
+        b"x",
+        PutMode::Overwrite,
+    )
+    .await;
+    let e = e.unwrap_err().to_string();
+    assert!(
+        e.contains("a web identity at http://127.0.0.1") && e.contains("token"),
+        "{e}"
+    );
+}
+
+/// Why: keys that lapse soon are renewed before they do; if the source cannot answer, they are
+/// used while still good, and after that nothing is sent; no key is in the error.
+#[tokio::test]
+async fn keys_are_renewed_before_they_lapse_and_kept_while_good() {
+    let server = Server::start().await;
+    let agent = Keeper::start([
+        // within the renewal's five minutes, past its last one
+        (200, keys_json("soon", 120)),
+        (500, String::new()),
+        (200, keys_json("later", 3600)),
+    ])
+    .await;
+    let more = [(
+        "aws_container_credentials_full_uri",
+        format!("{}/c", agent.url()),
+    )];
+    let store = keyless(&server, &more).unwrap().retrying(Retry {
+        attempts: 1,
+        budget: Duration::from_secs(20),
+        first: Duration::from_millis(1),
+        most: Duration::from_millis(2),
+    });
+    for n in ["a", "b", "c", "d"] {
+        put(&store, n, b"x", PutMode::Overwrite).await.unwrap();
+    }
+    assert_eq!(
+        server.fake.lock().unwrap().tokens,
+        ["soon", "soon", "later", "later"]
+    );
+    assert_eq!(agent.seen().len(), 3);
+    // keys in their last minute, and the source gone: refused, and nothing sent
+    let agent = Keeper::start([(200, keys_json("last", 30))]).await;
+    let more = [(
+        "aws_container_credentials_full_uri",
+        format!("{}/c", agent.url()),
+    )];
+    let before = server.requests();
+    let e = put(
+        &keyless(&server, &more).unwrap(),
+        "e",
+        b"x",
+        PutMode::Overwrite,
+    )
+    .await;
+    let e = e.unwrap_err().to_string();
+    assert!(
+        e.contains("the container's keys at http://127.0.0.1"),
+        "{e}"
+    );
+    assert!(!e.contains(SECRET) && !e.contains(KEY_ID), "{e}");
+    assert_eq!(server.requests(), before);
 }

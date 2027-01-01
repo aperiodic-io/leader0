@@ -2041,6 +2041,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rustls-native-certs",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-rustls",
