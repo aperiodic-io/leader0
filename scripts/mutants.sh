@@ -54,8 +54,8 @@ case "$*" in
     exit 0 ;;
   "nextest list"*) echo '{"rust-suites": {"x": {"binary-path": "x"}}}'; exit 0 ;;
   # (the node process of some packages' tests: scripts/test-node.sh)
-  "build "*"--bin leader0-node-single-agents"*)
-    mkdir -p "$CARGO_TARGET_DIR/debug" && touch "$CARGO_TARGET_DIR/debug/leader0-node-single-agents"
+  "build "*"--bin leader0-node"*)
+    mkdir -p "$CARGO_TARGET_DIR/debug" && touch "$CARGO_TARGET_DIR/debug/leader0-node"
     exit 0 ;;
   "nextest run"*)
     [ ! -f "${LEADER0_NODE_BIN:-}" ] || echo "node process" >> "$STUB_ARGS"

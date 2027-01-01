@@ -2466,6 +2466,7 @@ impl Node {
     }
 
     // ---- feeds ----
+    // (modelled by `cell_feed`, crates/models/src/cell_feed.rs, its rules named where each is kept)
 
     /// From `past` on; none: from now on.
     fn feed(&mut self, to: To, stream: &str, past: Option<Cursor>) {
@@ -2613,6 +2614,7 @@ impl Node {
 
     /// The first of `rest` is of `row`, and does not read: its feeds go on from the log, which has
     /// it put back or says why not, and from what is not shown yet of the row's other logs.
+    /// (Rule `unread_behind`)
     pub fn unread(&mut self, row: u32, rest: &[(u32, Rec, Option<Bytes>)]) {
         let at = self.from(row, rest);
         for id in self.feeds_of(row) {
@@ -2640,7 +2642,8 @@ impl Node {
             .for_each(|(to, why)| self.end_feed(to, why.into()));
     }
 
-    /// Where each log of `row` is for who was shown what is before `rest`, the group's batches from one of it.
+    /// Where each log of `row` is for who was shown what is before `rest`, the group's batches from one of it
+    /// (rule `from_rest`).
     fn from(&self, row: u32, rest: &[(u32, Rec, Option<Bytes>)]) -> HashMap<(String, u64), u64> {
         // ponytail: a look through the rest of the group for each batch that a feed falls behind at; once
         // for all its feeds, and each feed falls once
@@ -2665,6 +2668,7 @@ impl Node {
         let mut at = None;
         for id in self.feeds_of(row) {
             let Some(to) = (self.feeds.get(&id))
+                // (rules `skips_behind` and `skips_past`)
                 .filter(|f| f.behind.is_none() && (f.past.is_empty() || !read(&f.past)))
                 .map(|f| f.to)
             else {
@@ -2726,6 +2730,7 @@ impl Node {
             };
             let (to, at_once) = (f.to.0, reads.get(&f.to.0).copied().unwrap_or(0));
             let room = |c: &Conn| c.wire.queued + (at_once + 1) * FEED_READ <= FEED_OUT;
+            // (rule `one_read`)
             if *reading || !self.conns.get(&to).is_some_and(room) {
                 self.behind.push(id);
                 continue;
@@ -2740,6 +2745,7 @@ impl Node {
             let Some(v) = v.filter(|v| v.logs.iter().any(|w| w.from < w.to)) else {
                 let s = &self.core.table.streams[f.row as usize];
                 let f = self.feeds.get_mut(&id).expect("just seen");
+                // (rules `rechecks` and `keeps_past`)
                 f.behind = None;
                 ahead(&mut f.past, s);
                 continue;
@@ -2787,6 +2793,7 @@ impl Node {
                         at.insert((h.writer.into(), h.epoch), h.end());
                     }
                 }
+                // (rule `ends_all`)
                 if all {
                     at.extend(ends.into_iter().map(|(w, e, n)| ((w, e), n)));
                 }

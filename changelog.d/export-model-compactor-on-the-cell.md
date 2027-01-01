@@ -1,0 +1,1 @@
+- test(export): the compactor's model and tests now run on a cell's node

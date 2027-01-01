@@ -2,6 +2,8 @@
 //! goes by today's wire protocol alone: every answer is that of a plain reference, whichever node
 //! gives it and whichever node was killed before.
 #[cfg(test)]
+mod model_compactor;
+#[cfg(test)]
 mod model_export;
 #[cfg(test)]
 mod model_power;
@@ -9,6 +11,8 @@ mod model_power;
 mod props_bounds;
 #[cfg(test)]
 mod props_ext;
+#[cfg(test)]
+mod rig;
 
 use super::*;
 use crate::serve::{FEED_OUT, FEED_READ, FEEDS_PER_CONN, INFLATE, JSON, LOOKS, NAMES_PER_CONN};
@@ -24,6 +28,8 @@ use std::net::TcpStream as Tcp;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::thread::JoinHandle;
 
+#[cfg(test)]
+mod model_feed;
 #[cfg(test)]
 mod model_fork;
 #[cfg(test)]
@@ -2169,7 +2175,11 @@ fn who_was_refused_a_turn_has_the_next() {
             .for_each(|c| _ = c.put(Kind::Control, &status).unwrap());
         std::thread::sleep(Duration::from_millis(20));
         for &t in &all[1..] {
-            n.conns.get_mut(&t).unwrap().wire.came(false);
+            let closed = &n.closed;
+            let Some(c) = n.conns.get_mut(&t) else {
+                panic!("connection {t} is gone; closed: {closed:?}");
+            };
+            c.wire.came(false);
             n.ready.push(t);
         }
         n.count.asked[0]
