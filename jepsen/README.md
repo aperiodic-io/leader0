@@ -29,9 +29,8 @@ Results go to `jepsen/store/<test>/<time>/` (`store/latest` is the last run). `l
 |---|---|---|
 | `--workload` | `append` | `append`, `set`, `order`, `dedup`, `owned`, `cursor` |
 | `--nemesis` | none | comma-separated faults, `all` or `none` |
-| `--durability` | `fsync` | `fsync` (`flush_delay_ms` 0). A cell has no write caching yet: `cache` is refused, and what this file says of it is of releases up to 0.10 |
 | `--build` | `leader0` | `leader0` or `full`: the same node here |
-| `--lose` | `all` / `one` | killed nodes that lose their un-fsynced writes (LazyFS): `all`, `one` or `none` |
+| `--lose` | `all` | killed nodes that lose their un-fsynced writes (LazyFS): `all`, `one` or `none` |
 | `--[no-]lazyfs` | on | data directories on LazyFS |
 | `--time-limit`, `--concurrency`, `--rate` | 60 s, 5, 50/s | |
 | `--nemesis-interval` | 10 s | the time between faults (a pause lasts that long) |
@@ -45,7 +44,7 @@ node). Where this file speaks of a stream's copies among five or more nodes, of 
 it is of releases up to 0.10.
 
 **In CI**, go to Actions, then jepsen, then Run workflow. In `test` mode, choose the workload,
-the faults, the time limit, the number of nodes, the durability mode, the concurrency, the build
+the faults, the time limit, the number of nodes, the concurrency, the build
 and the ref. In `suite` mode, the standard matrix runs with one job per workload. Adding the
 `jepsen` label to a pull request runs the suite on its head. There is no artifact (the repository's artifact quota ran out), so each job keeps what
 `jepsen/run.sh report` writes (`src/jepsen/leader0/report.clj`). The run's summary gets a table per
@@ -70,7 +69,7 @@ is LazyFS mounted on it.
 Every node runs `leader0-node serve` with a config Jepsen writes (`db.clj`). Every other node is
 a peer, each in its own failure domain, with `target_copies` 3, an RPC timeout of 500 ms,
 repair every second, 16 MiB segments, a dedup window of 6 h (longer than any run, so a resend
-is always inside it), and `flush_delay_ms` as the durability mode says.
+is always inside it), and `flush_delay_ms` 0 (the node refuses write caching).
 
 **LazyFS's `statfs`.** LazyFS 0.3.0 does not implement `statfs`, so a volume on it reports 0
 bytes. The node's write gate then sees a full disk and refuses every append, for good.
@@ -113,7 +112,7 @@ cluster gets `--quiesce-s` (20 s) to repair, and then the final reads run.
 
 | Claim | Source | Checked by |
 |---|---|---|
-| An acknowledged batch is durable on its copies (under write caching: written on `target_copies` nodes, durable while the replicas survive) | AGENTS.md "Ack means durable"; docs/ARCHITECTURE.md "Guarantees" | every workload's final reads (`:lost`, `:acked-missing`) |
+| An acknowledged batch is durable on its copies | AGENTS.md "Ack means durable"; docs/ARCHITECTURE.md "Guarantees" | every workload's final reads (`:lost`, `:acked-missing`) |
 | A refused append stores nothing a reader reads; its later batches in the epoch lie past a gap no reader passes | clients/rust/README.md "When an append fails"; `Error::append_refused` | `:refused-but-read`, `:refused-attempt-read`, Elle's G1a |
 | An outcome unknown may be read once or never | clients/rust/README.md "When an append fails" | not refuted by any check (`:info` binds nothing) |
 | Per writer log, order is sequence order, dense from 0 within an epoch; a cursor stops at a gap | docs/ARCHITECTURE.md "Guarantees" | Elle (serializable, keys = writer logs), `:writer-log` |
@@ -131,17 +130,12 @@ cluster gets `--quiesce-s` (20 s) to repair, and then the final reads run.
 | `append` | Elle list-append. Key k is writer `k<k>` of stream `la/<k div 4>`, appended by one worker at a time, which moves to a new key after any append not acknowledged (the writer may go on in a new epoch, and order is per writer log). A read is the stream from its start, filtered to the key's writer | Elle at **serializable**: G0, G1a (a refused append read), G1b, G1c, G2, duplicates, incompatible orders, garbage. Every acknowledged append is in its key's final read (lost appends). Each read's writer log is dense from 0 in every epoch, and the writer's values are in order | Elle at strict-serializable (`elle-strict/`): stale reads across nodes, by design |
 | `set` | single-event appends by many writers (one per worker) to 4 streams, values unique; reads without the consumer's dedup | no acknowledged event lost; nothing read that was not sent; nothing read whose append was refused; nothing stored twice; per writer log dense and in order | counts |
 | `order` | as `set`, batches of 1 to 8 events | as `set` (order within and across a writer's batches) | |
-| `dedup` | events with dedup ids, sent again under the same id by the same feed or a second one (a producer replica); batches resent byte for byte at their identity `(stream, writer, epoch, first_seq)` (`producer_at`); other bytes at a taken identity (a conflict); reads with and without the consumer's dedup | through a consumer: each id read at most once; every acknowledged id read; no refused attempt's payload read; no conflict acknowledged (under write caching or a membership change: reported only); no conflict's bytes in a final read (under a membership change: reported only) | ids the nodes stored twice (a failover may let a second feed's copy in, by design); lost ids that also had a refused attempt (an earlier change's ceiling, below); a conflict's bytes read before healing; a conflict acknowledged under write caching; replay and conflict outcomes |
+| `dedup` | events with dedup ids, sent again under the same id by the same feed or a second one (a producer replica); batches resent byte for byte at their identity `(stream, writer, epoch, first_seq)` (`producer_at`); other bytes at a taken identity (a conflict); reads with and without the consumer's dedup | through a consumer: each id read at most once; every acknowledged id read; no refused attempt's payload read; no conflict acknowledged; no conflict's bytes in a final read | ids the nodes stored twice (a failover may let a second feed's copy in, by design); lost ids that also had a refused attempt (an earlier change's ceiling, below); a conflict's bytes read before healing; replay and conflict outcomes |
 | `owned` | workers contend for two owned streams (`Client::own`) and append through their `Owner` | the log is dense; an acknowledged append is read at its sequence number; a refused one is never read; no position is acknowledged twice (two owners in one epoch); epochs never go back along the log (a superseded owner's events never follow a newer owner's); every read is a prefix of the final log | |
 | `cursor` | producers append to one stream; consumer groups poll, commit and reopen from their committed position | a group never resumes past what it was delivered and committed (a skip loses events); after healing, every group resumes at or past its last acknowledged commit | resumes behind the last acknowledged commit before healing (a node a moment behind may answer, by design) |
 
-**Durability modes.** Under `fsync`, every killed node loses its un-fsynced writes (`--lose
-all`), and no acknowledged event may be lost. Under `cache` (write caching), a batch is
-acknowledged once it is written on `target_copies` nodes, and durability rests on the replicas
-until the deferred fsync (AGENTS.md). So one killed node loses its un-fsynced writes at a time
-(`--lose one`), and no acknowledged event may be lost while the replicas survive. Run with
-`--durability cache --lose all` and the nemesis `kill` to see the loss that is expected by
-design: every copy's unsynced tail lost at once.
+**Lost tails.** Every killed node loses its un-fsynced writes (`--lose all`), and no
+acknowledged event may be lost: a batch is acknowledged only once it is fsynced.
 
 With the `disk` fault, kills lose nothing (`--lose none`, logged at the start): on a full disk
 LazyFS acknowledges an fsync it cannot write back, so losing its unfsynced bytes would drop
@@ -158,13 +152,12 @@ writes are the runs without `disk`, on a disk with room.
 | `pause` | SIGSTOP of one node, a minority, a majority or all of them, held for the interval (10 s, longer than every timeout), then SIGCONT |
 | `clock` | each node's wall clock skewed and jumped by up to `--clock-skew-s`, using libfaketime with an offset file the nemesis rewrites (the monotonic clock is untouched, as an NTP step leaves it). Producers' and owners' epochs come from the client's clock: `--client-skew-s` skews each sidecar's |
 | `disk` | the data volume filled until 24, 8, 1 or 0 MiB is free, against the write gate's reserve of two segments (32 MiB), then drained |
-| `membership` | refused: a cell's members do not change yet. Releases up to 0.10 shrank and grew the list with `leader0-node place` |
 | `restart` | the whole cluster killed (with `--lose`) and restarted at once |
-| `wipe` | one node killed, its data directory emptied (a disk lost for good) and started again, every third interval. Only one node at a time: a wipe is skipped until the node wiped before has caught up from its peers (it votes, waits for no peer's word and has applied what any node had applied at the sample before, with every peer linked, read from the nodes' `/metrics`; a link reads as up from local state). It is asked for by name: `--nemesis all` leaves it out, and it is refused beside `kill`, `restart`, `membership` (which can take a majority of a stream's copies with it: lost tails, moves), `disk`, `pause` and `partition` (they hide how far the cell's log goes), so it runs alone or with `clock`. The final heal starts every node and waits for the wiped node to catch up (its heal op throws after 2 minutes, which Jepsen records as a crashed op and the final reads follow; read it in `jepsen.log`) before the final reads |
+| `wipe` | one node killed, its data directory emptied (a disk lost for good) and started again, every third interval. Only one node at a time: a wipe is skipped until the node wiped before has caught up from its peers (it votes, waits for no peer's word and has applied what any node had applied at the sample before, with every peer linked, read from the nodes' `/metrics`; a link reads as up from local state). It is asked for by name: `--nemesis all` leaves it out, and it is refused beside `kill`, `restart` (which can take a majority of a stream's copies with it: lost tails), `disk`, `pause` and `partition` (they hide how far the cell's log goes), so it runs alone or with `clock`. The final heal starts every node and waits for the wiped node to catch up (its heal op throws after 2 minutes, which Jepsen records as a crashed op and the final reads follow; read it in `jepsen.log`) before the final reads |
 
 Faults compose, except `wipe` (above). `--nemesis partition,kill,pause,clock` runs them all at once, and
 `--schedule shifting` runs a changing subset at a time. The suite runs each fault alone (`wipe` too) and the
-composed set under fsync, plus `kill` and the composed set under write caching.
+composed set.
 
 ## Reading a failure
 
@@ -201,17 +194,6 @@ composed set under fsync, plus `kill` and the composed set under write caching.
   bytes, and serves them until it learns of the original (strict `ReadsAcked` is not built:
   spec/README, "What readers are served"). After healing every node serves the acknowledged
   bytes (`ReadsAckedSettled`), which the final reads check.
-- **A conflict acknowledged under write caching** (`dedup`'s `:conflict-acked-copy-lost`).
-  `NoConflictingAcks` holds while no node has lost a copy. Under write caching a kill loses a
-  copy's unsynced tail, so a second variant may be acknowledged too, and either may settle
-. Under fsync it is a bug.
-- **A conflict under a membership change** (`dedup`'s `:conflict-moved`, and the acknowledged
-  ones in `:conflict-acked-copy-lost`). A stream's new node lacks the identity until it is
-  repaired, so a reused identity's other bytes can be acknowledged next to the original and
-  settle in its place (`MC_move_conflict`, a known limit: spec/README, "A stream's nodes").
-  Under the membership nemesis conflicts are reported, not invalid.
-- **Write caching with every copy's tail lost** (`--durability cache --lose all`).
-  Acknowledged events are lost by design.
 
 ## Not covered, and why
 
@@ -225,7 +207,7 @@ composed set under fsync, plus `kill` and the composed set under write caching.
   pauses and kills cover lost and late messages.
 - **Clients' own clocks** are skewed (`--client-skew-s`), but not jumped mid-run.
 - **The control plane's replacement of an unreachable node** (`replace_after_ms`) is not
-  exercised. Membership changes go by `leader0-node place`.
+  exercised: a cell's members do not change yet.
 - **Tenants, keys and quotas** are not exercised. A key revoked mid-flight, which is the other
   way an append is refused, is covered by `features/control.feature`.
 - **The Go client** is not exercised. Its outcome rules are the Rust SDK's (`clients/go`,
