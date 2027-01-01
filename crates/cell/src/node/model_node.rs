@@ -29,6 +29,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::thread::JoinHandle;
 
 #[cfg(test)]
+mod model_feed;
+#[cfg(test)]
 mod model_fork;
 #[cfg(test)]
 mod model_lease;
