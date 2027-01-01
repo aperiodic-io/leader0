@@ -1612,6 +1612,7 @@ dependencies = [
  "leader0-node",
  "leader0-storage",
  "leader0-wire",
+ "leader0-wire-agents",
  "libc",
  "proptest",
  "rand 0.9.5",
@@ -1703,6 +1704,7 @@ name = "leader0-cell"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "apache-avro",
  "bytes",
  "clap",
  "crc32c",
@@ -1717,8 +1719,10 @@ dependencies = [
  "leader0-wire-agents",
  "libc",
  "mimalloc",
+ "miniz_oxide",
  "mio",
  "parking_lot",
+ "parquet",
  "proptest",
  "protobuf",
  "raft",

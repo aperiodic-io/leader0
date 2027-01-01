@@ -1,0 +1,1 @@
+- A node's `/metrics` count its subscribe requests: `leader0_requests_total{kind="subscribe",outcome="ok"|"error"}`, as the old node did.

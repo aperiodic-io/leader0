@@ -515,6 +515,7 @@ impl Node {
                     }
                     _ => self.subscribe_many(to, &f.body),
                 };
+                self.count.subscribed[r.is_err() as usize] += 1;
                 // (who hears an error takes its feed for ended)
                 if let Err(e) = r {
                     self.end_feed(to, format!("{e:#}"));
@@ -1603,7 +1604,9 @@ impl Node {
         let asked: Vec<String> = match (need(&c), &c) {
             (_, Control::Commit { .. }) => vec![],
             (Need::Read(s), _) => vec![s.into()],
-            (_, Control::FetchLog { log, .. }) => vec![log.stream.clone()],
+            (_, Control::FetchLog { log, .. } | Control::ReadEvent { log, .. }) => {
+                vec![log.stream.clone()]
+            }
             (_, Control::Fetch { ids }) => ids.iter().map(|id| id.log.stream.clone()).collect(),
             _ => vec![],
         };
@@ -1856,7 +1859,9 @@ impl Node {
                 (Control::Streams { local, .. }, _) => *local,
                 // (one node answers these, for a client that has no other: always asked)
                 (Control::Position { .. } | Control::Floor { .. }, _) => false,
-                (Control::FetchLog { log, .. }, _) => here(&log.stream),
+                (Control::FetchLog { log, .. } | Control::ReadEvent { log, .. }, _) => {
+                    here(&log.stream)
+                }
                 (Control::Tenants | Control::Scope { .. } | Control::ScopeOf { .. }, _) => false,
                 (_, Need::Read(s)) => here(s),
                 _ => true,
@@ -1895,6 +1900,26 @@ impl Node {
                             Got::Frame(Kind::TimedBatches, vec![body])
                         }
                         false => Got::Frame(Kind::Batches, vec![framed(&got).into()]),
+                    })
+                };
+                self.job(Who::Client(to, asked), held, Box::new(run));
+                return Ok(());
+            }
+            // (nothing of an extents stream is trimmed: no event is gone, one is missing or not yet here)
+            Control::ReadEvent { log, seq } => {
+                let v = self.batches_of(&log, 0, u64::MAX);
+                let held = v.as_ref().map_or(0, |v| v.0.held());
+                let run = move |segs: &_, store: &_| {
+                    let got = match &v {
+                        Some((v, _)) => {
+                            let recs = v.clone().records(segs)?.0;
+                            read::event(place(v, segs, store), &recs, seq)?
+                        }
+                        None => None,
+                    };
+                    Ok(match got {
+                        Some(e) => Got::Frame(Kind::Batches, vec![e.into()]),
+                        None => json(&ControlResp::Event { gone: false }),
                     })
                 };
                 self.job(Who::Client(to, asked), held, Box::new(run));

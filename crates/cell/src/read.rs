@@ -359,6 +359,45 @@ pub fn batches(at: Place, recs: &[Rec], max: usize) -> Result<Vec<(Bytes, u64)>>
     Ok(page(at, recs, max)?.0)
 }
 
+/// One event of an extents stream (`Control::ReadEvent`, rule `rebuilt`), the one whose first stored event has
+/// sequence number `seq`, as a reader reads it: rebuilt from its arena's stored events, which are those of one
+/// writer log, `recs`, in the order of their sequence numbers. `None`: there is none to give: `seq` is past what
+/// the log holds, or events between the arena's start and the event are not there (nothing of an extents stream
+/// is trimmed, so a gap is a log that is not whole yet). An error: `seq` is inside an event, the events are no
+/// extents log's, or the event is more than a frame holds.
+pub fn event(at: Place, recs: &[Rec], seq: u64) -> Result<Option<Vec<u8>>> {
+    use leader0_wire_agents::extents as codec;
+    let end = |r: &Rec| r.first + r.count as u64;
+    let mut read = Batches::new(at);
+    let Some(i) = recs.iter().position(|r| r.first <= seq && seq < end(r)) else {
+        return Ok(None);
+    };
+    let b = (read.get(&recs[i])?).context("the batch of the event went as it was read")?;
+    let first = Batch::parse(b)?.events().find(|e| e.seq == seq);
+    let Some(first) = first else { return Ok(None) };
+    let base = codec::arena_start(&first)?.context("not the start of an event")?;
+    // (the batch of `seq` ends after `base`: the arena's start is in it or before it)
+    let from = recs.iter().position(|r| end(r) > base).unwrap_or(i);
+    let damage = std::cell::RefCell::new(None);
+    let events = recs[from..]
+        .iter()
+        .map_while(|r| read.get(r).transpose())
+        .map_while(|b| b.map_err(|e| *damage.borrow_mut() = Some(e)).ok())
+        .filter_map(|b| Batch::parse(b).ok())
+        .flat_map(|b| b.events().collect::<Vec<_>>())
+        .filter(|e| e.seq >= base);
+    let rebuilt = codec::rebuild(events, base, seq);
+    damage.take().map_or(Ok(()), Err)?;
+    let event = rebuilt?;
+    ensure!(
+        event
+            .as_ref()
+            .is_none_or(|e| e.len() < MAX_FRAME_BYTES - 1024),
+        "an event larger than a frame is read with the SDK"
+    );
+    Ok(event)
+}
+
 /// `batches`, and whether none of `recs` is left to read: retention took what is not among them.
 pub fn page(at: Place, recs: &[Rec], max: usize) -> Result<(Vec<(Bytes, u64)>, bool)> {
     let (mut out, mut bytes, mut read) = (vec![], 0, Batches::new(at));
