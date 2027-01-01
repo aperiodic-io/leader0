@@ -449,7 +449,7 @@ adds a feature. Each is checked against `main` again before it is started.
 | **S6** | `log_shares` is cut from the JSON and the config serialized again, and `object_store` is taken out before the node runs (`cell/src/main.rs`): make both fields of the cell's config. | S | E2's config (done) | low |
 | **G1** | `Http::has_owner` asks several nodes and counts majorities; on a cell one node answers. | S | E4 | medium: OTLP's ambiguous appends |
 | **G2** | `durable` polls up to 10 × 50 ms (`UNREAD_WAIT`) and the agents' tasks await `Owner::told()` for a plain reader to see an owned write. On a cell a committed write is visible once applied: remove the waits where a read through any node is shown to see it. | S | E4 | medium: read your writes through a follower |
-| **G3** | The Kafka listener claims every partition when a topic is created, for the mesh's fencing rule. Claim at first use. | S | K | low |
+| **G3** (done) | The Kafka listener claimed every partition when a topic was created, for the mesh's fencing rule. It claims one at its first use. | S | K | low |
 
 The multi-node reads of `Latest`, `Position`, `CursorAt` and an empty `ReadCursor` are the SDK's,
 which the gateway calls: they go with item 5.
