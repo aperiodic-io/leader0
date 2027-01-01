@@ -2,6 +2,8 @@
 //! goes by today's wire protocol alone: every answer is that of a plain reference, whichever node
 //! gives it and whichever node was killed before.
 #[cfg(test)]
+mod model_compactor;
+#[cfg(test)]
 mod model_export;
 #[cfg(test)]
 mod model_power;
@@ -9,6 +11,8 @@ mod model_power;
 mod props_bounds;
 #[cfg(test)]
 mod props_ext;
+#[cfg(test)]
+mod rig;
 
 use super::*;
 use crate::serve::{FEED_OUT, FEED_READ, FEEDS_PER_CONN, INFLATE, JSON, LOOKS, NAMES_PER_CONN};
