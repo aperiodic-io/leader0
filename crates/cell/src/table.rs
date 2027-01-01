@@ -160,6 +160,10 @@ pub struct Stream {
     /// append that opens the stream (`Op::whole`, which the node that took it says by its class), on every
     /// node alike, and a snapshot and the stream's deletion are all that end it: no node's config does.
     pub whole: bool,
+    /// Tiered: the archive keeps its batches past the disk's age limit (docs/SIMPLIFICATION.md, T;
+    /// `CellTier` in crates/models). Set as `whole` is, by the append that opens the stream (`Op::tier`),
+    /// and ended only by the stream's deletion: no node's config does, the leader's neither.
+    pub tier: bool,
 }
 
 impl Stream {
@@ -751,6 +755,7 @@ impl Table {
                 bytes: 0,
                 from: (0, 0),
                 whole: false,
+                tier: false,
             })
         })
     }
@@ -1066,10 +1071,19 @@ impl Table {
                     Kind::Append => {
                         // (what the cell writes itself is owed: it would be written again for ever)
                         let most = if cell { LOGS_MAX } else { self.most_logs() };
+                        let empty = self
+                            .get(h.stream)
+                            .is_none_or(|s| s.logs.is_empty() && s.own.is_none());
                         let done = self.plain(h, rec, no, most, show);
-                        if opens && matches!(done, Done::Stored(_) | Done::Waits) {
+                        let taken = matches!(done, Done::Stored(_) | Done::Waits);
+                        if taken && (opens || empty) {
                             let at = self.row(h.stream);
-                            self.streams[at as usize].whole = true;
+                            let s = &mut self.streams[at as usize];
+                            s.whole |= opens;
+                            // (the append that opens it says whether it is tiered: `Stream::tier`)
+                            if empty {
+                                s.tier = op.tier;
+                            }
                         }
                         match done {
                             Done::Stored(_) | Done::Waits | Done::Duplicate if cell => {
@@ -1382,8 +1396,8 @@ impl Table {
         }
         (s.logs, s.own, s.tail) = (Logs::default(), None, (0, 0));
         (s.forgot, s.looked) = (false, 0);
-        // (what is written to it next opens it again, whole or not)
-        s.whole = false;
+        // (what is written to it next opens it again, whole or not, tiered or not)
+        (s.whole, s.tier) = (false, false);
     }
 
     fn claim(&mut self, name: &str, epoch: u64) -> Done {

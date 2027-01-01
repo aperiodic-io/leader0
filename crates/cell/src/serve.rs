@@ -761,13 +761,16 @@ impl Node {
         // (its client counts from when it asked: `Core::expire`, and by when a delete is in the log)
         let ago = self.now.saturating_duration_since(r.since).as_millis() as u64;
         let at = self.mono.saturating_sub(ago);
-        // (kept whole is said by the node whose client wrote, by its class: the log has it from there)
-        let whole = r.kind == Op::Append
-            && Head::of(&r.body)
-                .is_some_and(|h| self.cfg.stream(h.stream).is_some_and(|c| c.1.extents));
-        match whole {
-            true => (self.core).submit_whole(r.head, r.body, r.req, at),
-            false => (self.core).submit(r.kind, r.head, r.body, r.req, at),
+        // (kept whole, and tiered, are said by the node whose client wrote, by its class: the log has them
+        // from there, and the append that opens the stream makes them its own)
+        let class = (r.kind == Op::Append)
+            .then(|| Head::of(&r.body).and_then(|h| self.cfg.stream(h.stream)))
+            .flatten();
+        match class.map(|c| (c.1.extents, c.1.tier)) {
+            Some(opens) if opens != (false, false) => {
+                (self.core).submit_opening(r.head, r.body, r.req, at, opens)
+            }
+            _ => (self.core).submit(r.kind, r.head, r.body, r.req, at),
         }
     }
 
@@ -3160,6 +3163,7 @@ mod props {
             };
             let s = Stream {
                 whole: false,
+                tier: false,
                 name: "s".into(), floor, tail: (0, 0), next_lid: 0,
                 logs: logs.iter().map(log).collect::<Vec<_>>().into(), forgot: false, looked: 0, own: None, bytes: 0, from: (0, 0),
             };

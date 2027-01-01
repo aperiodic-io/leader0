@@ -280,7 +280,10 @@ keeps past the disk's age limit, until `remote_retention_ms`:
    streams' packs whole. The upload cap never holds an append past its ack. Each rule gets a
    switch and a config that fails without it. About 600 lines.
 2. **An index of what the archive holds of a tiered stream** (stream → run, pack, range). It is
-   kept in a run's `State`, so a node replaced empty finds it in the bucket. About 1 PR.
+   kept in a run's `State`, so a node replaced empty finds it in the bucket. About 1 PR. First, done: whether a
+   stream is tiered is a fact of the stream (`Stream::tier`), set by the append that opens it as
+   `Stream::whole` is, and kept by snapshots, moves and restores, so that no leader's config ends a
+   stream's history.
 3. **The cold read:** a cursor read below the disk's floor is served by a ranged GET of the pack.
    A pack gone under the read is looked up again. 1 PR.
 4. **The archive's own retention:** compaction drops what is past `remote_retention_ms` for a

@@ -517,6 +517,23 @@ it, and then has it, is `who_makes_room_in_a_full_share_has_it_in_a_quiet_cell`,
 `who_is_full_may_write_what_makes_room` and
 `what_is_kept_counts_for_no_more_than_it_did_in_the_log`.
 
+## Tiered streams on a cell: whether a stream is tiered (`Stream::tier`)
+
+Step T of docs/SIMPLIFICATION.md (its model is `CellTier`, `crates/models/src/cell_tier.rs`). Whether a
+stream is tiered is a fact of the stream, set by the append that opens it (`Op::tier`, the bit below
+`Op::whole`'s in the op's kind, from the class of the node that took the write), and ended only by the
+stream's deletion, so that no node's config, the leader's neither, ends its history. Property and model
+tests: `op::props::an_append_says_whether_it_opens_a_tiered_stream` (the bit on an append alone, read
+back); `table::model_table::a_stream_is_tiered_as_the_append_that_opens_it_says_and_nothing_after_it`
+(random appends saying either, deletes and a row's round trip, against a reference);
+`seg::model::a_row_keeps_whether_its_stream_is_kept_whole_or_tiered` (snapshot format 28; 27 is read as
+not tiered); `dedup::model::a_group_that_is_rewritten_keeps_what_each_append_says_of_its_stream`;
+`mv::model_mv::a_tiered_stream_is_so_where_it_is_moved_to` (a move's and a restore's `Row`);
+`node::model_node::a_tiered_class_says_so_of_the_streams_it_opens_and_no_config_after_takes_it_back` (a
+node restarted with the class gone, and another set). Not verified: the fuzz targets' ops say no tier
+(they say whole); and no scenario sets it, for a cell refuses `tier` by name until its cold read and
+retention are built.
+
 ## A node whose disk lost what it synced: `CellRewind`'s `keeps_match` (`crates/models/src/cell_rewind.rs`)
 
 A leader does not fill again a node whose log lacks what that leader counted as its and committed:
