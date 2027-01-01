@@ -11,7 +11,6 @@ publish = false
 [dependencies]
 leader0-client = { path = "../rust", default-features = false, features = ["wire"] }
 leader0-wire = { path = "../../crates/wire", default-features = false }
-leader0-wire-agents = { path = "../../crates/wire-agents" }
 anyhow = "1"
 bytes = "1"
 serde_json = "1"

@@ -22,8 +22,8 @@ use leader0_wire::proto::{decode_owner, encode_owner};
 use leader0_wire::rpc::RpcClient;
 use std::sync::Arc;
 
-pub use leader0_wire_agents::extents::{self, Extents};
-pub use leader0_wire_agents::fork::{ForkRefused, fork_event, fork_resume};
+pub use leader0_wire::extents::{self, Extents};
+pub use leader0_wire::fork::{ForkRefused, fork_event, fork_resume};
 
 /// About the most bytes of events an extents consumer rebuilds in one `poll` (and one event
 /// whatever its size): `max_bytes` bounds the stored bytes a poll looks at, and an event stored

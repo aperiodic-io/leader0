@@ -1009,7 +1009,7 @@ async fn a_tenant_owns_a_stream_through_the_door() {
         "{a}"
     );
     // an encoded event, for the claim's own log: its arena starts in it
-    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut enc = leader0_wire::extents::Encoder::new(Default::default());
     let encoded: &'static [u8] = enc.encode(0, b"encoded").unwrap().leak();
     let ct = format!("content-type: {EXTENTS}\r\n");
     let (status, a) = append(at, epoch(e1) + &ct, encoded).await;
@@ -1065,7 +1065,7 @@ async fn a_tenant_owns_a_stream_through_the_door() {
     assert_eq!((status, a["seq"].as_u64()), (200, Some(5)), "{a}");
     // an encoded event whose arena starts before the claim's log: refused (its log
     // starts at the claim's next sequence number, 5, and this one goes back 7 from 6)
-    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut enc = leader0_wire::extents::Encoder::new(Default::default());
     enc.encode(0, b"reset").unwrap();
     let back: &'static [u8] = enc.encode(7, b"reset, and on").unwrap().leak();
     let (status, a) = append(at, epoch(e4) + &ct, back).await;
@@ -1090,7 +1090,7 @@ async fn a_tenant_owns_a_stream_through_the_door() {
     );
     // the bound is the event's as stored, decoded: an encoded one small on the wire that
     // decodes past it is refused too
-    let mut big = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut big = leader0_wire::extents::Encoder::new(Default::default());
     let half = vec![7u8; most / 2 + 1];
     let first: &'static [u8] = big.encode(7, &half).unwrap().leak();
     let (status, a) = append(at, epoch(e4) + &ct, first).await;
@@ -1222,7 +1222,7 @@ async fn a_keyed_event_whose_client_hung_up_and_sent_it_again_is_metered_once() 
     let late = Some(Duration::from_millis(500));
     let (link, appends) = loses_an_ack(node.addr(), late).await;
     let (_door, at, counted) = door_counted(link, |_| {}).await;
-    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut enc = leader0_wire::extents::Encoder::new(Default::default());
     let body = enc.encode(0, b"hi").unwrap();
     let (path, key) = ("/v1/streams/acme/s/events", "idempotency-key: w:1:0\r\n");
     let head = format!("content-type: {EXTENTS}\r\n{key}");
@@ -1313,7 +1313,7 @@ async fn a_keyed_event_of_several_batches_is_metered_by_the_request_that_complet
     use leader0_wire::proto::AckStatus::{Duplicate, Ok as Stored, Rejected};
     let mut event = vec![0; 3 << 20];
     rand::fill(&mut event[..]);
-    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut enc = leader0_wire::extents::Encoder::new(Default::default());
     let body = enc.encode(0, &event).unwrap();
     let head = format!("content-type: {EXTENTS}\r\nidempotency-key: w:1:0\r\n");
     let fails: fn(u64) -> _ = |seq| if seq == 0 { Stored } else { Rejected };
@@ -1336,7 +1336,7 @@ async fn a_keyed_event_stored_after_its_request_gave_up_is_metered() {
     // sends again reaches its own)
     let node = says(|_| Stored, Duration::from_millis(2200)).await;
     let (_http, at, counted) = door_over(&[node]).await;
-    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut enc = leader0_wire::extents::Encoder::new(Default::default());
     let body = enc.encode(5, b"hi").unwrap();
     let head = format!("content-type: {EXTENTS}\r\nidempotency-key: w:1:5\r\n");
     let path = "/v1/streams/acme/s/events";
@@ -1358,7 +1358,7 @@ async fn a_keyed_event_whose_second_node_answers_duplicate_first_is_metered_once
         let quick = says(|_| Duplicate, Duration::ZERO).await;
         let nodes = [says(move |_| first, late).await, quick];
         let (_http, at, counted) = door_over(&nodes).await;
-        let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+        let mut enc = leader0_wire::extents::Encoder::new(Default::default());
         let body = enc.encode(0, b"hi").unwrap();
         let head = format!("content-type: {EXTENTS}\r\nidempotency-key: w:1:0\r\n");
         let mut streams = (0..).map(|i| format!("acme/{i}"));
@@ -1431,7 +1431,7 @@ async fn an_encoded_event_goes_in_an_lz4_batch_the_same_on_every_retry() {
     let node = one_node().start().await;
     let node_at = node.addr();
     let (_door, at, counted) = door_counted(node_at, |_| {}).await;
-    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut enc = leader0_wire::extents::Encoder::new(Default::default());
     let encoded = enc.encode(0, &[b'x'; 300]).unwrap();
     let head = format!("content-type: {EXTENTS}\r\nidempotency-key: w:1:0\r\n");
     for _ in 0..2 {
@@ -1488,7 +1488,7 @@ async fn an_owned_stream_s_events_are_read_and_tailed_back_whoever_wrote_them() 
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut enc = leader0_wire::extents::Encoder::new(Default::default());
     let (encoded, on) = (
         enc.encode(2, b"third, encoded").unwrap(),
         enc.encode(3, b"third, encoded, and on").unwrap(),
@@ -1522,7 +1522,7 @@ async fn an_owned_stream_s_events_are_read_and_tailed_back_whoever_wrote_them() 
     // it or before was encoded against what the door does not hold, and is refused
     let (status, a) = post(owner.clone(), b"fifth".to_vec()).await;
     assert_eq!((status, a["seq"].as_u64()), (200, Some(4)), "{a}");
-    let mut at_plain = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut at_plain = leader0_wire::extents::Encoder::new(Default::default());
     at_plain.encode(4, b"fifth").unwrap();
     for back in [
         enc.encode(5, b"and on and on").unwrap(),
@@ -1536,7 +1536,7 @@ async fn an_owned_stream_s_events_are_read_and_tailed_back_whoever_wrote_them() 
         );
     }
     // one whose bytes do not decode to what its recipe says (damaged on its way) too
-    let mut damaged = leader0_wire_agents::extents::Encoder::new(Default::default())
+    let mut damaged = leader0_wire::extents::Encoder::new(Default::default())
         .encode(5, b"sixth")
         .unwrap();
     *damaged.last_mut().unwrap() ^= 1;
@@ -1726,7 +1726,7 @@ async fn an_agent_s_stream_is_raw_by_its_name_and_no_append_changes_a_stream_s_m
     assert_eq!(status, 400);
     let (status, r) = ask(at, "GET", "/v1/streams/acme/s/events", "acme", b"").await;
     assert_eq!((status, texts(r)), (200, vec!["plain".to_string()]));
-    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut enc = leader0_wire::extents::Encoder::new(Default::default());
     let encoded = enc.encode(0, b"x").unwrap();
     let head = format!("content-type: {EXTENTS}\r\nidempotency-key: w:1:0\r\n");
     let (status, _) = post(format!("{inbox}/events"), head, encoded).await;

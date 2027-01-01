@@ -606,7 +606,7 @@ mod model {
         .unwrap();
         let stream = "acme/coded";
         let sent = session(&[(5, 1500); 12]);
-        let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+        let mut enc = leader0_wire::extents::Encoder::new(Default::default());
         let mut seq = 0;
         for (i, ev) in sent.iter().enumerate() {
             let body = enc.encode(seq, ev).unwrap();
@@ -640,7 +640,7 @@ mod model {
             s.stored(stream).await
         );
         // the key with other bytes is a conflict: nothing of them is stored
-        let other_bytes = leader0_wire_agents::extents::Encoder::new(Default::default())
+        let other_bytes = leader0_wire::extents::Encoder::new(Default::default())
             .encode(0, b"another event")
             .unwrap();
         let (status, why) = append_encoded(s.http(), stream, "sdk-1:7:0", 0, &other_bytes).await;
@@ -666,7 +666,7 @@ mod model {
         // version, a root one back, one zstd frame that says `claim` bytes (an 8-byte length,
         // a window, a checksum) and holds an empty last block
         let recipe = |claim: u64| {
-            let mut body = vec![leader0_wire_agents::extents::VERSION, 1];
+            let mut body = vec![leader0_wire::extents::VERSION, 1];
             body.extend([0x28, 0xb5, 0x2f, 0xfd, 0xc4, 0]);
             body.extend(claim.to_le_bytes());
             body.extend([1, 0, 0, 0, 0, 0, 0]);
@@ -713,7 +713,7 @@ mod model {
             "{page}"
         );
         s.hold.store(true, Ordering::Relaxed);
-        let body = leader0_wire_agents::extents::Encoder::new(Default::default())
+        let body = leader0_wire::extents::Encoder::new(Default::default())
             .encode(0, b"an event")
             .unwrap();
         let (status, why) = append_encoded(s.http(), "acme/coded", "sdk-1:7:0", 0, &body).await;
@@ -1266,7 +1266,7 @@ mod model {
         assert_eq!(tail.events(1).await.0, [b"one".to_vec()]);
         // an event in two batches, as the SDK's producer cuts a large one, some time apart
         let large = session(&[(5, 4000)]).remove(0);
-        let stored = leader0_wire_agents::extents::Encoder::new(Default::default())
+        let stored = leader0_wire::extents::Encoder::new(Default::default())
             .encode(0, &large)
             .unwrap();
         let log = LogId {
@@ -2020,7 +2020,7 @@ mod model {
         // keys) in another stream, the digest naming no stream; the original still verifies
         let session: Vec<Vec<u8>> = (0..10).map(|i| format!("event {i}").into_bytes()).collect();
         for (stream, changed) in [("acme/mine", None), ("acme/theirs", Some(7))] {
-            let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+            let mut enc = leader0_wire::extents::Encoder::new(Default::default());
             for (seq, ev) in session.iter().enumerate() {
                 let ev = if Some(seq) == changed {
                     b"event 7, edited".to_vec()

@@ -6424,7 +6424,7 @@ other than two; partitions (`MC_move_end_cut`, above).
 
 ## The agents: context extents, forks and their protocols
 
-The agents' crates (`crates/wire-agents`, `crates/export-agents`, `crates/node-agents`, `clients/codec`,
+The agents' crates (`crates/export-agents`, `crates/node-agents`, `clients/codec`,
 `clients/rust-agents`) implement hooks the node and the SDK define (`leader0_node::addon::Addon`,
 `export::Ext`, the SDK's `Transform` and `Rebuild`). `leader0-node` holds none of them, and
 refuses what needs them by name (`crates/acceptance-agents/features/no-agents.feature`).
@@ -6433,7 +6433,7 @@ refuses what needs them by name (`crates/acceptance-agents/features/no-agents.fe
 |---|---|---|---|
 | The trace codec (zstd with the previous event as its prefix), its decoder of a writer's bytes | proptest, Kani, libFuzzer | below | `props`, `proofs` in `crates/wire/src/codec.rs`; `decode`, `round_trip` in `fuzz` |
 | The codec's C ABI, for SDKs in other languages | proptest, a fixture | its bytes are the encoder's for any session; what C allows (a NULL handle, NULL bytes with a length, a length over the bound) is refused or a no-op; `clients/fixtures/codec.json` decodes back | `props` in `clients/codec/src/abi.rs` |
-| The reader that starts anywhere | proptest model-based, libFuzzer | below | `extents::model` in `crates/wire-agents`; `reader` in `fuzz` |
+| The reader that starts anywhere | proptest model-based, libFuzzer | below | `extents::model` in `crates/wire`; `reader` in `fuzz` |
 | One event of an extents stream rebuilt by a node, against retention at any time and a node that holds part of the log | `leader0-models` (`ExtentsRead`), proptest | a read is several reads of the store, and a trim runs between any two; what one rebuild decodes is bounded before it is decoded | `crates/models/src/extents.rs`; `props_event`, `props_damage` in `crates/node-agents/src/extents.rs` |
 | One event asked of a stream's nodes (`MeshClient::read_event`), by the SDK and by the gateway's door: the event if a node gives it in time, else the answer that says most (a refusal, gone, lacking); a slow node that holds it is waited for as long as the caller can wait, and a frozen one keeps no tenant of the door's from an answer within its timeout | proptest against a reference, cluster test, acceptance | up to 4 fake nodes, each holding it, trimmed, lacking it, refusing or down, in any order; a holder that takes 4/5 of the timeout, and two frozen nodes asked first; every pair of answers through the door; three real nodes trimmed one after another, one down or not | `model_event` in `clients/rust-agents/src/lib.rs`; `a_door_answers_an_event_from_any_node_that_holds_it`; `what_several_nodes_answer_comes_within_the_tenant_s_timeout_with_one_frozen`; `an_event_one_node_trimmed_is_read_from_another`; `features/cluster/extents.feature` |
 | Retention on an extents class: a log is trimmed at a chain's root alone, an idle log is closed, and an event whose root is trimmed is not taken | `leader0-models` (`ExtentsTrim`), proptest model-based | the model's steps on a real store (appends, trims at any age, absorbed segments, evictions, restarts) against a reference after each | `crates/models/src/extents.rs`; `model_arenas`, `props_class_refuses`, `props_bound`, `model_tier_events` in `crates/node-agents/src/extents.rs`; `crates/node-agents/tests/agents/extents.rs` |
@@ -6496,7 +6496,7 @@ A read answered from the nodes, with what proves that no acknowledged write is p
 needed where several gateways must serve one stream's readers while it is written. It is a new
 step of the owners' protocol: modelled first, beside `FreshTail`.
 
-### The codec and the decoder: `props` and `proofs` in `crates/wire/src/codec.rs` (`leader0_wire::codec`, re-exported as `leader0_wire_agents::extents`)
+### The codec and the decoder: `props` and `proofs` in `crates/wire/src/codec.rs` (`leader0_wire::codec`, re-exported as `leader0_wire::extents`)
 
 Format version 2: one zstd frame (level 3) with the writer log's previous event as its prefix,
 behind a version byte and the distance back to the chain's root. A version-1

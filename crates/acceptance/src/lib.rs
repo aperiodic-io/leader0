@@ -1652,7 +1652,7 @@ pub async fn append_refused(w: &mut Mesh, stream: String) {
 /// Events of the given sizes as an extents producer stores them (chunks of 100 kB, a chunk a batch): each
 /// event's bytes, the sequence number it starts at, and the batches of the log, in order.
 fn extents_events(lens: &[usize], log: &LogId) -> Vec<(Vec<u8>, u64, Vec<Bytes>)> {
-    use leader0_wire_agents::extents::{Encoder, Extents};
+    use leader0_wire::extents::{Encoder, Extents};
     let mut enc = Encoder::new(Extents::default());
     let (mut seq, mut out) = (0, vec![]);
     for (i, len) in lens.iter().enumerate() {

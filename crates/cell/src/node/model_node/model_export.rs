@@ -460,7 +460,7 @@ fn a_new_leader_takes_a_deleted_stream_out_of_its_scope_s_table() {
 #[test]
 fn a_cell_exports_spans_as_an_otel_traces_table() {
     use leader0_export::export::{Val, scan};
-    use leader0_wire_agents::extents::{Encoder, Extents};
+    use leader0_wire::extents::{Encoder, Extents};
     let rt = tokio::runtime::Runtime::new().unwrap();
     let out = tempfile::tempdir().unwrap();
     let url = format!("file://{}", out.path().display());

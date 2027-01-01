@@ -366,7 +366,7 @@ pub fn batches(at: Place, recs: &[Rec], max: usize) -> Result<Vec<(Bytes, u64)>>
 /// is trimmed, so a gap is a log that is not whole yet). An error: `seq` is inside an event, the events are no
 /// extents log's, or the event is more than a frame holds.
 pub fn event(at: Place, recs: &[Rec], seq: u64) -> Result<Option<Vec<u8>>> {
-    use leader0_wire_agents::extents as codec;
+    use leader0_wire::extents as codec;
     let end = |r: &Rec| r.first + r.count as u64;
     let mut read = Batches::new(at);
     let Some(i) = recs.iter().position(|r| r.first <= seq && seq < end(r)) else {

@@ -14,8 +14,8 @@ use leader0_export::export::{
     uri,
 };
 use leader0_export::obj::Bucket;
+use leader0_wire::extents::Readers;
 use leader0_wire::proto::{Batch, Event, LogId};
-use leader0_wire_agents::extents::Readers;
 use object_store::PutMode;
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -148,7 +148,7 @@ pub fn take(a: &str, doc: &serde_json::Value) -> Option<serde_json::Value> {
 /// varint), then a zstd frame's magic (`leader0_wire::codec`'s layout).
 pub fn encoded(p: &[u8]) -> bool {
     use leader0_wire::chunks::{FIRST, WHOLE};
-    let head = matches!(p, [WHOLE | FIRST, v, ..] if *v == leader0_wire_agents::extents::VERSION);
+    let head = matches!(p, [WHOLE | FIRST, v, ..] if *v == leader0_wire::extents::VERSION);
     let back = (p.iter().skip(2)).position(|b| b & 0x80 == 0);
     head && back.is_some_and(|n| p.get(3 + n..7 + n) == Some(&[0x28, 0xb5, 0x2f, 0xfd][..]))
 }

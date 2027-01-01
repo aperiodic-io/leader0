@@ -73,7 +73,7 @@ pub struct Counts {
 }
 
 /// An event's logical bytes, as a reader gets it back: one of the codec's (a chunk tag, whole
-/// or first, then what `leader0_wire_agents::extents::check` takes at its sequence) is its rebuilt length,
+/// or first, then what `leader0_wire::extents::check` takes at its sequence) is its rebuilt length,
 /// as the HTTP door counts an encoded event; any other is its payload. (A rebuilt event holds
 /// what readers see of the bytes a log adds: a literal no event copies is in none.)
 pub fn logical_bytes(e: &Event) -> u64 {
@@ -81,8 +81,7 @@ pub fn logical_bytes(e: &Event) -> u64 {
         .payload
         .split_first()
         .filter(|(tag, _)| **tag <= leader0_wire::chunks::FIRST);
-    let rebuilt =
-        tagged.and_then(|(_, rest)| leader0_wire_agents::extents::check(rest, e.seq).ok());
+    let rebuilt = tagged.and_then(|(_, rest)| leader0_wire::extents::check(rest, e.seq).ok());
     rebuilt.unwrap_or(e.payload.len()) as u64
 }
 
@@ -1117,7 +1116,7 @@ mod props {
             cut in 0usize..4000,
         ) {
             let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
-            let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+            let mut enc = leader0_wire::extents::Encoder::new(Default::default());
             let (mut coded, mut raw) = (vec![], vec![]);
             for (seq, ev) in events.iter().enumerate() {
                 let recipe = enc.encode(seq as u64, ev).unwrap();
