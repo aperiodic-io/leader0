@@ -825,6 +825,16 @@ pub async fn cluster(
     }
 }
 
+/// The feeds a node opened, as its `/metrics` count them.
+#[then(regex = r"^node (\d+)'s metrics count (\d+) feeds? opened, and none refused$")]
+pub async fn feeds_opened(w: &mut Mesh, node: usize, n: u64) {
+    let series = |outcome: &str| {
+        format!(r#"leader0_requests_total{{kind="subscribe",outcome="{outcome}"}}"#)
+    };
+    assert_eq!(metric(w, node, &series("ok")).await, n);
+    assert_eq!(metric(w, node, &series("error")).await, 0);
+}
+
 #[given(regex = r"^a subscriber on node (\d+)( that does not read until told to)?$")]
 pub async fn subscriber(w: &mut Mesh, node: usize, waits: String) {
     // (a live feed from now: the stream's end, as the node holds it)
