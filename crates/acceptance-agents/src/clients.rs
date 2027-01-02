@@ -27,7 +27,7 @@ fn tenant_env(w: &Mesh, c: &mut Command, key: &str) {
 }
 
 /// `client` asked to do `args` (the CLI's own arguments) with `key`.
-pub(crate) fn client(w: &Mesh, client: &str, key: &str, args: &[&str]) -> Command {
+pub fn client(w: &Mesh, client: &str, key: &str, args: &[&str]) -> Command {
     let mut c = match client {
         "the CLI" => Command::new("leader0"),
         "the TypeScript SDK" => {
@@ -70,7 +70,7 @@ pub(crate) fn npm_ci(dir: &'static str) -> String {
 }
 
 /// Runs it to its end: whether it succeeded, and what it printed and said.
-pub(crate) fn ran(mut c: Command) -> (bool, String, String) {
+pub fn ran(mut c: Command) -> (bool, String, String) {
     let program = c.get_program().to_string_lossy().to_string();
     let out = c
         .output()
