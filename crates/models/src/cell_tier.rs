@@ -4,7 +4,8 @@
 //! served by a ranged GET of the pack the table's index names. The promises are the old `Tiered`
 //! model's (`tiered.rs`), on a replicated log: what one node decides is an op that every node applies
 //! later, or never if the leader changes first. A node's config decides what goes only as the leader, by a
-//! floor in the log: a leader whose config says the stream is not tiered ends its history for every node.
+//! floor in the log (whether the stream is tiered is no config's: `Stream::tier`), and node 1's floor goes
+//! with the disk's, as a leader's whose `remote_retention_ms` is its `retention_ms`.
 //!
 //! One cell of two nodes and one log; two streams: `A`, tiered (3 batches), and `B`, not (1). The log
 //! is what is committed (`Tbl`, the table after the last op applied) and each node's view of it: the

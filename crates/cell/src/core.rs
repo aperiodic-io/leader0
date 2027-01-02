@@ -413,8 +413,8 @@ pub(crate) struct Wait<R> {
     given: bool,
     /// The bytes that the leader there is was given for it.
     with: u64,
-    /// An append that opens its stream as one kept whole (`op::Op::whole`).
-    whole: bool,
+    /// What an append says of the stream it opens: kept whole (`op::Op::whole`), tiered (`op::Op::tier`).
+    opens: (bool, bool),
 }
 
 /// A request's outcome: applied at entry `idx`.
@@ -1263,17 +1263,25 @@ impl<R> Core<R> {
             at,
             given: false,
             with: 0,
-            whole: false,
+            opens: (false, false),
         };
         self.waiting.insert(tag, wait);
     }
 
-    /// As `submit`, for an append that opens its stream as one kept whole (`Stream::whole`).
-    pub fn submit_whole(&mut self, head: Vec<u8>, body: Bytes, req: R, at: u64) {
+    /// As `submit`, for an append that says of the stream it opens whether it is kept whole
+    /// (`Stream::whole`) and whether it is tiered (`Stream::tier`).
+    pub fn submit_opening(
+        &mut self,
+        head: Vec<u8>,
+        body: Bytes,
+        req: R,
+        at: u64,
+        opens: (bool, bool),
+    ) {
         let tag = self.next_tag;
         self.submit(Kind::Append, head, body, req, at);
         if let Some(w) = self.waiting.get_mut(&tag) {
-            w.whole = true;
+            w.opens = opens;
         }
     }
 
@@ -1330,13 +1338,13 @@ impl<R> Core<R> {
                 continue;
             };
             let (kind, head, body, at) = (w.kind, w.head.clone(), w.body.clone(), w.at);
-            let whole = w.whole;
+            let opens = w.opens;
             let len = op::OP_HEAD + head.len() + body.len();
             w.with = len as u64;
             self.with += len as u64;
             self.sent = self.sent.max(tag + 1);
             let g = self.group(len);
-            op::put_as(g, kind, whole, node, tag, &[&head, &body]);
+            op::put_opening(g, kind, opens, node, tag, &[&head, &body]);
             if timed(kind) {
                 // (an eighth of the time is for clocks that do not run alike, rule `margin` of
                 // `CellLate`: the leader reads a follower's time by its own clock)

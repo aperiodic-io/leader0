@@ -23,11 +23,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const IDX: &[u8; 8] = b"L0CIDX03";
-pub const SNAP: &[u8; 8] = b"L0CSNP27";
+pub const SNAP: &[u8; 8] = b"L0CSNP28";
 /// As `SNAP`, of a build whose limits have no cap on writer logs (`Limits::logs`): read as none.
 const UNCAPPED: &[u8; 8] = b"L0CSNP25";
 /// As `SNAP`, of a build whose rows say nothing of whether a stream is kept whole (`Stream::whole`): read as not.
 const UNWHOLE: &[u8; 8] = b"L0CSNP26";
+/// As `SNAP`, of a build whose rows say nothing of whether a stream is tiered (`Stream::tier`): read as not.
+const UNTIERED: &[u8; 8] = b"L0CSNP27";
 const IDX_HEAD: u64 = 72;
 pub const REC: usize = 64;
 pub const DIR: usize = 32;
@@ -227,15 +229,16 @@ pub fn get_rec(g: &mut Get) -> Result<Rec, Unread> {
     Ok(r)
 }
 
-/// A row: first whether a log of it holds a batch past a gap, whether some went (`Stream::forgot`), and
-/// whether it is kept whole (`Stream::whole`).
+/// A row: first whether a log of it holds a batch past a gap, whether some went (`Stream::forgot`),
+/// whether it is kept whole (`Stream::whole`), and whether it is tiered (`Stream::tier`).
 /// (Public for the instruction gate's `snapshot_row` alone.)
 #[doc(hidden)]
 pub fn put_row(o: &mut Vec<u8>, s: &Stream) {
     o.push(
         s.logs.iter().any(|l| !l.held.is_empty()) as u8
             | (s.forgot as u8) << 1
-            | (s.whole as u8) << 2,
+            | (s.whole as u8) << 2
+            | (s.tier as u8) << 3,
     );
     put_bytes(o, s.name.as_bytes());
     put_u64s(o, &[s.floor, s.bytes, s.from.0, s.from.1, s.looked]);
@@ -285,10 +288,10 @@ pub fn names(dir: &Path, of: BTreeSet<u128>) -> Result<BTreeMap<u128, String>> {
     Ok(names)
 }
 
-fn get_row(b: &[u8], last: u32) -> Result<Stream, Unread> {
+pub(crate) fn get_row(b: &[u8], last: u32) -> Result<Stream, Unread> {
     let mut g = Get(b);
     let flags = g.u8()?;
-    let (forgot, whole) = (flags & 2 != 0, flags & 4 != 0);
+    let (forgot, whole, tier) = (flags & 2 != 0, flags & 4 != 0, flags & 8 != 0);
     let (name, floor, bytes) = (g.str()?, g.u64()?, g.u64()?);
     let (from, looked) = ((g.u64()?, g.u64()?), g.u64()?);
     let (seg, next_lid) = (g.u32()?, g.u32()?);
@@ -307,6 +310,7 @@ fn get_row(b: &[u8], last: u32) -> Result<Stream, Unread> {
         bytes,
         from,
         whole,
+        tier,
     };
     for _ in 0..g.n(85)? {
         let (lid, writer) = (g.u32()?, g.str()?);
@@ -456,7 +460,7 @@ impl Rows {
         let mut m = [0; 8];
         r.exact(&mut m)?;
         ensure!(
-            [SNAP, UNWHOLE, UNCAPPED].contains(&&m),
+            [SNAP, UNTIERED, UNWHOLE, UNCAPPED].contains(&&m),
             "corrupt: no snapshot this version reads"
         );
         r.head = r.part()?.context("corrupt: a snapshot with no head")?;
@@ -566,11 +570,22 @@ pub fn apply(
             Kind::Recorded => {
                 let (record, delete) = op::recorded(b, &o).context("corrupt: a delete's record")?;
                 o = delete;
-                t.marks.changes += 1;
                 let ms = t.stamp(idx, accept);
-                match t.edition.apply(&b[record], (idx, ms))? {
-                    Ok(()) => t.apply((idx, accept), b, &o, ident, show),
-                    no => Done::Ruled(no),
+                // (a client's retry of a delete that was taken takes nothing, and records nothing:
+                // only a delete that changes something is a change to record)
+                let body = &b[o.at..o.at + o.len];
+                let name = body.get(8..).and_then(|n| std::str::from_utf8(n).ok());
+                let takes = u64_at(body, 0)
+                    .zip(name)
+                    .is_some_and(|(n, s)| t.takes_delete(s, n));
+                if !takes {
+                    t.apply((idx, accept), b, &o, ident, show)
+                } else {
+                    t.marks.changes += 1;
+                    match t.edition.apply(&b[record], (idx, ms))? {
+                        Ok(()) => t.apply((idx, accept), b, &o, ident, show),
+                        no => Done::Ruled(no),
+                    }
                 }
             }
             _ => t.apply((idx, accept), b, &o, ident, show),
@@ -1468,7 +1483,8 @@ mod model {
             prop_assert_eq!(put(SNAP, cap).unwrap(), says(cap));
             prop_assert_eq!(put(UNCAPPED, None).unwrap(), says(None));
             prop_assert_eq!(put(UNWHOLE, cap).unwrap(), says(cap));
-            for magic in [b"L0CSNP24", b"L0CSNP28"] {
+            prop_assert_eq!(put(UNTIERED, cap).unwrap(), says(cap));
+            for magic in [b"L0CSNP24", b"L0CSNP29"] {
                 let e = format!("{:#}", put(magic, cap).unwrap_err());
                 prop_assert!(e.contains("no snapshot this version reads"), "{}", e);
             }
@@ -1899,6 +1915,116 @@ mod model {
         }
     }
 
+    /// Why: a client whose answer to a delete was lost asks again, and the second takes nothing:
+    /// the stream has had no write since. Its record (an edition's audit of the delete) would be a
+    /// second entry of one delete, for each try. Only a delete that takes something is recorded.
+    #[test]
+    fn a_delete_that_takes_nothing_records_nothing() {
+        crate::edition::model::of_the_tests();
+        let log = leader0_wire::proto::LogId {
+            stream: STREAMS[0].into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let append = leader0_wire::proto::Batch::encode(&log, 0, &[(1, b"x")]).unwrap();
+        let delete = |record: &[u8]| {
+            let len = (record.len() as u32).to_le_bytes();
+            [&len[..], record, &[0xff; 8], STREAMS[0].as_bytes()].concat()
+        };
+        let (x, y, z) = (delete(b"x"), delete(b"y"), delete(b"z"));
+        let mut t = Table::new(1);
+        let mut done = vec![];
+        let all = [
+            (Kind::Append, &append[..]),
+            (Kind::Recorded, &x),
+            // (the retry)
+            (Kind::Recorded, &y),
+            (Kind::Recorded, &y),
+        ];
+        for (idx, (kind, body)) in (1..).zip(all) {
+            let mut group = 0u64.to_le_bytes().to_vec();
+            op::put(&mut group, kind, 0, 0, &[body]);
+            let group = Bytes::from(group);
+            let changes = t.marks.changes;
+            apply(&mut t, idx, &group, &mut |_, _| {}, |_, _, _, d| {
+                done.push(d)
+            })
+            .unwrap();
+            // (a record that is not applied changes nothing that is shown)
+            assert_eq!(t.marks.changes - changes, u64::from(idx == 2), "{idx}");
+        }
+        assert!(matches!(done[2], Done::Deleted(0)), "{:?}", done[2]);
+        // x was recorded: its name is taken. y was not: it is not.
+        assert!(t.edition.apply(b"x", (9, 9)).unwrap().is_err());
+        assert_eq!(t.edition.apply(b"y", (9, 9)).unwrap(), Ok(()));
+        // and a delete after a write (of a later epoch: the stream's floor is above the first) records again
+        let again = leader0_wire::proto::LogId {
+            epoch: 2,
+            ..log.clone()
+        };
+        let mut group = 0u64.to_le_bytes().to_vec();
+        op::put(
+            &mut group,
+            Kind::Append,
+            0,
+            0,
+            &[&leader0_wire::proto::Batch::encode(&again, 0, &[(1, b"x")]).unwrap()],
+        );
+        apply(
+            &mut t,
+            5,
+            &Bytes::from(group),
+            &mut |_, _| {},
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        let mut group = 0u64.to_le_bytes().to_vec();
+        op::put(&mut group, Kind::Recorded, 0, 0, &[&z]);
+        apply(
+            &mut t,
+            6,
+            &Bytes::from(group),
+            &mut |_, _| {},
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        assert!(t.edition.apply(b"z", (9, 9)).unwrap().is_err());
+    }
+
+    /// Why: a delete of a stream that was never written, or that the edition refuses, takes nothing,
+    /// and is no more recorded than a retry of one taken.
+    #[test]
+    fn a_delete_of_a_stream_never_written_records_nothing() {
+        crate::edition::model::of_the_tests();
+        let mut t = Table::new(1);
+        let record = b"x";
+        let body = [
+            &(record.len() as u32).to_le_bytes()[..],
+            record,
+            &[0xff; 8],
+            b"nobody",
+        ]
+        .concat();
+        assert!(!t.takes_delete("nobody", u64::MAX));
+        // (a stream the edition refuses the delete of takes none either, written or not)
+        t.edition.apply(b"shut:nobody", (1, 1)).unwrap().unwrap();
+        assert!(t.edition.refuses("nobody", Kind::Delete, false).is_some());
+        assert!(!t.takes_delete("nobody", u64::MAX));
+        let mut group = 0u64.to_le_bytes().to_vec();
+        op::put(&mut group, Kind::Recorded, 0, 0, &[&body]);
+        let mut done = vec![];
+        apply(
+            &mut t,
+            1,
+            &Bytes::from(group),
+            &mut |_, _| {},
+            |_, _, _, d| done.push(d),
+        )
+        .unwrap();
+        assert!(matches!(done[..], [Done::Deleted(0)]), "{done:?}");
+        assert_eq!(t.edition.apply(b"x", (9, 9)).unwrap(), Ok(()));
+    }
+
     /// Why: a row of the segment being made, read off the one before, is followed into records
     /// that are not there.
     #[test]
@@ -1931,6 +2057,7 @@ mod model {
         let mut row = vec![];
         let s = Stream {
             whole: false,
+            tier: false,
             from: (0, 0),
             name: "s".into(),
             floor: 0,
@@ -1959,13 +2086,14 @@ mod model {
         assert!(format!("{no:#}").contains("segment to come"), "{no:#}");
     }
 
-    /// Why: a stream that is kept whole is so after a snapshot and a restart, whatever the node's config
-    /// says then, and one that is not stays so.
+    /// Why: a stream that is kept whole, or tiered, is so after a snapshot and a restart, whatever the
+    /// node's config says then, and one that is not stays so.
     #[test]
-    fn a_row_keeps_whether_its_stream_is_kept_whole() {
-        for whole in [true, false] {
+    fn a_row_keeps_whether_its_stream_is_kept_whole_or_tiered() {
+        for (whole, tier) in [(true, false), (false, true), (true, true), (false, false)] {
             let s = Stream {
                 whole,
+                tier,
                 from: (0, 0),
                 name: "s".into(),
                 floor: 0,
@@ -1980,7 +2108,7 @@ mod model {
             let mut row = vec![];
             put_row(&mut row, &s);
             let got = get_row(&row, 2).unwrap();
-            assert_eq!((got.whole, got.forgot), (whole, !whole));
+            assert_eq!((got.whole, got.tier, got.forgot), (whole, tier, !whole));
         }
     }
 
@@ -2040,6 +2168,7 @@ mod model {
             let mut row = vec![];
             let s = Stream {
                 whole: false,
+                tier: false,
                 from: (0, 0),
                 name: "s".into(),
                 floor: 0,

@@ -31,9 +31,9 @@ import tempfile
 
 # Every crate's src/ in crates/ and clients/ (whatever an export holds of them), but the protocol
 # models' (crates/models, crates/models-private: their tests are the formal checks), the benches'
-# the acceptance suite's and the testkit's (test support, never in a build that ships), and the harness's
+# the acceptance suites' (core's and the agents') and the testkit's (test support, never in a build that ships), and the harness's
 GATED = ("crates/*/src/", "clients/*/src/", "apps/*/src/")
-NOT_GATED = (":(exclude)crates/models/", ":(exclude)crates/models-private/", ":(exclude)crates/bench/", ":(exclude)crates/acceptance/", ":(exclude)crates/testkit/", ":(exclude)crates/harness/",
+NOT_GATED = (":(exclude)crates/models/", ":(exclude)crates/models-private/", ":(exclude)crates/bench/", ":(exclude)crates/acceptance/", ":(exclude)crates/acceptance-agents/", ":(exclude)crates/testkit/", ":(exclude)crates/harness/",
              ":(exclude)apps/testkit/", ":(exclude)apps/acceptance/")
 WORKSPACES = {"": ("crates/", "clients/"), "apps": ("apps/",)}
 # Process setup, transport setup, and test-only sources are outside the gate, and so is every
@@ -328,6 +328,8 @@ def test():
         ("every changed apps line run, in the apps' run",
          {"apps/gateway/src/a.rs": code}, lcov_a.replace("crates/cell", "apps/gateway").replace("{n}", "1"), True,
          ["--workspace", "apps"]),
+        ("the agents' acceptance steps, not gated",
+         {"crates/acceptance-agents/src/x.rs": code}, "", True),
         ("the apps' testkit and acceptance, not gated",
          {"apps/testkit/src/x.rs": code, "apps/acceptance/src/x.rs": code}, "", True, ["--workspace", "apps"]),
         ("a file moved unchanged from crates/ to apps/, not run",

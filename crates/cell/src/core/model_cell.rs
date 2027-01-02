@@ -7343,7 +7343,7 @@ fn what_the_core_before_was_asked_for_is_given_to_no_leader_again() {
         at: now,
         given: false,
         with: 7,
-        whole: false,
+        opens: (false, false),
     };
     c.waits_on([(u64::MAX, before)].into_iter().collect());
     // (and none of it is with this core's leader)

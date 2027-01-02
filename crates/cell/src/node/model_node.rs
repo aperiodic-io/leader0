@@ -10,6 +10,8 @@ mod model_iceberg;
 #[cfg(test)]
 mod model_iceberg_review;
 #[cfg(test)]
+mod model_ids;
+#[cfg(test)]
 mod model_power;
 #[cfg(test)]
 mod props_bounds;
@@ -3746,8 +3748,6 @@ fn a_connection_is_what_its_token_makes_it() {
     }
     // what is no request of a client's
     let bad = [
-        (Kind::HashOnly, vec![]),
-        (Kind::ReplicateMany, vec![]),
         (Kind::Push, vec![]),
         (Kind::AppendMany, encode_append_many(&[]).to_vec()),
         (Kind::Control, b"{}".to_vec()),
@@ -10109,4 +10109,64 @@ fn a_node_counts_the_feeds_it_opened_and_the_ones_it_refused() {
     to.subscribe("", vec![]).unwrap();
     until("it counted the refusal", || cell.metric(0, bad) == 1);
     assert_eq!(cell.metric(0, ok), 1);
+}
+
+/// Why: whether a stream is tiered is said by the node whose client opened it, by its class, and is from then
+/// on a fact of the stream (`Stream::tier`; docs/SIMPLIFICATION.md, T): a restart with a config that lacks the
+/// class takes it back from no stream, a class set later makes no stream that was opened before it tiered, and
+/// it opens new ones so.
+#[test]
+fn a_tiered_class_says_so_of_the_streams_it_opens_and_no_config_after_takes_it_back() {
+    let of = |json: &str| serde_json::from_str::<StreamConfig>(json).unwrap();
+    let tiered = |c: &mut NodeConfig, class: &str| {
+        c.streams = [(class.to_string(), of(r#"{"tier": true}"#))].into();
+    };
+    let (dir, mut n, mut to, t) = lone(|c| tiered(c, "x/*"));
+    let append = |n: &mut Node, to: &mut To, t, id, stream: &str| {
+        let b = batch(&log(stream, "w", 1), id, 1, 0);
+        n.frame(t, Frame::new(Kind::Append, id, encode_append(1, &b)));
+        until("it is answered", || {
+            n.turn().unwrap();
+            n.inflight == 0 && n.conns[&t].wire.queued == 0
+        });
+        assert_eq!(
+            parse_frame_ack(&to.frame().unwrap()).unwrap().status,
+            AckStatus::Ok
+        );
+    };
+    until("it leads", || {
+        n.turn().unwrap();
+        n.core.leads()
+    });
+    append(&mut n, &mut to, t, 0, "x/s");
+    append(&mut n, &mut to, t, 0, "y/old");
+    let tier = |n: &Node, s: &str| n.core.table.get(s).map(|s| s.tier);
+    assert_eq!(
+        (tier(&n, "x/s"), tier(&n, "y/old")),
+        (Some(true), Some(false))
+    );
+    // (a restart with the class gone, and another tiered)
+    let mut c = (*n.cfg).clone();
+    drop((n, to));
+    tiered(&mut c, "y/*");
+    let mut n = Node::new(c.clone(), Shares::default(), Arc::new(|| None), None).unwrap();
+    let mut to = To::bare(c.listen_tcp.unwrap());
+    let h = serde_json::json!({ "token": "own", "protocol": PEER_PROTOCOL });
+    let id = to.put(Kind::Hello, h.to_string().as_bytes()).unwrap();
+    until("it is greeted", || {
+        n.turn().unwrap();
+        n.conns.values().any(|c| matches!(c.end, End::Client))
+    });
+    to.answer(id).unwrap();
+    let t = *n.conns.keys().next().unwrap();
+    until("it leads", || {
+        n.turn().unwrap();
+        n.core.leads()
+    });
+    append(&mut n, &mut to, t, 1, "x/s");
+    append(&mut n, &mut to, t, 1, "y/old");
+    append(&mut n, &mut to, t, 0, "y/new");
+    let got = ["x/s", "y/old", "y/new"].map(|s| tier(&n, s));
+    assert_eq!(got, [Some(true), Some(false), Some(true)]);
+    drop(dir);
 }
