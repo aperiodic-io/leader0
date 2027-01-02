@@ -505,6 +505,49 @@ fn a_compactor_given_the_url_merges_each_scope_s_table() {
     assert_eq!(files(&rt, &at("acme", 0)), Some(1));
 }
 
+/// Why: a compactor given the url of one table, a node alone's or a cell's with no scopes, merges
+/// it as it did: the directories in it (its log, its partitions) are no scope's.
+#[test]
+fn a_compactor_given_the_url_of_one_table_merges_it() {
+    use leader0_export::export::compactor::Compactors;
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |files: usize| -> ExportConfig {
+        let url = format!("file://{}", out.path().display());
+        let x = serde_json::json!({
+            "url": url, "interval_ms": 20, "max_delay_ms": 0, "compact_grace_ms": 0,
+            "compact_files": files,
+        });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        c.export = Some(at(0));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("raw.*".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    for seq in 0..4u64 {
+        let b = Batch::encode(&log("raw.t", "w", 1), seq, &[(0, &b"a"[..])]).unwrap();
+        assert_eq!(to.store(2, &b), AckStatus::Ok);
+        until("its row in the table", || {
+            table(&rt, &at(0)).len() as u64 > seq
+        });
+    }
+    let mut c = Compactors::open(&at(2)).unwrap();
+    rt.block_on(c.pass(leader0_wire::cursor::now_ms())).unwrap();
+    assert_eq!(files(&rt, &at(0)), Some(1));
+    // (and the url of no table at all is a pass that finds none, and says so)
+    let none = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", none.path().display());
+    let cfg = ExportConfig { url, ..at(2) };
+    let mut c = Compactors::open(&cfg).unwrap();
+    rt.block_on(c.pass(leader0_wire::cursor::now_ms())).unwrap();
+}
+
 /// Why: a scope's table is the leader's to keep though no log goes to it now: a node that comes to
 /// lead, which knows no table yet, still takes a deleted stream's rows out of its scope's.
 #[test]
