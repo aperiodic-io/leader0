@@ -566,6 +566,8 @@ pub struct Node {
     /// The archive, and whether a thread is at it.
     pub(crate) archive: Option<Archive>,
     storing: bool,
+    /// The archive's packs, which a cold read of a tiered stream is served from (`read::Cold`).
+    pub(crate) packs: Option<crate::bucket::Packs>,
     scrubs: Option<Scrubs>,
     next: usize,
     /// Those with bytes to read, or that may have.
@@ -1332,6 +1334,8 @@ impl Node {
             (None, Some(s)) => Some((s.interval_ms, crate::bucket::archive(s)?)),
             (None, None) => None,
         };
+        let packs = cfg.object_store.as_ref().map(crate::bucket::packs_of);
+        let packs = packs.transpose()?;
         let tls = cfg.tls.as_ref().map(Tls::open).transpose()?.map(Arc::new);
         let local = crate::edition::open(&cfg)?;
         leader0_wire::serve::private_dir(&cfg.data_dir)?;
@@ -1474,6 +1478,7 @@ impl Node {
             sealing: None,
             archive: archive.map(|a| a.1),
             storing: false,
+            packs,
             scrubs: None,
             next: 16,
             ready: vec![],

@@ -359,6 +359,98 @@ pub fn batches(at: Place, recs: &[Rec], max: usize) -> Result<Vec<(Bytes, u64)>>
     Ok(page(at, recs, max)?.0)
 }
 
+/// What a cursor read of a tiered stream may have of the archive (`CellTier`'s cold read): of each of
+/// its writer logs in the table's index, the first chunk past where the cursor is, of those not past the
+/// archive's floor (`start_at_remote`).
+#[derive(Clone)]
+pub struct Cold {
+    pub stream: Box<str>,
+    /// Each chunk, and the first batch of it that is wanted.
+    pub chunks: Vec<(crate::table::Chunk, u64)>,
+    /// No batch accepted before it is served (`floors_gate`).
+    pub floor: u64,
+    pub packs: crate::bucket::Packs,
+}
+
+impl Cold {
+    /// Of `stream`, if it is tiered and its index has what is past `at` (the first batch of each writer
+    /// log that the cursor wants: 0 for one it does not name).
+    pub fn of(
+        t: &Table,
+        stream: &str,
+        at: impl Fn(&str, u64) -> Option<u64>,
+        packs: &crate::bucket::Packs,
+    ) -> Option<Cold> {
+        let s = t.get(stream).filter(|s| s.tier)?;
+        let floor = t.left.limits.last().map_or(0, |l| l.1.remote_of(stream));
+        let mut first: BTreeMap<(&str, u64), (&crate::table::Chunk, u64)> = BTreeMap::new();
+        for c in t.index.get(stream)?.iter() {
+            let from = at(&c.writer, c.epoch).unwrap_or(0);
+            if c.to <= from || c.ms < floor || c.epoch < s.floor {
+                continue;
+            }
+            let was = first.entry((&c.writer, c.epoch)).or_insert((c, from));
+            if c.from < was.0.from {
+                *was = (c, from);
+            }
+        }
+        let chunks: Vec<_> = first.into_values().map(|(c, f)| (c.clone(), f)).collect();
+        (!chunks.is_empty()).then(|| Cold {
+            stream: stream.into(),
+            chunks,
+            floor,
+            packs: packs.clone(),
+        })
+    }
+
+    /// The batches of the archive that a read is to have before `got`, the disk's (each with when it was
+    /// accepted): of the first chunk that holds what is wanted of its log below the first that `got`
+    /// has of it, those batches, as they were taken. None: `got` is all there is to read. A chunk whose
+    /// pack is gone was of batches past the floor by now (a sweep takes a pack only once no index names
+    /// it): the read goes on past them.
+    pub fn read(&self, got: &[(Bytes, u64)], most: usize) -> Result<Option<Vec<(Bytes, u64)>>> {
+        let mut low: HashMap<(String, u64), u64> = HashMap::new();
+        for (b, _) in got {
+            let id = Batch::parse(b.clone())?.id;
+            let at = low.entry((id.log.writer, id.log.epoch)).or_insert(u64::MAX);
+            *at = (*at).min(id.first_seq);
+        }
+        for (c, from) in &self.chunks {
+            let hot = low.get(&(c.writer.to_string(), c.epoch)).copied();
+            let below = hot.unwrap_or(u64::MAX);
+            if c.from.max(*from) >= below {
+                continue;
+            }
+            let Some(b) = (self.packs)(&c.pack, c.off, c.len)? else {
+                continue;
+            };
+            let log = leader0_wire::proto::LogId {
+                stream: self.stream.to_string(),
+                writer: c.writer.to_string(),
+                epoch: c.epoch,
+            };
+            let chunk = leader0_export::archive::decode_chunk(&b, &log, c.from, c.to)
+                .with_context(|| format!("{} in the archive", c.pack))?;
+            let (mut out, mut bytes) = (vec![], 0);
+            for (b, ms) in chunk.batches.into_iter().zip(chunk.accept_ms) {
+                let first = Batch::parse(b.clone())?.id.first_seq;
+                if first < *from || first >= below || ms < self.floor {
+                    continue;
+                }
+                if !out.is_empty() && bytes + b.len() > most {
+                    break;
+                }
+                bytes += b.len();
+                out.push((b, ms));
+            }
+            if !out.is_empty() {
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// One event of an extents stream (`Control::ReadEvent`, rule `rebuilt`), the one whose first stored event has
 /// sequence number `seq`, as a reader reads it: rebuilt from its arena's stored events, which are those of one
 /// writer log, `recs`, in the order of their sequence numbers. `None`: there is none to give: `seq` is past what
@@ -565,6 +657,132 @@ mod model {
             let json = serde_json::to_string(&String::from_utf8_lossy(&e.payload)).unwrap();
             // (the string's, without its quotes)
             prop_assert_eq!(said(&e), 128 + e.stream.len() + e.writer.len() + json.len() - 2);
+        }
+    }
+
+    /// A tiered stream's batches of two writers, in packs of some of them each (`bucket::packs`, as a pass
+    /// puts them), indexed as a pass's op says: each with its first number, when it was accepted, its bytes.
+    type Of = Vec<Vec<(u64, u64, Bytes)>>;
+
+    fn cold_of(cuts: &[Vec<u64>; 2], gone: &[usize]) -> (Table, crate::bucket::Packs, Of) {
+        use leader0_export::archive::{Entry as Ix, pack_index};
+        use leader0_wire::proto::{Batch, LogId};
+        let mut t = Table::new(1);
+        let mut g = 1000u64.to_le_bytes().to_vec();
+        let log = |w: usize| LogId {
+            stream: "x/s".into(),
+            writer: format!("w{w}"),
+            epoch: 1,
+        };
+        let open = Batch::encode(&log(0), 0, &[(0, &b"open"[..])]).unwrap();
+        op::put_opening(&mut g, Kind::Append, (false, true), 0, 1, &[&open]);
+        apply(&mut t, 1, &g.into(), &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+        let (mut all, mut packs, mut index) = (vec![vec![], vec![]], HashMap::new(), vec![]);
+        for (w, cuts) in cuts.iter().enumerate() {
+            // (each writer's batches 1.., accepted 10 ms apart, cut into packs where `cuts` says)
+            let n = cuts.iter().copied().max().unwrap_or(0) + 1;
+            let mut due = vec![];
+            for seq in 1..=n {
+                let b = Batch::encode(&log(w), seq, &[(seq, &[w as u8; 40][..])]).unwrap();
+                all[w].push((seq, seq * 10, b.clone()));
+                due.push((b, seq * 10));
+                if cuts.contains(&seq) || seq == n {
+                    for (_, pack) in crate::bucket::packs(&due).unwrap() {
+                        let name = format!("p{}", packs.len());
+                        for (l, e) in pack_index(&pack, pack.len() as u64).unwrap() {
+                            let Ix::Chunk {
+                                from, to, off, len, ..
+                            } = e
+                            else {
+                                panic!()
+                            };
+                            let ms = (from..to).map(|s| s * 10).max().unwrap();
+                            let c = crate::table::Chunk {
+                                writer: l.writer.into(),
+                                epoch: 1,
+                                from,
+                                to,
+                                ms,
+                                pack: name.as_str().into(),
+                                off,
+                                len,
+                            };
+                            index.push(c);
+                        }
+                        packs.insert(name, Bytes::from(pack));
+                    }
+                    due.clear();
+                }
+            }
+        }
+        t.index.insert("x/s".into(), index);
+        for n in gone {
+            packs.remove(&format!("p{n}"));
+        }
+        let packs: crate::bucket::Packs = Arc::new(move |name: &str, off: u64, len: u64| {
+            Ok(packs
+                .get(name)
+                .map(|p| p.slice(off as usize..(off + len) as usize)))
+        });
+        (t, packs, all)
+    }
+
+    proptest! {
+        /// Why: a cursor read below what the disk has of a tiered stream is served from the archive's
+        /// packs (`CellTier`'s cold read): the batches as they were taken, byte for byte, from where the
+        /// cursor is, up to what the disk has of the log, and none accepted before the archive's floor
+        /// (`floors_gate`, `start_at_remote`), the first writer's that has any first. A pack that is gone
+        /// gives nothing, and the read goes on without it.
+        #[test]
+        fn a_cold_read_gives_what_the_packs_hold_below_the_disk_from_the_cursor_on(
+            cuts in [prop::collection::vec(1..12u64, 0..4), prop::collection::vec(1..12u64, 0..4)],
+            from in [prop::option::of(0..14u64), prop::option::of(0..14u64)],
+            low in [prop::option::of(0..14u64), prop::option::of(0..14u64)],
+            floor in 0..150u64,
+            gone in prop::collection::vec(0..8usize, 0..2),
+        ) {
+            let (mut t, packs, all) = cold_of(&cuts, &gone);
+            t.left.limits.push((1, crate::table::Limits {
+                remote: [("x/*".to_string(), floor)].into(),
+                ..Default::default()
+            }));
+            // (what the disk has: of each writer from `low` on)
+            let got: Vec<(Bytes, u64)> = (0..2)
+                .flat_map(|w| all[w].iter().filter(move |b| low[w].is_some_and(|l| b.0 >= l)).map(|b| (b.2.clone(), b.1)))
+                .collect();
+            let at = |w: &str, _| from[(w == "w1") as usize];
+            let Some(cold) = Cold::of(&t, "x/s", at, &packs) else {
+                // (none: no chunk past the cursor and the floor)
+                for (w, from) in from.iter().enumerate() {
+                    let past = t.index["x/s"].iter().any(|c| *c.writer == *format!("w{w}") && c.to > from.unwrap_or(0) && c.ms >= floor);
+                    prop_assert!(!past);
+                }
+                return Ok(());
+            };
+            let served = cold.read(&got, usize::MAX).unwrap();
+            // the reference: of each writer in turn, its first chunk past the cursor and the floor, and
+            // of that the batches from the cursor to the disk's, not before the floor
+            let mut want = None;
+            for w in 0..2 {
+                let first = (t.index["x/s"].iter())
+                    .filter(|c| *c.writer == *format!("w{w}") && c.to > from[w].unwrap_or(0) && c.ms >= floor)
+                    .min_by_key(|c| c.from);
+                let Some(c) = first else { continue };
+                if gone.iter().any(|n| *c.pack == *format!("p{n}")) {
+                    continue;
+                }
+                let below = low[w].filter(|&l| all[w].iter().any(|b| b.0 >= l)).unwrap_or(u64::MAX);
+                let of: Vec<(Bytes, u64)> = (all[w].iter())
+                    .filter(|b| (c.from..c.to).contains(&b.0) && b.0 >= from[w].unwrap_or(0))
+                    .filter(|b| b.0 < below && b.1 >= floor)
+                    .map(|b| (b.2.clone(), b.1))
+                    .collect();
+                if !of.is_empty() {
+                    want = Some(of);
+                    break;
+                }
+            }
+            prop_assert_eq!(served, want);
         }
     }
 

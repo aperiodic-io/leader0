@@ -615,6 +615,29 @@ pub fn archive(cfg: &ObjectStoreConfig) -> Result<Archive> {
     Ok(Arc::new(move |sealed| rt.block_on(store.upload(sealed))))
 }
 
+/// The bytes `off..off + len` of a tiered stream's pack (a chunk, `table::Chunk`): what a cold read is
+/// served from (`read::Cold`). None: the pack is gone (a sweep took it, once nothing named it).
+pub type Packs = Arc<dyn Fn(&str, u64, u64) -> Result<Option<Bytes>> + Send + Sync>;
+
+/// `Packs` of the bucket `cfg` names, for every node: whichever of them is read.
+pub fn packs_of(cfg: &ObjectStoreConfig) -> Result<Packs> {
+    let (store, _) = Store::open(cfg)?;
+    // (read on any of the node's jobs' threads at once)
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    Ok(Arc::new(move |name: &str, off: u64, len: u64| {
+        let path = store.at(name);
+        let got = rt.block_on(store.call("GET", store.store().get_range(&path, off..off + len)));
+        match got {
+            Ok(b) => Ok(Some(b)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(anyhow::Error::from(e).context(format!("{name} in the archive"))),
+        }
+    }))
+}
+
 /// All that a bucket holds of a cell: what the newest run's state says, and every batch, each once.
 // (the batches are in a `Spill`)
 pub fn read(cfg: &ObjectStoreConfig) -> Result<(State, Vec<(Bytes, u64)>)> {
