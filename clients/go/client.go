@@ -1119,6 +1119,8 @@ type tries struct {
 	last    error
 	// asked as an attempt is about to be sent, its node reached (nil: it is)
 	sends func() bool
+	// told of an attempt that did not settle it (nil: nobody asks)
+	failed func(attempt int, last error)
 }
 
 // told is what is told of an append that `err` settles: a refusal, or an old node's answer, says
@@ -1234,6 +1236,9 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 				}
 			}
 			return err
+		}
+		if t.failed != nil {
+			t.failed(t.attempt, t.last)
 		}
 		for next := false; !next; {
 			if ctx.Err() != nil {
