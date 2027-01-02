@@ -853,7 +853,7 @@ fn label(s: &str) -> String {
 /// What each stream, or class of them, keeps: its newest bytes, and none past its age or the
 /// node's. One that says neither has what the log has, whatever its class does. An extents class
 /// keeps all of it, for ever: its events are each stored as what it adds to those before it, so
-/// no part of a stream is of use without the rest (docs/SIMPLIFICATION.md, E3).
+/// no part of a stream is of use without the rest (docs/ARCHITECTURE.md, "Not built yet").
 fn keeps(cfg: &NodeConfig) -> BTreeMap<String, Option<(u64, Option<u64>)>> {
     let cap = cfg.retention_bytes.unwrap_or(u64::MAX);
     let keep = |s: &StreamConfig| {

@@ -4,7 +4,7 @@ Feature: A node's config holds what the cell serves, and a setting it does not i
   the node refuses, by name and before it serves, a setting that was dropped, one a cell has not
   built yet, one of the leaderless mesh the releases before ran, and one it does not know: each
   says which it is, so the operator is never left to think the node does what it does not.
-  (docs/ARCHITECTURE.md, "Not built yet"; docs/SIMPLIFICATION.md)
+  (docs/ARCHITECTURE.md, "Not built yet")
 
   Scenario Outline: A node whose config sets <field> refuses to start, saying it is <said>
     Given a 1-node cluster with 1 MiB segments
