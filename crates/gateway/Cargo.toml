@@ -14,7 +14,6 @@ leader0-client = { path = "../../clients/rust", default-features = false, featur
 # (the Kafka door, `listen_kafka`: Core's listener with the gateway's tenancy, `kafka`)
 leader0-kafka = { path = "../kafka" }
 leader0-client-agents = { path = "../../clients/rust-agents" }
-leader0-wire-agents = { path = "../wire-agents" }
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"

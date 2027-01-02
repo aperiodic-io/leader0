@@ -30,6 +30,7 @@ pub(super) struct Rig<H> {
 struct Setup {
     format: String,
     extra: serde_json::Value,
+    class: StreamConfig,
     streams: Vec<String>,
     more: std::sync::Arc<dyn Fn(&mut NodeConfig) + Send + Sync>,
 }
@@ -66,9 +67,37 @@ impl Rig<crate::export::Cell> {
         at: Option<&std::path::Path>,
         more: impl Fn(&mut NodeConfig) + Send + Sync + 'static,
     ) -> Rig<crate::export::Cell> {
+        let class = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        Rig::open_with_as(format, extra, class, streams, at, more)
+    }
+
+    /// `open`, the streams of the class `class`.
+    pub(super) fn open_as(
+        format: &str,
+        extra: serde_json::Value,
+        class: StreamConfig,
+        streams: &[&str],
+        at: Option<&std::path::Path>,
+    ) -> Rig<crate::export::Cell> {
+        Rig::open_with_as(format, extra, class, streams, at, |_| {})
+    }
+
+    /// `open_as`, `more` changing the node's config too.
+    pub(super) fn open_with_as(
+        format: &str,
+        extra: serde_json::Value,
+        class: StreamConfig,
+        streams: &[&str],
+        at: Option<&std::path::Path>,
+        more: impl Fn(&mut NodeConfig) + Send + Sync + 'static,
+    ) -> Rig<crate::export::Cell> {
         let setup = Setup {
             format: format.into(),
             extra,
+            class,
             streams: streams.iter().map(|s| s.to_string()).collect(),
             more: std::sync::Arc::new(more),
         };
@@ -79,11 +108,18 @@ impl Rig<crate::export::Cell> {
 
     /// The same node started again from its disk (a restart), its table as it was.
     pub(super) fn reopen(self) -> Rig<crate::export::Cell> {
+        self.restart(serde_json::json!({}))
+    }
+
+    /// The node stopped and started again on its disk and the table, with `extra`'s fields
+    /// set in the export's config over what it had: its exporter knows nothing but what the
+    /// table and the log tell it.
+    pub(super) fn restart(self, extra: serde_json::Value) -> Rig<crate::export::Cell> {
         let Rig {
             _dir,
             _own,
             table,
-            setup,
+            mut setup,
             n,
             to,
             host,
@@ -94,6 +130,11 @@ impl Rig<crate::export::Cell> {
         } = self;
         // (the node and its database are gone before the next is made of the same disk)
         drop((n, to, host, x, asks, rt));
+        setup
+            .extra
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         Rig::build(_dir, _own, table, setup)
     }
 
@@ -107,6 +148,7 @@ impl Rig<crate::export::Cell> {
         let setup = Setup {
             format: self.setup.format.clone(),
             extra: self.setup.extra.clone(),
+            class: self.setup.class.clone(),
             streams: self.setup.streams.clone(),
             more: self.setup.more.clone(),
         };
@@ -132,10 +174,7 @@ impl Rig<crate::export::Cell> {
             .unwrap()
             .extend(setup.extra.as_object().unwrap().clone());
         let export: ExportConfig = serde_json::from_value(x).unwrap();
-        let class = StreamConfig {
-            export: true,
-            ..Default::default()
-        };
+        let class = setup.class.clone();
         let (dir, n, to, conn) = lone_in(dir, Shares::default(), |c| {
             c.export = Some(export.clone());
             c.streams = (setup.streams.iter())
