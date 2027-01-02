@@ -236,7 +236,7 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
     its 128 MiB bound (an earlier change reverted it). With the delay at 0, without a cgroup, its
     peaks were below glibc's in every non-stress scenario (60-62, 50-52, 88-91, 161, 98-99, 47 MiB
     against 70-73, 63-66, 100, 164, 110-131, 49 on a 4-vCPU VM). `leader0-node` now sets 250 ms at
-    its start (`set_purge_delay` in `crates/cluster/src/cli.rs`, which says why: at 0 the page
+    its start (`purge_soon` in `crates/cell/src/bin.rs`, which says why: at 0 the page
     faults cost CPU and write-caching throughput).
     **Transparent huge pages, an open option.** mimalloc is built without them (`no_thp`): on a
     kernel with THP `always`, with them it took "Many streams of one batch" to 130 MiB, over its
@@ -280,7 +280,7 @@ before this change.
 |---|---:|---:|---|---|
 | 20,000 streams of one batch, 5,000 read back in random order, no retention pass | 256 MiB | 128 | (budget held only by a pass) | passed, 58 MiB |
 | An event-time read of a 200 MiB stream | 128 | 96 | **killed** (600 MiB stream, limit 256) | passed, 45 |
-| 8 connections × 12 batches of 8,000 KiB in flight, `inflight_bytes` 32 MiB | 384 | 288; 320 on a cell | **killed** (16 × 64, limit 512) | passed, 207; 277 to 293 on a cell, which takes 64 MiB in hand |
+| 8 connections × 12 batches of 8,000 KiB in flight, `inflight_bytes` 32 MiB | 384 | 288; 320 on a cell | **killed** (16 × 64, limit 512) | passed, 207; 239 to 267 on a cell without a cgroup, which takes 64 MiB in hand (to 338 while a frame's buffer grew by doubling and freed memory was kept for 1 s) |
 | 2 connections × 1,024 feeds of a 100 MiB stream, never read | 384 | 256 | **killed** (limit 512) | passed, 148 |
 | Frames claiming 4 GiB; 100 first frames of 15 MiB; a read of everything; a cursor, a fetch and a position of 100,000 entries | 256 | 160 | 1,486 MiB (the first frames alone) | passed, 109; the position refused |
 | A 4 MiB cap turned over ten times by 4 writers that start 30 times each (240 writer logs), one stream kept through the cap by the cleaner | 256 | 96 | (no count of the index) | passed, 32; 240 writer logs, 102 entries for the segments kept |

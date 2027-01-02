@@ -379,12 +379,35 @@ fn no_huge_pages() {
     unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
 }
 
+// (so that the allocator below is linked, in whatever binary)
+extern crate mimalloc as _;
+
+/// `mi_option_purge_delay` of mimalloc.h, v3.
+const PURGE_DELAY: std::ffi::c_int = 15;
+/// How long (ms) the allocator keeps what was freed before it goes back to the system. By mimalloc's own second a
+/// node holds, over its bounds, all the batches it freed in the last second: as much as it is fast. With
+/// less than this each batch faults its pages in again: at 10 ms that was 14% of an append's CPU.
+/// An operator's `MIMALLOC_PURGE_DELAY` stands: this is only the default.
+const PURGE_MS: std::ffi::c_long = 250;
+
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+}
+
+#[allow(unsafe_code)]
+fn purge_soon() {
+    // SAFETY: sets a number of the allocator that this process links: no pointer.
+    unsafe { mi_option_set_default(PURGE_DELAY, PURGE_MS) };
+}
+
 /// The node's main: what `leader0-node` runs, for another binary to run after it set its edition
 /// (`edition::set`). The process's exit status: 70 where the storage failed, and the node must start
 /// again and recover (AGENTS.md, "Ack means durable"). The global allocator is the binary's own.
 pub fn main() -> ExitCode {
     // (first: a page that the allocator touched before it is huge for good)
     no_huge_pages();
+    purge_soon();
     crate::panics::abort_on_core_panic();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -396,5 +419,25 @@ pub fn main() -> ExitCode {
                 1
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod model {
+    use super::*;
+
+    /// Why: the option is given by its place in mimalloc's list, which another version may move: another option
+    /// would be set, and the node hold a second of what it freed again. Its default says which it is.
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_allocator_gives_back_what_was_freed_after_a_quarter_of_a_second() {
+        unsafe extern "C" {
+            fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+        }
+        // SAFETY: reads a number of the allocator that this process links: no pointer.
+        let delay = || unsafe { mi_option_get(PURGE_DELAY) };
+        assert_eq!(delay(), 1000);
+        purge_soon();
+        assert_eq!(delay(), 250);
     }
 }

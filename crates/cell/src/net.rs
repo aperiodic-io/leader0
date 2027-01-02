@@ -200,6 +200,12 @@ impl Wire {
         Ok(Some(Frame::new(kind, req_id, f)))
     }
 
+    /// Makes room for the whole of a frame of `n` bytes, once. Grown as it comes, its buffer doubles: it ends at
+    /// up to twice the frame, and those it outgrew, as much again, are with the allocator for a while.
+    pub fn room(&mut self, n: usize) {
+        self.input.reserve(n.saturating_sub(self.input.len()));
+    }
+
     pub fn text(&self) -> &[u8] {
         &self.input
     }

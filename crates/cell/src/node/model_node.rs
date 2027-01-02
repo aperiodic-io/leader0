@@ -9587,6 +9587,10 @@ fn a_frame_that_does_not_fit_the_bound_waits_unread_and_is_let_in_in_order() {
         n.waiters.len() == 3
     });
     assert_eq!(n.reserved, 30 << 20);
+    // (each has its frame's room, once: grown by doubling it would copy, and hold, up to twice the frame)
+    for c in n.conns.values().filter(|c| c.reserved > 0) {
+        assert_eq!(c.wire.input.capacity(), 4 + (15 << 20));
+    }
     // (and one that has begun none holds none)
     let idle = n.conns.values().filter(|c| c.reserved == 0 && !c.waiting);
     assert!(idle.clone().all(|c| c.due.is_none()));
