@@ -22,11 +22,17 @@
 //! - `conflict`: a 409 is sent again and is never "already there". Off: the other PUT may give
 //!   up, and no object is there.
 //! - `etag`: only a 200 with an ETag says stored. Off: a front end's 2xx is taken for one.
+//! - `read_back`: a PUT sent again after a busy answer (429, 503 `SlowDown`), which a store may
+//!   give after it stored the object (older MinIO releases), reads the object back before it
+//!   says "already there" (`put_now`'s `ours`). Off: it says so of its own object.
+//! - `unsure`: a read back that fails says the outcome is not known (`put_now`, where `ours`
+//!   is an error). Off: it says "already there", of what may be its own object.
 //!
 //! Not modelled: an overwrite, which is the same however often it is done except for a first
 //! attempt that lands after a later writer's, as with any client that retries it (a delete
-//! too); a PUT over an `ETag`, which follows the create's retry rule. Assumed: what answers
-//! `SlowDown` did nothing.
+//! too); a PUT over an `ETag`, which follows the create's retry rule and read back. A read back
+//! that finds the object's bytes its own takes them for stored, whoever wrote them: the same
+//! bytes are the same object.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -62,6 +68,8 @@ struct State {
     other: Other,
     tries: u8,
     answer: Answer,
+    /// An attempt before was answered busy, and may have stored the object.
+    busy: bool,
 }
 
 struct S3Put {
@@ -69,6 +77,8 @@ struct S3Put {
     slow_down: bool,
     conflict: bool,
     etag: bool,
+    read_back: bool,
+    unsure: bool,
 }
 
 /// `s` after an attempt that is made again while any are left.
@@ -106,8 +116,31 @@ impl S3Put {
                 out.push(self.unknown(stored));
                 // ... or a bare 503
                 out.push(self.busy(stored));
+                // ... or a busy one, sent again
+                out.push(again(State {
+                    busy: true,
+                    ..stored
+                }));
             }
             // 412
+            _ if self.read_back && s.busy => {
+                // read back: its bytes are ours or another's ...
+                out.push(answered(
+                    s,
+                    match s.object {
+                        Object::Ours => Answer::Stored,
+                        _ => Answer::Taken,
+                    },
+                ));
+                // ... or the read fails
+                out.push(answered(
+                    s,
+                    match self.unsure {
+                        true => Answer::Failed,
+                        false => Answer::Taken,
+                    },
+                ));
+            }
             _ => out.push(answered(s, Answer::Taken)),
         }
         // not stored, and the outcome not known to the client
@@ -148,6 +181,7 @@ impl Model for S3Put {
             other: Other::Idle,
             tries: 0,
             answer: Answer::Waiting,
+            busy: false,
         }]
     }
 
@@ -184,12 +218,21 @@ impl Model for S3Put {
     }
 }
 
-fn run(once: bool, slow_down: bool, conflict: bool, etag: bool) -> CheckResult {
+fn run(
+    once: bool,
+    slow_down: bool,
+    conflict: bool,
+    etag: bool,
+    read_back: bool,
+    unsure: bool,
+) -> CheckResult {
     check_safety(&S3Put {
         once,
         slow_down,
         conflict,
         etag,
+        read_back,
+        unsure,
     })
 }
 
@@ -204,18 +247,26 @@ pub fn cases() -> Vec<Case> {
     };
     let theirs = Some("TakenIsTheirs");
     vec![
-        case("s3_put/MC_s3_put", None, || run(true, true, true, true)),
+        case("s3_put/MC_s3_put", None, || {
+            run(true, true, true, true, true, true)
+        }),
         case("s3_put/MC_s3_put_sent_again", theirs, || {
-            run(false, true, true, true)
+            run(false, true, true, true, true, true)
         }),
         case("s3_put/MC_s3_put_bare_503", theirs, || {
-            run(true, false, true, true)
+            run(true, false, true, true, true, true)
         }),
         case("s3_put/MC_s3_put_conflict_taken", theirs, || {
-            run(true, true, false, true)
+            run(true, true, false, true, true, true)
         }),
         case("s3_put/MC_s3_put_any_2xx", Some("AnsweredIsStored"), || {
-            run(true, true, true, false)
+            run(true, true, true, false, true, true)
+        }),
+        case("s3_put/MC_s3_put_busy_after_done", theirs, || {
+            run(true, true, true, true, false, true)
+        }),
+        case("s3_put/MC_s3_put_read_back_fails", theirs, || {
+            run(true, true, true, true, true, false)
         }),
     ]
 }
@@ -231,7 +282,7 @@ mod tests {
             assert_eq!(r.violated, c.expect, "{}", c.name);
             // the design's state graph, pinned: a model's step changed changes it
             if c.name == "s3_put/MC_s3_put" {
-                assert_eq!(r.distinct, 45, "{}", c.name);
+                assert_eq!(r.distinct, 63, "{}", c.name);
             }
         }
     }

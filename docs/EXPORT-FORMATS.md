@@ -103,7 +103,8 @@ above). Build it from source (no release ships it yet), and set
 `export.compact_files` to 0 on the nodes:
 
 It is a second writer of the table, so use it with a table in an object store: a `file://`
-directory has one writer process, and the compactor refuses a `file://` table by name.
+directory has one writer process, and the compactor refuses a `file://` table by name. Where the
+nodes keep a table a scope (`<url>/<scope>`), give it the same url.
 
 ```sh
 cargo build --release -p leader0-export --features export --bin leader0-export-compactor
@@ -116,8 +117,12 @@ epoch the stream is deleted below as a Delta `txn` (`leader0-floor:<stream>`), a
 drops what is under it. `--once` makes one pass and exits, for a cron job. Killed at any moment it
 loses nothing; two of them, or one beside nodes that compact too, waste work and merge no file twice.
 
-- One Delta table of events a process: no Iceberg, and not the agents' tables. In a cluster each
-  table is under the configured `url` (`<url>/_`): give a config whose `url` names it.
+- Delta tables of events only: no Iceberg, and not the agents' tables. Where the nodes keep a
+  table a scope (`<url>/<scope>`, a tenant's id or `_`), the compactor finds each at every pass
+  and merges it; one that does not read is reported and stops no other's. A node stamps a scope's
+  table's metaData (`configuration` `leader0.scope`, the scope's name) when it makes it, and only a
+  directory whose table says its own name is a scope's: a copy of one under another name, and a
+  table made before the stamp, are left alone (a node alone's table, at the url, is merged as it is).
 - It does not know a class's `remote_retention_ms`. It merges only files whose newest events were
   accepted on the same day (UTC), so an expired event may stay up to a day longer than its class
   says. The nodes still remove what expires.

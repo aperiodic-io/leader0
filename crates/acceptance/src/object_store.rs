@@ -209,11 +209,14 @@ pub async fn on_disk(w: &Mesh, i: usize, stream: &str, n: u64) -> usize {
     w.fetch(i, ws, &(0..n).collect::<Vec<_>>()).await.len()
 }
 
-#[when(regex = r"^the S3 stand-in (tears|loses the answer to) the next PUT of a pack$")]
+#[when(
+    regex = r"^the S3 stand-in (tears|loses the answer to|cuts its answer to) the next PUT of a pack$"
+)]
 pub async fn s3_fault(w: &mut Mesh, how: String) {
     // (the stand-in's knob, taken by the next PUT of a pack: `s3-server/src/main.rs`)
     let knob = match &*how {
         "tears" => "tear-next-pack-put",
+        "cuts its answer to" => "cut-next-pack-put",
         _ => "lose-next-pack-put",
     };
     let at = store(w).join(knob);

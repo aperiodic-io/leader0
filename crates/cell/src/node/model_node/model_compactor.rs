@@ -9,6 +9,7 @@
 
 use super::rig::Rig;
 use super::*;
+use crate::export::Cell;
 use leader0_export::export::By;
 use leader0_export::export::File;
 use leader0_export::export::compactor::*;
@@ -29,7 +30,7 @@ fn table_cfg(table: &std::path::Path, compact_files: usize) -> ExportConfig {
 }
 
 /// A node of the streams `r` and `s`, exporting to `table`.
-fn node(table: &std::path::Path) -> Rig<impl Host> {
+fn node(table: &std::path::Path) -> Rig<Cell> {
     let extra = serde_json::json!({
         "compact_files": 0, "compact_grace_ms": 0, "checkpoint_interval": 3,
     });
@@ -66,13 +67,13 @@ fn files_at(rt: &tokio::runtime::Runtime, table: &std::path::Path) -> Vec<String
 }
 
 /// Event `seq` of the log of `stream`'s `epoch`, exported in a file of its own.
-fn export<H: Host>(n: &mut Rig<H>, epoch: u64, seq: u64) {
+fn export(n: &mut Rig<Cell>, epoch: u64, seq: u64) {
     n.export_of("s", epoch, seq);
 }
 
 /// A pass that says the floor and writes no file again (`Exporter::mixed`), as of a node that
 /// stops between the two.
-fn says_the_floor_alone<H: Host>(n: &mut Rig<H>) {
+fn says_the_floor_alone(n: &mut Rig<Cell>) {
     n.x.faults.lock().overtaken = 1;
     n.pass();
     assert_eq!(std::mem::take(&mut n.x.faults.lock().overtaken), 0);

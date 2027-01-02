@@ -49,7 +49,7 @@ Feature: A cell's log is archived off-site, and an empty cell is restored from t
     And an empty cell restored from the archive holds every acknowledged batch once
 
   @core
-  Scenario: A PUT the store tears, and one whose answer it loses, are put again, and the archive holds every batch once
+  Scenario: A PUT the store tears, one whose answer it loses and one whose answer it cuts are put again, and the archive holds every batch once
     Given a 1-node cluster with 1 MiB segments, archived every second to the S3 stand-in
     When a writer appends 100 batches of 4000 bytes with 1 copy
     Then within 30 seconds every node's metrics say the archive holds all it is to archive
@@ -57,6 +57,8 @@ Feature: A cell's log is archived off-site, and an empty cell is restored from t
     And the S3 stand-in tears the next PUT of a pack
     And the writer appends 100 more batches
     And the S3 stand-in loses the answer to the next PUT of a pack
+    And the writer appends 100 more batches
+    And the S3 stand-in cuts its answer to the next PUT of a pack
     And the writer appends 100 more batches
     Then within 30 seconds every node's metrics say the archive holds all it is to archive
     And within 30 seconds the archive holds every acknowledged batch
