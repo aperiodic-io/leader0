@@ -662,3 +662,135 @@ pub async fn freeze_archiver(w: &mut Mesh) {
     signal(w, archiver, "STOP");
     println!("      (node {archiver})");
 }
+
+/// A tiered class (docs/SIMPLIFICATION.md, T): every node keeps its streams `secs` seconds on its disk,
+/// and those of `class` in the archive past that, for `remote` seconds or for good, as an operator
+/// writes it.
+#[given(
+    regex = r#"^the nodes keep their streams (\d+) seconds, and tier those of "([\w/*]+)"(?:, the archive keeping them (\d+) seconds)?$"#
+)]
+pub async fn tiered_class(w: &mut Mesh, secs: u64, class: String, remote: String) {
+    reconfigure(w, |v| {
+        v["retention_ms"] = (secs * 1000).into();
+        v["retention_interval_ms"] = 250.into();
+        let mut c = serde_json::json!({ "tier": true });
+        if let Ok(r) = remote.parse::<u64>() {
+            c["remote_retention_ms"] = (r * 1000).into();
+        }
+        v["streams"][&class] = c;
+    })
+    .await;
+    start_all(w).await;
+}
+
+#[when(regex = r"^the cell is lost, and restored empty from the archive$")]
+pub async fn lost_and_restored(w: &mut Mesh) {
+    let lost = lose_the_cell(w).await;
+    let out = restore_cell(w, &lost);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("restored "),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The archive's packs of tiered streams (`{scope}.t{n}`: no run's state names them), each with the
+/// streams it holds chunks of.
+fn tiered_packs(w: &Mesh) -> Vec<(PathBuf, BTreeSet<String>)> {
+    let mut out = vec![];
+    for line in std::fs::read_dir(store(w)).into_iter().flatten().flatten() {
+        for o in std::fs::read_dir(line.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = o.file_name().to_string_lossy().to_string();
+            let tiered = name
+                .rsplit_once('.')
+                .is_some_and(|(_, n)| n.starts_with('t'));
+            if !tiered {
+                continue;
+            }
+            let Ok(b) = std::fs::read(o.path()) else {
+                continue;
+            };
+            let index = leader0_export::archive::pack_index(&b, b.len() as u64).unwrap();
+            let streams = index.into_iter().map(|(log, _)| log.stream).collect();
+            out.push((o.path(), streams));
+        }
+    }
+    out
+}
+
+#[then(regex = r#"^within (\d+) seconds the archive holds no pack of stream "([\w/-]+)"$"#)]
+pub async fn no_pack_of(w: &mut Mesh, secs: u64, stream: String) {
+    let began = Instant::now();
+    loop {
+        let packs = tiered_packs(w);
+        let left = packs.iter().filter(|p| p.1.contains(&stream)).count();
+        if left == 0 {
+            // (the other tiered streams' are there still)
+            assert!(!packs.is_empty(), "no tiered stream's pack at all");
+            return;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(secs),
+            "{left} packs of {stream:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+#[then(regex = r#"^the archive holds stream "([\w/-]+)" in packs of its own$"#)]
+pub async fn own_packs(w: &mut Mesh, stream: String) {
+    let packs = tiered_packs(w);
+    let of: Vec<_> = packs.iter().filter(|p| p.1.contains(&stream)).collect();
+    assert!(!of.is_empty(), "no pack of {stream:?}");
+    for (p, streams) in of {
+        assert_eq!(streams.len(), 1, "{}: {streams:?}", p.display());
+    }
+}
+
+#[then(
+    regex = r#"^within (\d+) seconds a cursor reads every batch of stream "([\w/-]+)" from every node$"#
+)]
+pub async fn cursor_reads_all_within(w: &mut Mesh, secs: u64, stream: String) {
+    let ws = w.writers.iter().find(|x| x.stream == stream).unwrap();
+    let want: Vec<u64> = (0..ws.acked).collect();
+    for i in up(w) {
+        let began = Instant::now();
+        loop {
+            let seqs = crate::cursor_seqs(w, i, &stream).await;
+            if seqs == want {
+                break;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(secs),
+                "node {i}: {seqs:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+/// A deleted stream: a cursor from its start reads nothing, or the stream is not there.
+#[then(regex = r#"^a cursor reads no batch of stream "([\w/-]+)" from node (\d+)$"#)]
+pub async fn cursor_reads_none(w: &mut Mesh, stream: String, i: usize) {
+    let req = Control::ReadCursor {
+        stream: stream.clone(),
+        cursor: vec![],
+        max_bytes: 1 << 20,
+        times: false,
+    };
+    let body = Bytes::from(serde_json::to_vec(&req).unwrap());
+    match w.client().call(i, Kind::Control, body).await {
+        Err(e) => println!("      ({e:#})"),
+        Ok(f) => assert!(
+            f.kind != Kind::Batches || f.body.is_empty(),
+            "{:?}: {} bytes",
+            f.kind,
+            f.body.len()
+        ),
+    }
+}
