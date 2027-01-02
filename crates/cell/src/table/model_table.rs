@@ -266,7 +266,7 @@ impl Ref {
 
     /// The batches readers see: all after the newest that is past its age, or has as many bytes
     /// after it as the stream had at any time since it was written. One that is of an owner's
-    /// newest checkpoint on is neither, if it always was in a class since.
+    /// newest checkpoint on is neither.
     fn seen(&self) -> Vec<&Held> {
         let mut newer = 0;
         let mut out = vec![];
@@ -282,9 +282,7 @@ impl Ref {
                 (Some(k), false) => k.most >> d.3,
             };
             let most = since.iter().map(most).min().unwrap_or(u64::MAX);
-            let pinned = self.ckpt.is_some_and(|c| h.first >= c)
-                && !since.is_empty()
-                && since.iter().all(|d| d.2.is_some());
+            let pinned = self.ckpt.is_some_and(|c| h.first >= c) && !since.is_empty();
             let safe = h.seen >= oldest && self.safe(h.seen);
             if !pinned && !safe && (newer >= most || h.ms < self.age_floor()) {
                 break;
@@ -1408,6 +1406,42 @@ fn an_owner_s_newest_checkpoint_is_past_no_age() {
     assert_eq!(has, [false, true, true]);
 }
 
+/// Why: an owner's newest checkpoint is kept whether or not its class sets a limit of its own: an
+/// owner that started again from nothing, though a checkpoint was written, would do its work twice
+/// and be told nothing. What the log's cap took of it is kept in the file of what was taken.
+#[test]
+fn an_owner_s_newest_checkpoint_is_kept_under_a_class_with_no_limit_too() {
+    let mut t = Table::new(1);
+    let put = |t: &mut Table, idx, kind, body: &[u8]| {
+        let mut b = 5u64.to_le_bytes().to_vec();
+        op::put(&mut b, kind, 1, 1, &[body]);
+        let o = op::op_at(&b, GROUP_HEAD).unwrap();
+        t.apply((idx, 5), &b, &o, idx, &mut |_, _| {})
+    };
+    put(
+        &mut t,
+        1,
+        Kind::Claim,
+        &[&1u64.to_le_bytes()[..], b"o"].concat(),
+    );
+    for n in 0..3u64 {
+        let head = [&u64::MAX.to_le_bytes()[..], &[(n == 1) as u8]].concat();
+        let own = [&head[..], &batch("o", OWNER, 1, n, 1, 0)].concat();
+        assert_eq!(put(&mut t, n + 2, Kind::Own, &own), Done::Stored(n));
+    }
+    // the log's cap took all three entries, and "o" has no limit of its own in the drop
+    let l = Limits {
+        halved: 0,
+        most: [("o".to_string(), None)].into(),
+        taken: None,
+        logs: None,
+    };
+    t.left.drop(10, 5, l);
+    let sees = t.sees(t.get("o").unwrap());
+    let has: Vec<_> = t.fill.recs.iter().map(|r| sees.has(r.born())).collect();
+    assert_eq!(has, [false, true, true]);
+}
+
 /// Why: a log that has shown nothing, as retention took what waited in it, is nothing for a reader:
 /// its stream is not in a list, whatever a limit leaves room for.
 #[test]
@@ -1493,7 +1527,6 @@ fn a_batch_at_the_last_entry_the_limits_took_from_is_held_to_them() {
             from: 0,
             past: 3,
             within: 3,
-            pins: false,
         }],
         back: vec![],
     };
@@ -2001,4 +2034,93 @@ fn a_refused_append_that_says_whole_does_not_make_its_stream_so() {
         "{done:?}"
     );
     assert!(!t.get("x/s").is_some_and(|s| s.whole));
+}
+
+/// Why: whether a stream is tiered is a fact of the stream, said by the append that opens it, so that a
+/// node whose config says otherwise, leading or not, ends no stream's history (docs/SIMPLIFICATION.md, T:
+/// `CellTier`'s tiered stream). A later append says nothing of it, whichever way; a delete empties the
+/// stream, and the append after it opens it again as it says. A snapshot's row keeps it.
+#[derive(Clone, Debug)]
+enum Tier {
+    Append { tier: bool },
+    Delete,
+    Snapshot,
+}
+
+fn tier_step() -> impl Strategy<Value = Tier> {
+    prop_oneof![
+        5 => any::<bool>().prop_map(|tier| Tier::Append { tier }),
+        1 => Just(Tier::Delete),
+        1 => Just(Tier::Snapshot),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn a_stream_is_tiered_as_the_append_that_opens_it_says_and_nothing_after_it(
+        steps in prop::collection::vec(tier_step(), 1..30),
+    ) {
+        let mut t = Table::new(1);
+        let (mut first, mut epoch, mut tier) = (0u64, 1u64, None::<bool>);
+        for (i, step) in steps.into_iter().enumerate() {
+            let idx = i as u64 + 1;
+            let mut b = (100_000 + idx * 10).to_le_bytes().to_vec();
+            match step {
+                Tier::Append { tier: says } => {
+                    let a = batch("x/s", "w", epoch, first, 1, 0);
+                    op::put_opening(&mut b, Kind::Append, (false, says), 0, idx, &[&a]);
+                    first += 1;
+                    tier.get_or_insert(says);
+                }
+                Tier::Delete => {
+                    let body = [&u64::MAX.to_le_bytes()[..], b"x/s"].concat();
+                    op::put(&mut b, Kind::Delete, 0, idx, &[&body]);
+                    // (the writer's epoch is deleted: it writes again under the next)
+                    (tier, epoch, first) = (None, epoch + 1, 0);
+                }
+                Tier::Snapshot => {
+                    if let Some(s) = t.get("x/s") {
+                        let mut row = vec![];
+                        crate::seg::put_row(&mut row, s);
+                        let back = crate::seg::get_row(&row, u32::MAX).unwrap();
+                        prop_assert_eq!(back.tier, s.tier);
+                    }
+                    continue;
+                }
+            }
+            crate::seg::apply(&mut t, idx, &b.into(), &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+            let got = t.get("x/s").filter(|s| !s.logs.is_empty()).map(|s| s.tier);
+            prop_assert_eq!(got, tier, "after entry {}", idx);
+        }
+    }
+}
+
+/// Why: retention may let every writer log of a stream go (`Stream::crowded`, which sets `forgot`) while the
+/// stream is not deleted: it holds its history still, in the archive too. An append after that opens nothing,
+/// whatever it says: a node whose class says otherwise is not to end, or begin, the stream's tiering
+/// (`Stream::tier`). A delete is what opens it again.
+#[test]
+fn a_stream_whose_logs_went_keeps_whether_it_is_tiered() {
+    for tier in [true, false] {
+        let mut t = Table::new(1);
+        let put = |t: &mut Table, idx: u64, writer: &str, says: bool| {
+            let mut b = (100_000 + idx * 10).to_le_bytes().to_vec();
+            let a = batch("x/s", writer, 1, 0, 1, 0);
+            op::put_opening(&mut b, Kind::Append, (false, says), 0, idx, &[&a]);
+            let mut got = None;
+            crate::seg::apply(t, idx, &b.into(), &mut |_, _| {}, |_, _, _, d| {
+                got = Some(d)
+            })
+            .unwrap();
+            got.unwrap()
+        };
+        assert!(matches!(put(&mut t, 1, "w", tier), Done::Stored(_)));
+        // (as `Stream::crowded` leaves it: every log gone, and some forgotten)
+        let at = t.row("x/s");
+        let s = &mut t.streams[at as usize];
+        (s.logs, s.forgot) = (Logs::default(), true);
+        let got = put(&mut t, 2, "v", !tier);
+        assert!(matches!(got, Done::Stored(_)), "{got:?}");
+        assert_eq!(t.get("x/s").unwrap().tier, tier);
+    }
 }

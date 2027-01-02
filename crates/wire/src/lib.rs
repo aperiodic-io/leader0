@@ -38,6 +38,7 @@ mod clock;
 pub mod codec;
 pub mod control;
 pub mod cursor;
+pub mod extents;
 /// Forks of owned streams: the fork event, a refusal, how a fork asked again goes on (a cell's
 /// `serve::fork`, and the agents' node's).
 pub mod fork;

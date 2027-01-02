@@ -7,7 +7,7 @@ acceptance behaviours against real nodes.
 | File | What | Each client |
 |---|---|---|
 | [`../fixtures/`](../fixtures/README.md) | the golden corpus: every format with what it reads as | decodes every entry byte for byte, and writes today's formats byte for byte |
-| [`damaged.json`](damaged.json) | 97 damaged batches, Batches and TimedBatches bodies, frame headers, acks and owner frames (a checksum written again over the damage where it would only fail the checksum) | refuses every entry with its `Protocol` error, nothing else (rule R14) |
+| [`damaged.json`](damaged.json) | 98 damaged batches, Batches and TimedBatches bodies, frame headers, acks and owner frames (a checksum written again over the damage where it would only fail the checksum) | refuses every entry with its `Protocol` error, nothing else (rule R14) |
 | [`scenarios.json`](scenarios.json) | the acceptance behaviours, by id (`C01`..), each with the rules it holds | runs a test of each id against real `leader0-node` processes, its title starting with the id, or skips it by name with why |
 | [`follow.json`](follow.json) | the asks of one home (rule R21), step by step, with where its appends go; its `what` says how to read a step. And `late`: since when a home's appends wait, none stored by the home (`late_what`). And `first`: whether a home stays when an answer that names a leader lists another node first (`first_what`) | takes each step: Rust in `crates/wire/src/client/follow.rs`, Go in `follow_test.go`, TypeScript in `follow.test.ts`, Python in `test_follow.py` |
 
@@ -19,5 +19,5 @@ reused: one changed in substance takes a new id.
 |---|---|---|---|
 | TypeScript | `tests/fixtures.test.ts` | `tests/fixtures.test.ts` | `tests/acceptance.test.ts` (each id, and a test that none is missing) |
 | Python | `tests/test_wire.py` | `tests/test_conformance.py` | `tests/test_acceptance.py` (each id, and a test that none is missing) |
-| Go | `wire_test.go` | not yet (G11) | not yet (G11) |
-| Rust | `crates/wire/tests/fixtures.rs` | not yet (G11) | not yet (G11) |
+| Go | `wire_test.go` | `conformance_test.go` | `conformance_test.go` (each id covered by a named test, or skipped by name) |
+| Rust | `crates/wire/tests/fixtures.rs` | `clients/rust/src/lib.rs` `props_conformance` | `props_conformance` (each id covered by a named test, or skipped by name) |

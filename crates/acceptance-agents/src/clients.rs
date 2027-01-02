@@ -1,0 +1,872 @@
+//! features/clients.feature: the tenant's clients (the TypeScript SDK, the Python SDK and the
+//! `leader0` command) as a tenant runs them, against the service's gateway. Each SDK is run
+//! from a shell by a small program with the CLI's arguments (`clients/*/tests/gateway/drive.*`). A
+//! machine without `node` or `python3` fails these steps: it does not skip them. The SDKs'
+//! codec is built beside them first: `clients/codec/build.sh`.
+use super::*;
+
+pub(crate) const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const CLIENTS: [&str; 3] = ["the TypeScript SDK", "the Python SDK", "the CLI"];
+
+/// Where the gateway's binaries are: `leader0` is built beside the gateway's.
+pub(crate) fn bin_dir() -> PathBuf {
+    let leader0 = gateway_bin().with_file_name("leader0");
+    assert!(leader0.exists(), "{leader0:?} is not built: cargo build");
+    leader0.parent().unwrap().to_path_buf()
+}
+
+/// The tenant's environment: the service, its key, and `leader0` on the path.
+fn tenant_env(w: &Mesh, c: &mut Command, key: &str) {
+    let path = std::env::var("PATH").unwrap_or_default();
+    c.env(
+        "LEADER0_URL",
+        format!("http://127.0.0.1:{}", w.http_port.unwrap()),
+    )
+    .env("LEADER0_KEY", &w.keys[key])
+    .env("PATH", format!("{}:{path}", bin_dir().display()));
+}
+
+/// `client` asked to do `args` (the CLI's own arguments) with `key`.
+pub(crate) fn client(w: &Mesh, client: &str, key: &str, args: &[&str]) -> Command {
+    let mut c = match client {
+        "the CLI" => Command::new("leader0"),
+        "the TypeScript SDK" => {
+            let mut c = Command::new("node");
+            c.arg(format!("{REPO}/clients/typescript/tests/gateway/drive.mjs"));
+            c
+        }
+        "the Python SDK" => {
+            let mut c = Command::new("python3");
+            c.arg(format!("{REPO}/clients/python/tests/gateway/drive.py"))
+                .env("PYTHONPATH", format!("{REPO}/clients/python/src"));
+            c
+        }
+        other => panic!("not a client: {other}"),
+    };
+    tenant_env(w, &mut c, key);
+    c.args(args);
+    c
+}
+
+/// `tests/acceptance/<dir>`, its packages installed once a run as its lockfile pins them (none that
+/// is optional: the Claude Agent SDK's are Claude Code itself, 200 MB, which no test runs).
+pub(crate) fn npm_ci(dir: &'static str) -> String {
+    static INSTALLED: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(vec![]);
+    let at = format!("{}/tests/acceptance/{dir}", env!("CARGO_MANIFEST_DIR"));
+    let mut installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
+    if !installed.contains(&dir) {
+        let mut c = Command::new("npm");
+        c.args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+            .current_dir(&at);
+        // (LangGraph's suite is run by vitest, whose bundler is one)
+        if dir != "langgraph" {
+            c.arg("--omit=optional");
+        }
+        let (ok, out, err) = ran(c);
+        assert!(ok, "{out}{err}");
+        installed.push(dir);
+    }
+    at
+}
+
+/// Runs it to its end: whether it succeeded, and what it printed and said.
+pub(crate) fn ran(mut c: Command) -> (bool, String, String) {
+    let program = c.get_program().to_string_lossy().to_string();
+    let out = c
+        .output()
+        .unwrap_or_else(|e| panic!("{program} does not run (is it installed?): {e}"));
+    let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+    (out.status.success(), text(&out.stdout), text(&out.stderr))
+}
+
+/// The events' bodies in what a client printed: the CLI prints the door's pages, an SDK's
+/// program an event a line as a JSON string.
+fn bodies(out: &str) -> Vec<Vec<u8>> {
+    let of = |line: &str| match serde_json::from_str(line) {
+        Ok(serde_json::Value::String(body)) => vec![body.into_bytes()],
+        Ok(page) => page_bodies(&page),
+        Err(e) => panic!("{e}: {line}"),
+    };
+    out.lines().flat_map(of).collect()
+}
+
+/// Until the gateway takes the key (a node takes one once it has confirmed its copy of the
+/// control plane, and a gateway just started asks the nodes): seconds.
+async fn key_taken(w: &Mesh, key: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ran(client(w, "the CLI", key, &["ls"])).0 {
+        assert!(
+            Instant::now() < deadline,
+            "the gateway does not take key {key}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// `who` appends requests `range` of the scenario's session, each from a file.
+fn append(w: &Mesh, who: &str, key: &str, stream: &str, range: std::ops::Range<usize>) {
+    let file = w.root().join("request.json");
+    for i in range {
+        std::fs::write(&file, &w.session[i]).unwrap();
+        let args = ["append", stream, file.to_str().unwrap()];
+        let (ok, out, err) = ran(client(w, who, key, &args));
+        assert!(ok && out.contains("\"seq\""), "request {i}: {out}{err}");
+    }
+}
+
+#[when(
+    regex = r#"^(the TypeScript SDK|the Python SDK|the CLI) appends a session of (\d+) requests to stream "([\w/-]+)" with key "(\w+)"$"#
+)]
+async fn appends(w: &mut Mesh, who: String, calls: usize, stream: String, key: String) {
+    key_taken(w, &key).await;
+    w.session = text_session(calls);
+    append(w, &who, &key, &stream, 0..calls);
+}
+
+#[when(
+    regex = r#"^(the TypeScript SDK|the Python SDK) encodes a session of (\d+) requests to stream "([\w/-]+)" with key "(\w+)", sending each twice$"#
+)]
+async fn encodes(w: &mut Mesh, who: String, calls: usize, stream: String, key: String) {
+    key_taken(w, &key).await;
+    w.session = text_session(calls);
+    let files: Vec<String> = (w.session.iter().enumerate())
+        .map(|(i, body)| {
+            let f = w.root().join(format!("request-{i}.json"));
+            std::fs::write(&f, body).unwrap();
+            f.display().to_string()
+        })
+        .collect();
+    let mut args = vec!["encode", stream.as_str()];
+    args.extend(files.iter().map(String::as_str));
+    let (ok, out, err) = ran(client(w, &who, &key, &args));
+    assert!(ok, "{out}{err}");
+    // each request is where the first writer was told, and the second writer told the same
+    let at: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(at.len(), 2 * calls, "{out}");
+    assert_eq!(
+        at[..calls],
+        at[calls..],
+        "a retry is told where the first was stored"
+    );
+}
+
+#[when(
+    regex = r#"^the CLI appends the (first|last) (\d+) of a session of (\d+) requests to stream "([\w/-]+)" with key "(\w+)"$"#
+)]
+async fn appends_part(
+    w: &mut Mesh,
+    which: String,
+    n: usize,
+    of: usize,
+    stream: String,
+    key: String,
+) {
+    key_taken(w, &key).await;
+    w.session = text_session(of);
+    let range = if which == "first" { 0..n } else { of - n..of };
+    append(w, "the CLI", &key, &stream, range);
+}
+
+#[then(
+    regex = r#"^(the TypeScript SDK|the Python SDK|the CLI) reads the session's requests from stream "([\w/-]+)" with key "(\w+)", each whole$"#
+)]
+async fn reads(w: &mut Mesh, who: String, stream: String, key: String) {
+    let (ok, out, err) = ran(client(w, &who, &key, &["read", &stream]));
+    assert!(ok, "{err}");
+    let got = bodies(&out);
+    assert_eq!(got.len(), w.session.len(), "{err}");
+    assert!(got == w.session, "not the requests sent");
+}
+
+#[then(
+    regex = r#"^the TypeScript SDK, the Python SDK and the CLI each list the tenant's (\d+) streams with key "(\w+)"$"#
+)]
+async fn lists(w: &mut Mesh, streams: usize, key: String) {
+    let (_, want, _) = ran(client(w, "the CLI", &key, &["ls"]));
+    assert_eq!(want.lines().count(), streams, "{want}");
+    for who in CLIENTS {
+        let (ok, out, err) = ran(client(w, who, &key, &["ls"]));
+        assert!(ok && out == want, "{who}: {out}{err}");
+    }
+}
+
+#[when(
+    regex = r#"^the TypeScript SDK, the Python SDK and the CLI each tail stream "([\w/-]+)" with key "(\w+)"$"#
+)]
+async fn tails(w: &mut Mesh, stream: String, key: String) {
+    key_taken(w, &key).await;
+    for (i, who) in CLIENTS.into_iter().enumerate() {
+        let out = w.root().join(format!("tail-{i}.out"));
+        let file = |p: &Path| std::fs::File::create(p).unwrap();
+        let mut c = client(w, who, &key, &["tail", &stream]);
+        c.stdout(file(&out))
+            .stderr(file(&out.with_extension("err")));
+        let child = c
+            .spawn()
+            .unwrap_or_else(|e| panic!("{who} does not run: {e}"));
+        w.ext
+            .get::<ClientTails>()
+            .0
+            .push((who.to_string(), child, out));
+    }
+}
+
+#[then(regex = r"^each tail has given the session's first (\d+) requests, each once and in order$")]
+async fn tails_gave(w: &mut Mesh, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for (who, _, out) in &w.ext.get::<ClientTails>().0 {
+        // (a line is read once it is whole: a tail prints while this reads)
+        let whole = || {
+            let said = std::fs::read_to_string(out).unwrap();
+            said[..said.rfind('\n').map_or(0, |end| end + 1)].to_string()
+        };
+        while bodies(&whole()).len() < n && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // (one that would give a request twice has had time to)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let got = bodies(&whole());
+        let err = std::fs::read_to_string(out.with_extension("err")).unwrap();
+        assert_eq!(got.len(), n, "{who}: {err}");
+        assert!(
+            got == w.session[..n],
+            "{who}: not the requests sent, in order"
+        );
+    }
+}
+
+/// Each client appends a request of its own, and the CLI reads it back: where the client was
+/// told it is stored (an epoch is nanoseconds since 1970, past what a float holds exactly)
+/// is where it is.
+#[then(
+    regex = r#"^a request each client appends to stream "([\w/-]+)" with key "(\w+)" is read by the CLI at the writer, epoch and sequence that client was told$"#
+)]
+async fn appends_told(w: &mut Mesh, stream: String, key: String) {
+    key_taken(w, &key).await;
+    let file = w.root().join("request.json");
+    let mut told = vec![];
+    for who in CLIENTS {
+        std::fs::write(&file, format!("{{\"from\":\"{who}\"}}")).unwrap();
+        let (ok, out, err) = ran(client(
+            w,
+            who,
+            &key,
+            &["append", &stream, file.to_str().unwrap()],
+        ));
+        assert!(ok, "{who}: {out}{err}");
+        let at: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        told.push((who, at));
+    }
+    let (ok, out, err) = ran(client(w, "the CLI", &key, &["read", &stream]));
+    assert!(ok, "{err}");
+    let events: Vec<serde_json::Value> = (out.lines())
+        .flat_map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["events"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    for (who, at) in told {
+        let body = format!("{{\"from\":\"{who}\"}}");
+        let read = events
+            .iter()
+            .find(|e| e["text"] == body.as_str())
+            .expect("read back");
+        let place =
+            |v: &serde_json::Value| (v["writer"].clone(), v["epoch"].as_u64(), v["seq"].as_u64());
+        assert!(place(read).1.is_some_and(|e| e > 1 << 53), "{read}");
+        assert_eq!(
+            place(&at),
+            place(read),
+            "{who} was told another place than it is read at"
+        );
+    }
+}
+
+/// The fenced blocks of a Markdown page: what follows the fence's backticks, and the text.
+pub(crate) fn blocks(page: &str) -> Vec<(String, String)> {
+    let (mut out, mut open) = (vec![], None::<(String, String)>);
+    for line in page.lines() {
+        match (line.strip_prefix("```"), &mut open) {
+            (Some(_), Some(_)) => out.extend(open.take()),
+            (Some(info), None) => open = Some((info.trim().to_string(), String::new())),
+            (None, Some((_, text))) => *text += &format!("{line}\n"),
+            (None, None) => {}
+        }
+    }
+    out
+}
+
+/// The TypeScript SDK as `npm install` leaves it in `dir`.
+pub(crate) fn npm_link(dir: &Path) {
+    let at = dir.join("node_modules/@aperiodic-io");
+    std::fs::create_dir_all(&at).unwrap();
+    let sdk = format!("{REPO}/clients/typescript");
+    std::os::unix::fs::symlink(sdk, at.join("leader0-client")).unwrap();
+}
+
+/// A file under the scenario's root that keeps what an owned-stream step learnt for the next:
+/// a client's claim's epoch, or a stream's events acknowledged.
+fn kept(w: &Mesh, what: &str) -> PathBuf {
+    w.root()
+        .join(format!("owned-{}", what.replace(['/', ' '], "-")))
+}
+
+#[when(
+    regex = r#"^(the TypeScript SDK|the Python SDK) claims stream "([\w/-]+)" with key "(\w+)" and appends (\d+) (encoded )?requests?$"#
+)]
+async fn claims(w: &mut Mesh, who: String, stream: String, key: String, n: usize, encoded: String) {
+    key_taken(w, &key).await;
+    let files: Vec<String> = (0..n)
+        .map(|i| {
+            let f = w.root().join(format!("owned-request-{i}.json"));
+            std::fs::write(&f, format!("{{\"by\":\"{who}\",\"call\":{i}}}")).unwrap();
+            f.display().to_string()
+        })
+        .collect();
+    let op = if encoded.is_empty() {
+        "claim"
+    } else {
+        "claim-encoded"
+    };
+    let mut args = vec![op, stream.as_str()];
+    args.extend(files.iter().map(String::as_str));
+    let (ok, out, err) = ran(client(w, &who, &key, &args));
+    assert!(ok, "{out}{err}");
+    let said: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // the claim holds every event acknowledged before it, and its events take the next numbers
+    let acked: u64 = std::fs::read_to_string(kept(w, &stream)).map_or(0, |s| s.parse().unwrap());
+    assert_eq!(said[0]["next_seq"].as_u64(), Some(acked), "{out}");
+    let epoch = said[0]["epoch"]
+        .as_str()
+        .expect("an epoch as its digits")
+        .to_string();
+    for (i, at) in said[1..].iter().enumerate() {
+        assert_eq!(at["seq"].as_u64(), Some(acked + i as u64), "{out}");
+        assert_eq!(at["epoch"].as_str(), Some(epoch.as_str()), "{out}");
+    }
+    assert_eq!(said.len(), n + 1, "{out}");
+    std::fs::write(kept(w, &stream), (acked + n as u64).to_string()).unwrap();
+    std::fs::write(kept(w, &who), epoch).unwrap();
+}
+
+#[then(
+    regex = r#"^(the TypeScript SDK|the Python SDK)'s claim of stream "([\w/-]+)" is refused an append with key "(\w+)", as (fenced by (the TypeScript SDK|the Python SDK)'s claim|one to claim again)$"#
+)]
+async fn owned_refused(
+    w: &mut Mesh,
+    who: String,
+    stream: String,
+    key: String,
+    why: String,
+    newer: String,
+) {
+    let epoch = std::fs::read_to_string(kept(w, &who)).unwrap();
+    let file = w.root().join("owned-late.json");
+    std::fs::write(&file, "late").unwrap();
+    let args = [
+        "owned",
+        stream.as_str(),
+        epoch.as_str(),
+        file.to_str().unwrap(),
+    ];
+    let (ok, out, err) = ran(client(w, &who, &key, &args));
+    assert!(!ok, "{out}{err}");
+    let want = match newer.is_empty() {
+        true => "error: Reclaim 409".to_string(),
+        false => format!(
+            "error: Fenced 409 {}",
+            std::fs::read_to_string(kept(w, &newer)).unwrap()
+        ),
+    };
+    assert_eq!(err.trim(), want, "{why}: {out}");
+}
+
+/// The chat's answer `produce.mjs` streams, `c0 c1 c2 ...`, from its first `n` chunks.
+fn chat_answer(n: usize) -> String {
+    (0..n).map(|i| format!("c{i} ")).collect()
+}
+
+#[when(
+    regex = r#"^the TypeScript SDK streams chat "(\w+)" through resumable-stream with key "(\w+)", and its process is killed after (\d+) chunks$"#
+)]
+async fn chat_killed(w: &mut Mesh, chat: String, key: String, n: usize) {
+    let mut c = Command::new("node");
+    c.arg(format!(
+        "{REPO}/clients/typescript/tests/gateway/produce.mjs"
+    ))
+    .arg(&chat)
+    .stdout(Stdio::null());
+    tenant_env(w, &mut c, &key);
+    let mut producer = c.spawn().expect("node");
+    // its stream holds a first event and then one a chunk (read as the tenant does)
+    let path = format!("/v1/streams/acme/chat/{chat}/events?max_bytes=1000000");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (_, said) = curl(w, &key, &[], &path);
+        let page: serde_json::Value = serde_json::from_str(&said).unwrap_or_default();
+        if page["events"].as_array().is_some_and(|e| e.len() > n) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{n} chunks not streamed: {said}");
+        assert!(producer.try_wait().unwrap().is_none(), "the producer ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    producer.kill().unwrap();
+    producer.wait().unwrap();
+}
+
+#[then(
+    regex = r#"^another process resumes chat "(\w+)" with key "(\w+)" from character (\d+), and once a third stops it has every chunk streamed, in order, past (\d+)$"#
+)]
+async fn chat_resumed(w: &mut Mesh, chat: String, key: String, skip: usize, n: usize) {
+    use std::io::BufRead;
+    let skip_s = skip.to_string();
+    let mut resume = client(w, "the TypeScript SDK", &key, &["resume", &chat, &skip_s]);
+    let mut reader = resume.stdout(Stdio::piped()).spawn().expect("node");
+    let mut out = std::io::BufReader::new(reader.stdout.take().unwrap()).lines();
+    // (stopped only once it reads: a stop before would leave it nothing to resume)
+    let first = tokio::task::block_in_place(|| out.next()).unwrap().unwrap();
+    assert_eq!(first, "resumed");
+    let (ok, _, said) = ran(client(w, "the TypeScript SDK", &key, &["stop", &chat]));
+    assert!(ok, "{said}");
+    let text = tokio::task::block_in_place(|| out.next()).unwrap().unwrap();
+    assert!(reader.wait().unwrap().success());
+    let text: String = serde_json::from_str(&text).unwrap();
+    // the producer's chunks, each once and in order, at least `n` of them, less `skip` characters
+    let chunks = (text.len() + skip) / 3;
+    let all = chat_answer(chunks + 2);
+    let whole = (0..chunks + 2)
+        .map(chat_answer)
+        .find(|a| a.len() == text.len() + skip);
+    let whole = whole.unwrap_or_else(|| panic!("not the producer's chunks: {text:?} ({all:?})"));
+    assert_eq!(&whole[skip..], text);
+    assert!(whole.split(' ').count() > n, "{whole:?}");
+}
+
+#[then(regex = r#"^the TypeScript SDK says chat "(\w+)" has ended, with key "(\w+)"$"#)]
+async fn chat_ended(w: &mut Mesh, chat: String, key: String) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (ok, out, said) = ran(client(w, "the TypeScript SDK", &key, &["has", &chat]));
+        assert!(ok, "{said}");
+        if out.trim() == "\"DONE\"" {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{out}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A replica of an agent (`drive.* journal`): its process, killed with the scenario, its
+/// standard input and output, and what it printed: its claim's epoch, then each step's line.
+pub struct Replica {
+    child: Child,
+    input: std::process::ChildStdin,
+    output: std::io::BufReader<std::process::ChildStdout>,
+    epoch: String,
+    said: Vec<serde_json::Value>,
+}
+
+impl Drop for Replica {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Replica {
+    /// Its next line of output, as JSON.
+    fn line(&mut self) -> serde_json::Value {
+        use std::io::BufRead;
+        let mut line = String::new();
+        self.output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    }
+
+    /// Runs step `id`: what it printed for it.
+    fn step(&mut self, id: &str) -> serde_json::Value {
+        use std::io::Write;
+        writeln!(self.input, "{id}").unwrap();
+        let said = self.line();
+        self.said.push(said.clone());
+        said
+    }
+}
+
+/// The steps a step names: `"a"`, `"a" and "b"`, `"a", "b" and "c"`.
+fn named(steps: &str) -> Vec<String> {
+    steps
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(String::from)
+        .collect()
+}
+
+/// The tools the scenario's replicas ran, a `<replica> <step>` a line.
+fn effects(w: &Mesh) -> Vec<String> {
+    let file = w.root().join("effects");
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    text.lines().map(String::from).collect()
+}
+
+#[when(
+    regex = r#"^replica "(\w+)" of (?:an|the) agent, by (the TypeScript SDK|the Python SDK), takes session "([\w/-]+)" with key "(\w+)" and runs steps ((?:"[\w-]+"(?:, | and )?)+)$"#
+)]
+async fn replica_runs(
+    w: &mut Mesh,
+    name: String,
+    who: String,
+    session: String,
+    key: String,
+    steps: String,
+) {
+    key_taken(w, &key).await;
+    let mut c = client(w, &who, &key, &["journal", &session]);
+    c.env("LEADER0_REPLICA", &name)
+        .env("LEADER0_EFFECTS", w.root().join("effects"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = c.spawn().expect("the replica runs");
+    let (input, output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let mut r = Replica {
+        child,
+        input,
+        output: std::io::BufReader::new(output),
+        epoch: String::new(),
+        said: vec![],
+    };
+    r.epoch = r.line()["epoch"]
+        .as_str()
+        .expect("its claim's epoch")
+        .to_string();
+    for id in named(&steps) {
+        let said = r.step(&id);
+        assert_eq!(said["step"].as_str(), Some(id.as_str()), "{said}");
+        assert!(
+            said.get("result").is_some(),
+            "replica {name}'s step {id}: {said}"
+        );
+    }
+    w.ext.get::<Replicas>().0.insert(name, r);
+}
+
+#[then(
+    regex = r#"^replica "(\w+)" is refused its step "([\w-]+)" as fenced by replica "(\w+)"'s claim, its tool having run$"#
+)]
+async fn replica_fenced(w: &mut Mesh, zombie: String, id: String, live: String) {
+    let newer = w.ext.get::<Replicas>().0[&live].epoch.clone();
+    let said = w
+        .ext
+        .get::<Replicas>()
+        .0
+        .get_mut(&zombie)
+        .unwrap()
+        .step(&id);
+    assert_eq!(
+        said["error"].as_str(),
+        Some(format!("Fenced 409 {newer}").as_str()),
+        "{said}"
+    );
+    assert!(
+        effects(w).contains(&format!("{zombie} {id}")),
+        "{:?}",
+        effects(w)
+    );
+}
+
+#[then(
+    regex = r#"^replica "(\w+)" was given replica "(\w+)"'s results for steps ((?:"[\w-]+"(?:, | and )?)+) without running them$"#
+)]
+async fn replica_given(w: &mut Mesh, replica: String, other: String, steps: String) {
+    let ran = effects(w);
+    for id in named(&steps) {
+        let said = w.ext.get::<Replicas>().0[&replica]
+            .said
+            .iter()
+            .find(|s| s["step"] == id.as_str());
+        let said = said.unwrap_or_else(|| panic!("replica {replica} ran no step {id}"));
+        assert_eq!(
+            said["result"]["by"].as_str(),
+            Some(other.as_str()),
+            "{said}"
+        );
+        assert!(!ran.contains(&format!("{replica} {id}")), "{ran:?}");
+    }
+}
+
+#[then(
+    regex = r#"^session "([\w/-]+)" records steps ((?:"[\w-]+"(?:, | and )?)+) once each, "([\w-]+)" as replica "(\w+)"'s$"#
+)]
+async fn session_records(w: &mut Mesh, session: String, steps: String, last: String, by: String) {
+    let key = w.keys.keys().next().unwrap().clone();
+    let (ok, out, err) = ran(client(
+        w,
+        "the Python SDK",
+        &key,
+        &["journal-log", &session],
+    ));
+    assert!(ok, "{out}{err}");
+    let log: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let recorded: Vec<&str> = log.iter().map(|e| e["step"].as_str().unwrap()).collect();
+    assert_eq!(recorded, named(&steps), "{out}");
+    let entry = log.iter().find(|e| e["step"] == last.as_str()).unwrap();
+    assert_eq!(entry["result"]["by"].as_str(), Some(by.as_str()), "{out}");
+}
+
+#[when(
+    regex = r#"^agent "(\w+)", (?:an OpenAI Agents SDK Runner on a Leader0 session, )?runs turns? ((?:"[\w -]+"(?:, | and )?)+) in session "([\w/-]+)" with key "(\w+)"$"#
+)]
+async fn agent_runs(w: &mut Mesh, name: String, turns: String, session: String, key: String) {
+    let c = client(w, "the Python SDK", &key, &["agent", &session]);
+    agent(w, name, &turns, &key, c).await;
+}
+
+/// The Claude Agent SDK in `language` asked for `args` in the agents' project, a directory of one
+/// path on each of their machines: what the machine keeps of its own (`CLAUDE_CONFIG_DIR`) is
+/// `machine`'s.
+fn claude(w: &Mesh, language: &str, machine: &str, key: &str, args: &[&str]) -> Command {
+    let mut c = match language {
+        "Python" => client(w, "the Python SDK", key, args),
+        _ => {
+            let mut c = Command::new("node");
+            c.arg(format!("{}/agent.mjs", npm_ci("claude-agent-sdk")));
+            tenant_env(w, &mut c, key);
+            c.args(args);
+            c
+        }
+    };
+    let (project, own) = (w.root().join("project"), w.root().join(machine));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&own).unwrap();
+    c.current_dir(project).env("CLAUDE_CONFIG_DIR", own);
+    c
+}
+
+#[when(
+    regex = r#"^agent "(\w+)", a client of the (TypeScript|Python) Claude Agent SDK on a Leader0 session store, runs turns? ((?:"[\w -]+"(?:, | and )?)+) in (a new|the latest) session with key "(\w+)"$"#
+)]
+async fn claude_runs(
+    w: &mut Mesh,
+    name: String,
+    language: String,
+    turns: String,
+    which: String,
+    key: String,
+) {
+    let how = if which == "a new" { "new" } else { "continue" };
+    let c = claude(w, &language, &name, &key, &["claude", "claude", how]);
+    agent(w, name, &turns, &key, c).await;
+}
+
+#[then(
+    regex = r#"^the (TypeScript|Python) Claude Agent SDK lists the project's sessions with key "(\w+)", latest first: turns ((?:"[\w :-]+"(?:, | and )?)+), then turn "([\w -]+)"$"#
+)]
+async fn claude_lists(w: &mut Mesh, language: String, key: String, latest: String, older: String) {
+    let args = ["claude-sessions", "claude"];
+    let (ok, out, err) = ran(claude(w, &language, "lists", &key, &args));
+    assert!(ok, "{out}{err}");
+    let of = |line: &str| serde_json::from_str::<Vec<String>>(line).unwrap();
+    let sessions: Vec<Vec<String>> = out.lines().map(of).collect();
+    assert_eq!(sessions, [named(&latest), vec![older]]);
+}
+
+#[then(
+    regex = r#"^the (TypeScript|Python) Claude Agent SDK's conformance suite passes on a Leader0 session store with key "(\w+)"$"#
+)]
+async fn claude_conforms(w: &mut Mesh, language: String, key: String) {
+    key_taken(w, &key).await;
+    // (each suite's stores its own: they start empty)
+    let args = ["claude-conformance", &format!("conformance-{language}")];
+    let (ok, out, err) = ran(claude(w, &language, "conforms", &key, &args));
+    assert!(ok, "{out}{err}");
+    // (all of its checks: the suite skips those of a method that a store lacks. Python's prints
+    // the stores it made, one a check)
+    assert!(["14 stores", "14 tests"].contains(&out.trim()), "{out}");
+}
+
+#[when(
+    regex = r#"^agent "(\w+)", a (TypeScript|Python) LangGraph graph on an exclusive Leader0 checkpointer, runs turns? ((?:"[\w -]+"(?:, | and )?)+) in thread "([\w-]+)" with key "(\w+)"$"#
+)]
+async fn langgraph_runs(
+    w: &mut Mesh,
+    name: String,
+    language: String,
+    turns: String,
+    thread: String,
+    key: String,
+) {
+    let c = match &*language {
+        "Python" => client(w, "the Python SDK", &key, &["langgraph", &thread]),
+        _ => {
+            let mut c = Command::new("node");
+            tenant_env(w, &mut c, &key);
+            c.args([&format!("{}/agent.mjs", npm_ci("langgraph")), &thread]);
+            c
+        }
+    };
+    agent(w, name, &turns, &key, c).await;
+}
+
+#[when(regex = r#"^agent "(\w+)" starts turn "([\w :-]+)", and its model is asked$"#)]
+async fn agent_asked(w: &mut Mesh, name: String, turn: String) {
+    agent_starts(w, name.clone(), turn.clone()).await;
+    let said = (w.ext.get::<Replicas>().0.get_mut(&name).unwrap()).line();
+    assert_eq!(said["asked"], turn.as_str(), "{said}");
+}
+
+#[then(regex = r#"^agent "(\w+)" was refused with "([^"]+)"$"#)]
+async fn agent_refused(w: &mut Mesh, name: String, error: String) {
+    let said = w.ext.get::<Replicas>().0[&name].said.last().unwrap();
+    assert_eq!(said["error"].as_str(), Some(error.as_str()), "{said}");
+}
+
+#[then(
+    regex = r#"^the (TypeScript|Python) LangGraph's conformance suite passes on a Leader0 checkpointer with key "(\w+)"$"#
+)]
+async fn langgraph_conforms(w: &mut Mesh, language: String, key: String) {
+    key_taken(w, &key).await;
+    if language == "TypeScript" {
+        let mut c = Command::new("npx");
+        tenant_env(w, &mut c, &key);
+        c.args(["vitest", "run", "--globals", "conformance.test.mjs"])
+            .env("NO_COLOR", "1")
+            .current_dir(npm_ci("langgraph"));
+        let (ok, out, err) = ran(c);
+        assert!(ok && out.contains("Tests  754 passed (754)"), "{out}{err}");
+        return;
+    }
+    let args = ["langgraph-conformance", "conformance"];
+    let (ok, out, err) = ran(client(w, "the Python SDK", &key, &args));
+    assert!(ok, "{out}{err}");
+    // (all of them: the suite skips, and does not fail, one that a saver lacks)
+    let want = "['copy_thread', 'delete_for_runs', 'delete_thread', 'delta_channel_history', \
+                'get_tuple', 'list', 'prune', 'put', 'put_writes']";
+    assert_eq!(out.lines().last(), Some(want), "{out}{err}");
+}
+
+/// Agent `name`, the process `c`: runs each of `turns`, and is kept.
+async fn agent(w: &mut Mesh, name: String, turns: &str, key: &str, mut c: Command) {
+    key_taken(w, key).await;
+    c.env("LEADER0_HOLD", w.root().join(format!("hold-{name}")))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = c.spawn().expect("the agent runs");
+    let (input, output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let mut r = Replica {
+        child,
+        input,
+        output: std::io::BufReader::new(output),
+        epoch: String::new(),
+        said: vec![],
+    };
+    assert!(r.line()["session"].is_string());
+    for turn in named(turns) {
+        let said = r.step(&turn);
+        assert!(
+            said.get("reply").is_some(),
+            "agent {name}'s turn {turn}: {said}"
+        );
+        // (its session's claim: a Claude Agent SDK client's has none)
+        r.epoch = said["epoch"].as_str().unwrap_or_default().to_string();
+    }
+    w.ext.get::<Replicas>().0.insert(name, r);
+}
+
+#[when(regex = r#"^agent "(\w+)"'s process is killed$"#)]
+async fn agent_killed(w: &mut Mesh, name: String) {
+    w.ext
+        .get::<Replicas>()
+        .0
+        .remove(&name)
+        .expect("the agent runs");
+}
+
+#[then(regex = r#"^agent "(\w+)" was answered "([^"]+)"$"#)]
+async fn agent_answered(w: &mut Mesh, name: String, reply: String) {
+    let said = w.ext.get::<Replicas>().0[&name].said.last().unwrap();
+    assert_eq!(said["reply"].as_str(), Some(reply.as_str()), "{said}");
+}
+
+#[then(
+    regex = r#"^agent "(\w+)" is refused its turn "([\w -]+)" as fenced by agent "(\w+)"'s session$"#
+)]
+async fn agent_fenced(w: &mut Mesh, zombie: String, turn: String, live: String) {
+    let newer = w.ext.get::<Replicas>().0[&live].epoch.clone();
+    let said = w
+        .ext
+        .get::<Replicas>()
+        .0
+        .get_mut(&zombie)
+        .unwrap()
+        .step(&turn);
+    assert_eq!(
+        said["error"].as_str(),
+        Some(format!("Fenced 409 {newer}").as_str()),
+        "{said}"
+    );
+}
+
+#[when(regex = r#"^agent "(\w+)" starts turn "([\w :-]+)", its model waiting$"#)]
+async fn agent_starts(w: &mut Mesh, name: String, turn: String) {
+    use std::io::Write;
+    let r = w
+        .ext
+        .get::<Replicas>()
+        .0
+        .get_mut(&name)
+        .expect("the agent runs");
+    writeln!(r.input, "{turn}").unwrap();
+}
+
+#[when(regex = r#"^agent "(\w+)"'s model answers$"#)]
+async fn agent_model_answers(w: &mut Mesh, name: String) {
+    std::fs::write(w.root().join(format!("hold-{name}")), "").unwrap();
+    let r = w
+        .ext
+        .get::<Replicas>()
+        .0
+        .get_mut(&name)
+        .expect("the agent runs");
+    let said = r.line();
+    r.said.push(said);
+}
+
+#[then(
+    regex = r#"^a transcript view of session "([\w/-]+)" with key "(\w+)" begins with turn "([\w -]+)"$"#
+)]
+async fn transcript_view(w: &mut Mesh, session: String, key: String, turn: String) {
+    let (ok, out, err) = ran(client(w, "the Python SDK", &key, &["history", &session]));
+    assert!(ok, "{out}{err}");
+    let items: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(items[0]["content"].as_str(), Some(turn.as_str()), "{out}");
+}
+
+/// The replicas of an agent a scenario runs, by name.
+#[derive(Default)]
+pub struct Replicas(pub std::collections::HashMap<String, Replica>);
+
+/// The tails the tenant's clients run: the client, its process, and the file its output goes to
+/// (`.err` beside it: what it said on standard error). Stopped with the World.
+#[derive(Default)]
+pub struct ClientTails(pub Vec<(String, Child, PathBuf)>);
+
+impl Drop for ClientTails {
+    fn drop(&mut self) {
+        for (_, c, _) in &mut self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}

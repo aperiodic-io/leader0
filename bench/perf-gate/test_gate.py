@@ -69,8 +69,9 @@ assert verdict(ONE, AGAIN, 0.08, lower=True)[0] and verdict(AGAIN, ONE, 0.08, lo
 assert verdict([0, 0], [0, 0], 0.5, lower=True)[0], "a stall of 0 ms on both sides passes"
 print("perf-gate verdict under 1: ok")
 
-# The Go SDK's CPU path (BenchmarkProducerAndSubscriberPath, MB/s): its output read, and a base
-# from before the benchmark (a test binary that runs none) is no sample.
+# The Go SDK's CPU path (BenchmarkProducerAndSubscriberPath, MB/s): its output read, and a test
+# binary that runs none is no sample: every merge base has the benchmark, so its row fails, never
+# compares the head with itself.
 from gate import go_mb_per_s  # noqa: E402
 
 OUT = """goos: linux
@@ -80,6 +81,15 @@ PASS
 """
 assert go_mb_per_s(OUT) == 453.71, go_mb_per_s(OUT)
 assert go_mb_per_s("PASS\n") is None
+import gate as _g  # noqa: E402
+_saved_run, _g.run = _g.run, lambda cmd, timeout, d: type("R", (), {"stdout": "PASS\n"})()
+try:
+    _g.go_sdk("base-dir", "/tmp")
+    raise AssertionError("a Go SDK that runs no benchmark is a sample")
+except RuntimeError as e:
+    assert "BenchmarkProducerAndSubscriberPath" in str(e), e
+finally:
+    _g.run = _saved_run
 # slice growth by doubling (21% of a producer's CPU), against
 # the batch encoded at its size (5 runs each): must fail; the fix against itself passes
 GROWN = [81.65, 93.64, 92.12, 85.73, 93.72]

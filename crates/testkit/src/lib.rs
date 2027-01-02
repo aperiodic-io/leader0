@@ -10,7 +10,7 @@
 //! # }
 //! ```
 //!
-//! The binary is `LEADER0_NODE_BIN`, else `leader0-node-single-agents` where cargo put this test's
+//! The binary is `LEADER0_NODE_BIN`, else `leader0-node` (the cell, as a cell of one) where cargo put this test's
 //! own. It is never built here: two tests would wait on one build lock. The process ends with its
 //! handle, and with the test's process however that ends.
 use serde_json::{Value, json};
@@ -24,8 +24,8 @@ use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 
-/// The one-node binary with every stream class a test asks for (the agents' build).
-const BIN: &str = "leader0-node-single-agents";
+/// The cell's binary: a cell of one node, with every stream class a test asks for.
+const BIN: &str = "leader0-node";
 /// This repository, as the test was built in it.
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 /// How long a start, or a stop, may take before the test fails.
@@ -46,8 +46,9 @@ pub fn node() -> Builder {
         // (a test's writes are taken on a host with little free; a segment is zero-filled at the
         // start, and 1 GiB of them took longer than the test)
         "disk_reserve_bytes": 0,
-        "memory_reserve_bytes": 0,
-        "segment_size": 1 << 20,
+        "segment_size": 8 << 20,
+        // (the cell refuses a stream with no age limit: a week is more than a test lasts)
+        "retention_ms": 7 * 24 * 3600 * 1000u64,
         "streams": {},
     }))
 }
@@ -305,7 +306,7 @@ fn bin() -> PathBuf {
 }
 
 fn build() -> String {
-    format!("cargo build -p leader0-node-agents --bin {BIN}")
+    format!("cargo build -p leader0-cell --bin {BIN}")
 }
 
 /// The binary `named`, else the one beside `test`, a test's executable (`target/<profile>/deps/`).
@@ -363,7 +364,7 @@ fn lists(bin: &Path) -> Vec<String> {
         return vec![all];
     }
     let deps = bin.with_file_name("deps");
-    let crates = crates_of("crates/node-agents");
+    let crates = crates_of("crates/cell");
     let of_the_node = |list: &Path| {
         let unit = list.file_stem()?.to_str()?;
         let (name, _) = unit.rsplit_once('-')?;
@@ -532,8 +533,7 @@ mod props {
         std::fs::create_dir_all(test.parent().unwrap()).unwrap();
         let missing = find(None, &test).unwrap_err();
         assert!(
-            missing
-                .contains("`cargo build -p leader0-node-agents --bin leader0-node-single-agents`")
+            missing.contains("`cargo build -p leader0-cell --bin leader0-node`")
                 && missing.contains("LEADER0_NODE_BIN"),
             "{missing}"
         );
@@ -617,9 +617,9 @@ mod props {
             }
             src
         };
-        let main = unit("leader0_node_single_agents", false);
+        let main = unit("leader0_node", false);
         let storage = unit("leader0_storage", true);
-        let others = [unit("leader0_node", false), unit("leader0_kafka", true)];
+        let others = [unit("leader0_cell", false), unit("leader0_kafka", true)];
         for o in &others {
             at(o, 200);
         }
@@ -635,15 +635,8 @@ mod props {
     /// dependencies count, whatever name one is taken by, and not its tests' (the cluster).
     #[test]
     fn the_node_s_crates_are_those_its_manifests_name() {
-        let got = crates_of("crates/node-agents");
-        for of in [
-            "node_agents",
-            "node",
-            "storage",
-            "wire",
-            "wire_agents",
-            "object",
-        ] {
+        let got = crates_of("crates/cell");
+        for of in ["cell", "node", "storage", "wire", "object"] {
             assert!(got.contains(&format!("leader0_{of}")), "{of}: {got:?}");
         }
         assert!(!got.contains("leader0_cluster"), "{got:?}");

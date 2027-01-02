@@ -193,6 +193,17 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.deepEqual(await drain(client(), "ts.auth"), []);
   });
 
+  scenario("C22", {}, async () => {
+    const cl = client({ rpcTimeoutMs: 500, appendDeadlineMs: 1500 }, "not-the-token");
+    const p = cl.producer("ts.auth-p", "w");
+    sendNumbered(p, 0, 1);
+    await p.flush();
+    const e = await p.sync().catch((x: unknown) => x);
+    assert.ok(e instanceof StillInFlightError, String(e));
+    assert.match(e.message, /token|refused/);
+    assert.deepEqual(await drain(client(), "ts.auth-p"), []);
+  });
+
   scenario("C09", {}, async () => {
     const cl = client();
     const a = cl.producer("ts.dedup", "replica-a");

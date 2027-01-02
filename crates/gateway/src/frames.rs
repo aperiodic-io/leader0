@@ -73,7 +73,7 @@ pub struct Counts {
 }
 
 /// An event's logical bytes, as a reader gets it back: one of the codec's (a chunk tag, whole
-/// or first, then what `leader0_wire_agents::extents::check` takes at its sequence) is its rebuilt length,
+/// or first, then what `leader0_wire::extents::check` takes at its sequence) is its rebuilt length,
 /// as the HTTP door counts an encoded event; any other is its payload. (A rebuilt event holds
 /// what readers see of the bytes a log adds: a literal no event copies is in none.)
 pub fn logical_bytes(e: &Event) -> u64 {
@@ -81,8 +81,7 @@ pub fn logical_bytes(e: &Event) -> u64 {
         .payload
         .split_first()
         .filter(|(tag, _)| **tag <= leader0_wire::chunks::FIRST);
-    let rebuilt =
-        tagged.and_then(|(_, rest)| leader0_wire_agents::extents::check(rest, e.seq).ok());
+    let rebuilt = tagged.and_then(|(_, rest)| leader0_wire::extents::check(rest, e.seq).ok());
     rebuilt.unwrap_or(e.payload.len()) as u64
 }
 
@@ -1117,7 +1116,7 @@ mod props {
             cut in 0usize..4000,
         ) {
             let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
-            let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+            let mut enc = leader0_wire::extents::Encoder::new(Default::default());
             let (mut coded, mut raw) = (vec![], vec![]);
             for (seq, ev) in events.iter().enumerate() {
                 let recipe = enc.encode(seq as u64, ev).unwrap();
@@ -2869,57 +2868,23 @@ mod model_admit {
         );
     }
 
-    /// A way to `node` whose every answer comes `late`.
-    async fn slowly(node: SocketAddr, late: Duration) -> SocketAddr {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = l.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((c, _)) = l.accept().await {
-                let n = tokio::net::TcpStream::connect(node).await.unwrap();
-                let ((mut from, mut to), (mut back, mut on)) = (c.into_split(), n.into_split());
-                tokio::spawn(async move { tokio::io::copy(&mut from, &mut on).await });
-                tokio::spawn(async move {
-                    let mut said = vec![0; 1 << 16];
-                    while let Ok(n @ 1..) = back.read(&mut said).await {
-                        tokio::time::sleep(late).await;
-                        if to.write_all(&said[..n]).await.is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-        at
-    }
-
-    /// Why: an append sent to a second node while the first is slow may be answered
-    /// `Duplicate` by the second before the first says `Ok`. The tenant is answered at once, and
-    /// the append, which stored the batch, is metered once all the same: when the `Ok` comes.
+    /// Why: a batch is metered once, when the node stores it, however often it is sent. A cell is
+    /// sent an append at one node (a hedge to a second would see the batch held already, #415), so
+    /// the way a batch is answered `Duplicate` is a retry: the tenant is told so, and the events are
+    /// metered no more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_append_whose_second_node_answers_duplicate_first_is_metered_once() {
-        let late = Duration::from_millis(800);
-        let ways = async |node| vec![slowly(node, late).await, node];
-        let (_gw, counted, addr, _node) = door_by(ways).await;
+    async fn a_batch_sent_again_is_answered_duplicate_and_metered_once() {
+        let (_gw, counted, addr, _node) = door().await;
         let acme = MeshClient::new(vec![addr], "acme".into()).unwrap();
-        // (both asked of the slow way first)
-        let mut streams = (0..).map(|i| format!("acme/{i}"));
-        let mut slow_first = || streams.find(|s| preferred(s, 2) == 0).unwrap();
-        // the door's connection to the slow way opens, and its answers are in
-        let warm = batch(&slow_first(), b"warm");
-        assert!(acme.append(0, &warm, 1).await.unwrap().ack.is_success());
-        tokio::time::sleep(3 * late).await;
         let events = || counted.used("acme/", Use::AppendedEvents);
-        assert_eq!(events(), 1);
-        let b = batch(&slow_first(), b"hello");
+        let b = batch("acme/s", b"hello");
+        let ack = acme.append(0, &b, 1).await.unwrap().ack;
+        assert_eq!((ack.status, events()), (AckStatus::Ok, 1));
+        // (the answer was lost: the same bytes again)
         let ack = acme.append(0, &b, 1).await.unwrap().ack;
         assert_eq!((ack.status, events()), (AckStatus::Duplicate, 1));
-        tokio::time::sleep(2 * late).await;
-        assert_eq!(events(), 2);
-        // sent again, it is held at both: metered no more
-        acme.append(0, &b, 1).await.unwrap();
-        tokio::time::sleep(2 * late).await;
-        assert_eq!(events(), 2);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(events(), 1);
     }
 
     /// Why: a tenant through the frames door is admitted and metered by its tenancy whatever

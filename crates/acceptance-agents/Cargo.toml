@@ -8,7 +8,12 @@ rust-version.workspace = true
 version.workspace = true
 publish = false
 
-[dev-dependencies]
+# (the steps: a library for a build of another repository to link; its own scenarios are the `acceptance` test)
+[lib]
+test = false
+doctest = false
+
+[dependencies]
 leader0-acceptance = { path = "../acceptance" }
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
 leader0-client-agents = { path = "../../clients/rust-agents" }
@@ -18,7 +23,6 @@ leader0-node = { path = "../node", default-features = false }
 leader0-otlp = { path = "../otlp" }
 leader0-router = { path = "../router" }
 leader0-wire = { path = "../wire", default-features = false }
-leader0-wire-agents = { path = "../wire-agents" }
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"

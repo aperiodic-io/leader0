@@ -150,6 +150,9 @@ pub struct Row {
     /// `Stream::whole`: a stream that is kept whole is so where it is moved to, whatever that cell's config says.
     #[serde(default)]
     pub whole: bool,
+    /// `Stream::tier`: a tiered stream is so where it is moved to, likewise.
+    #[serde(default)]
+    pub tier: bool,
     pub own: Option<Own>,
     /// Nothing of it that was accepted before is read, by its tenant's age (rule `moves_along` of `CellAges`).
     #[serde(default)]
@@ -200,6 +203,7 @@ impl Row {
             logs: s.logs.iter().map(log).collect(),
             forgot: s.forgot,
             whole: s.whole,
+            tier: s.tier,
             own: s.own.as_deref().cloned(),
             aged: t.edition.floor(&s.name),
         })
@@ -822,7 +826,7 @@ impl Table {
             }
             // (`Logs::from` has them in their order: `Stream::log`)
             (s.logs, s.forgot) = (logs.into(), r.forgot);
-            s.whole = r.whole;
+            (s.whole, s.tier) = (r.whole, r.tier);
             (s.floor, s.own) = (r.floor, r.own.map(Box::new));
             // ponytail: it is the tenant's here, for all of its streams: one that is split over two cells whose
             // classes differ has the shorter age's floor in both

@@ -3,7 +3,7 @@
 //! store's files as a restore would (`chunks_in`).
 
 use crate::*;
-use leader0_node::archive::{Entry, decode_chunk, pack_index};
+use leader0_export::archive::{Entry, decode_chunk, pack_index};
 use std::collections::BTreeMap;
 
 /// The store's directory: a cluster's archive (archive.rs), or a node's own.
@@ -247,7 +247,7 @@ pub struct Packed {
 /// The live chunks of each writer log under a destination's directory (or a scope of it), in
 /// order, by the packs' indexes and marks as a restore judges them (`Stored::dead`).
 pub fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
-    use leader0_node::archive::{Held, Stored};
+    use leader0_export::archive::{Held, Stored};
     let (mut packs, mut dirs) = (vec![], vec![dir.to_path_buf()]);
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -422,7 +422,7 @@ pub async fn upload_limit(w: &mut Mesh, i: usize, kib: u64) {
 pub async fn split_packs(w: &mut Mesh, stream: String) {
     let (mut own, mut shared) = (0, vec![]);
     for (path, index) in indexes(w) {
-        let split = leader0_node::archive::pack_split(&std::fs::read(&path).unwrap());
+        let split = leader0_export::archive::pack_split(&std::fs::read(&path).unwrap());
         // (a mark carries no bytes: one of the stream's may be in a shared pack)
         let chunk = |e: &&(LogId, Entry)| matches!(e.1, Entry::Chunk { .. });
         let of = index

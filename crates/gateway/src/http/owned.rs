@@ -432,7 +432,7 @@ impl Http {
         let stored = match encoded {
             false => body.to_vec(),
             true => {
-                let logical = match leader0_wire_agents::extents::check(body, seq) {
+                let logical = match leader0_wire::extents::check(body, seq) {
                     Ok(len) => len,
                     Err(why) => {
                         return refuse(
@@ -449,7 +449,7 @@ impl Http {
                     return refuse(StatusCode::PAYLOAD_TOO_LARGE, why);
                 }
                 let (back, recipe) =
-                    leader0_wire_agents::extents::header(body).expect("as `check` read it");
+                    leader0_wire::extents::header(body).expect("as `check` read it");
                 let arena = match back {
                     0 => Some((Default::default(), seq)),
                     _ => arena.filter(|a| seq.checked_sub(back) == Some(a.1)),

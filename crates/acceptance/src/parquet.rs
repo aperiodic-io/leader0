@@ -1,10 +1,10 @@
 //! The derived Parquet + Delta Log export (features/export.feature): an export class as an
 //! operator writes it, and its table read as an engine reads it, by DuckDB's `delta_scan` or
-//! by the Delta log replayed and its live Parquet files read (`leader0_node::export::scan`),
+//! by the Delta log replayed and its live Parquet files read (`leader0_export::export::scan`),
 //! from the directory alone.
 
 use super::*;
-use leader0_node::export::{Row, escape, live_files_iceberg, scan, scan_iceberg};
+use leader0_export::export::{Row, escape, live_files_iceberg, scan, scan_iceberg};
 
 pub fn table(w: &Mesh) -> PathBuf {
     // (a cluster's nodes share the directory: on one host with no disk failing, as
@@ -23,7 +23,7 @@ pub fn table_of(w: &Mesh, stream: &str) -> PathBuf {
     let root = table(w);
     match root.join("_delta_log").exists() || root.join("metadata").exists() {
         true => root,
-        false => root.join(leader0_node::archive::scope(stream)),
+        false => root.join(leader0_export::archive::scope(stream)),
     }
 }
 
@@ -138,15 +138,18 @@ pub async fn duckdb_reads(
     day: String,
 ) {
     let ws = w.writers.iter().rev().find(|x| x.stream == stream).unwrap();
-    let sql = format!(
-        "INSTALL delta; LOAD delta; SELECT topic, dt, stream, writer, seq, octet_length(payload) AS len \
-         FROM delta_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
-        table(w).display()
-    );
+    // (its table is where the build puts it, under a scope or not: known once it holds a commit)
+    let sql = |w: &Mesh| {
+        format!(
+            "INSTALL delta; LOAD delta; SELECT topic, dt, stream, writer, seq, octet_length(payload) AS len \
+             FROM delta_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
+            table_of(w, &stream).display()
+        )
+    };
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         let out = Command::new("duckdb")
-            .args(["-json", "-c", &sql])
+            .args(["-json", "-c", &sql(w)])
             .output()
             .expect("the duckdb CLI on PATH (scripts/duckdb.sh)");
         let text = String::from_utf8_lossy(&out.stdout);
@@ -160,7 +163,7 @@ pub async fn duckdb_reads(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_micros() as u64;
-            let accepted = [now, now - 120_000_000].map(|t| leader0_node::export::day_hour(t).0);
+            let accepted = [now, now - 120_000_000].map(|t| leader0_export::export::day_hour(t).0);
             for r in &got {
                 let dt = r["dt"].as_str().unwrap();
                 match r["seq"].as_u64() {
@@ -213,13 +216,14 @@ pub async fn killed_compacting(w: &mut Mesh, i: usize, times: usize, batches: u6
     regex = r#"^within (\d+) seconds each of the export table's partitions of stream "([\w./-]+)" is one file$"#
 )]
 pub async fn one_file(w: &mut Mesh, secs: u64, stream: String) {
-    let url = format!("file://{}", table(w).display());
     let dir = format!("topic={}/", escape(&stream));
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
-        let live = match format_of(&table(w)) {
+        let at = table_of(w, &stream);
+        let url = format!("file://{}", at.display());
+        let live = match format_of(&at) {
             "iceberg" => live_files_iceberg(&url).await.unwrap(),
-            _ => leader0_node::export::live_files(&url).await.unwrap(),
+            _ => leader0_export::export::live_files(&url).await.unwrap(),
         };
         let of: Vec<&String> = live.iter().filter(|f| f.starts_with(&dir)).collect();
         let mut parts: Vec<&str> = of.iter().map(|f| f.rsplit_once('/').unwrap().0).collect();
@@ -236,10 +240,10 @@ pub async fn one_file(w: &mut Mesh, secs: u64, stream: String) {
     regex = r#"^within (\d+) seconds the export table's Delta log holds a checkpoint, and its commits up to it are deleted as Delta's log cleanup does$"#
 )]
 pub async fn log_cleaned(w: &mut Mesh, secs: u64) {
-    let log = table(w).join("_delta_log");
     let deadline = Instant::now() + Duration::from_secs(secs);
     let last = loop {
-        if let Ok(b) = std::fs::read(log.join("_last_checkpoint")) {
+        // (looked up each time: the table is where its first commit puts it, under a scope or not)
+        if let Ok(b) = std::fs::read(table_of(w, "_").join("_delta_log/_last_checkpoint")) {
             break serde_json::from_slice::<serde_json::Value>(&b).unwrap();
         }
         assert!(
@@ -249,6 +253,7 @@ pub async fn log_cleaned(w: &mut Mesh, secs: u64) {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
+    let log = table_of(w, "_").join("_delta_log");
     let v = last["version"].as_u64().unwrap();
     assert!(log.join(format!("{v:020}.checkpoint.parquet")).exists());
     for e in std::fs::read_dir(&log).unwrap().flatten() {
@@ -265,7 +270,7 @@ pub async fn log_cleaned(w: &mut Mesh, secs: u64) {
 
 /// The names in the table's Delta log, sorted.
 fn delta_log_names(w: &Mesh) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(table(w).join("_delta_log"))
+    let mut names: Vec<String> = std::fs::read_dir(table_of(w, "_").join("_delta_log"))
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().to_string())
@@ -286,7 +291,7 @@ pub async fn checkpoint_damaged(w: &mut Mesh) {
     let newest = (names.iter().rev())
         .find(|n| n.ends_with(".checkpoint.parquet"))
         .expect("the table has a checkpoint");
-    let at = table(w).join("_delta_log").join(newest);
+    let at = table_of(w, "_").join("_delta_log").join(newest);
     let mut b = std::fs::read(&at).unwrap();
     b[12] ^= 8;
     std::fs::write(&at, b).unwrap();
@@ -309,7 +314,7 @@ pub async fn checkpoint_lies(w: &mut Mesh) {
     let newest = (names.iter().rev())
         .find(|n| n.ends_with(".checkpoint.parquet"))
         .expect("the table has a checkpoint");
-    let at = table(w).join("_delta_log").join(newest);
+    let at = table_of(w, "_").join("_delta_log").join(newest);
     std::fs::write(&at, LYING_PARQUET).unwrap();
     w.delta_log_at_damage = names;
     w.log_from.insert(0, w.node_log(0).len());
@@ -343,7 +348,7 @@ pub async fn log_says_at_passes(w: &mut Mesh, i: usize, what: String, n: usize, 
     regex = r"^the export table's commits are rewritten as delta-rs writes them, with commitInfo and no final newline$"
 )]
 pub async fn commits_lose_their_newline(w: &mut Mesh) {
-    let log = table(w).join("_delta_log");
+    let log = table_of(w, "_").join("_delta_log");
     let mut n = 0;
     for e in std::fs::read_dir(&log).unwrap().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
@@ -375,12 +380,12 @@ pub async fn config_exports_format(w: &mut Mesh, i: usize, format: String) {
     regex = r#"^within (\d+) seconds DuckDB's delta_scan of the export table reads stream "([\w./-]+)"'s (\d+) events once each$"#
 )]
 pub async fn duckdb_reads_once(w: &mut Mesh, secs: u64, stream: String, n: u64) {
-    let sql = format!(
-        "SELECT seq FROM delta_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
-        table(w).display()
-    );
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
+        let sql = format!(
+            "SELECT seq FROM delta_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
+            table_of(w, &stream).display()
+        );
         let got: Vec<u64> = duckdb(&sql)
             .iter()
             .map(|r| r["seq"].as_u64().unwrap())
@@ -532,15 +537,18 @@ pub async fn bomb_held(
     most: usize,
     name: String,
 ) {
-    let url = format!("file://{}", table(w).display());
     within(w, secs, &stream, |r| r.len() >= n).await;
+    let url = format!("file://{}", table_of(w, &stream).display());
     let all = scan(&url).await.unwrap();
     assert_eq!(all.len(), n, "each once");
     let mut other = 0;
     for (p, r) in &all {
         let doc: serde_json::Value = serde_json::from_slice(&r.payload).unwrap();
         let price = doc["price"].as_f64().unwrap();
-        assert_eq!(r.cols, vec![Some(leader0_node::export::Val::Double(price))]);
+        assert_eq!(
+            r.cols,
+            vec![Some(leader0_export::export::Val::Double(price))]
+        );
         let (key, v) = p.key.clone().unwrap();
         assert_eq!(key, name);
         let v = v.unwrap();
@@ -718,13 +726,13 @@ pub async fn duckdb_reads_iceberg(
     day: String,
 ) {
     let ws = w.writers.iter().rev().find(|x| x.stream == stream).unwrap();
-    let sql = format!(
-        "SELECT topic, dt, stream, writer, seq, octet_length(payload) AS len \
-         FROM iceberg_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
-        table(w).display()
-    );
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
+        let sql = format!(
+            "SELECT topic, dt, stream, writer, seq, octet_length(payload) AS len \
+             FROM iceberg_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
+            table_of(w, &stream).display()
+        );
         let got = duckdb_ext("iceberg", &sql);
         let want: Vec<u64> = (0..n as u64).collect();
         let seqs: Vec<u64> = got.iter().map(|r| r["seq"].as_u64().unwrap()).collect();
@@ -733,7 +741,7 @@ pub async fn duckdb_reads_iceberg(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_micros() as u64;
-            let accepted = [now, now - 120_000_000].map(|t| leader0_node::export::day_hour(t).0);
+            let accepted = [now, now - 120_000_000].map(|t| leader0_export::export::day_hour(t).0);
             for r in &got {
                 let dt = r["dt"].as_str().unwrap();
                 match r["seq"].as_u64() {

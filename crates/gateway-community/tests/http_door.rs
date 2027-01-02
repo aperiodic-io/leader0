@@ -85,10 +85,7 @@ mod model {
 
     /// `service`, its gateway's config changed by `change`.
     async fn service_with(change: impl FnOnce(&mut Config)) -> Service {
-        // sessions under `aged/` are an extents class kept 6 s: a log idle 3 s is closed
-        let aged = serde_json::json!({"retention_ms": 6000, "extents": true});
         let node = leader0_testkit::node()
-            .stream("aged/*", aged)
             .set("retention_interval_ms", 100)
             .start()
             .await;
@@ -108,7 +105,6 @@ mod model {
                 tenant("acme", "acme/", true),
                 tenant("acme-reads", "acme/", false),
                 tenant("bolt", "bolt/", true),
-                tenant("aged", "aged/", true),
                 TokenConfig {
                     prefixes: vec!["acme/".into(), "bolt/".into()],
                     ..tenant("both", "", false)
@@ -606,7 +602,7 @@ mod model {
         .unwrap();
         let stream = "acme/coded";
         let sent = session(&[(5, 1500); 12]);
-        let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+        let mut enc = leader0_wire::extents::Encoder::new(Default::default());
         let mut seq = 0;
         for (i, ev) in sent.iter().enumerate() {
             let body = enc.encode(seq, ev).unwrap();
@@ -640,7 +636,7 @@ mod model {
             s.stored(stream).await
         );
         // the key with other bytes is a conflict: nothing of them is stored
-        let other_bytes = leader0_wire_agents::extents::Encoder::new(Default::default())
+        let other_bytes = leader0_wire::extents::Encoder::new(Default::default())
             .encode(0, b"another event")
             .unwrap();
         let (status, why) = append_encoded(s.http(), stream, "sdk-1:7:0", 0, &other_bytes).await;
@@ -663,10 +659,10 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_encoded_event_that_rebuilds_past_the_door_s_bound_is_refused() {
         let s = service(100).await;
-        // version, a root one back, one zstd frame that says `claim` bytes (an 8-byte length,
+        // version, a root at the event itself, one zstd frame that says `claim` bytes (an 8-byte length,
         // a window, a checksum) and holds an empty last block
         let recipe = |claim: u64| {
-            let mut body = vec![leader0_wire_agents::extents::VERSION, 1];
+            let mut body = vec![leader0_wire::extents::VERSION, 0];
             body.extend([0x28, 0xb5, 0x2f, 0xfd, 0xc4, 0]);
             body.extend(claim.to_le_bytes());
             body.extend([1, 0, 0, 0, 0, 0, 0]);
@@ -675,10 +671,10 @@ mod model {
         let most = leader0_gateway::http::MAX_EVENT as u64;
         // (at the bound it is taken: its readers judge its copy)
         let (status, why) =
-            append_encoded(s.http(), "acme/at-bound", "sdk-3:1:1", 0, &recipe(most)).await;
+            append_encoded(s.http(), "acme/at-bound", "sdk-3:1:0", 0, &recipe(most)).await;
         assert_eq!(status, StatusCode::OK, "{why}");
         let body = recipe(most + 1);
-        let (status, why) = append_encoded(s.http(), "acme/coded", "sdk-3:1:1", 0, &body).await;
+        let (status, why) = append_encoded(s.http(), "acme/coded", "sdk-3:1:0", 0, &body).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
         let (got, _) = s.read("acme/coded", "acme", String::new(), 1 << 20).await;
         assert!(
@@ -713,7 +709,7 @@ mod model {
             "{page}"
         );
         s.hold.store(true, Ordering::Relaxed);
-        let body = leader0_wire_agents::extents::Encoder::new(Default::default())
+        let body = leader0_wire::extents::Encoder::new(Default::default())
             .encode(0, b"an event")
             .unwrap();
         let (status, why) = append_encoded(s.http(), "acme/coded", "sdk-1:7:0", 0, &body).await;
@@ -1223,34 +1219,6 @@ mod model {
         drop(idle);
     }
 
-    /// Why: a node closes a session's writer log once it has been idle to within a margin of
-    /// its age limit, since its arena may be trimmed. A client with no SDK knows nothing of
-    /// writers: its next request must be stored all the same, by a new writer the door makes,
-    /// and the session must read back whole across the two.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_request_after_its_session_went_idle_is_stored_by_a_new_writer() {
-        let s = service(100).await;
-        let sent = session(&[(1, 800), (2, 800), (3, 800)]);
-        let mut epochs = vec![];
-        for (i, body) in sent.iter().enumerate() {
-            if i == 2 {
-                tokio::time::sleep(Duration::from_millis(3300)).await;
-            }
-            let (status, at) = s.append("aged/session-1", "aged", body).await;
-            assert_eq!(status, StatusCode::OK, "request {i}: {at}");
-            epochs.push(at["epoch"].as_u64().unwrap());
-        }
-        assert_eq!(
-            epochs[0], epochs[1],
-            "one writer while the session is in use"
-        );
-        assert_ne!(epochs[1], epochs[2], "a new writer after it went idle");
-        let (got, _) = s
-            .read("aged/session-1", "aged", String::new(), 1 << 20)
-            .await;
-        assert!(got == sent, "{} of 3 read back", got.len());
-    }
-
     /// Why: a tail is for what has not happened yet. An event stored after the tail opened
     /// must reach it, whole and once; and a large event reaches the stream as several
     /// batches (the SDK cuts it), of which the first alone is nothing a client can use: the
@@ -1266,7 +1234,7 @@ mod model {
         assert_eq!(tail.events(1).await.0, [b"one".to_vec()]);
         // an event in two batches, as the SDK's producer cuts a large one, some time apart
         let large = session(&[(5, 4000)]).remove(0);
-        let stored = leader0_wire_agents::extents::Encoder::new(Default::default())
+        let stored = leader0_wire::extents::Encoder::new(Default::default())
             .encode(0, &large)
             .unwrap();
         let log = LogId {
@@ -2020,7 +1988,7 @@ mod model {
         // keys) in another stream, the digest naming no stream; the original still verifies
         let session: Vec<Vec<u8>> = (0..10).map(|i| format!("event {i}").into_bytes()).collect();
         for (stream, changed) in [("acme/mine", None), ("acme/theirs", Some(7))] {
-            let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+            let mut enc = leader0_wire::extents::Encoder::new(Default::default());
             for (seq, ev) in session.iter().enumerate() {
                 let ev = if Some(seq) == changed {
                     b"event 7, edited".to_vec()

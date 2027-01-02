@@ -23,7 +23,7 @@ from typing import Any, TypeVar
 
 import pytest
 
-from leader0_client import Changed, Client, OwnedEvent, Producer, Start, codec, errors, sync
+from leader0_client import Changed, Client, OwnedEvent, Producer, Start, Tail, codec, errors, sync
 from leader0_client.codec import Codec, Cursor, EventIn
 
 pytestmark = pytest.mark.acceptance
@@ -397,6 +397,24 @@ def test_c08_a_refused_token(cluster: Cluster) -> None:
     run(go)
 
 
+def test_c22_a_refused_token_a_producer(cluster: Cluster) -> None:
+    """R5, R9: a producer with a token the nodes do not take: its sync is StillInFlight at the
+    append deadline (the batch is kept and sent again, so it is not NotSent), its message naming
+    the token or the refusal; a client with the right token reads nothing of it."""
+
+    async def go() -> None:
+        async with cluster.client("not-the-token", rpc_timeout=0.5, append_deadline=1.5) as bad:
+            p = bad.producer("py.c22", "w")
+            send_numbered(p, 0, 1)
+            await p.flush()
+            with pytest.raises(errors.StillInFlight, match=r"token|refused"):
+                await p.sync()
+        async with cluster.client() as cl:
+            assert await drain(cl, "py.c22") == []
+
+    run(go)
+
+
 def test_c09_dedup_on_retry(cluster: Cluster) -> None:
     """R1, R16: two writers of one stream send the same events with the same dedup ids: each is
     read once. A batch's byte-identical retry is acked; another batch of its identity is Refused
@@ -682,6 +700,34 @@ def test_a_node_dead_when_dialled_was_sent_nothing(cluster: Cluster) -> None:
     run(go)
 
 
+async def opened(cl: Client, stream: str, cursor: Cursor | None = None) -> Tail:
+    """A tail from the cursor, asked again while no node takes it."""
+    while True:
+        try:
+            return await cl.tail(stream, cursor)
+        except errors.Leader0Error:
+            await asyncio.sleep(0.05)
+
+
+async def read_on(cl: Client, t: Tail, n: int) -> tuple[Tail, list[bytes]]:
+    """The next n events of a tail. A node cut off from its peers for its lease ends its tails (a
+    busy runner's stall does it): another is opened from the cursor, as an application does (R13)."""
+    got: list[bytes] = []
+    while len(got) < n:
+        try:
+            got += [e.payload for e in await t.next(5)]
+        except errors.TransportError:
+            t = await opened(cl, t.stream, t.cursor)
+    return t, got
+
+
+def node_of(c: Cluster, t: Tail) -> int:
+    """The node a tail is on: the stream's preferred one, or the next that took it."""
+    assert t._w is not None
+    port = t._w.get_extra_info("peername")[1]
+    return next(i for i, a in enumerate(c.addrs) if a.endswith(f":{port}"))
+
+
 def test_c18_a_tail_across_its_nodes_kill(cluster: Cluster) -> None:
     """A tail gets each event as it is appended; its node killed, the tail ends, and one opened
     again from its cursor, on another node, goes on with neither a loss nor a repeat."""
@@ -690,15 +736,14 @@ def test_c18_a_tail_across_its_nodes_kill(cluster: Cluster) -> None:
     async def go() -> None:
         async with cluster.client() as cl, cluster.client() as pc:
             p = pc.producer("py.tail", "w")
-            t = await cl.tail("py.tail")
+            t = await opened(cl, "py.tail")
             assert await t.next(0.1) == []
             send_numbered(p, 0, 5)
             await flush_sync(p)
-            seen = 0
-            while seen < 5:
-                seen += len(await t.next(5))
-            pref = cl.preferred("py.tail")
-            cluster.kill(pref)
+            t, got = await read_on(cl, t, 5)
+            assert got == numbered(0, 5)
+            node = node_of(cluster, t)
+            cluster.kill(node)
             try:
                 with pytest.raises(errors.Leader0Error):
                     while True:
@@ -707,19 +752,14 @@ def test_c18_a_tail_across_its_nodes_kill(cluster: Cluster) -> None:
                 await t.close()
                 send_numbered(p, 5, 10)
                 await flush_sync(p)
-                t = await cl.tail("py.tail", at)
-                got: list[bytes] = []
-                while len(got) < 5:
-                    got += [e.payload for e in await t.next(5)]
+                t, got = await read_on(cl, await opened(cl, "py.tail", at), 5)
                 assert got == numbered(5, 10)
                 await t.close()
             finally:
-                cluster.start(pref)
-            async with await cl.tail("py.tail") as t:
-                n = 0
-                while n < 10:
-                    n += len(await t.next(5))
-                assert n == 10
+                cluster.start(node)
+            t, got = await read_on(cl, await opened(cl, "py.tail"), 10)
+            assert got == numbered(0, 10)
+            await t.close()
 
     run(go)
 

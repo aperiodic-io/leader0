@@ -366,7 +366,7 @@ pub fn batches(at: Place, recs: &[Rec], max: usize) -> Result<Vec<(Bytes, u64)>>
 /// is trimmed, so a gap is a log that is not whole yet). An error: `seq` is inside an event, the events are no
 /// extents log's, or the event is more than a frame holds.
 pub fn event(at: Place, recs: &[Rec], seq: u64) -> Result<Option<Vec<u8>>> {
-    use leader0_wire_agents::extents as codec;
+    use leader0_wire::extents as codec;
     let end = |r: &Rec| r.first + r.count as u64;
     let mut read = Batches::new(at);
     let Some(i) = recs.iter().position(|r| r.first <= seq && seq < end(r)) else {
@@ -648,6 +648,54 @@ mod model {
         }];
         let at = |ms| at_time(&recs, &logs, ms)[0].2;
         assert_eq!([5, 20, 30, 90, 91].map(at), [0, 1, 1, 1, 4]);
+    }
+
+    proptest! {
+        /// Why: batch identity is `(stream, writer, epoch, first_seq)` and a byte-identical retry
+        /// is a duplicate; any other overlap is a conflict, and a retry of what retention took is
+        /// neither (`same` answers none). A `same` that called a partial or split overlap a
+        /// duplicate would acknowledge a batch that is not what was stored. The reference takes
+        /// the sequence numbers one by one.
+        #[test]
+        fn a_retry_is_a_duplicate_only_of_the_batch_it_repeats(
+            held in prop::collection::vec((1u64..5, 0u64..3, 0u64..3, any::<bool>()), 0..6),
+            pick in any::<prop::sample::Index>(),
+            (first, len, ident, kind) in (0u64..30, 1u64..9, 0u64..3, 0u8..3),
+            reversed in any::<bool>(),
+        ) {
+            // the stored batches (disjoint, as one writer log holds them), some taken by retention
+            let (mut at, mut recs, mut all) = (0u64, vec![], vec![]);
+            for (count, gap, ident, kept) in held {
+                at += gap;
+                all.push((at, at + count, ident));
+                if kept {
+                    recs.push(Rec {
+                        lid: 0, count: count as u32, first: at, idx: 1, seen: 1, off: 0, len: 1,
+                        ident, accept_ms: 0, upto: 0, prev: (0, 0),
+                    });
+                }
+                at += count;
+            }
+            if reversed {
+                recs.reverse();
+            }
+            // a retry: a repeat of a batch that was (or is) stored, its range with any bytes, or
+            // any range
+            let (first, end, ident) = match (kind, all.is_empty()) {
+                (0, false) => all[pick.index(all.len())],
+                (1, false) => {
+                    let (first, end, _) = all[pick.index(all.len())];
+                    (first, end, ident)
+                }
+                _ => (first, first + len, ident),
+            };
+            let want = if recs.iter().all(|r| r.end() <= first || end <= r.first) {
+                None
+            } else {
+                Some(recs.iter().any(|r| (r.first, r.end(), r.ident) == (first, end, ident)))
+            };
+            prop_assert_eq!(same(&recs, (first, end), ident), want);
+        }
     }
 
     /// Why: a record of the segment being filled may be of a log that went since: its writer began another

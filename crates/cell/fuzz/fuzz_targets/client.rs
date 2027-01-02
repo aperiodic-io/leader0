@@ -10,7 +10,7 @@ use leader0_cell::mv::Move;
 use leader0_cell::node::{Stop, run};
 use leader0_cell::op;
 use leader0_wire::keys::digest;
-use leader0_node::node::NodeConfig;
+use leader0_export::config::NodeConfig;
 use leader0_wire::proto::{
     BatchId, Control, Frame, Kind, LogId, OWNER, OwnerReq, Subscribe, SubscribeMany, WireCursor,
     encode_append, encode_append_many, encode_owner,
@@ -91,7 +91,6 @@ fn frame(a: Asks) -> Option<(Kind, Bytes)> {
                 Kind::SubscribeMany,
                 Kind::Raft,
                 Kind::Hello,
-                Kind::HashOnly,
             ];
             Some((kinds[k as usize % kinds.len()], b.into()))
         }

@@ -1,0 +1,25 @@
+[package]
+name = "leader0-export-agents"
+description = "The agents' kind of the table export: `otel_traces`, OpenTelemetry spans and their messages as Parquet tables"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+leader0-export = { path = "../export", features = ["export"] }
+leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
+anyhow = "1"
+bytes = "1"
+tracing = "0.1"
+blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
+# (the object store by the names the code calls it: crates/object)
+object_store = { package = "leader0-object", path = "../object" }
+parquet = { version = "60.2.0", default-features = false, features = ["zstd", "json"] }
+rand = "0.9"
+serde_json = "1"
+
+[lints]
+workspace = true

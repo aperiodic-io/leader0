@@ -638,7 +638,9 @@ func (o *outgoing) alone(first *answer) {
 	o.flies(attempt{me, true, at})
 	o.homeAt = o.g.homeOf(at)
 	go func() {
-		t := tries{sends: o.sends}
+		// (its failures noted as they come: the gate's watch may tell o past its deadline before
+		// this one ends)
+		t := tries{sends: o.sends, failed: o.failed}
 		err := o.cl.appendQueued(o.ctx, o.start, o.node, at, o.body[1:], o.body[0], first, func(node int) (bool, error) {
 			return o.free(me, node)
 		}, &t)
@@ -659,6 +661,13 @@ func (o *outgoing) alone(first *answer) {
 			o.g.finish(o, err, err == nil && t.node == o.homeAt.node && o.homeAt.home == o.g.count)
 		}
 	}()
+}
+
+// failed notes why the attempt alone did not settle o, and its count.
+func (o *outgoing) failed(attempt int, last error) {
+	o.g.mu.Lock()
+	defer o.g.mu.Unlock()
+	o.attempt, o.last = max(o.attempt, attempt), last
 }
 
 // free has the me-th attempt alone go to `node`, unless another is out there: false.

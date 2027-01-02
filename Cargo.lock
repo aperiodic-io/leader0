@@ -1609,22 +1609,18 @@ dependencies = [
  "cucumber",
  "futures",
  "leader0-client",
- "leader0-node",
+ "leader0-export",
  "leader0-storage",
  "leader0-wire",
- "leader0-wire-agents",
  "libc",
  "proptest",
  "rand 0.9.5",
  "rcgen",
- "redb",
- "ring",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "xxhash-rust",
- "zstd 0.14.4",
 ]
 
 [[package]]
@@ -1646,7 +1642,6 @@ dependencies = [
  "leader0-otlp",
  "leader0-router",
  "leader0-wire",
- "leader0-wire-agents",
  "rskafka",
  "serde_json",
  "tempfile",
@@ -1668,7 +1663,6 @@ dependencies = [
  "leader0-client",
  "leader0-gateway",
  "leader0-wire",
- "parking_lot",
  "proptest",
  "rand 0.9.5",
  "reqwest",
@@ -1688,7 +1682,7 @@ dependencies = [
  "clap",
  "leader0-cell",
  "leader0-client",
- "leader0-node",
+ "leader0-export",
  "leader0-storage",
  "leader0-wire",
  "mimalloc",
@@ -1708,15 +1702,15 @@ dependencies = [
  "bytes",
  "clap",
  "crc32c",
+ "futures",
  "hashbrown",
  "leader0-client",
  "leader0-export",
+ "leader0-export-agents",
  "leader0-node",
- "leader0-node-agents",
  "leader0-object",
  "leader0-storage",
  "leader0-wire",
- "leader0-wire-agents",
  "libc",
  "mimalloc",
  "miniz_oxide",
@@ -1780,7 +1774,6 @@ dependencies = [
  "bytes",
  "leader0-client",
  "leader0-wire",
- "leader0-wire-agents",
  "proptest",
  "serde_json",
  "tempfile",
@@ -1852,6 +1845,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "leader0-export-agents"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "bytes",
+ "leader0-export",
+ "leader0-object",
+ "leader0-wire",
+ "parquet",
+ "rand 0.9.5",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "leader0-gateway"
 version = "0.9.0"
 dependencies = [
@@ -1868,7 +1877,6 @@ dependencies = [
  "leader0-kafka",
  "leader0-testkit",
  "leader0-wire",
- "leader0-wire-agents",
  "parking_lot",
  "proptest",
  "rand 0.9.5",
@@ -1876,7 +1884,6 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -1903,7 +1910,6 @@ dependencies = [
  "leader0-proxy",
  "leader0-testkit",
  "leader0-wire",
- "leader0-wire-agents",
  "libc",
  "proptest",
  "rand 0.9.5",
@@ -1984,7 +1990,6 @@ dependencies = [
  "shuttle",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "xxhash-rust",
@@ -1995,20 +2000,17 @@ name = "leader0-node-agents"
 version = "0.9.0"
 dependencies = [
  "anyhow",
- "blake3",
  "bytes",
  "crc32c",
- "futures",
  "leader0-client",
  "leader0-client-agents",
+ "leader0-export-agents",
  "leader0-node",
  "leader0-object",
  "leader0-storage",
  "leader0-wire",
- "leader0-wire-agents",
  "parquet",
  "proptest",
- "rand 0.9.5",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2023,6 +2025,7 @@ name = "leader0-object"
 version = "0.9.0"
 dependencies = [
  "bytes",
+ "chrono",
  "futures",
  "nix",
  "object_store",
@@ -2162,17 +2165,6 @@ dependencies = [
  "turmoil",
  "xxhash-rust",
  "zstd 0.14.4",
-]
-
-[[package]]
-name = "leader0-wire-agents"
-version = "0.9.0"
-dependencies = [
- "anyhow",
- "bytes",
- "leader0-wire",
- "proptest",
- "serde_json",
 ]
 
 [[package]]

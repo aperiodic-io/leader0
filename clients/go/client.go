@@ -28,6 +28,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -290,6 +291,10 @@ func dial(ctx context.Context, addr, token string, tlsCfg *tls.Config) (*conn, e
 	f, err := c.call(ctx, d, kindHello, body)
 	if err != nil {
 		c.fail(err)
+		// (else cut off: a slow node or a caller that gave up, not a refusal)
+		if ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded) {
+			err = fmt.Errorf("%w (a token the node does not take closes the connection)", err)
+		}
 		return nil, fmt.Errorf("leader0: hello to %s: %w", addr, err)
 	}
 	var proto uint32
@@ -409,6 +414,15 @@ func (c *conn) expire(timer *time.Timer) {
 	}
 }
 
+// checkFrameLen refuses a frame's length that cannot hold its kind and request id, or is past
+// what a frame may be: checked before any of it is read or sized from it (rule R14).
+func checkFrameLen(n uint32) error {
+	if n < 9 || n > maxFrameBytes {
+		return fmt.Errorf("leader0: bad frame length %d", n)
+	}
+	return nil
+}
+
 func (c *conn) readLoop() {
 	r := bufio.NewReaderSize(c.nc, 64<<10)
 	var hdr [13]byte
@@ -418,8 +432,8 @@ func (c *conn) readLoop() {
 			return
 		}
 		n := binary.LittleEndian.Uint32(hdr[:4])
-		if n < 9 || n > maxFrameBytes {
-			c.fail(fmt.Errorf("leader0: bad frame length %d", n))
+		if err := checkFrameLen(n); err != nil {
+			c.fail(err)
 			return
 		}
 		if _, err := io.ReadFull(r, hdr[4:13]); err != nil {
@@ -1105,6 +1119,8 @@ type tries struct {
 	last    error
 	// asked as an attempt is about to be sent, its node reached (nil: it is)
 	sends func() bool
+	// told of an attempt that did not settle it (nil: nobody asks)
+	failed func(attempt int, last error)
 }
 
 // told is what is told of an append that `err` settles: a refusal, or an old node's answer, says
@@ -1140,7 +1156,10 @@ func (t *tries) settle(f frame, err error) (bool, error) {
 		// a deployment to fix, not a node to fail over from (it was sent nothing)
 		return true, err
 	case err != nil: // (a node that could not be dialled was sent nothing: rule R5)
-		t.last = err
+		// (an attempt cut off by the deadline says nothing of why the ones before it failed)
+		if cut := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded); !cut || t.last == nil {
+			t.last = err
+		}
 		t.unknown = t.unknown || !errors.As(err, new(NotSent))
 	case f.kind != kindAck || ackLen(f.body) != len(f.body):
 		t.unknown = true
@@ -1217,6 +1236,9 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 				}
 			}
 			return err
+		}
+		if t.failed != nil {
+			t.failed(t.attempt, t.last)
 		}
 		for next := false; !next; {
 			if ctx.Err() != nil {
@@ -2844,6 +2866,9 @@ func (c *Consumer) take(body []byte, times []uint64) ([]Event, int, error) {
 			}
 		}
 		c.cursor[l] = b.end
+	}
+	if len(body) != 0 { // (fewer than a length's 4 bytes after the last batch: damage, not an end)
+		return nil, 0, errors.New("leader0: bytes after the batches")
 	}
 	return out, batches, nil
 }
