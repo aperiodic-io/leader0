@@ -1,14 +1,14 @@
 //! The object store a Leader0 node keeps its packs, archive and exports in (crates take this
 //! one as `object_store`): the names the node's code calls it, a directory and a memory store of
-//! our own, and S3, still the `object_store` library's behind `library` until it has its own
-//! (docs/proposals/dependency-rewrites.md, brief 3). A PUT is answered only once the object is
+//! our own, and S3 of our own (`s3`, on the HTTP client `http`: docs/proposals/dependency-rewrites.md,
+//! brief 3). A PUT is answered only once the object is
 //! stored (in a directory: synced with its parents), and an outcome not known is an error.
 
 #![forbid(unsafe_code)]
 
+mod creds;
 pub mod file;
 pub mod http;
-mod library;
 pub mod memory;
 #[cfg(test)]
 mod model;
@@ -220,27 +220,37 @@ pub fn open(
     env: impl IntoIterator<Item = (String, String)>,
     options: &BTreeMap<String, String>,
 ) -> Result<(Arc<dyn ObjectStore>, Path)> {
-    let parsed: reqwest::Url = url
-        .parse()
-        .map_err(|e: <reqwest::Url as std::str::FromStr>::Err| Error::generic("object store", e))?;
-    let (store, prefix): (Arc<dyn ObjectStore>, Path) = match (parsed.scheme(), parsed.host_str()) {
-        ("file", None) => (
-            Arc::new(file::LocalFileSystem::new().with_fsync(true)),
-            Path::from_url_path(parsed.path())?,
-        ),
-        ("memory", None) => (
-            Arc::new(memory::InMemory::new()),
-            Path::from_url_path(parsed.path())?,
-        ),
-        _ => library::open(&parsed, env, options)?,
+    let refused = || {
+        let e = format!("{url}: not a store taken (s3://bucket/prefix, file:///dir, memory:///)");
+        Error::generic("object store", e)
+    };
+    let (scheme, rest) = url.split_once("://").ok_or_else(refused)?;
+    if rest.contains(['?', '#']) {
+        return Err(refused());
+    }
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let prefix = Path::from_url_path(path)?;
+    let store: Arc<dyn ObjectStore> = match (scheme, host) {
+        ("file", "") => Arc::new(file::LocalFileSystem::new().with_fsync(true)),
+        ("memory", "") => Arc::new(memory::InMemory::new()),
+        ("s3" | "s3a", bucket) if bucket_name(bucket) => {
+            Arc::new(s3::S3::open(bucket, env, options)?)
+        }
+        _ => return Err(refused()),
     };
     Ok((store, prefix))
+}
+
+/// A bucket's name as S3 takes one: nothing that would be read as a port, a user or a path.
+fn bucket_name(b: &str) -> bool {
+    let ok =
+        |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-' | b'_');
+    !b.is_empty() && b.bytes().all(ok)
 }
 
 #[cfg(test)]
 mod props {
     use super::*;
-    use futures::TryStreamExt;
     use proptest::prelude::*;
 
     proptest! {
@@ -262,8 +272,6 @@ mod props {
             let run = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             for url in urls {
                 let (store, prefix) = open(&url, [], &BTreeMap::new()).unwrap();
-                // (ours, not the library's behind its adapter)
-                prop_assert!(!format!("{store:?}").starts_with("Library"), "{:?}", store);
                 prop_assert!(prefix.as_ref().ends_with(&under), "{prefix}");
                 if url.starts_with("file:") {
                     let debug = format!("{store:?}");
@@ -289,11 +297,24 @@ mod props {
                 ("aws_endpoint".to_string(), "https://s3.example".to_string()),
                 ("aws_region".to_string(), region),
             ]);
-            let (store, prefix) = open("s3://bucket/a", env.clone(), &options).unwrap();
-            prop_assert_eq!(prefix.as_ref(), "a");
-            let debug = format!("{store:?}");
-            prop_assert!(debug.contains("https://s3.example"), "{}", debug);
-            prop_assert!(open("not a url", env, &options).is_err());
+            let mut keys = options.clone();
+            keys.insert("aws_access_key_id".into(), "AKIAEXAMPLE".into());
+            keys.insert("aws_secret_access_key".into(), "secret".into());
+            for url in ["s3://bucket/a", "s3a://bucket/a"] {
+                let (store, prefix) = open(url, env.clone(), &keys).unwrap();
+                prop_assert_eq!(prefix.as_ref(), "a");
+                let debug = format!("{store:?}");
+                // (ours, signed and sent by this crate)
+                prop_assert_eq!(debug, "S3 https://s3.example/bucket");
+            }
+            prop_assert!(open("not a url", env.clone(), &options).is_err());
+            // a store of no kind taken stops the node at its start, naming the kinds that are
+            // (a bucket's name is lower-case letters, digits, dots, hyphens and underscores)
+            open("s3://b2-x.y_z/a", env.clone(), &keys).unwrap();
+            for url in ["gs://bucket/a", "az://c/a", "https://host/a", "s3:///a", "s3://b/a?x=1", "s3://B/a", "s3://u@b/a", "s3://b:9/a"] {
+                let e = open(url, env.clone(), &keys).map(|_| ()).unwrap_err().to_string();
+                prop_assert!(e.contains(url) && e.contains("s3://"), "{}", e);
+            }
         }
     }
 
@@ -329,7 +350,7 @@ mod props {
     }
 
     /// Why: a conditional PUT is how two writers keep one object's history: it holds only over
-    /// the object it names, on our memory store as on the library's.
+    /// the object it names.
     #[test]
     fn a_put_over_an_object_holds_only_over_the_one_named() {
         let run = tokio::runtime::Builder::new_current_thread()
@@ -337,7 +358,8 @@ mod props {
             .build()
             .unwrap();
         let ours: Arc<dyn ObjectStore> = Arc::new(memory::InMemory::new());
-        for store in [ours, library::over_memory()] {
+        {
+            let store = ours;
             assert!(format!("{store}").contains("InMemory"), "{store}");
             run.block_on(async {
                 let name = Path::from("p/x");
@@ -363,29 +385,6 @@ mod props {
                 assert_eq!(&got[..], b"two");
             });
         }
-    }
-
-    /// Why: a name of ours the library cannot hold (an empty part) is refused by name, never
-    /// taken for another.
-    #[test]
-    fn a_name_the_library_cannot_hold_is_refused() {
-        let run = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let store = library::over_memory();
-        let bad = Path::from("a").join("").join("b");
-        run.block_on(async {
-            let got = store.get(&bad).await.map(|g| g.meta);
-            assert!(matches!(got, Err(Error::InvalidPath { .. })), "{got:?}");
-            let listed: Result<Vec<_>> = store.list(Some(&bad)).try_collect().await;
-            assert!(
-                matches!(listed, Err(Error::InvalidPath { .. })),
-                "{listed:?}"
-            );
-            let after: Result<Vec<_>> = store.list_with_offset(None, &bad).try_collect().await;
-            assert!(matches!(after, Err(Error::InvalidPath { .. })), "{after:?}");
-        });
     }
 
     /// Why: a level holds what is one part below its prefix: neither the prefix's own object

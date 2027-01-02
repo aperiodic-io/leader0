@@ -1,6 +1,5 @@
 //! The S3 store against an S3 of the test's own, which keeps the objects, checks each
-//! request's signature and fails where it is told to; and against the `object_store` library's
-//! store on the same.
+//! request's signature and fails where it is told to, against the memory store.
 
 use super::*;
 use crate::memory::InMemory;
@@ -27,6 +26,9 @@ enum Fault {
     Cut { done: bool },
     /// The head and half of the body, then closes.
     Half,
+    /// Does what was asked, answers its head with one byte more than its body, and sends no
+    /// more: the rest of the answer never comes.
+    Stall,
     /// `Half`, of an answer with no `ETag`.
     UntaggedHalf,
     /// Answers this, whatever was asked.
@@ -310,6 +312,7 @@ impl Fake {
 
 async fn serve(fake: Arc<Mutex<Fake>>, mut c: TcpStream) {
     while let Some((asked, target)) = read_request(&mut c).await {
+        let mut stall = false;
         let (said, half) = {
             let mut f = fake.lock().unwrap();
             f.seen.push((asked.method.clone(), target));
@@ -332,6 +335,10 @@ async fn serve(fake: Arc<Mutex<Fake>>, mut c: TcpStream) {
                         return;
                     }
                     Some(Fault::Half) => (f.does(&asked), true),
+                    Some(Fault::Stall) => {
+                        stall = true;
+                        (f.does(&asked), false)
+                    }
                     Some(Fault::UntaggedHalf) => {
                         let mut said = f.does(&asked);
                         said.headers.retain(|(n, _)| *n != "ETag");
@@ -353,7 +360,8 @@ async fn serve(fake: Arc<Mutex<Fake>>, mut c: TcpStream) {
             out.push_str(&format!("{n}: {v}\r\n"));
         }
         if said.status != 204 {
-            out.push_str(&format!("Content-Length: {}\r\n", said.body.len()));
+            let length = said.body.len() + usize::from(stall);
+            out.push_str(&format!("Content-Length: {length}\r\n"));
         }
         out.push_str("\r\n");
         let mut out = out.into_bytes();
@@ -364,6 +372,10 @@ async fn serve(fake: Arc<Mutex<Fake>>, mut c: TcpStream) {
         };
         out.extend_from_slice(&said.body[..body]);
         if c.write_all(&out).await.is_err() || half {
+            return;
+        }
+        if stall {
+            tokio::time::sleep(Duration::from_secs(120)).await;
             return;
         }
     }
@@ -405,15 +417,6 @@ impl Server {
                 first: Duration::from_millis(1),
                 most: Duration::from_millis(2),
             })
-    }
-
-    /// The library's.
-    fn theirs(&self) -> Arc<dyn ObjectStore> {
-        let url = "s3://bucket".parse().unwrap();
-        let mut options = self.options();
-        // (one DELETE an object, as ours)
-        options.insert("aws_disable_bulk_delete".into(), "true".into());
-        crate::library::open(&url, [], &options).unwrap().0
     }
 
     fn fail(&self, faults: impl IntoIterator<Item = Fault>) {
@@ -547,29 +550,6 @@ fn runtime() -> tokio::runtime::Runtime {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
-    /// Why: the nodes go from the library's store to this one with the same objects in the
-    /// same bucket: each operation answers as the library's did, pages of a list included.
-    #[test]
-    fn each_operation_answers_as_the_library_s_store_does(
-        ops in prop::collection::vec(op(), 1..24),
-        page in 1usize..4,
-    ) {
-        runtime().block_on(async {
-            let (ours_at, theirs_at) = (Server::start().await, Server::start().await);
-            for s in [&ours_at, &theirs_at] {
-                s.fake.lock().unwrap().page = page;
-            }
-            let (ours, theirs) = (ours_at.store(), theirs_at.theirs());
-            for op in &ops {
-                let (a, b) = (does(&ours, op).await, does(theirs.as_ref(), op).await);
-                prop_assert_eq!(a, b, "{:?}", op);
-            }
-            let kept = |s: &Server| s.fake.lock().unwrap().objects.clone();
-            prop_assert_eq!(kept(&ours_at), kept(&theirs_at));
-            Ok(())
-        })?;
-    }
-
     /// Why: whatever a store loses or refuses on the way, an answer is never wrong: done is
     /// done, "already there" is another's object, and a write that failed left the object as it
     /// was or as it was to be. An error may be either.
@@ -667,16 +647,19 @@ fn fault() -> impl Strategy<Value = Fault> {
         Just((504, "")),
         Just((408, "")),
     ];
-    // only ever before
+    // before, by what S3 says of them
     let before = prop_oneof![
         Just((503, "SlowDown")),
         Just((409, "ConditionalRequestConflict")),
         Just((429, "TooManyRequests")),
     ];
+    // and after, as some stores (older MinIO releases) answered a write they had done
+    let busy = prop_oneof![Just((503, "SlowDown")), Just((429, "TooManyRequests"))];
     prop_oneof![
         either.clone().prop_map(|(s, c)| Fault::Failed(s, c)),
         either.prop_map(|(s, c)| Fault::Refuse(s, c)),
         before.prop_map(|(s, c)| Fault::Refuse(s, c)),
+        busy.prop_map(|(s, c)| Fault::Failed(s, c)),
         any::<bool>().prop_map(|done| Fault::Cut { done }),
         Just(Fault::Half),
     ]
@@ -1291,16 +1274,49 @@ fn a_setting_that_is_not_taken_is_refused_and_no_key_is_shown() {
         assert!(e.to_string().to_uppercase().contains(name), "{e}");
     }
     // where to get credentials matters only to a node with none of its own: a pod of EKS or
-    // ECS has these whatever its store is
-    for name in [
-        "AWS_WEB_IDENTITY_TOKEN_FILE",
-        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-        "AWS_ROLE_ARN",
+    // ECS has these whatever its store is; without, one that cannot be used stops the start
+    for (name, value, why) in [
+        ("AWS_WEB_IDENTITY_TOKEN_FILE", "/t", "no aws_role_arn"),
+        (
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "x",
+            "not an endpoint: x",
+        ),
+        (
+            "AWS_METADATA_ENDPOINT",
+            "ftp://x",
+            "not an endpoint: ftp://x",
+        ),
+        (
+            "AWS_IMDSV1_FALLBACK",
+            "maybe",
+            "aws_imdsv1_fallback: neither",
+        ),
     ] {
-        open(&[(name, "x")], &options(&[])).expect(name);
-        let e = open(&[(name, "x")], &BTreeMap::new()).expect_err(name);
-        assert!(e.to_string().contains(name), "{e}");
+        open(&[(name, value)], &options(&[])).expect(name);
+        let e = open(&[(name, value)], &BTreeMap::new()).expect_err(name);
+        assert!(e.to_string().contains(why), "{e}");
     }
+    let half = open(&[("AWS_ACCESS_KEY_ID", KEY_ID)], &BTreeMap::new()).expect_err("half");
+    assert!(
+        half.to_string().contains("no aws_secret_access_key"),
+        "{half}"
+    );
+    let half = open(&[("AWS_SECRET_ACCESS_KEY", SECRET)], &BTreeMap::new()).expect_err("half");
+    assert!(half.to_string().contains("no aws_access_key_id"), "{half}");
+    // (a task's endpoint by its path alone, as ECS names it, is taken as an option too)
+    let mut relative = BTreeMap::new();
+    relative.insert(
+        "aws_container_credentials_relative_uri".to_string(),
+        "/v2/credentials/x".to_string(),
+    );
+    open(&[], &relative).expect("a relative uri");
+    // (with nothing said, the instance is asked, at the first request)
+    open(
+        &[("AWS_ROLE_ARN", "arn:aws:iam::1:role/r")],
+        &BTreeMap::new(),
+    )
+    .unwrap();
     // one turned off is not acted on, and what this store does anyway may be asked for
     let off = [
         ("AWS_SKIP_SIGNATURE", "false"),
@@ -1354,7 +1370,8 @@ fn a_setting_that_is_not_taken_is_refused_and_no_key_is_shown() {
     assert!(!format!("{store:?} {store}").contains(SECRET));
     assert!(format!("{store:?}").contains("https://s3.us-east-1.amazonaws.com/bucket"));
     assert!(open(&[], &options(&[("aws_skip_signatur", "x")])).is_err());
-    assert!(open(&[], &BTreeMap::new()).is_err());
+    // (no keys at all: the instance's, as the library's)
+    assert!(open(&[], &BTreeMap::new()).is_ok());
     let endpoints = [
         ("AWS_ENDPOINT", "https://generic.example"),
         ("AWS_ENDPOINT_URL_S3", "https://s3.example:9000/base/"),
@@ -1402,4 +1419,560 @@ proptest! {
         };
         prop_assert_eq!(content_range(&text), parser(&text), "{:?}", text);
     }
+}
+
+/// Why: a PUT answered 200 with its ETag is stored, whatever the rest of the answer does: the
+/// node's ack waits for no body that carries nothing.
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // the wall clock the ack waits by
+async fn a_put_is_answered_once_its_head_says_stored() {
+    let server = Server::start().await;
+    let store = server.store();
+    server.fail([Fault::Stall]);
+    let began = std::time::Instant::now();
+    let done = put(&store, "a", b"mine", PutMode::Create).await.unwrap();
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(done.e_tag.is_some());
+    assert_eq!(held(&store, "a").await.as_deref(), Some(&b"mine"[..]));
+}
+
+/// Why: a store that did a conditional PUT and answered that it was busy is asked again; the
+/// second answer, "taken" or "not the one named", is of our own write, which is read back: a
+/// node that took it for another's would fail a pass whose object is stored.
+#[tokio::test]
+async fn a_conditional_put_done_and_answered_busy_is_read_back() {
+    let server = Server::start().await;
+    let store = server.store();
+    for (i, busy) in [Fault::Failed(503, "SlowDown"), Fault::Failed(429, "")]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("c{i}");
+        server.fail([busy.clone()]);
+        let done = put(&store, &name, b"mine", PutMode::Create).await;
+        let done = done.unwrap_or_else(|e| panic!("{busy:?}: {e}"));
+        let got = store.get(&path(&name)).await.unwrap();
+        assert_eq!(done.e_tag, got.meta.e_tag, "{busy:?}");
+        // over the version read, done and answered busy: ours again
+        server.fail([busy.clone()]);
+        let over = UpdateVersion {
+            e_tag: done.e_tag.clone(),
+            version: None,
+        };
+        let again = put(&store, &name, b"next", PutMode::Update(over)).await;
+        again.unwrap_or_else(|e| panic!("{busy:?}: {e}"));
+        assert_eq!(held(&store, &name).await.as_deref(), Some(&b"next"[..]));
+    }
+    // another's object, there before: still taken, and by no read of it
+    put(&store, "theirs", b"theirs", PutMode::Create)
+        .await
+        .unwrap();
+    server.fail([Fault::Refuse(503, "SlowDown")]);
+    let taken = put(&store, "theirs", b"mine", PutMode::Create).await;
+    assert!(
+        matches!(taken, Err(Error::AlreadyExists { .. })),
+        "{taken:?}"
+    );
+    // with no busy answer, no read: a taken name is another's, even of the same bytes
+    put(&store, "same", b"mine", PutMode::Create).await.unwrap();
+    server.fail([]);
+    let taken = put(&store, "same", b"mine", PutMode::Create).await;
+    assert!(
+        matches!(taken, Err(Error::AlreadyExists { .. })),
+        "{taken:?}"
+    );
+    assert_eq!(server.requests(), 1, "nothing read back");
+}
+
+/// Why: a create-only PUT stored, answered busy, and then refused as taken is read back; where
+/// that read fails, nothing says whose object it is, and the answer is that the outcome is not
+/// known, never "already there" (the node would take its own acknowledged write for another's).
+#[tokio::test]
+async fn a_read_back_that_fails_says_the_outcome_is_not_known() {
+    let server = Server::start().await;
+    let store = server.store();
+    server.fail([
+        Fault::Failed(503, "SlowDown"),
+        Fault::Refuse(412, "PreconditionFailed"),
+        Fault::Refuse(403, "AccessDenied"),
+    ]);
+    let done = put(&store, "a", b"mine", PutMode::Create).await;
+    let e = done.expect_err("the read back failed");
+    assert!(!matches!(e, Error::AlreadyExists { .. }), "{e:?}");
+    assert!(e.to_string().contains("not known"), "{e}");
+    assert_eq!(held(&store, "a").await.as_deref(), Some(&b"mine"[..]));
+    // nor where it reads as gone: whose it was is not known
+    server.fail([
+        Fault::Failed(503, "SlowDown"),
+        Fault::Refuse(412, "PreconditionFailed"),
+        Fault::Refuse(404, "NoSuchKey"),
+    ]);
+    let e = put(&store, "b", b"mine", PutMode::Create)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("not known"), "{e}");
+}
+
+/// Why: the last page of a list may name an empty next token; a list is not refused for it.
+/// One that says it was cut and names none is.
+#[tokio::test]
+async fn an_empty_token_ends_a_list_only_where_it_was_not_cut() {
+    let server = Server::start().await;
+    let store = server.store();
+    let last = format!(
+        "{}<IsTruncated>false</IsTruncated><NextContinuationToken/>",
+        entry("a")
+    );
+    server.fail([listing(&last)]);
+    let all: Vec<_> = store.list(None).try_collect().await.unwrap();
+    assert_eq!(all.len(), 1);
+    let cut = format!(
+        "{}<IsTruncated>true</IsTruncated><NextContinuationToken/>",
+        entry("a")
+    );
+    server.fail([listing(&cut)]);
+    let refused: Result<Vec<_>> = store.list(None).try_collect().await;
+    assert!(refused.is_err());
+}
+
+/// A request a source of keys saw: method, target (and body), the header that proves who asks.
+type Seen = (String, String, Option<String>);
+
+/// A source of keys: answers each request with the next of its answers, and keeps what was
+/// asked (method, target, and the header that proves who asks).
+#[derive(Clone)]
+struct Keeper {
+    answers: Arc<Mutex<VecDeque<(u16, String)>>>,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    port: u16,
+}
+
+impl Keeper {
+    async fn start(answers: impl IntoIterator<Item = (u16, String)>) -> Keeper {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k = Keeper {
+            answers: Arc::new(Mutex::new(answers.into_iter().collect())),
+            seen: Default::default(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let kept = k.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = listener.accept().await {
+                let k = kept.clone();
+                tokio::spawn(async move {
+                    while let Some((asked, target)) = read_request(&mut c).await {
+                        let proof = ["authorization", "x-aws-ec2-metadata-token"]
+                            .iter()
+                            .find_map(|h| asked.headers.get(*h).cloned());
+                        let body = String::from_utf8_lossy(&asked.body).into_owned();
+                        let target = if body.is_empty() {
+                            target
+                        } else {
+                            format!("{target} {body}")
+                        };
+                        k.seen.lock().unwrap().push((asked.method, target, proof));
+                        let next = k.answers.lock().unwrap().pop_front();
+                        let (status, body) = next.unwrap_or((500, String::new()));
+                        // (0: never answered; past 1000: answered late)
+                        if status == 0 {
+                            std::future::pending::<()>().await;
+                        }
+                        let status = match status {
+                            1000.. => {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                status - 1000
+                            }
+                            s => s,
+                        };
+                        let out = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if c.write_all(out.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        k
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        std::mem::take(&mut self.seen.lock().unwrap())
+    }
+}
+
+/// Keys as a container or the instance answers with them, lapsing `in_s` seconds from now.
+fn keys_json(token: &str, in_s: i64) -> String {
+    #[allow(clippy::disallowed_methods)]
+    let at = Time::of(SystemTime::now()).0 + in_s * 1000;
+    format!(
+        r#"{{"Code":"Success","AccessKeyId":"{KEY_ID}","SecretAccessKey":"{SECRET}","Token":"{token}","Expiration":"{}"}}"#,
+        iso(at)
+    )
+}
+
+fn iso(ms: i64) -> String {
+    let s = Time(ms).sigv4();
+    format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &s[0..4],
+        &s[4..6],
+        &s[6..8],
+        &s[9..11],
+        &s[11..13],
+        &s[13..15]
+    )
+}
+
+/// The store on `server` with no static keys, and `more` saying where keys come from.
+fn keyless(server: &Server, more: &[(&str, String)]) -> Result<S3> {
+    let mut options = server.options();
+    options.remove("aws_access_key_id");
+    options.remove("aws_secret_access_key");
+    options.extend(more.iter().map(|(k, v)| (k.to_string(), v.clone())));
+    let store = S3::open_with("bucket", [], &options, &|_| None)?;
+    Ok(store.retrying(Retry {
+        attempts: 2,
+        budget: Duration::from_secs(20),
+        first: Duration::from_millis(1),
+        most: Duration::from_millis(2),
+    }))
+}
+
+/// Why: a node on EC2 with a role and no keys of its own gets its keys from the instance,
+/// asked with an IMDSv2 token, once while they are good (the library did so).
+#[tokio::test]
+async fn keys_come_from_the_instance_with_a_token_once_while_they_are_good() {
+    let server = Server::start().await;
+    let imds = Keeper::start([
+        (200, "imds-token".into()),
+        (200, "the-role\n".into()),
+        (200, keys_json("t1", 3600)),
+    ])
+    .await;
+    let store = keyless(&server, &[("aws_metadata_endpoint", imds.url())]).unwrap();
+    for n in ["a", "b"] {
+        put(&store, n, b"x", PutMode::Overwrite).await.unwrap();
+    }
+    assert_eq!(server.fake.lock().unwrap().tokens, ["t1", "t1"]);
+    let token = Some("imds-token".to_string());
+    assert_eq!(
+        imds.seen(),
+        [
+            ("PUT".into(), "/latest/api/token".into(), None),
+            (
+                "GET".into(),
+                "/latest/meta-data/iam/security-credentials/".into(),
+                token.clone()
+            ),
+            (
+                "GET".into(),
+                "/latest/meta-data/iam/security-credentials/the-role".into(),
+                token
+            ),
+        ]
+    );
+}
+
+/// Why: without IMDSv2 the instance is asked without a token only where the operator said
+/// so; otherwise the error says why, naming the source.
+#[tokio::test]
+async fn imdsv1_is_asked_only_if_the_operator_said_so() {
+    let server = Server::start().await;
+    let imds = Keeper::start([(403, String::new())]).await;
+    let store = keyless(&server, &[("aws_metadata_endpoint", imds.url())]).unwrap();
+    let e = put(&store, "a", b"x", PutMode::Overwrite)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("the instance's keys at http://127.0.0.1"), "{e}");
+    assert!(e.contains("no IMDSv2 token"), "{e}");
+    assert_eq!(server.requests(), 0, "nothing is sent without keys");
+    let imds = Keeper::start([
+        (404, String::new()),
+        (200, "r".into()),
+        (200, keys_json("t1", 3600)),
+    ])
+    .await;
+    let more = [
+        ("aws_metadata_endpoint", imds.url()),
+        ("aws_imdsv1_fallback", "true".into()),
+    ];
+    let store = keyless(&server, &more).unwrap();
+    put(&store, "a", b"x", PutMode::Overwrite).await.unwrap();
+    assert!(
+        imds.seen()
+            .iter()
+            .skip(1)
+            .all(|(_, _, proof)| proof.is_none())
+    );
+    // (an instance with no role, or a name that is no role's, has no keys)
+    for role in ["\n", "a/b\n"] {
+        let none = [(200, "t".into()), (200, role.into())];
+        let imds = Keeper::start([none.clone(), none].concat()).await;
+        let store = keyless(&server, &[("aws_metadata_endpoint", imds.url())]).unwrap();
+        let e = put(&store, "b", b"x", PutMode::Overwrite)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no role of the instance"), "{role:?}: {e}");
+    }
+}
+
+/// Why: a task of ECS or a pod of EKS Pod Identity gets its keys from the container's
+/// endpoint, with the token of its file.
+#[tokio::test]
+async fn keys_come_from_the_container_with_the_token_of_its_file() {
+    let server = Server::start().await;
+    let agent = Keeper::start([(200, keys_json("t2", 3600))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("token");
+    std::fs::write(&file, "pod-token\n").unwrap();
+    let more = [
+        (
+            "aws_container_credentials_full_uri",
+            format!("{}/v1/credentials", agent.url()),
+        ),
+        (
+            "aws_container_authorization_token_file",
+            file.display().to_string(),
+        ),
+    ];
+    put(
+        &keyless(&server, &more).unwrap(),
+        "a",
+        b"x",
+        PutMode::Overwrite,
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.fake.lock().unwrap().tokens, ["t2"]);
+    let asked = (
+        "GET".into(),
+        "/v1/credentials".into(),
+        Some("pod-token".into()),
+    );
+    assert_eq!(agent.seen(), [asked]);
+}
+
+/// Why: an operator's option is the last word over the environment: a full URI given as an
+/// option is asked, though the task's environment names a relative one.
+#[tokio::test]
+async fn a_container_uri_of_the_options_wins_over_the_environment_s() {
+    let server = Server::start().await;
+    let agent = Keeper::start([(200, keys_json("opt", 3600))]).await;
+    let mut options = server.options();
+    options.remove("aws_access_key_id");
+    options.remove("aws_secret_access_key");
+    options.insert(
+        "aws_container_credentials_full_uri".into(),
+        format!("{}/c", agent.url()),
+    );
+    let env = [(
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI".to_string(),
+        "/v2/credentials/x".to_string(),
+    )];
+    let store = S3::open_with("bucket", env, &options, &|_| None).unwrap();
+    put(&store, "a", b"x", PutMode::Overwrite).await.unwrap();
+    assert_eq!(server.fake.lock().unwrap().tokens, ["opt"]);
+}
+
+/// Why: a pod of EKS with a service account's role (IRSA) trades its token file for keys at
+/// STS; the token is read again each time, as the kubelet turns it over.
+#[tokio::test]
+async fn keys_come_from_a_web_identity_at_sts() {
+    let server = Server::start().await;
+    #[allow(clippy::disallowed_methods)]
+    let at = iso(Time::of(SystemTime::now()).0 + 3_600_000);
+    let answer = format!(
+        "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials>\
+         <AccessKeyId>{KEY_ID}</AccessKeyId><SecretAccessKey>{SECRET}</SecretAccessKey>\
+         <SessionToken>t3</SessionToken><Expiration>{at}</Expiration></Credentials>\
+         </AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"
+    );
+    let sts = Keeper::start([(200, answer)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("token");
+    std::fs::write(&file, "jwt.of.pod\n").unwrap();
+    let more = [
+        ("aws_web_identity_token_file", file.display().to_string()),
+        ("aws_role_arn", "arn:aws:iam::1:role/r".into()),
+        ("aws_role_session_name", "node-7".into()),
+        ("aws_endpoint_url_sts", sts.url()),
+    ];
+    put(
+        &keyless(&server, &more).unwrap(),
+        "a",
+        b"x",
+        PutMode::Overwrite,
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.fake.lock().unwrap().tokens, ["t3"]);
+    let (method, target, _) = sts.seen().remove(0);
+    assert_eq!(method, "POST");
+    assert!(
+        target.contains("Action=AssumeRoleWithWebIdentity"),
+        "{target}"
+    );
+    assert!(
+        target.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A1%3Arole%2Fr"),
+        "{target}"
+    );
+    assert!(target.contains("RoleSessionName=node-7"), "{target}");
+    assert!(
+        target.contains("WebIdentityToken=jwt.of.pod&")
+            || target.ends_with("WebIdentityToken=jwt.of.pod"),
+        "{target}"
+    );
+    // (a token file that is not there is an error that names it)
+    std::fs::remove_file(&file).unwrap();
+    let e = put(
+        &keyless(&server, &more).unwrap(),
+        "b",
+        b"x",
+        PutMode::Overwrite,
+    )
+    .await;
+    let e = e.unwrap_err().to_string();
+    assert!(
+        e.contains("a web identity at http://127.0.0.1") && e.contains("token"),
+        "{e}"
+    );
+}
+
+/// Why: a renewal under way holds up no request whose keys are still good: the source is
+/// asked by one request at a time, and the others sign with the keys held.
+#[tokio::test]
+async fn a_renewal_under_way_holds_up_no_request_with_good_keys() {
+    let server = Server::start().await;
+    // within the renewal's five minutes, and then a source that never answers
+    let agent = Keeper::start([(200, keys_json("soon", 120)), (0, String::new())]).await;
+    let more = [(
+        "aws_container_credentials_full_uri",
+        format!("{}/c", agent.url()),
+    )];
+    let store = Arc::new(keyless(&server, &more).unwrap());
+    put(&*store, "a", b"x", PutMode::Overwrite).await.unwrap();
+    let renewing = {
+        let store = store.clone();
+        tokio::spawn(async move { put(&*store, "b", b"x", PutMode::Overwrite).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let other = put(&*store, "c", b"x", PutMode::Overwrite);
+    let other = tokio::time::timeout(Duration::from_secs(2), other).await;
+    other.expect("held up by the renewal").unwrap();
+    renewing.abort();
+    assert_eq!(agent.seen().len(), 2, "one renewal under way");
+}
+
+/// Why: requests with no keys wait for the one renewal under way, and none asks again.
+#[tokio::test]
+async fn requests_with_no_keys_wait_for_the_one_renewal() {
+    let server = Server::start().await;
+    let agent = Keeper::start([(1200, keys_json("t", 3600))]).await;
+    let more = [(
+        "aws_container_credentials_full_uri",
+        format!("{}/c", agent.url()),
+    )];
+    let store = keyless(&server, &more).unwrap();
+    let (a, b) = tokio::join!(
+        put(&store, "a", b"x", PutMode::Overwrite),
+        put(&store, "b", b"x", PutMode::Overwrite)
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(agent.seen().len(), 1);
+    assert_eq!(server.fake.lock().unwrap().tokens, ["t", "t"]);
+}
+
+/// Why: a source that failed is not asked again at once: while it is paused, keys still good
+/// are used, and a request with none is refused without a request to it.
+#[tokio::test]
+async fn a_source_that_failed_is_paused() {
+    let server = Server::start().await;
+    let agent = Keeper::start([(500, String::new()), (200, keys_json("t", 3600))]).await;
+    let more = [(
+        "aws_container_credentials_full_uri",
+        format!("{}/c", agent.url()),
+    )];
+    let store = keyless(&server, &more).unwrap().retrying(Retry {
+        attempts: 3,
+        budget: Duration::from_secs(20),
+        first: Duration::from_millis(1),
+        most: Duration::from_millis(2),
+    });
+    let e = put(&store, "a", b"x", PutMode::Overwrite)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("the container's keys"), "{e}");
+    assert_eq!(agent.seen().len(), 1, "paused after its failure");
+    assert_eq!(server.requests(), 0);
+}
+
+/// Why: keys that lapse soon are renewed before they do; if the source cannot answer, they are
+/// used while still good, and after that nothing is sent; no key is in the error.
+#[tokio::test]
+async fn keys_are_renewed_before_they_lapse_and_kept_while_good() {
+    let server = Server::start().await;
+    let agent = Keeper::start([
+        // within the renewal's five minutes, past its last one
+        (200, keys_json("soon", 120)),
+        (500, String::new()),
+        (200, keys_json("later", 3600)),
+    ])
+    .await;
+    let more = [(
+        "aws_container_credentials_full_uri",
+        format!("{}/c", agent.url()),
+    )];
+    let store = keyless(&server, &more).unwrap().retrying(Retry {
+        attempts: 1,
+        budget: Duration::from_secs(20),
+        first: Duration::from_millis(1),
+        most: Duration::from_millis(2),
+    });
+    for n in ["a", "b", "c"] {
+        put(&store, n, b"x", PutMode::Overwrite).await.unwrap();
+    }
+    // (the source paused after its failure: not asked again until its pause is over)
+    assert_eq!(agent.seen().len(), 2);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    put(&store, "d", b"x", PutMode::Overwrite).await.unwrap();
+    assert_eq!(
+        server.fake.lock().unwrap().tokens,
+        ["soon", "soon", "soon", "later"]
+    );
+    assert_eq!(agent.seen().len(), 1);
+    // keys in their last minute, and the source gone: refused, and nothing sent
+    let agent = Keeper::start([(200, keys_json("last", 30))]).await;
+    let more = [(
+        "aws_container_credentials_full_uri",
+        format!("{}/c", agent.url()),
+    )];
+    let before = server.requests();
+    let e = put(
+        &keyless(&server, &more).unwrap(),
+        "e",
+        b"x",
+        PutMode::Overwrite,
+    )
+    .await;
+    let e = e.unwrap_err().to_string();
+    assert!(
+        e.contains("the container's keys at http://127.0.0.1"),
+        "{e}"
+    );
+    assert!(!e.contains(SECRET) && !e.contains(KEY_ID), "{e}");
+    assert_eq!(server.requests(), before);
 }

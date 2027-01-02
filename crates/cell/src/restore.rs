@@ -784,6 +784,7 @@ mod props {
             let row = Row {
                 forgot: false,
                 whole: false,
+                tier: false,
                 name: "s".into(), floor: 0, newest: (9, 9), own: None,
                 aged: Default::default(),
                 logs: vec![RowLog {
@@ -839,6 +840,7 @@ mod props {
             let row = |n: &u8| Row {
                 forgot: false,
                 whole: false,
+                tier: false,
                 name: format!("{n:02}"), floor: 0, newest: (0, 0), logs: vec![], own: None,
                 aged: Default::default(),
             };
@@ -905,6 +907,7 @@ mod props {
                     .map(|(i, &n)| Row {
                 forgot: false,
                 whole: false,
+                tier: false,
                         name: format!("{i:02}"), floor: 0, newest: (0, 0), own: None,
                         aged: Default::default(),
                         logs: vec![log.clone(); n],
@@ -1149,6 +1152,7 @@ mod props {
         let row = Row {
             forgot: false,
             whole: false,
+            tier: false,
             name: "s".into(),
             aged: Default::default(),
             floor: 0,
@@ -1314,6 +1318,7 @@ mod props {
             own: None,
             forgot: false,
             whole: false,
+            tier: false,
         };
         let mut streams = State::default();
         streams.page.rows = vec![row("_route/c/x"), row("cc/x")];
@@ -1372,6 +1377,7 @@ mod props {
                     .map(|name| Row {
                         forgot: false,
                         whole: false,
+                        tier: false,
                         aged: Default::default(),
                         name: name.to_string(),
                         floor: 0,
@@ -1639,6 +1645,7 @@ mod props {
         let row = |name: &str, writer: usize| Row {
             forgot: false,
             whole: false,
+            tier: false,
             name: name.into(),
             floor: 0,
             newest: (0, 0),
@@ -1679,6 +1686,7 @@ mod props {
         let row = |name: &str| Row {
             forgot: false,
             whole: false,
+            tier: false,
             name: name.into(),
             aged: Default::default(),
             floor: 0,
@@ -1718,6 +1726,7 @@ mod props {
         let row = |name: &str, newest| Row {
             forgot: false,
             whole: false,
+            tier: false,
             name: name.into(),
             aged: Default::default(),
             floor: 0,
@@ -1821,6 +1830,7 @@ mod props {
             own: None,
             forgot: false,
             whole: false,
+            tier: false,
             logs: vec![RowLog {
                 writer: "w".into(),
                 epoch: 1,

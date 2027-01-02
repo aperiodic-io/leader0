@@ -23,11 +23,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const IDX: &[u8; 8] = b"L0CIDX03";
-pub const SNAP: &[u8; 8] = b"L0CSNP27";
+pub const SNAP: &[u8; 8] = b"L0CSNP28";
 /// As `SNAP`, of a build whose limits have no cap on writer logs (`Limits::logs`): read as none.
 const UNCAPPED: &[u8; 8] = b"L0CSNP25";
 /// As `SNAP`, of a build whose rows say nothing of whether a stream is kept whole (`Stream::whole`): read as not.
 const UNWHOLE: &[u8; 8] = b"L0CSNP26";
+/// As `SNAP`, of a build whose rows say nothing of whether a stream is tiered (`Stream::tier`): read as not.
+const UNTIERED: &[u8; 8] = b"L0CSNP27";
 const IDX_HEAD: u64 = 72;
 pub const REC: usize = 64;
 pub const DIR: usize = 32;
@@ -227,15 +229,16 @@ pub fn get_rec(g: &mut Get) -> Result<Rec, Unread> {
     Ok(r)
 }
 
-/// A row: first whether a log of it holds a batch past a gap, whether some went (`Stream::forgot`), and
-/// whether it is kept whole (`Stream::whole`).
+/// A row: first whether a log of it holds a batch past a gap, whether some went (`Stream::forgot`),
+/// whether it is kept whole (`Stream::whole`), and whether it is tiered (`Stream::tier`).
 /// (Public for the instruction gate's `snapshot_row` alone.)
 #[doc(hidden)]
 pub fn put_row(o: &mut Vec<u8>, s: &Stream) {
     o.push(
         s.logs.iter().any(|l| !l.held.is_empty()) as u8
             | (s.forgot as u8) << 1
-            | (s.whole as u8) << 2,
+            | (s.whole as u8) << 2
+            | (s.tier as u8) << 3,
     );
     put_bytes(o, s.name.as_bytes());
     put_u64s(o, &[s.floor, s.bytes, s.from.0, s.from.1, s.looked]);
@@ -285,10 +288,10 @@ pub fn names(dir: &Path, of: BTreeSet<u128>) -> Result<BTreeMap<u128, String>> {
     Ok(names)
 }
 
-fn get_row(b: &[u8], last: u32) -> Result<Stream, Unread> {
+pub(crate) fn get_row(b: &[u8], last: u32) -> Result<Stream, Unread> {
     let mut g = Get(b);
     let flags = g.u8()?;
-    let (forgot, whole) = (flags & 2 != 0, flags & 4 != 0);
+    let (forgot, whole, tier) = (flags & 2 != 0, flags & 4 != 0, flags & 8 != 0);
     let (name, floor, bytes) = (g.str()?, g.u64()?, g.u64()?);
     let (from, looked) = ((g.u64()?, g.u64()?), g.u64()?);
     let (seg, next_lid) = (g.u32()?, g.u32()?);
@@ -307,6 +310,7 @@ fn get_row(b: &[u8], last: u32) -> Result<Stream, Unread> {
         bytes,
         from,
         whole,
+        tier,
     };
     for _ in 0..g.n(85)? {
         let (lid, writer) = (g.u32()?, g.str()?);
@@ -456,7 +460,7 @@ impl Rows {
         let mut m = [0; 8];
         r.exact(&mut m)?;
         ensure!(
-            [SNAP, UNWHOLE, UNCAPPED].contains(&&m),
+            [SNAP, UNTIERED, UNWHOLE, UNCAPPED].contains(&&m),
             "corrupt: no snapshot this version reads"
         );
         r.head = r.part()?.context("corrupt: a snapshot with no head")?;
@@ -1479,7 +1483,8 @@ mod model {
             prop_assert_eq!(put(SNAP, cap).unwrap(), says(cap));
             prop_assert_eq!(put(UNCAPPED, None).unwrap(), says(None));
             prop_assert_eq!(put(UNWHOLE, cap).unwrap(), says(cap));
-            for magic in [b"L0CSNP24", b"L0CSNP28"] {
+            prop_assert_eq!(put(UNTIERED, cap).unwrap(), says(cap));
+            for magic in [b"L0CSNP24", b"L0CSNP29"] {
                 let e = format!("{:#}", put(magic, cap).unwrap_err());
                 prop_assert!(e.contains("no snapshot this version reads"), "{}", e);
             }
@@ -2052,6 +2057,7 @@ mod model {
         let mut row = vec![];
         let s = Stream {
             whole: false,
+            tier: false,
             from: (0, 0),
             name: "s".into(),
             floor: 0,
@@ -2080,13 +2086,14 @@ mod model {
         assert!(format!("{no:#}").contains("segment to come"), "{no:#}");
     }
 
-    /// Why: a stream that is kept whole is so after a snapshot and a restart, whatever the node's config
-    /// says then, and one that is not stays so.
+    /// Why: a stream that is kept whole, or tiered, is so after a snapshot and a restart, whatever the
+    /// node's config says then, and one that is not stays so.
     #[test]
-    fn a_row_keeps_whether_its_stream_is_kept_whole() {
-        for whole in [true, false] {
+    fn a_row_keeps_whether_its_stream_is_kept_whole_or_tiered() {
+        for (whole, tier) in [(true, false), (false, true), (true, true), (false, false)] {
             let s = Stream {
                 whole,
+                tier,
                 from: (0, 0),
                 name: "s".into(),
                 floor: 0,
@@ -2101,7 +2108,7 @@ mod model {
             let mut row = vec![];
             put_row(&mut row, &s);
             let got = get_row(&row, 2).unwrap();
-            assert_eq!((got.whole, got.forgot), (whole, !whole));
+            assert_eq!((got.whole, got.tier, got.forgot), (whole, tier, !whole));
         }
     }
 
@@ -2161,6 +2168,7 @@ mod model {
             let mut row = vec![];
             let s = Stream {
                 whole: false,
+                tier: false,
                 from: (0, 0),
                 name: "s".into(),
                 floor: 0,
