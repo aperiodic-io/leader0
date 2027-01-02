@@ -1765,6 +1765,28 @@ async fn keys_come_from_the_container_with_the_token_of_its_file() {
     assert_eq!(agent.seen(), [asked]);
 }
 
+/// Why: an operator's option is the last word over the environment: a full URI given as an
+/// option is asked, though the task's environment names a relative one.
+#[tokio::test]
+async fn a_container_uri_of_the_options_wins_over_the_environment_s() {
+    let server = Server::start().await;
+    let agent = Keeper::start([(200, keys_json("opt", 3600))]).await;
+    let mut options = server.options();
+    options.remove("aws_access_key_id");
+    options.remove("aws_secret_access_key");
+    options.insert(
+        "aws_container_credentials_full_uri".into(),
+        format!("{}/c", agent.url()),
+    );
+    let env = [(
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI".to_string(),
+        "/v2/credentials/x".to_string(),
+    )];
+    let store = S3::open_with("bucket", env, &options, &|_| None).unwrap();
+    put(&store, "a", b"x", PutMode::Overwrite).await.unwrap();
+    assert_eq!(server.fake.lock().unwrap().tokens, ["opt"]);
+}
+
 /// Why: a pod of EKS with a service account's role (IRSA) trades its token file for keys at
 /// STS; the token is read again each time, as the kubelet turns it over.
 #[tokio::test]

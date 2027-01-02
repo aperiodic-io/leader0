@@ -78,8 +78,16 @@ pub(crate) enum Credentials {
 #[derive(Default)]
 pub(crate) struct Held {
     keys: Option<Keys>,
-    /// When it failed, for how long it is not asked, and why.
+    /// When it failed (by the monotonic clock), for how long it is not asked, and why.
     failed: Option<(i64, i64, String)>,
+}
+
+/// A moment: by the wall clock, which keys lapse by, and by a monotonic one, which a pause is
+/// timed by (a wall clock set back or on neither lengthens nor ends one), in milliseconds.
+#[derive(Clone, Copy, Debug)]
+struct When {
+    wall: i64,
+    mono: i64,
 }
 
 /// What a request does at a moment, by what is held.
@@ -97,13 +105,13 @@ fn good_for(k: &Keys, now: i64, left: i64) -> bool {
 impl Held {
     /// Keys not to be renewed yet; else, while the source is paused, keys still good or its
     /// failure; else ask it.
-    fn next(&self, now: i64) -> Next {
-        let keys = |left| self.keys.as_ref().filter(|k| good_for(k, now, left));
+    fn next(&self, now: When) -> Next {
+        let keys = |left| self.keys.as_ref().filter(|k| good_for(k, now.wall, left));
         if let Some(k) = keys(RENEW) {
             return Next::Use(k.clone());
         }
         match &self.failed {
-            Some((at, pause, why)) if now < at + pause => match keys(MARGIN) {
+            Some((at, pause, why)) if now.mono < at + pause => match keys(MARGIN) {
                 Some(k) => Next::Use(k.clone()),
                 None => Next::Refuse(why.clone()),
             },
@@ -117,9 +125,9 @@ impl Held {
     }
 
     /// What the source answered at `now` kept: new keys, or its failure (and keys still good).
-    fn took(&mut self, now: i64, got: Result<Keys, String>) -> Result<Keys, String> {
+    fn took(&mut self, now: When, got: Result<Keys, String>) -> Result<Keys, String> {
         let why = match got {
-            Ok(k) if good_for(&k, now, MARGIN) => {
+            Ok(k) if good_for(&k, now.wall, MARGIN) => {
                 (self.keys, self.failed) = (Some(k.clone()), None);
                 return Ok(k);
             }
@@ -131,14 +139,19 @@ impl Held {
             Some((_, pause, _)) => (pause * 2).min(MOST_PAUSE),
             None => PAUSE,
         };
-        self.failed = Some((now, pause, why.clone()));
-        self.good(now).ok_or(why)
+        self.failed = Some((now.mono, pause, why.clone()));
+        self.good(now.wall).ok_or(why)
     }
 }
 
 #[allow(clippy::disallowed_methods)] // the keys lapse by the machine's clock
-fn now() -> i64 {
-    Time::of(SystemTime::now()).0
+fn now() -> When {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    When {
+        wall: Time::of(SystemTime::now()).0,
+        mono: i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX),
+    }
 }
 
 /// What the settings of `open` say of where keys come from: each by the name `s3::setting`
@@ -233,7 +246,7 @@ impl Credentials {
         let _renewing = match renewing.try_lock() {
             Ok(g) => g,
             Err(_) => {
-                let good = held().good(now());
+                let good = held().good(now().wall);
                 match good {
                     Some(k) => return Ok(k),
                     None => renewing.lock().await,
@@ -472,17 +485,24 @@ mod props {
         /// pause is over (doubled at each failure, up to `MOST_PAUSE`).
         #[test]
         fn keys_are_good_renewed_late_and_kept_through_a_failure(
-            steps in prop::collection::vec((0i64..600_000, prop::option::of(0i64..7_200_000)), 1..40),
+            steps in prop::collection::vec(
+                (0i64..600_000, prop::option::of(0i64..7_200_000), prop::option::of(-3_600_000i64..3_600_000)),
+                1..40,
+            ),
         ) {
             let mut held = Held::default();
-            let mut now = 1_000_000_000;
+            // the monotonic clock, and the wall clock's distance from it, set back or on at times
+            let (mut mono, mut skew) = (1_000_000_000, 0);
             // the reference: when the keys held lapse, and the last failure's time and pause
             let (mut lapses, mut failed): (Option<i64>, Option<(i64, i64)>) = (None, None);
-            for (n, (wait, lasts)) in steps.into_iter().enumerate() {
-                now += wait % 3 * [1, 700, 200_000][n % 3];
+            for (n, (wait, lasts, set)) in steps.into_iter().enumerate() {
+                mono += wait % 3 * [1, 700, 200_000][n % 3];
+                skew += set.unwrap_or(0);
+                let now = mono + skew;
+                let at_now = When { wall: now, mono };
                 let due = lapses.is_none_or(|e| e <= now + RENEW);
-                let paused = failed.is_some_and(|(at, pause)| now < at + pause);
-                let got = match held.next(now) {
+                let paused = failed.is_some_and(|(at, pause)| mono < at + pause);
+                let got = match held.next(at_now) {
                     Next::Ask => {
                         prop_assert!(due && !paused, "asked at {}", now);
                         let answer = match lasts {
@@ -493,10 +513,10 @@ mod props {
                             Some(l) => (lapses, failed) = (Some(now + l), None),
                             None => {
                                 let pause = failed.map_or(PAUSE, |(_, p)| (p * 2).min(MOST_PAUSE));
-                                failed = Some((now, pause));
+                                failed = Some((mono, pause));
                             }
                         }
-                        held.took(now, answer)
+                        held.took(at_now, answer)
                     }
                     Next::Use(k) => {
                         prop_assert!(!due || paused, "not asked at {}", now);
@@ -662,35 +682,49 @@ mod props {
     /// keys is when they lapse, and no key; an answer with an empty key or secret is no keys.
     #[test]
     fn keys_at_their_edges() {
+        let w = |t| When { wall: t, mono: t };
         let now = 1_000_000_000;
         let mut held = Held {
             keys: Some(at("old", "s", "t", now + RENEW)),
             failed: None,
         };
-        assert_eq!(held.next(now), Next::Ask);
+        assert_eq!(held.next(w(now)), Next::Ask);
         assert_eq!(
-            held.next(now - 1),
+            held.next(w(now - 1)),
             Next::Use(at("old", "s", "t", now + RENEW))
         );
-        let got = held.took(now, Ok(at("new", "s", "t", now + 3_600_000)));
+        let got = held.took(w(now), Ok(at("new", "s", "t", now + 3_600_000)));
         assert_eq!(got.unwrap().key_id, "new");
         // failures: paused, the pause doubled up to its most, and kept keys used meanwhile
         let mut held = Held::default();
         let mut t = now;
         for secs in [1, 2, 4, 8, 16, 32, 60, 60, 60] {
             let pause = secs * 1000;
-            assert_eq!(held.next(t), Next::Ask);
-            assert!(held.took(t, Err("down".into())).is_err());
-            assert_eq!(held.next(t + pause - 1), Next::Refuse("down".into()));
+            assert_eq!(held.next(w(t)), Next::Ask);
+            assert!(held.took(w(t), Err("down".into())).is_err());
+            assert_eq!(held.next(w(t + pause - 1)), Next::Refuse("down".into()));
             t += pause;
         }
         let lasting = at("k", "s", "t", t + MARGIN + 10);
-        assert!(held.took(t, Ok(lasting.clone())).is_ok());
+        assert!(held.took(w(t), Ok(lasting.clone())).is_ok());
         assert_eq!(held.failed, None, "a success ends the pause");
-        assert_eq!(held.next(t), Next::Ask, "within RENEW: asked");
-        let _ = held.took(t, Err("down".into()));
-        assert_eq!(held.next(t + 1), Next::Use(lasting.clone()));
+        assert_eq!(held.next(w(t)), Next::Ask, "within RENEW: asked");
+        let _ = held.took(w(t), Err("down".into()));
+        assert_eq!(held.next(w(t + 1)), Next::Use(lasting.clone()));
         assert_eq!(held.good(t + 10), None, "within MARGIN: none");
+        // a pause is timed by the monotonic clock: a wall clock set on an hour ends none
+        let mut held = Held::default();
+        let _ = held.took(When { wall: now, mono: 0 }, Err("down".into()));
+        let later = When {
+            wall: now + 3_600_000,
+            mono: PAUSE - 1,
+        };
+        assert_eq!(held.next(later), Next::Refuse("down".into()));
+        let set_back = When {
+            wall: now - 3_600_000,
+            mono: PAUSE,
+        };
+        assert_eq!(held.next(set_back), Next::Ask);
         assert_eq!(
             format!("{:?}", at("id", "s", "t", 7)),
             "Keys { expires: Some(7) }"
@@ -714,6 +748,10 @@ mod props {
             keys: Some(keys.clone()),
             failed: None,
         };
-        assert_eq!(held.next(i64::MAX / 2), Next::Use(keys));
+        let late = When {
+            wall: i64::MAX / 2,
+            mono: 0,
+        };
+        assert_eq!(held.next(late), Next::Use(keys));
     }
 }
