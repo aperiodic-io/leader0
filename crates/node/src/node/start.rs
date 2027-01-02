@@ -75,7 +75,7 @@ impl<A: Addon> LocalNode<A> {
 
     /// One node on its own, of this build's edition.
     pub async fn open_as(cfg: NodeConfig) -> Result<Arc<LocalNode<A>>> {
-        let cluster = cfg!(feature = "enterprise");
+        let cluster = false;
         Self::open_with_as(cfg, Arc::default(), cluster).await
     }
 

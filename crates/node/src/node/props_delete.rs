@@ -1,5 +1,4 @@
 // Most of these tests are of the Enterprise edition; its helpers go unused without it.
-#![cfg_attr(not(feature = "enterprise"), allow(dead_code, unused_imports))]
 
 use super::*;
 
@@ -205,102 +204,6 @@ async fn a_put_that_waits_out_a_delete_brings_no_deleted_value_back() {
     assert_eq!(node.latest("kv"), vec![]);
 }
 
-#[cfg(feature = "enterprise")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_deleted_stream_is_gone_for_good_and_a_new_one_of_its_name_works() {
-    // Why: a delete on request (a user's session, erased) must leave nothing of the stream
-    // readable and take nothing of it back, across a restart, while the name stays usable
-    // for writers that start after it and other streams are untouched.
-    let d = tempfile::tempdir().unwrap();
-    let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
-    (c.segment_size, c.peer_token) = (1 << 20, Some("peers".into()));
-    c.tokens = vec![TokenConfig {
-        token: "acme".into(),
-        prefixes: vec!["acme/".into()],
-        read: true,
-        write: true,
-        append_bytes_per_s: None,
-    }];
-    let node = Node::open(c.clone()).await.unwrap();
-    // (writer "w" starts again at epoch 2 once epoch 1 is done: a writer name is one
-    // producer at a time, the CursorBound model in crates/models/src/cursor.rs, Fence)
-    for epoch in [1, 2] {
-        for seq in 0..3 {
-            assert!(
-                node.append(1, batch("acme/s", epoch, seq))
-                    .await
-                    .is_success()
-            );
-        }
-    }
-    for seq in 0..3 {
-        assert!(
-            node.append(1, batch("acme/other", 1, seq))
-                .await
-                .is_success()
-        );
-    }
-    // a tenant deletes its own streams and no one else's; the node's own and names that
-    // are no stream's are refused
-    assert!(delete(&node, Ident::Scoped(0), "beta/s").await.is_err());
-    let long = "x".repeat(MAX_NAME + 1);
-    for bad in ["", "__positions", FLOORS, &long] {
-        let e = delete(&node, Ident::Client, bad)
-            .await
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(e.contains("cannot delete"), "{bad:?}: {e}");
-    }
-    assert_eq!(seqs(&node, "acme/s").len(), 6);
-    let floor = delete(&node, Ident::Scoped(0), "acme/s").await.unwrap();
-    assert_eq!(floor, 3, "just above its writers' epochs, 1 and 2");
-    assert_eq!(node.store.floor("acme/s"), floor);
-    assert_eq!(seqs(&node, "acme/s"), []);
-    assert_eq!(seqs(&node, "acme/other").len(), 3);
-    // a retry of what it held, and more of its writers: refused, nothing stored
-    for b in [
-        batch("acme/s", 1, 0),
-        batch("acme/s", 2, 3),
-        batch("acme/s", floor - 1, 0),
-    ] {
-        assert!(!node.append(1, b).await.is_success());
-    }
-    assert_eq!(seqs(&node, "acme/s"), []);
-    // a writer with an epoch at the floor or above writes a new stream of the name: one
-    // whose epoch is a counter, and one whose epoch is its clock
-    let (new, max) = (now_ns(), "y".repeat(MAX_NAME));
-    assert!(node.append(1, batch("acme/s", floor, 0)).await.is_success());
-    assert!(node.append(1, batch("acme/s", new, 0)).await.is_success());
-    assert_eq!(seqs(&node, "acme/s"), [(floor, 0), (new, 0)]);
-    // a second delete takes those too, with a floor above them, and one more changes
-    // nothing; a stream nobody wrote has nothing to delete, whatever its name's length
-    let again = delete(&node, Ident::Client, "acme/s").await.unwrap();
-    assert_eq!(again, new + 1);
-    assert_eq!(seqs(&node, "acme/s"), []);
-    assert_eq!(delete(&node, Ident::Client, "acme/s").await.unwrap(), again);
-    for never in [&max[..], "never"] {
-        assert_eq!(delete(&node, Ident::Client, never).await.unwrap(), 0);
-        assert!(node.append(1, batch(never, 0, 0)).await.is_success());
-    }
-    let records = node.store.lsns(FLOORS).unwrap().len();
-    assert_eq!(
-        records, 3,
-        "one per delete that deleted, or may have elsewhere"
-    );
-    // across a restart: the floors, what they deleted, and what they did not
-    node.apply_retention().await.unwrap();
-    assert!(node.append(1, batch("acme/s", again, 0)).await.is_success());
-    drop(node);
-    tokio::time::sleep(Duration::from_millis(300)).await; // the WAL thread releases its lock
-    let node = Node::open(c).await.unwrap();
-    assert_eq!(node.store.floor("acme/s"), again);
-    assert_eq!(seqs(&node, "acme/s"), [(again, 0)]);
-    assert_eq!(seqs(&node, "acme/other").len(), 3);
-    assert!(!node.append(1, batch("acme/s", 2, 9)).await.is_success());
-    assert_eq!(seqs(&node, "never"), [(0, 0)]);
-}
-
 /// Why: a delete's bound counts from its time on every node, one that learns of it late by
 /// repair too, which reads it from the record's event (the Followed model in
 /// crates/models/src/deletes.rs, ByDeleteTime): the event's time is the delete's, in
@@ -315,18 +218,4 @@ async fn a_delete_s_record_carries_its_time() {
     let p = Batch::parse(b).unwrap();
     let times: Vec<u64> = p.events().map(|e| e.event_time_us).collect();
     assert_eq!(times, vec![at * 1000]);
-}
-
-async fn delete(node: &Arc<Node>, ident: Ident, stream: &str) -> Result<u64> {
-    let c = Control::Delete {
-        stream: stream.into(),
-    };
-    let body = Bytes::from(serde_json::to_vec(&c).unwrap());
-    let f = node
-        .handle(Frame::new(Kind::Control, 1, body), ident)
-        .await?;
-    match serde_json::from_slice(&f.body)? {
-        ControlResp::Deleted { epoch } => Ok(epoch),
-        r => bail!("{r:?}"),
-    }
 }

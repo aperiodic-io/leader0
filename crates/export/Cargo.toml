@@ -23,9 +23,6 @@ test-util = []
 # tests, by their dev-dependency, and the binaries a workspace test run builds with them (feature
 # unification); never a shipped or an acceptance build: scripts/shipped-features.sh)
 test-sizes = []
-# (the Enterprise edition's defaults, leader0-node's `enterprise`: three copies of a stream,
-# `config::copies`)
-enterprise = []
 
 # The export's compactor, a process of its own beside the nodes (`export::compactor`)
 [[bin]]

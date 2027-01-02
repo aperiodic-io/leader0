@@ -37,7 +37,7 @@ tokio = { version = "1", features = ["full"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 # The agents' scenarios against real nodes of the agents' build: run with
-# `cargo build && cargo build -p leader0-node --features enterprise,export,test-util --bin leader0-node-single`,
+# `cargo build && cargo build -p leader0-node --features export,test-util --bin leader0-node-single`,
 # then `cargo test -p leader0-acceptance-agents --test acceptance`.
 [[test]]
 name = "acceptance"

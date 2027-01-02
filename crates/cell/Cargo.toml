@@ -22,8 +22,8 @@ clap = { version = "4", features = ["derive"] }
 crc32c = "0.6"
 hashbrown = "0.17"
 mimalloc = { version = "0.1", default-features = false }
-# (`export` for its setting to be known, and refused, in whatever build; `enterprise`: three copies of a stream by default)
-leader0-export = { path = "../export", features = ["export", "enterprise"] }
+# (`export` for its setting to be known, and refused, in whatever build)
+leader0-export = { path = "../export", features = ["export"] }
 # (the traces export, `Traces`, the agents' kind of export, `otel_traces`)
 leader0-export-agents = { path = "../export-agents" }
 # (an extents stream's event is rebuilt from its arena: `read::event`)

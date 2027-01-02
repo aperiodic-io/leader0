@@ -10,8 +10,6 @@ version.workspace = true
 # `test-util`: the test hooks of the WAL, the store and the uploader, and `test_util`'s helpers, for
 # the tests of the crates built on this one (their dev-dependency turns it on).
 [features]
-# (the Enterprise edition's defaults, as the release's binaries are built)
-default = ["enterprise"]
 test-util = ["leader0-export/test-util"]
 # The derived Parquet + Delta Log export (leader0-export's `export`): the `parquet` crate's writer, off by
 # default (its build time and size); leader0-cell turns it on, so a build of
@@ -21,8 +19,6 @@ fuzz = ["export", "leader0-export/fuzz"]
 # Dev-only, for a deterministic simulation: turmoil's sockets (`transport`), a WAL answer waited for
 # in no virtual time (`Wal::durable`), and the log on the simulated host's disk (`leader0-storage`'s).
 sim = ["leader0-wire/sim", "leader0-storage/sim", "leader0-export/sim"]
-# The Enterprise edition's defaults (three copies of a stream: leader0-export's `config::copies`), on by default.
-enterprise = ["leader0-export/enterprise"]
 
 [dependencies]
 leader0-storage = { path = "../storage" }

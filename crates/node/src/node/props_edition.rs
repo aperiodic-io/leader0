@@ -1915,7 +1915,7 @@ fn a_community_node_answers_a_request_that_needs_the_enterprise_edition_by_sayin
 #[test]
 fn the_default_copies_are_the_editions() {
     // Why: a Community node has no peers, so a default of three copies could never be met.
-    let want = if cfg!(feature = "enterprise") { 3 } else { 1 };
+    let want = 1;
     let d = tempfile::tempdir().unwrap();
     assert_eq!(
         NodeConfig::single(0, "a", d.path().into(), "t".into()).target_copies,
@@ -1930,7 +1930,6 @@ fn the_default_copies_are_the_editions() {
     );
 }
 
-#[cfg(not(feature = "enterprise"))]
 #[tokio::test]
 async fn a_community_node_refuses_before_it_writes_anything() {
     // Why: a refused start leaves the directory as it found it, so an Enterprise build can

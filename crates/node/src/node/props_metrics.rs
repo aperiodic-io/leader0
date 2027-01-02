@@ -15,21 +15,6 @@ fn config(dir: &std::path::Path) -> NodeConfig {
     c.streams.insert("s/long/*".into(), age(None));
     c.streams.insert("named".into(), age(Some(10_000)));
     // Scoped tokens are the Enterprise edition's; the other metrics hold without them.
-    #[cfg(feature = "enterprise")]
-    {
-        let token = |token: &str, prefixes: &[&str]| TokenConfig {
-            token: token.into(),
-            prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
-            read: true,
-            write: true,
-            append_bytes_per_s: None,
-        };
-        c.tokens = vec![
-            token("t0", &["s/"]),
-            token("t1", &["x/", "y/"]),
-            token("t2", &["s/"]),
-        ];
-    }
     c
 }
 
@@ -400,11 +385,7 @@ async fn each_group_commit_is_timed_with_its_bytes_with_write_caching_or_without
     // group commits before it shows anywhere else; their bytes show whether group commit
     // groups at all. Each fsync is one observation, and its bytes are what it made durable.
     // Write caching is the Enterprise edition's; a Community node is timed without it.
-    let delays: &[u64] = if cfg!(feature = "enterprise") {
-        &[0, 20]
-    } else {
-        &[0]
-    };
+    let delays: &[u64] = &[0];
     for &delay in delays {
         let d = tempfile::tempdir().unwrap();
         let mut c = config(d.path());
@@ -555,47 +536,6 @@ fn process_cpu_is_user_plus_system_time() {
         (cpu - used).abs() < 0.05,
         "{cpu} against getrusage's {used}"
     );
-}
-
-#[cfg(feature = "enterprise")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_subscription_is_counted_by_how_it_went() {
-    // Why: a feed is a request that never ends, so it is counted when it starts; a token
-    // refused a stream, and a body that is no subscription, are the failures an operator
-    // looks for (a client misconfigured after a rotation).
-    let d = tempfile::tempdir().unwrap();
-    let node = Node::open(config(d.path())).await.unwrap();
-    let sub = |ident: Ident, body: Vec<u8>| {
-        let (node, (tx, rx)) = (node.clone(), mpsc::channel(8));
-        let f = Frame::new(Kind::Subscribe, 7, Bytes::from(body));
-        (tokio::spawn(node.push_loop(f, ident, tx)), rx)
-    };
-    let body = |stream: &str| {
-        serde_json::to_vec(&Subscribe {
-            stream: stream.into(),
-            cursor: vec![],
-        })
-        .unwrap()
-    };
-    // refused: outside the token's prefixes; no subscription at all
-    let (a, mut ra) = sub(Ident::Scoped(1), body("s/1"));
-    let (b, mut rb) = sub(Ident::Client, b"not json".to_vec());
-    for (task, rx) in [(a, &mut ra), (b, &mut rb)] {
-        assert_eq!(rx.recv().await.unwrap().kind, Kind::Error);
-        task.await.unwrap();
-    }
-    // accepted: confirmed by an empty push, and counted
-    let (c, mut rc) = sub(Ident::Scoped(0), body("s/1"));
-    assert_eq!(rc.recv().await.unwrap().kind, Kind::Push);
-    let (d2, mut rd) = sub(Ident::Client, body("free"));
-    assert_eq!(rd.recv().await.unwrap().kind, Kind::Push);
-    let m = node.metrics();
-    let n = |outcome: &str| {
-        series(&m, "leader0_requests_total")[&format!("kind=\"subscribe\",outcome=\"{outcome}\"")]
-    };
-    assert_eq!((n("ok"), n("forbidden"), n("error")), (2, 1, 1), "{m}");
-    c.abort();
-    d2.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

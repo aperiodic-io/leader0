@@ -1067,10 +1067,10 @@ pub fn copies_of(nodes: usize) -> u8 {
     nodes.min(3) as u8
 }
 
-/// This build's: a config read by serde alone, `NodeConfig::single` (a convenience of tests and
+/// One, a node on its own: a config read by serde alone, `NodeConfig::single` (a convenience of tests and
 /// the dev gateway: a binary reads its file with `NodeConfig::parse`, which counts the nodes).
 fn copies() -> u8 {
-    if cfg!(feature = "enterprise") { 3 } else { 1 }
+    1
 }
 
 fn rpc_ms() -> u64 {
