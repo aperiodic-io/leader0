@@ -22,16 +22,16 @@ fn base(extra: serde_json::Value) -> serde_json::Value {
 }
 
 /// A node of the streams `streams`, its table Iceberg's.
-fn open(streams: &[&str]) -> Rig<impl Host> {
+fn open(streams: &[&str]) -> Rig<crate::export::Cell> {
     open_with(streams, serde_json::json!({}))
 }
 
-fn open_with(streams: &[&str], extra: serde_json::Value) -> Rig<impl Host> {
+fn open_with(streams: &[&str], extra: serde_json::Value) -> Rig<crate::export::Cell> {
     Rig::open("iceberg", base(extra), streams, None)
 }
 
 /// `open_with`, the streams' rows kept `keep` ms past their export.
-fn open_kept(streams: &[&str], extra: serde_json::Value, keep: u64) -> Rig<impl Host> {
+fn open_kept(streams: &[&str], extra: serde_json::Value, keep: u64) -> Rig<crate::export::Cell> {
     let class = StreamConfig {
         export: true,
         retention_ms: Some(3_600_000),

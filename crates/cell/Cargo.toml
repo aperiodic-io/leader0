@@ -52,7 +52,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 leader0-client = { path = "../../clients/rust" }
 # (the export's items its ported tests read: `node::model_node::props_ext`, `props_bounds`)
-leader0-export = { path = "../export", features = ["test-util"] }
+leader0-export = { path = "../export", features = ["test-util", "test-sizes"] }
 # (the format crates the export's bounds tests drive directly)
 apache-avro = { version = "0.22.0", default-features = false }
 miniz_oxide = { version = "0.9.1" }
@@ -61,6 +61,8 @@ futures = "0.3"
 tokio = { version = "1", features = ["full"] }
 proptest = "1"
 tempfile = "3"
+# (what the export logs, read by `node::model_node::model_ids`)
+tracing = "0.1"
 
 [lints]
 workspace = true

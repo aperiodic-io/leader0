@@ -1,0 +1,1 @@
+- test(export): the export's partition, cap and byte-count tests of what it holds before a commit now run on a cell's exporter
