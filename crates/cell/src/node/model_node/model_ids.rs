@@ -893,17 +893,13 @@ fn a_node_reads_a_log_whose_start_retention_took() {
     for seq in 0..600 {
         append_at(&mut n, "a", seq, b"k");
     }
-    let t = std::time::Instant::now();
-    loop {
+    until("retention took the start", || {
         n.n.turn().unwrap();
         let first = crate::read::View::of(&n.n.core.table, "s", |l| (0, l.next))
             .and_then(|v| v.records(&n.n.core.segs).ok())
             .and_then(|(r, _)| r.first().map(|r| r.first));
-        if first.is_some_and(|f| f > 0) {
-            break;
-        }
-        assert!(t.elapsed().as_secs() < 30, "retention took nothing");
-    }
+        first.is_some_and(|f| f > 0)
+    });
     let _full = filled(&n, true);
     let (said, _on) = logs();
     append_at(&mut n, "b", 0, b"k");
@@ -946,11 +942,10 @@ fn a_restart_holds_the_ids_of_a_log_retention_took_the_start_of() {
             .and_then(|v| v.records(&n.n.core.segs).ok())
             .and_then(|(r, _)| r.first().map(|r| r.first))
     };
-    let t = std::time::Instant::now();
-    while !start(&n).is_some_and(|f| f > 0) {
+    until("retention took the start", || {
         n.n.turn().unwrap();
-        assert!(t.elapsed().as_secs() < 30, "retention took nothing");
-    }
+        start(&n).is_some_and(|f| f > 0)
+    });
     append(&mut n, "b", b"k");
     copies(&mut n, 1);
 }
