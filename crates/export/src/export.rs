@@ -1905,6 +1905,9 @@ pub struct State<X: Ext = NoExt> {
     pub side: X::Scope,
 }
 
+/// The metaData configuration key a cluster's scope table names its scope by.
+pub const SCOPE_KEY: &str = "leader0.scope";
+
 /// A cluster's answer of where a stream goes from this node (`Exporter::route`): its table's
 /// scope, and whether its tenant is deleted (the table then emptied: `Exporter::floor`).
 pub type Route = Box<dyn Fn(&str) -> Option<(String, bool)> + Send + Sync>;
@@ -2368,7 +2371,10 @@ impl<X: Ext> Exporter<X> {
                         },
                         schema_string: schema,
                         partition_columns: layout.columns(),
-                        configuration: BTreeMap::new(),
+                        // (a cluster's scope says so: `Compactors` merge no table that does not)
+                        configuration: (self.route.get().zip(prefix.filename()))
+                            .map(|(_, n)| [(SCOPE_KEY.to_string(), n.to_string())].into())
+                            .unwrap_or_default(),
                         created_time: Some(crate::now_ms()),
                     }),
                     ..Default::default()
