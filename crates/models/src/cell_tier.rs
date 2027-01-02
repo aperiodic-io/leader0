@@ -46,6 +46,15 @@
 //!   disk's, past batches the archive keeps: `FromStart`).
 //! - `split`: a tiered stream is in packs of its own (`bucket::packs`' `tiered`; off: a sweep of its pack
 //!   takes `B`'s batch too: `OthersWhole`).
+//! - `rows_kept`: a writer log's row stays while the index names a chunk of it, though its batches left the
+//!   disk and the writer went on in a new epoch or the stream was crowded (`table::archived`, in
+//!   `Stream::takes` and `crowded`; off: a restore, which keeps a batch by its log's row, loses it: `Restores`.
+//!   A delete, which takes the epochs of the rows, and a scoped commit, which goes by them, lean on it too).
+//! - `refuse_missing`: a cold read whose pack is not there is refused, to be asked again (`read::Cold::read`;
+//!   off: it reads on from the disk, past what the archive has: `InOrder`). A node behind may name a pack a
+//!   newer table let go of; a 404 is never taken to say that a batch is dead.
+//! - `feeds_cold`: a feed behind reads the archive below the disk as a cursor does (the feed's catch-up in
+//!   `Node`'s behind loop, `serve.rs`; off: from the disk alone: `InOrder`).
 //! - `paced_pass`: the upload cap paces the pass's puts, off the append path (off: on it, an append waits
 //!   for the cap: `AckFree`). The archive's lag, and so the disk's retention, waits instead; every
 //!   interleaving of a late pass is in the model already.
@@ -77,6 +86,7 @@
 //! `Readable`: a cold read of a live batch returns it. `NoResurrect`: none returns one its node's table
 //! says is not live. `FromStart`: a read from the start begins at the first live batch. `Restores`: the
 //! bucket has every batch of `A` that is stored and live (`B`'s is `CellBucket`'s `Lost`).
+//! `InOrder`: a cursor read, or a feed's, serves no batch past one live in the log that it passed over.
 //! `OthersWhole`: no sweep takes a batch of a stream that is not tiered. `AckFree`: no append waits
 //! for the upload cap.
 
@@ -109,6 +119,10 @@ struct Tbl {
     gone: bool,
     /// The pack that holds each batch (`NONE`: none).
     idx: [u8; NB],
+    /// `A`'s batches below it have no row of their writer log any more: it went on in a new epoch (whose
+    /// row has those after it), or the stream was crowded, once they were off the disk
+    /// (`table::Stream::takes`, `crowded`). 0: every batch has its row.
+    rowless: u8,
 }
 
 impl Tbl {
@@ -181,6 +195,10 @@ struct St {
     served_dead: bool,
     others_lost: bool,
     ack_held: bool,
+    /// Cursor reads and feeds' catch-ups left (`cursors`), and whether one served a batch past one live in
+    /// the log (`InOrder`).
+    cursors: u8,
+    skipped: bool,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -201,6 +219,10 @@ struct Tier {
     start_at_remote: bool,
     split: bool,
     paced_pass: bool,
+    cursors: u8,
+    rows_kept: bool,
+    refuse_missing: bool,
+    feeds_cold: bool,
 }
 
 const TIER: Tier = Tier {
@@ -219,6 +241,10 @@ const TIER: Tier = Tier {
     start_at_remote: true,
     split: true,
     paced_pass: true,
+    cursors: 1,
+    rows_kept: true,
+    refuse_missing: true,
+    feeds_cold: true,
 };
 
 fn bit(b: usize) -> u8 {
@@ -426,6 +452,48 @@ impl Tier {
         }
     }
 
+    /// A cursor read of `A` on a node, from any place: the first batch past it that its view says is live, from
+    /// the disk or, below it, from the pack its index names (`read::Cold`). A pack that is gone refuses the
+    /// read, to be asked again (`refuse_missing`: `Cold::read`; off: it reads on from the disk, past the
+    /// archive, as the first code did). A feed behind reads the same (`feeds_cold`: the feed's catch-up,
+    /// `Node::behind`'s; off: from the disk alone). `InOrder`: what is served has no batch live in the log
+    /// before it, past the place.
+    fn cursor_reads(&self, s: &St, out: &mut Vec<St>) {
+        if s.cursors == 0 {
+            return;
+        }
+        for node in &s.nodes {
+            let v = node.view;
+            for (p, feed) in (0..v.a_end).flat_map(|p| [(p, false), (p, true)]) {
+                let live = |k: &u8| v.live(*k as usize);
+                let Some(k) = (p..v.a_end).find(live) else {
+                    continue;
+                };
+                let disk = (p.max(v.disk_a)..v.a_end).find(live);
+                let served = match k < v.disk_a {
+                    false => Some(k),
+                    true if feed && !self.feeds_cold => disk,
+                    true => {
+                        let slot = node.idx[k as usize];
+                        let has = slot != NONE
+                            && s.packs[slot as usize]
+                                .is_some_and(|q| q.mask & bit(k as usize) != 0);
+                        match (has, self.refuse_missing) {
+                            (true, _) => Some(k),
+                            (false, true) => None,
+                            (false, false) => disk,
+                        }
+                    }
+                };
+                let Some(got) = served else { continue };
+                let mut n = s.clone();
+                n.cursors -= 1;
+                n.skipped |= (p..got).any(|j| j < s.log.a_end && s.log.live(j as usize));
+                out.push(n);
+            }
+        }
+    }
+
     fn read_end(s: &St, r: Read, out: &mut Vec<St>) {
         let k = r.k as usize;
         let mut n = s.clone();
@@ -469,6 +537,8 @@ impl Model for Tier {
             served_dead: false,
             others_lost: false,
             ack_held: false,
+            cursors: self.cursors,
+            skipped: false,
         }]
     }
 
@@ -561,6 +631,17 @@ impl Model for Tier {
         if let Some(r) = s.read {
             Self::read_end(s, r, out);
         }
+        self.cursor_reads(s, out);
+        // `A`'s writer goes on in a new epoch once all it had is off the disk: its row goes, but for what the
+        // index names (`rows_kept`: `table::archived`)
+        let t = &s.log;
+        let named = t.idx[..A as usize].iter().any(|&p| p != NONE);
+        if t.rowless == 0 && t.a_end > 0 && t.disk_a >= t.a_end && !(self.rows_kept && named) {
+            let mut n = s.clone();
+            n.log.rowless = t.a_end;
+            self.catch_up(&mut n, l as usize);
+            out.push(n);
+        }
         // Lead: the other node; what was proposed and not committed kept or dropped.
         if s.terms > 0 {
             for drop in [false, true] {
@@ -610,9 +691,14 @@ impl Model for Tier {
             }
         }
         // A restore: every pack of `A`'s the bucket lists, and every run's (`B`'s is `CellBucket`'s).
+        // (and keeps them by their log's row, `restore::placed`)
         let got = s.packs.iter().flatten().fold(0, |m, p| m | p.mask);
-        if (0..t.a_st.min(A) as usize).any(|k| t.live(k) && got & bit(k) == 0) {
+        let kept = |k: usize| got & bit(k) != 0 && k >= t.rowless as usize;
+        if (0..t.a_st.min(A) as usize).any(|k| t.live(k) && !kept(k)) {
             return Err("Restores");
+        }
+        if s.skipped {
+            return Err("InOrder");
         }
         if s.others_lost {
             return Err("OthersWhole");
@@ -651,6 +737,9 @@ pub fn cases() -> Vec<Case> {
         "MC_tier_start_on_disk", Some("FromStart"), false, Tier { start_at_remote: false, ..TIER };
         "MC_tier_shared_packs", Some("OthersWhole"), false, Tier { b: 1, delete: false, split: false, ..TIER };
         "MC_tier_cap_on_appends", Some("AckFree"), false, Tier { paced_pass: false, ..TIER };
+        "MC_tier_rows_go", Some("Restores"), false, Tier { rows_kept: false, ..TIER };
+        "MC_tier_skips_missing", Some("InOrder"), false, Tier { refuse_missing: false, ..TIER };
+        "MC_tier_feeds_disk", Some("InOrder"), false, Tier { feeds_cold: false, ..TIER };
     }
 }
 
@@ -672,24 +761,31 @@ mod tests {
             })
             .collect();
         let want = [
-            ("cell_tier/MC_tier", None, 888_790),
-            ("cell_tier/MC_tier_two_streams", None, 3_263_630),
-            ("cell_tier/MC_tier_drops_first", Some("Kept"), 103),
-            ("cell_tier/MC_tier_own_index", Some("Restores"), 2044),
-            ("cell_tier/MC_tier_sweeps_unstored", Some("Restores"), 1131),
-            ("cell_tier/MC_tier_cut_by_config", Some("Kept"), 7465),
+            ("cell_tier/MC_tier", None, 2_436_732),
+            ("cell_tier/MC_tier_two_streams", None, 8_459_356),
+            ("cell_tier/MC_tier_drops_first", Some("Kept"), 122),
+            ("cell_tier/MC_tier_own_index", Some("Restores"), 3055),
+            ("cell_tier/MC_tier_sweeps_unstored", Some("Restores"), 1643),
+            ("cell_tier/MC_tier_cut_by_config", Some("Kept"), 11_368),
             (
                 "cell_tier/MC_tier_no_floors_gate",
                 Some("NoResurrect"),
-                18_774,
+                28_990,
             ),
-            ("cell_tier/MC_tier_start_on_disk", Some("FromStart"), 2004),
+            ("cell_tier/MC_tier_start_on_disk", Some("FromStart"), 3009),
             (
                 "cell_tier/MC_tier_shared_packs",
                 Some("OthersWhole"),
-                10_312,
+                15_188,
             ),
-            ("cell_tier/MC_tier_cap_on_appends", Some("AckFree"), 18),
+            ("cell_tier/MC_tier_cap_on_appends", Some("AckFree"), 19),
+            ("cell_tier/MC_tier_rows_go", Some("Restores"), 5917),
+            (
+                "cell_tier/MC_tier_skips_missing",
+                Some("InOrder"),
+                1_129_063,
+            ),
+            ("cell_tier/MC_tier_feeds_disk", Some("InOrder"), 8029),
         ];
         assert_eq!(got, want);
     }
