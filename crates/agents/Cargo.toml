@@ -19,7 +19,6 @@ chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
-parking_lot = "0.12"
 rand = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls-no-provider"] }
 ring = "0.17"
