@@ -30,7 +30,7 @@ The commands and the layout that [AGENTS.md](../AGENTS.md) points to.
 | Path | What |
 |---|---|
 | `crates/storage` | `leader0-storage`: segment log, group commit, index files, manifest, recovery, retention |
-| `crates/object` | `leader0-object`: the object store (S3, a directory, memory) by the names the nodes call it; the other crates take it as `object_store` |
+| `crates/object` | `leader0-object`: the object store (S3 of its own on its HTTP/1.1 client, a directory, memory) by the names the nodes call it; the other crates take it as `object_store` |
 | `crates/wire` | `leader0-wire`: the wire protocol, RPC framing, transport, the control plane's commands, and what a server of the protocol checks (`keys`, `serve`: its feature `serve`) |
 | `crates/export` | `leader0-export`: what the nodes share: the object store's client, the archive's chunks, the derived Parquet export, and the export's compactor beside the nodes, `leader0-export-compactor` (feature `export`) |
 | `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup), and the one-node binary `leader0-node-single` |

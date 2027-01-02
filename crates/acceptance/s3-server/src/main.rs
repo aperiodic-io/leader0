@@ -4,7 +4,8 @@
 //! A scenario's faults, each once, by a file in the root: `tear-next-pack-put`, the next PUT
 //! of a pack (the old engine's, or a cell's run's object but its state) is stored cut to half
 //! its bytes and answered as written (a torn PUT); `lose-next-pack-put`, it is stored whole and
-//! answered 500 (its answer lost).
+//! answered 500 (its answer lost); `cut-next-pack-put`, it is stored whole and the connection
+//! closed with no answer (the answer cut).
 use hyper::service::Service;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
@@ -54,7 +55,7 @@ async fn main() -> anyhow::Result<()> {
                     let cell = path.split('/').any(run) && !path.ends_with(".state");
                     let pack =
                         req.method() == hyper::Method::PUT && (path.contains("/pack/") || cell);
-                    let fault = ["tear-next-pack-put", "lose-next-pack-put"]
+                    let fault = ["tear-next-pack-put", "lose-next-pack-put", "cut-next-pack-put"]
                         .into_iter()
                         .find(|f| pack && std::fs::remove_file(root.join(f)).is_ok());
                     let file = root.join(req.uri().path().trim_start_matches('/'));
@@ -65,6 +66,10 @@ async fn main() -> anyhow::Result<()> {
                         Some("tear-next-pack-put") if resp.status().is_success() => {
                             let f = std::fs::OpenOptions::new().write(true).open(&file)?;
                             f.set_len(f.metadata()?.len() / 2)?;
+                        }
+                        // (an error of the service: hyper closes the connection, answering nothing)
+                        Some("cut-next-pack-put") => {
+                            return Err(std::io::Error::other("the answer cut"));
                         }
                         Some(_) => {
                             let lost = hyper::Response::builder().status(500);
