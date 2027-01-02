@@ -569,6 +569,8 @@ fn a_compactor_given_the_url_of_one_table_merges_it() {
         });
     }
     let mut c = Compactors::open(&at(2)).unwrap();
+    // (the daemon waits the config's interval between passes)
+    assert_eq!(c.interval(), Duration::from_millis(20));
     rt.block_on(c.pass(leader0_wire::cursor::now_ms())).unwrap();
     assert_eq!(files(&rt, &at(0)), Some(1));
     // (and the url of no table at all is a pass that finds none, and says so)
