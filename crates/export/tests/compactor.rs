@@ -53,7 +53,7 @@ fn a_pass_s_exit_says_whether_it_failed() {
     };
     refused(section, "1", "compact_files");
     refused(r#"{"export": {"uri": "x"}}"#, "2", "the export section");
-    refused(&refusing(""), "2", "403 Forbidden");
+    refused(&refusing(""), "2", "answered 403");
 }
 
 /// Why: the compactor writes the table beside the nodes, and a directory has one writer: it

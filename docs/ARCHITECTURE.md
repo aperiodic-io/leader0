@@ -40,8 +40,9 @@ Raft. [proposals/cell.md](proposals/cell.md) says why, and what is not built.
   node from where its log ends, as it does any node behind, and the node runs on with every
   acknowledged batch. Nothing acknowledged is lost either way (`CellRewind`'s invariants hold
   without the exit); what is missing is the operator's word that the disk lost synced records.
-  Remembering the end a node acknowledged across a change of leader is deferred
-  (docs/SIMPLIFICATION.md, section 6). Scenarios: `features/damage.feature`, the lost records
+  Finding it under any leader needs the end each node acknowledged to outlive a change of leader,
+  in the leader's replicated state or in a file apart from the log, synced before the node
+  acknowledges past it (a second fsync a group); it is not built. Scenarios: `features/damage.feature`, the lost records
   refused, and a node met by a leader of a later term filled again.
   That leader, out of touch with the node while it was down, is told where its log ends and would
   take it back there; it leaves that answer out for 5 ticks (`Core::keeps_match`, rule
@@ -1217,8 +1218,7 @@ format 9, which the release before refuses by name; one that never had any is as
 ### Copying a prefix into another cluster
 
 Releases up to 0.10 had `leader0-node copy`. A cell has none, and none will be built: there is no
-data of an earlier release to move, and an old data directory is refused by name
-([SIMPLIFICATION.md](SIMPLIFICATION.md), "One engine").
+data of an earlier release to move, and an old data directory is refused by name.
 
 ## The audit log: what was done to a tenant, in its own stream
 
@@ -1316,8 +1316,7 @@ ack): one refused, over its share or its rate or by the leader, is never acknowl
 counted here, and one sent again and acknowledged again (a duplicate) is. An owner's appends (an
 owned stream's) are not in either, as they were not in the old engine's. A peer's writes are the cluster's own and are
 counted under no token. These are per node: a tenant's total is the sum over nodes. (The old
-engine counted `requests`, `sent_bytes` and `refused` too; the cell does not yet:
-docs/SIMPLIFICATION.md section 4.)
+engine counted `requests`, `sent_bytes` and `refused` too; the cell does not.)
 
 **What retention and deletes did.** `leader0_retention_trimmed_batches_total{stream}` counts the
 batches a stream's own retention forgot, under its config key (its name, or its class), and
@@ -2460,10 +2459,26 @@ The nodes of a cluster are in one place. The archive is what is left when the cl
 ```
 
 One config of the store (the design notes, U5): `url` is the default
-destination, and `destinations` those a tenant can name, by `object_store`'s urls and options
-(anything `object_store::parse_url_opts` takes; `file:///dir` for a directory, which the node
-has sync each object and its directories before a PUT is answered), credentials in the options
-or the `AWS_*` variables. Every node of a cluster has the same. A `file://` directory has one
+destination, and `destinations` those a tenant can name, each a url and options:
+`s3://bucket/prefix`, or `file:///dir` for a directory, which the node has sync each object and
+its directories before a PUT is answered (`memory:///` in tests); credentials in the options or
+the `AWS_*` variables, an option winning. The S3 store is the node's own (`crates/object`: HTTP/1.1
+over rustls on ring, Signature Version 4) and takes the options by the names the `object_store`
+library gave them: keys (`aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`); where
+the store is (`aws_region`, default `us-east-1`; `aws_endpoint` or `aws_endpoint_url_s3`;
+`aws_allow_http` for a plain `http://` endpoint; `aws_virtual_hosted_style_request`); and, with no
+static keys, where keys come from, in this order: a web identity (`aws_web_identity_token_file`
+and `aws_role_arn`, with `aws_role_session_name` and `aws_endpoint_url_sts`), a container
+(`aws_container_credentials_relative_uri`, else `aws_container_credentials_full_uri`: in plain
+`http://` only to loopback or the agent's address, 169.254.170.2, 169.254.170.23 or
+`fd00:ec2::23`, reached through no proxy; with `aws_container_authorization_token_file`), else the instance's metadata (IMDSv2;
+`aws_metadata_endpoint`, `aws_imdsv1_fallback`). `aws_conditional_put` (`etag` alone),
+`aws_http1_only`, `aws_disable_bulk_delete`, `aws_disable_tagging` and `aws_copy_if_not_exists`
+are taken and change nothing. Any other option is refused at the start by name, as is an `AWS_*`
+variable that would change what is stored or how the store is reached (encryption, an unsigned
+request, a proxy url, certificates, timeouts): a proxy is the environment's (`HTTPS_PROXY`,
+`HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`), the roots the system's (`SSL_CERT_FILE` names others).
+Every node of a cluster has the same. A `file://` directory has one
 writer process: nodes that share one, on a mount or on one host, are for tests and single-host
 development only, and it is unsafe on ext4 (network filesystems are untested). A production cluster uses an object store. With no
 `object_store` nothing changes on any path. The one-node binary (`leader0-node-single`) takes `object_store` and refuses
@@ -2580,7 +2595,7 @@ is an op, so it needs no store: its packs go once the store is back. A restore r
 tiered pack it lists, so a restored cell keeps the history. Nothing is compacted: a pack is kept
 whole until none of its batches is kept (`CellTier` says why nothing more is needed). A tiered class
 takes no `extents` or `owned`, and needs `object_store`. `remote_retention_ms` without `tier` is
-refused. Not built yet: a busy stream's own packs, and the upload limit (docs/SIMPLIFICATION.md, T).
+refused. Not built yet: a busy stream's own packs, and the upload limit ("Not built yet").
 
 
 - **A stream is in the archive once.** One of the stream's nodes archives it: the first of
@@ -2967,11 +2982,12 @@ The cell's engine ([proposals/cell.md](proposals/cell.md)) does not have these y
 sections above say of today's. A config that asks for one of the settings named is refused by name,
 saying it is not built yet or dropped (`crates/cell/src/config.rs`), and so is one of the
 releases before's mesh and one that is no setting at all; the two settings of the object store's
-packs alone are read and do nothing. A restore from the archive is built.
+packs alone are read and do nothing. A restore from the archive is built. What is left to do before
+1.0, and in what order, is issue [#497](https://github.com/aperiodic-io/leader0/issues/497).
 
 - **A cell does not check its log's batch formats at its start.** A batch of another format is stored and served as it is, and every SDK's decoder refuses it, naming the format (`formats.feature`).
 - **Compacted streams (`compacted`, `compacted_stream_bytes_max`): dropped, not before 1.0.** A stream cannot keep the newest value of each key: it is kept by age and size alone. They come back, if ever, on the cell, with their model first. Scenarios removed: "A compacted stream at its cap refuses a new key and takes an overwrite of no more bytes"; "A stream past a cap lowered across a restart still serves its values, and only growth is refused"; "The newest values of a stream too large for one answer say to read it from a consumer"; "A consumer reads every put of a compacted stream's key, on a node with a dedup window"; "The archive holds every put of a compacted stream's key, and a restore gives back the newest"; "Dedup ids on many streams, a compacted stream of many keys, many reader groups"; "The newest values hold a put that node <node> missed"; "A value deleted while node <node> was down does not come back"; "A node that refuses a damaged compacted snapshot is recovered from its peers, as the runbook says".
-- **Write caching (`flush_delay_ms`).** Until it is back every append waits for a disk sync: no lower latency is to be had by giving that up. Scenarios removed: "With write caching, a subscriber that stops reading while 900 batches are written gets each of them once and in order when it reads again"; "With write caching, what a node acknowledged and lost in a power cut is still on its peers"; "With write caching, two nodes that lose power at the same moment lose nothing the third still holds"; "With write caching, a node back from a power cut tells no reader that it has all of a stream until it followed its peers"; "With write caching and one copy, a power cut loses batches the node acknowledged"; "A node that lost power under write caching starts though its operator has turned write caching off"; "Damage followed by later data stops the node, though its operator has turned write caching on"; "Appends are answered within seconds while a capped log rolls and retention copies forward"; "A write-caching node whose config does not name the spare fill writes no spare of zeros and keeps acknowledging across rolls"; "A node whose fsync fails while a client holds its drain exits 70 at the deadline". They come back with the feature.
+- **Write caching (`flush_delay_ms`).** Until it is back every append waits for a disk sync: no lower latency is to be had by giving that up. What it may lose when it is back: an acknowledged batch, if a majority of the cell loses power within `flush_delay_ms` of it, so on one node any power cut may. What it may not: a vote and its term are synced before the vote is answered, or two leaders could share a term; and a deferred sync that fails ends the node, and is never retried. Scenarios removed: "With write caching, a subscriber that stops reading while 900 batches are written gets each of them once and in order when it reads again"; "With write caching, what a node acknowledged and lost in a power cut is still on its peers"; "With write caching, two nodes that lose power at the same moment lose nothing the third still holds"; "With write caching, a node back from a power cut tells no reader that it has all of a stream until it followed its peers"; "With write caching and one copy, a power cut loses batches the node acknowledged"; "A node that lost power under write caching starts though its operator has turned write caching off"; "Damage followed by later data stops the node, though its operator has turned write caching on"; "Appends are answered within seconds while a capped log rolls and retention copies forward"; "A write-caching node whose config does not name the spare fill writes no spare of zeros and keeps acknowledging across rolls"; "A node whose fsync fails while a client holds its drain exits 70 at the deadline". They come back with the feature.
 - **The agents' features on more than one node** (forks, the extents class, the extents event read and the traces export, `export.kind` `otel_traces`, are on a cell of any size; the event read, `Control::ReadEvent`, rebuilds an event from its writer log's stored events from its arena's start, as `read::event`, and says no event, never gone, for what is not held: nothing of an extents stream is trimmed). `leader0-node` has the rest not and refuses their settings and requests by name. An extents class on a cell is kept whole, till its streams are deleted: it takes no `retention_ms` or `retention_bytes`, nor an owner, and the node's own `retention_bytes` is refused beside it, since each would cut a stream in the middle, where its events cannot be read; the old engine trimmed it at an arena's start. That a stream is kept whole is a fact of the stream (`Stream::whole`), set once by the append that opens it (the high bit of its op's kind, said by the node that took the write from its class), kept by snapshots (L0CSNP27) and moves, and no node's config takes it back; an append that says so to a stream that holds batches and is not whole is refused (`Refusal::Whole`), so an extents class is to be set before its first write. A whole stream takes no batch with a dedup key from any node. A move sends the mark with the stream's first chunk (as a lead byte on its name that an older cell reads as damage and refuses), before its batches, and a delete ends it: the stream is opened again as its next append says. Until they are back an operator who needs them runs one node, and loses what the other two give: writes and reads stop while it is down, and a lost disk takes what the object store's archive does not have yet. Scenarios removed: the agents' scenarios of several nodes; those of the Kafka listener and of the Claude Agent SDK and LangGraph stores run on one node.
 - **A one-node file backup and its restore (`backup`): dropped.** The cell's archive covers it: an object store, a directory (`file:///dir`) included, and `leader0-node restore` from it. `leader0-node backup` is refused by name. Scenarios removed: "The operator backs up a stopped Community node, wipes it, and restores it: every acknowledged event and the saved positions come back"; "A restore killed in the middle leaves a node that refuses to start until the restore is run again, which finishes it"; "A restore killed in the middle and run again with another backup file of the same length is refused, and finishes with its own file's streams alone"; "A backup file <how> is refused, and the node is left empty"; "The operator backs up a stopped node that has an object store: the file holds its disk, and says the store is not in it". The archive's own scenarios (`archive.feature`) hold a restore's promise.
 - **Fair group filling between prefixes.** Until it is back one busy prefix can make a small writer under another wait behind its backlog. Scenarios removed: "A small writer is acknowledged ahead of a neighbour's backlog of several groups". They come back with the feature.
@@ -2982,7 +2998,8 @@ packs alone are read and do nothing. A restore from the archive is built.
 - **A panicking append failing alone.** A panic in a read's job fails that read (`node::caught`) and the node goes on; a panic on the log's thread aborts the node (`panics`), which restarts whole. An append that panics in the node's loop ends the node (exit status 101) too: one bad append takes it down, and what it acknowledged is held when it comes back (`panic.feature`).
 - **Idle streams leaving memory (`dormant_after_ms`, `hot_streams_bytes`).** Until it is back the node's memory grows with every stream that was ever written, idle or not. Scenarios removed: "Streams that come faster than their segment fills leave RAM all the same"; "A million streams of one batch each, read in random order, then a restart" (a cell peaks at 922 MiB there, where the bound was 640).
 - **A bound on what retention copies forward (`copy_ratio`): dropped.** A cell copies nothing forward in its log: what streams keep past the cap is in a file of its own (`old-N`), at most half the cap. Scenarios removed: "A node says at its start that its streams retain most of its cap"; "A node whose streams retain half of its cap says nothing of it"; "A node told to bound its copies copies forward no more than it takes in"; "A node whose class of streams retains more than its copies allow says so when it first cuts one"; "A node whose streams retain more than its copies allow cuts them, with no copy_ratio set".
-- **Some metrics (index entries in memory, what appends waited for, peer links).** The appends per token prefix are back (`leader0_token_appends_total` and `leader0_token_append_bytes_total`, "Metrics and positions that do not grow with the sessions"). Until the rest are back an operator cannot see what the index takes, what held up an append, or whether a peer's link is up. Scenarios removed: "A node counts what its index holds in RAM"; "A node says what its appends waited for and who held it up"; "A node closes its idle connections to its peers, says they are up, and opens them again for an append".
+- **Some metrics (index entries in memory, what appends waited for): dropped.** They measured the old engine's index and its store's lock. The appends per token prefix are served (`leader0_token_appends_total` and `leader0_token_append_bytes_total`, "Metrics and positions that do not grow with the sessions"), and whether a peer's link is up (`leader0_peer_up`). Scenarios removed: "A node counts what its index holds in RAM"; "A node says what its appends waited for and who held it up"; "A node closes its idle connections to its peers, says they are up, and opens them again for an append".
+- **Not to be built before 1.0:** a command for the mover, placement across cells, packing the archive across logs, a reader of the traces export, another SDK language, and more framework adapters in the SDKs.
 
 ## Not implemented
 

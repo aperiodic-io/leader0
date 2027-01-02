@@ -3,11 +3,11 @@ Feature: A node's busy streams go to packs of their own in its object store, and
   An operator gives a node an object store (`object_store` in its config): a busy stream goes to
   packs of its own, and uploads may be held to a rate; a backup of the node says the store is not
   in it. These run on the old engine (`leader0-node-single`) until a cell has split packs and the
-  upload limit (docs/SIMPLIFICATION.md, section 4, T): they move to it with the feature. What every
+  upload limit (docs/ARCHITECTURE.md, "Not built yet"): they move to it with the feature. What every
   stream's batches do in a cell's store is archive.feature's, and a cell's tiered streams are
   tiered.feature's.
 
-  # (the one-node file backup is dropped: its scenarios go with E7, docs/SIMPLIFICATION.md)
+  # (the one-node file backup is dropped: its scenarios go with the old engine, docs/ARCHITECTURE.md, "Not built yet")
   Scenario: The operator backs up a stopped node that has an object store: the file holds its disk, and says the store is not in it
     Given nodes of the Community edition
     And a 1-node cluster with 1 MiB segments

@@ -663,7 +663,7 @@ pub async fn freeze_archiver(w: &mut Mesh) {
     println!("      (node {archiver})");
 }
 
-/// A tiered class (docs/SIMPLIFICATION.md, T): every node keeps its streams `secs` seconds on its disk,
+/// A tiered class (`CellTier`): every node keeps its streams `secs` seconds on its disk,
 /// and those of `class` in the archive past that, for `remote` seconds or for good, as an operator
 /// writes it.
 #[given(

@@ -6,6 +6,10 @@ mod model_compactor;
 #[cfg(test)]
 mod model_export;
 #[cfg(test)]
+mod model_export_hold;
+#[cfg(test)]
+mod model_export_node;
+#[cfg(test)]
 mod model_iceberg;
 #[cfg(test)]
 mod model_iceberg_review;
@@ -296,7 +300,19 @@ impl To {
         To::bare(at).greeted(token)
     }
     fn greeted(mut self, token: &str) -> To {
-        let f = self.hello(token, None, Some(PEER_PROTOCOL)).unwrap();
+        let at = self.sock.as_ref().and_then(|s| s.peer_addr().ok());
+        let f = self
+            .hello(token, None, Some(PEER_PROTOCOL))
+            .unwrap_or_else(|e| {
+                let said: Vec<_> = crate::node::CLOSES
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(a, _)| *a == at)
+                    .map(|(_, why)| why.clone())
+                    .collect();
+                panic!("no answer to the hello of {at:?}: {e:#}; that node closed: {said:?}")
+            });
         assert_eq!(f.kind, Kind::Ack);
         self
     }
@@ -5214,8 +5230,8 @@ fn lone_of(shares: Shares, with: impl Fn(&mut NodeConfig)) -> (tempfile::TempDir
     lone_in(tempfile::tempdir().unwrap(), shares, with)
 }
 
-/// `lone_of` on `dir`, which may hold what an earlier node of it left.
-fn lone_in(
+/// A node on this test's thread, its data in `dir`: one that was there is recovered.
+pub fn lone_in(
     dir: tempfile::TempDir,
     shares: Shares,
     with: impl Fn(&mut NodeConfig),
@@ -6029,7 +6045,7 @@ fn a_class_s_streams_lose_what_is_past_its_age_and_take_no_other_writer() {
 
 /// Why: an extents class stores each event as what it adds to the events before it, so what retention takes
 /// out of the middle of a stream cannot be read: a class of the kind is kept whole, till it is deleted
-/// (docs/SIMPLIFICATION.md, E3), and every setting that would trim it is refused by name, not ignored.
+/// (docs/ARCHITECTURE.md, "Not built yet"), and every setting that would trim it is refused by name, not ignored.
 #[test]
 fn an_extents_class_is_kept_whole_and_what_would_trim_it_is_refused() {
     let of = |json: &str| serde_json::from_str::<StreamConfig>(json).unwrap();
@@ -10116,7 +10132,7 @@ fn a_node_counts_the_feeds_it_opened_and_the_ones_it_refused() {
 }
 
 /// Why: whether a stream is tiered is said by the node whose client opened it, by its class, and is from then
-/// on a fact of the stream (`Stream::tier`; docs/SIMPLIFICATION.md, T): a restart with a config that lacks the
+/// on a fact of the stream (`Stream::tier`): a restart with a config that lacks the
 /// class takes it back from no stream, a class set later makes no stream that was opened before it tiered, and
 /// it opens new ones so.
 #[test]
@@ -10176,7 +10192,7 @@ fn a_tiered_class_says_so_of_the_streams_it_opens_and_no_config_after_takes_it_b
 }
 
 /// Why: a tiered class is kept in the object store past its age on the disk, and read from there
-/// (docs/SIMPLIFICATION.md, T): one with no store to keep it in, or a store's age for a class that is not
+/// (issue #497, T): one with no store to keep it in, or a store's age for a class that is not
 /// tiered, would be a setting that does nothing, so each is refused by name. The archive's age of each
 /// tiered class is the leader's to say (`Limits::remote`), and a class with none keeps it for good.
 #[test]

@@ -160,8 +160,8 @@ pub struct Stream {
     /// append that opens the stream (`Op::whole`, which the node that took it says by its class), on every
     /// node alike, and a snapshot and the stream's deletion are all that end it: no node's config does.
     pub whole: bool,
-    /// Tiered: the archive keeps its batches past the disk's age limit (docs/SIMPLIFICATION.md, T;
-    /// `CellTier` in crates/models). Set as `whole` is, by the append that opens the stream (`Op::tier`),
+    /// Tiered: the archive keeps its batches past the disk's age limit
+    /// (`CellTier` in crates/models). Set as `whole` is, by the append that opens the stream (`Op::tier`),
     /// and ended only by the stream's deletion: no node's config does, the leader's neither.
     pub tier: bool,
 }

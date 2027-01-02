@@ -738,6 +738,12 @@ macro_rules! say { ($($t:tt)*) => { say(format_args!($($t)*)) } }
 /// A name that a test's name server never answers for, soon.
 #[cfg(test)]
 const NEVER: &str = "never.test";
+/// (tests: what the nodes closed or stopped taking, by the address they serve, for a test whose client
+/// was reset to say by what: `model_node`'s `To::greeted`)
+#[cfg(test)]
+pub(crate) static CLOSES: std::sync::Mutex<Vec<(Option<std::net::SocketAddr>, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// How often it was asked for.
 #[cfg(test)]
 static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -855,7 +861,7 @@ fn label(s: &str) -> String {
 /// What each stream, or class of them, keeps: its newest bytes, and none past its age or the
 /// node's. One that says neither has what the log has, whatever its class does. An extents class
 /// keeps all of it, for ever: its events are each stored as what it adds to those before it, so
-/// no part of a stream is of use without the rest (docs/SIMPLIFICATION.md, E3).
+/// no part of a stream is of use without the rest (docs/ARCHITECTURE.md, "Not built yet").
 fn keeps(cfg: &NodeConfig) -> BTreeMap<String, Option<(u64, Option<u64>)>> {
     let cap = cfg.retention_bytes.unwrap_or(u64::MAX);
     let keep = |s: &StreamConfig| {
@@ -945,7 +951,7 @@ fn check(cfg: &NodeConfig) -> Result<()> {
              kept whole; leave it out"
         );
     }
-    // (docs/SIMPLIFICATION.md, T: a tiered class is kept in the archive past its age on the disk)
+    // (issue #497, T: a tiered class is kept in the archive past its age on the disk)
     for (k, s) in cfg.streams.iter().filter(|(_, s)| s.tier) {
         ensure!(
             !s.extents,
@@ -1293,6 +1299,11 @@ impl Node {
             return;
         }
         say!("it is to stop: it answers what it took, and takes no more");
+        #[cfg(test)]
+        CLOSES
+            .lock()
+            .unwrap()
+            .push((self.cfg.listen_tcp, "it takes no connection more".into()));
         // (closed: who connects now is refused at once, and goes to another node)
         (self.listen, self.metrics) = (None, None);
         for f in self.feeds.keys().copied().collect::<Vec<_>>() {
@@ -2388,7 +2399,13 @@ impl Node {
             return;
         };
         #[cfg(test)]
-        self.closed.push((t, why.to_string()));
+        {
+            self.closed.push((t, why.to_string()));
+            CLOSES
+                .lock()
+                .unwrap()
+                .push((self.cfg.listen_tcp, format!("conn {t}: {why}")));
+        }
         self.reserved -= c.reserved;
         if c.waiting {
             self.waiters.retain(|&w| w != t);

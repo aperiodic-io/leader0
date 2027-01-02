@@ -5,7 +5,7 @@ Feature: A cell's tiered streams are kept in its archive past their age on the d
   puts a tiered stream's batches in packs of its own as it archives the log, and the log says where
   each is; once the disks let them go, a cursor reads them from the archive, byte for byte, on any
   node. Nothing leaves a disk before the archive has it, a delete needs no store, and what the
-  archive no longer keeps goes from it a pack at a time. (docs/SIMPLIFICATION.md, T; the model is
+  archive no longer keeps goes from it a pack at a time. (issue #497, T; the model is
   `CellTier`. These were `object_store.feature`'s on the old engine.)
 
   @core
