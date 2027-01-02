@@ -1,0 +1,1 @@
+- ci: the coverage reports of `ci.yml`'s `test` shards reach the `gates` job as one-day artifacts, not cache entries, so other pushes' cache entries cannot evict them ("a shard's coverage report is not in the cache").

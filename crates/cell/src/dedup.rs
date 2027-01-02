@@ -322,7 +322,14 @@ impl Keys {
                 None => g.slice(o.at..o.at + o.len),
             };
             // (what it says of its stream goes with it)
-            op::put_as(&mut out, o.kind, o.whole, o.origin, o.tag, &[&body]);
+            op::put_opening(
+                &mut out,
+                o.kind,
+                (o.whole, o.tier),
+                o.origin,
+                o.tag,
+                &[&body],
+            );
         }
         out
     }
@@ -914,8 +921,9 @@ mod model {
         assert_eq!(n.table.left.ms, 7_200_000);
     }
 
-    /// Why: that an append opens its stream kept whole goes with the op into the log. A group that has a copy of
-    /// an event left out is written again op by op, and an opener written plain would open an ordinary stream.
+    /// Why: that an append opens its stream kept whole, or tiered, goes with the op into the log. A group that has
+    /// a copy of an event left out is written again op by op, and an opener written plain would open an ordinary
+    /// stream.
     #[test]
     fn a_group_that_is_rewritten_keeps_what_each_append_says_of_its_stream() {
         let mut n = One::new();
@@ -938,11 +946,20 @@ mod model {
             8,
             &[&keyed("s", ("b", 1), 0, &[1])],
         );
+        // (and one that opens its stream tiered: `Stream::tier`)
+        op::put_opening(
+            &mut g,
+            Kind::Append,
+            (false, true),
+            1,
+            9,
+            &[&keyed("u", ("w", 1), 0, &[2])],
+        );
         n.put(g);
         let ops = op::ops(&n.log[1], op::GROUP_HEAD).unwrap();
         assert_eq!(
-            ops.iter().map(|o| o.whole).collect::<Vec<_>>(),
-            [true, false]
+            ops.iter().map(|o| (o.whole, o.tier)).collect::<Vec<_>>(),
+            [(true, false), (false, false), (false, true)]
         );
     }
 

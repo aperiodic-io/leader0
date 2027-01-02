@@ -1848,3 +1848,29 @@ fn a_stream_kept_whole_is_so_from_its_first_chunk() {
     let sees = c.t.sees(c.t.get(s).unwrap());
     assert!(c.t.fill.recs.iter().all(|r| sees.has(r.born())));
 }
+
+/// Why: a tiered stream is so in the cell it is moved to, or restored into, whatever that cell's config
+/// says: its class is not looked up there, and its history would end there (`Stream::tier`). A stream that is
+/// not tiered is not made so.
+#[test]
+fn a_tiered_stream_is_so_where_it_is_moved_to() {
+    for tier in [true, false] {
+        let mut a = Cell::new();
+        append(&mut a, STREAMS[0], 0);
+        let at = a.t.row(STREAMS[0]);
+        a.t.streams[at as usize].tier = tier;
+        let mut row = Row::of(&a.t, a.t.get(STREAMS[0]).unwrap()).unwrap();
+        assert_eq!(row.tier, tier);
+        let back = serde_json::from_value::<Row>(serde_json::to_value(&row).unwrap()).unwrap();
+        assert_eq!(back.tier, tier);
+        row.newest = (0, 0);
+        let mut b = Cell::new();
+        b.step(1, HOLD).unwrap();
+        let page = Page {
+            rows: vec![row],
+            ..Page::default()
+        };
+        b.step(1, Step::Rows(page)).unwrap();
+        assert_eq!(b.t.get(STREAMS[0]).unwrap().tier, tier);
+    }
+}

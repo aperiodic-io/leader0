@@ -240,10 +240,10 @@ pub async fn one_file(w: &mut Mesh, secs: u64, stream: String) {
     regex = r#"^within (\d+) seconds the export table's Delta log holds a checkpoint, and its commits up to it are deleted as Delta's log cleanup does$"#
 )]
 pub async fn log_cleaned(w: &mut Mesh, secs: u64) {
-    let log = table(w).join("_delta_log");
     let deadline = Instant::now() + Duration::from_secs(secs);
     let last = loop {
-        if let Ok(b) = std::fs::read(log.join("_last_checkpoint")) {
+        // (looked up each time: the table is where its first commit puts it, under a scope or not)
+        if let Ok(b) = std::fs::read(table_of(w, "_").join("_delta_log/_last_checkpoint")) {
             break serde_json::from_slice::<serde_json::Value>(&b).unwrap();
         }
         assert!(
@@ -253,6 +253,7 @@ pub async fn log_cleaned(w: &mut Mesh, secs: u64) {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
+    let log = table_of(w, "_").join("_delta_log");
     let v = last["version"].as_u64().unwrap();
     assert!(log.join(format!("{v:020}.checkpoint.parquet")).exists());
     for e in std::fs::read_dir(&log).unwrap().flatten() {
@@ -269,7 +270,7 @@ pub async fn log_cleaned(w: &mut Mesh, secs: u64) {
 
 /// The names in the table's Delta log, sorted.
 fn delta_log_names(w: &Mesh) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(table(w).join("_delta_log"))
+    let mut names: Vec<String> = std::fs::read_dir(table_of(w, "_").join("_delta_log"))
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().to_string())
@@ -290,7 +291,7 @@ pub async fn checkpoint_damaged(w: &mut Mesh) {
     let newest = (names.iter().rev())
         .find(|n| n.ends_with(".checkpoint.parquet"))
         .expect("the table has a checkpoint");
-    let at = table(w).join("_delta_log").join(newest);
+    let at = table_of(w, "_").join("_delta_log").join(newest);
     let mut b = std::fs::read(&at).unwrap();
     b[12] ^= 8;
     std::fs::write(&at, b).unwrap();
@@ -313,7 +314,7 @@ pub async fn checkpoint_lies(w: &mut Mesh) {
     let newest = (names.iter().rev())
         .find(|n| n.ends_with(".checkpoint.parquet"))
         .expect("the table has a checkpoint");
-    let at = table(w).join("_delta_log").join(newest);
+    let at = table_of(w, "_").join("_delta_log").join(newest);
     std::fs::write(&at, LYING_PARQUET).unwrap();
     w.delta_log_at_damage = names;
     w.log_from.insert(0, w.node_log(0).len());
@@ -347,7 +348,7 @@ pub async fn log_says_at_passes(w: &mut Mesh, i: usize, what: String, n: usize, 
     regex = r"^the export table's commits are rewritten as delta-rs writes them, with commitInfo and no final newline$"
 )]
 pub async fn commits_lose_their_newline(w: &mut Mesh) {
-    let log = table(w).join("_delta_log");
+    let log = table_of(w, "_").join("_delta_log");
     let mut n = 0;
     for e in std::fs::read_dir(&log).unwrap().flatten() {
         let name = e.file_name().to_string_lossy().to_string();

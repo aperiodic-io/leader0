@@ -45,6 +45,7 @@ pub struct Stream {
     aged: (Num, Num),
     forgot: bool,
     whole: bool,
+    tier: bool,
     logs: Vec<Log>,
     own: Option<(Num, Vec<(Num, Num)>, Num, Option<Num>)>,
 }
@@ -188,6 +189,7 @@ pub fn step(d: Do) -> Step {
                 },
                 forgot: s.forgot,
                 whole: s.whole,
+                tier: s.tier,
                 logs: (s.logs.into_iter())
                     .map(|l| RowLog {
                         writer: if l.writer % 4 == 0 {

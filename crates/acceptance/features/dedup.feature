@@ -285,14 +285,15 @@ Feature: Key-based dedup is the operator's choice
     And stream "ab" holds events 0 to 2 once each on node 1
 
   # A/B collectors were removed in peer protocol 4: a standby collector of a release before it
-  # sends its events as their dedup hashes alone (frame kind 15), which the node refuses by name.
+  # sends its events as their dedup hashes alone (frame kind 15), a kind no node reads now. The
+  # frame ends its own connection, as a frame of no kind does, and nothing else.
   @core
-  Scenario: A hash-only append from an old standby collector is refused with an error that says why
+  Scenario: A hash-only append from an old standby collector ends its connection and no other
     Given a 1-node cluster with 4 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
     And node 0 is killed and restarted
     And an old standby collector sends node 0 the hashes of events 0 to 5 of stream "ab"
-    Then the node refuses it as a hash-only append that was removed
+    Then node 0 closes the old standby collector's connection
     And the old standby collector's next append of stream "ab" is stored on node 0
 
   # The log says what was acknowledged, so a later copy is dropped through a failover and after a
