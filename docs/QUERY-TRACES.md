@@ -24,7 +24,7 @@ node refuses to start with `export` and not `extents`. `url` is `s3://bucket/pre
 `file:///dir`: a directory has one writer process, so a cluster's nodes share one only in
 tests and single-host development (it is unsafe on ext4, and untested on network filesystems), and in production use an object
 store. The store's credentials come from the `AWS_*` variables, or from
-`export.options` (`object_store`'s names, such as `aws_endpoint_url` and `aws_allow_http`).
+`export.options` (the names [the archive's store](ARCHITECTURE.md) takes, such as `aws_endpoint_url` and `aws_allow_http`).
 The table's other settings are in [export formats](EXPORT-FORMATS.md). This kind is Delta only.
 
 ## The tables
@@ -199,7 +199,7 @@ WHERE l.signal = 'log' AND l.trace_id = '4bf92f3577b34da6a3ce929d0e0e4736';
 ## Polars
 
 Polars 2.2 with `deltalake` 1.7 (`pip install polars deltalake`). `storage_options` takes
-`object_store`'s names (`aws_endpoint_url` and `aws_allow_http` for an S3-compatible store);
+the names [the archive's store](ARCHITECTURE.md) takes (`aws_endpoint_url` and `aws_allow_http` for an S3-compatible store);
 with none, the AWS environment is read. Each example ends in a frame.
 
 ```python

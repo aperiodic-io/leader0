@@ -1,4 +1,4 @@
-//! The file store, the memory store and S3's adapter against a reference that takes the same
+//! The file store and the memory store against a reference that takes the same
 //! steps (a map of names to bytes): after every step each answers as the reference does, a
 //! crashed PUT's staging file beside them.
 
@@ -211,8 +211,7 @@ proptest! {
                 prefix: at,
                 dir: Some(tmp.path().into()),
             },
-            Under { store: Arc::new(memory::InMemory::new()), prefix: prefix.clone(), dir: None },
-            Under { store: library::over_memory(), prefix, dir: None },
+            Under { store: Arc::new(memory::InMemory::new()), prefix, dir: None },
         ];
         let run = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         for under in &stores {
@@ -229,28 +228,45 @@ proptest! {
             }
         }
     }
+}
 
-    /// Why: a store written before this crate is read by the names it was written under.
-    #[test]
-    fn a_name_is_what_the_library_made_of_the_same_words(
-        words in prop::collection::vec("(?s).{0,6}|\\.|\\.\\.|a/b|%2F", 0..5),
-    ) {
-        use object_store::path::Path as Theirs;
-        let whole = words.join("/");
-        prop_assert_eq!(Path::from(whole.as_str()).to_string(), Theirs::from(whole.as_str()).to_string());
-        let joined = words.iter().fold(Path::from("p"), |p, w| p.join(w.as_str()));
-        let theirs = words.iter().fold(Theirs::from("p"), |p, w| p.join(w.as_str()));
-        prop_assert_eq!(joined.as_ref(), theirs.as_ref());
-        prop_assert_eq!(joined.filename(), theirs.filename());
-        let parts: Vec<String> = joined.parts().map(|p| p.as_ref().into()).collect();
-        let their_parts: Vec<String> = theirs.parts().map(|p| p.as_ref().into()).collect();
-        prop_assert_eq!(parts, their_parts);
-        for text in [&whole, &format!("/{whole}/")] {
-            let parsed = Path::parse(text).ok().map(|p| p.to_string());
-            prop_assert_eq!(parsed, Theirs::parse(text).ok().map(|p| p.to_string()), "{:?}", text);
-            let url = Path::from_url_path(text).ok().map(|p| p.to_string());
-            let theirs = Theirs::from_url_path(text).ok().map(|p| p.to_string());
-            prop_assert_eq!(url, theirs, "{:?}", text);
+/// Why: a store written before this crate is read by the names it was written under: each
+/// row is what the `object_store` library (0.14) made of the same words (`names.tsv`, written by
+/// it before it went).
+#[test]
+fn a_name_is_what_the_library_made_of_the_same_words() {
+    let words = [
+        "", ".", "..", "a/b", "%2F", "a b", "\u{e9}", "*", "%", "\\", "a\nb", "#?+",
+    ];
+    let mut cases: Vec<Vec<&str>> = vec![vec![]];
+    for a in words {
+        cases.push(vec![a]);
+        for b in words {
+            cases.push(vec![a, b]);
         }
+    }
+    let q = |s: &str| format!("{s:?}");
+    let rows = include_str!("names.tsv").lines();
+    assert_eq!(rows.clone().count(), cases.len());
+    for (ws, theirs) in cases.into_iter().zip(rows) {
+        let whole = ws.join("/");
+        let joined = ws.iter().fold(Path::from("p"), |p, w| p.join(*w));
+        let parts: Vec<String> = joined.parts().map(|p| p.as_ref().into()).collect();
+        let mut row = vec![
+            q(&format!("{ws:?}")),
+            q(Path::from(whole.as_str()).as_ref()),
+            q(joined.as_ref()),
+            q(&format!("{:?}", joined.filename())),
+            q(&format!("{parts:?}")),
+        ];
+        for text in [whole.clone(), format!("/{whole}/")] {
+            row.push(q(&format!(
+                "{:?}",
+                Path::parse(&text).ok().map(|p| p.to_string())
+            )));
+            let url = Path::from_url_path(&text).ok().map(|p| p.to_string());
+            row.push(q(&format!("{url:?}")));
+        }
+        assert_eq!(row.join("\t"), theirs, "{ws:?}");
     }
 }

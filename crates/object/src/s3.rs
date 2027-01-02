@@ -3,8 +3,7 @@
 //! `S3Put` of `crates/models`). An answer that is not the one a request asks for is an error,
 //! and a write's says when its outcome is not known.
 //!
-//! The credentials are static, of a web identity, a container or the instance (`creds`). Not
-//! yet the store `open` gives: that is still the library's.
+//! The credentials are static, of a web identity, a container or the instance (`creds`).
 
 use crate::creds::{self, Credentials};
 use crate::http::{Client, Endpoint, Fail, Framing, Response, proxy_for, system_tls};
@@ -563,9 +562,13 @@ impl S3 {
             Err(e)
                 if e.busy && matches!(e.status, Some(304 | 412)) && mode != PutMode::Overwrite =>
             {
+                // (model S3Put's `read_back`, and `unsure` where the read fails)
                 match self.ours(path, &bytes).await {
-                    Some(done) => Ok(done),
-                    None => Err(Self::refused_put(path, e, mode)),
+                    Ok(Some(done)) => Ok(done),
+                    Ok(None) => Err(Self::refused_put(path, e, mode)),
+                    Err(read) => Err(refuse(format!(
+                        "{path}: a PUT answered busy, then taken, and not read back (the outcome is not known): {read}"
+                    ))),
                 }
             }
             Err(e) => Err(Self::refused_put(path, e, mode)),
@@ -574,13 +577,15 @@ impl S3 {
 
     /// After a busy answer, a conditional PUT's object read back: if it holds our bytes, it is
     /// our write, stored (S3Put's `read_back`).
-    async fn ours(&self, path: &Path, mine: &Bytes) -> Option<PutResult> {
-        let got = self.get(path).await.ok()?;
+    /// Whether the object at `path` holds `mine`: `None` if it holds other bytes, an error if
+    /// it could not be read (or is gone: whose it was is not known).
+    async fn ours(&self, path: &Path, mine: &Bytes) -> Result<Option<PutResult>> {
+        let got = self.get(path).await?;
         let (e_tag, version) = (got.meta.e_tag.clone(), got.meta.version.clone());
         if got.meta.size != mine.len() as u64 {
-            return None;
+            return Ok(None);
         }
-        (got.bytes().await.ok()? == *mine).then_some(PutResult { e_tag, version })
+        Ok((got.bytes().await? == *mine).then_some(PutResult { e_tag, version }))
     }
 
     fn refused_put(path: &Path, e: Refused, mode: PutMode) -> Error {
