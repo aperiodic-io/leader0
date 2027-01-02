@@ -2305,6 +2305,7 @@ fn a_tiered_stream_the_archive_holds_is_listed_and_its_positions_last_as_long() 
         put(&mut t, 1100, Kind::Commit, &[&p], false);
         let key = ("g".to_string(), "x/s".to_string());
         assert!(t.position(&key).is_some(), "a position");
+        let at = t.position(&key).map(|p| t.counted(p.1, p.2)).unwrap();
         let c = Chunk {
             writer: "w".into(),
             epoch: 1,
@@ -2324,8 +2325,10 @@ fn a_tiered_stream_the_archive_holds_is_listed_and_its_positions_last_as_long() 
             &[&1u64.to_le_bytes(), &last.to_le_bytes(), &json],
             false,
         );
-        // (the disk's age takes it, and the archive's floor is before it, then past it)
-        for (remote, kept) in [(500, tier), (5000, false)] {
+        // (the disk's age takes it, and the archive's floor is before it, at it, then past it: the
+        // batch is held while its time is not before the floor, and the position while its own is not)
+        for remote in [500, 1000, 1001, at, at + 1, 5000] {
+            let (holds, kept) = (tier && remote <= 1000, tier && remote <= at);
             let limits = Limits {
                 most: [(
                     "x/*".to_string(),
@@ -2341,7 +2344,7 @@ fn a_tiered_stream_the_archive_holds_is_listed_and_its_positions_last_as_long() 
             let body = serde_json::to_vec(&(idx.get() + 1, limits)).unwrap();
             put(&mut t, 9000, Kind::Drop, &[&body], false);
             let s = t.get("x/s").unwrap();
-            assert_eq!(t.holds(s), kept, "tier {tier}, floor {remote}");
+            assert_eq!(t.holds(s), holds, "tier {tier}, floor {remote}");
             let key = ("g".to_string(), "x/s".to_string());
             assert_eq!(
                 t.position(&key).is_some(),

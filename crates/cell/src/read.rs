@@ -738,11 +738,14 @@ mod model {
             cuts in [prop::collection::vec(1..12u64, 0..4), prop::collection::vec(1..12u64, 0..4)],
             from in [prop::option::of(0..14u64), prop::option::of(0..14u64)],
             low in [prop::option::of(0..14u64), prop::option::of(0..14u64)],
-            floor in 0..150u64,
+            floor in prop_oneof![0..150u64, (0..15u64).prop_map(|n| n * 10)],
             gone in prop::collection::vec(0..8usize, 0..2),
-            most in prop::option::of(1..600usize),
+            most in prop::option::of((any::<bool>(), 1..600usize)),
         ) {
             let (mut t, packs, all) = cold_of(&cuts, &gone);
+            // (or at its edge: so many batches' bytes exactly, each of one length)
+            let one = all.iter().flatten().next().map_or(1, |b| b.2.len());
+            let most = most.map(|(edge, n)| if edge { one * (n % 8 + 1) } else { n });
             t.left.limits.push((1, crate::table::Limits {
                 remote: [("x/*".to_string(), floor)].into(),
                 ..Default::default()

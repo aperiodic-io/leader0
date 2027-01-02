@@ -562,7 +562,9 @@ below), so a leader whose config leaves the tier out ends no stream's history; i
 remote floor with the disk's, stands for. A late put of a run of a node that no longer leads holds as
 it is (its op is never proposed, and the sweep takes its packs once what they hold is stored), and no
 run's op rolls the index back (ops apply in the order decided, and index only what is past what is
-stored). Not verified: a torn put (`CellBucket`'s); the store down; the disk's room while a restore's
+stored). `Readable` (a cold read of a live batch finds it) is implied here by `Kept` and `Restores`: they look at
+the same packs at the sweep, before any read of them ends, so no config fails it first; it is kept as the
+read's own check (mutation testing: `read_end`'s `failed` changes no config's result). Not verified: a torn put (`CellBucket`'s); the store down; the disk's room while a restore's
 copy is stored again; a read racing a delete; more than one tiered stream; the packs of another line
 of the cell (made again from one disk), which the sweep leaves in the bucket.
 

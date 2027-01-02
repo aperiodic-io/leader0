@@ -3430,6 +3430,25 @@ fn a_tiered_stream_s_batches_off_the_disks_are_where_its_index_says() {
                 Some((r, 0)) => {
                     let Ok(p) = put(&r) else { continue };
                     stored_past_it += (3_000..4_000).contains(&i) as usize;
+                    // (each of its chunks counted, and said as of the newest batch in it: the archive keeps
+                    // it by that)
+                    assert!(
+                        p.chunks >= p.index.len() as u64,
+                        "{} {}",
+                        p.chunks,
+                        p.index.len()
+                    );
+                    for (stream, c) in &p.index {
+                        let b = get(&c.pack, c.off, c.len).unwrap().expect("the pack");
+                        let log = LogId {
+                            stream: stream.to_string(),
+                            writer: c.writer.to_string(),
+                            epoch: c.epoch,
+                        };
+                        let chunk =
+                            leader0_export::archive::decode_chunk(&b, &log, c.from, c.to).unwrap();
+                        assert_eq!(Some(c.ms), chunk.accept_ms.iter().copied().max());
+                    }
                     ever.extend(p.index.iter().map(|c| c.1.pack.to_string()));
                     // (an object of no run's in the line's place: no sweep takes it)
                     if let (None, Some(c)) = (&stranger, p.index.first()) {
@@ -3522,6 +3541,40 @@ fn a_tiered_stream_s_batches_off_the_disks_are_where_its_index_says() {
     );
 }
 
+/// Why: the archive keeps a tiered class `remote_retention_ms`, as the leader's clock goes, whether or not
+/// a segment is due to leave the disks; and it says so in a drop once an interval (`retention_interval_ms`),
+/// not at every tick, or the log would be drops.
+#[test]
+fn a_tiered_class_s_floor_in_the_archive_rises_with_the_clock_an_interval_at_a_time() {
+    let mut s = Sim::new(1);
+    (s.retains, s.keeps, s.tiered) = (None, None, Some(1_000));
+    for n in 0..N {
+        s.stop(n);
+        s.start(n);
+    }
+    let mut floors = vec![0];
+    for _ in 0..6_000 {
+        s.step(true);
+        // (the newest that any node applied: each is as the log has it, some behind)
+        let of = s.nodes.iter().flat_map(|n| &n.core);
+        let f = of.map(|c| &c.table.left.limits).filter_map(|l| l.last());
+        let f = f.map(|l| l.1.remote_of("x")).max().unwrap_or(0);
+        if f > *floors.last().unwrap() {
+            floors.push(f);
+        }
+    }
+    assert!(floors.len() > 5, "{floors:?}");
+    for w in floors.windows(2) {
+        assert!(w[1] >= w[0] + AGED, "{floors:?}");
+    }
+    let last = *floors.last().unwrap();
+    assert!(
+        last <= s.now - 1_000 && last + 1_000 + 10 * AGED > s.now,
+        "{last} {}",
+        s.now
+    );
+}
+
 /// Why: an op past the log's most is refused by every node, and the pass would be stored by none. One
 /// whose index is past it is not proposed, and what it put is swept as a pass that never was; one of
 /// fewer chunks is.
@@ -3549,7 +3602,17 @@ fn a_run_whose_index_is_past_an_op_is_not_proposed() {
     let many: Vec<_> = (0..(c.most() / 50) as u64).map(chunk).collect();
     c.indexed(1, 1, &many);
     assert!(c.storing.is_none());
-    c.indexed(1, 1, &many[..1]);
+    // (at its edge: an index that fills the op to its most is put, one a byte past it is not)
+    let one = |pad: usize| {
+        let (s, mut c) = chunk(0);
+        c.pack = "p".repeat(pad).into();
+        vec![(s, c)]
+    };
+    let base = serde_json::to_vec(&one(0)).unwrap().len();
+    let fills = c.most() - 16 - base;
+    c.indexed(1, 1, &one(fills + 1));
+    assert!(c.storing.is_none());
+    c.indexed(1, 1, &one(fills));
     assert!(c.storing.is_some());
 }
 
