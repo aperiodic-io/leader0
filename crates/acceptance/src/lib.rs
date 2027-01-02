@@ -7242,27 +7242,6 @@ pub async fn rewrite_batch_format(w: &mut Mesh, i: usize, format: u8) {
     std::fs::write(&path, b).unwrap();
 }
 
-#[then(
-    regex = r#"^the operator initialising (\d+) nodes is told this binary runs one node, and nothing is written$"#
-)]
-pub async fn init_needs_a_cluster(w: &mut Mesh, n: u32) {
-    let dir = w.root().join("init-more");
-    let out = Command::new(w.bin(0))
-        .args(["init", "--nodes", &n.to_string(), "--dir"])
-        .arg(&dir)
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success()
-            && said.contains(
-                "--nodes 3: this binary runs one node; for a cluster run leader0-node (Core)"
-            ),
-        "{said}"
-    );
-    assert!(!dir.exists(), "init wrote {}", dir.display());
-}
-
 #[when(regex = r#"^the operator restores node (\d+) from "([\w.-]+)"$"#)]
 pub async fn restore(w: &mut Mesh, i: usize, file: String) {
     let from = w.root().join(file);

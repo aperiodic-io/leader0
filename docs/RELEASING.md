@@ -42,8 +42,8 @@ workflows
 - `check`: every manifest is at the workspace's version (`scripts/release.sh versions`), runs
   `scripts/release.sh test` (including the README version references) and actionlint, and reports
   which publish secrets are set (whether each is set, never its value).
-- `build`: both binaries for both architectures, `THIRD-PARTY.txt` and their tarballs, `SHA256SUMS`,
-  and both images for both platforms, each one run with `--version` and checked to hold
+- `build`: `leader0-node` for both architectures, `THIRD-PARTY.txt` and the tarballs, `SHA256SUMS`,
+  and the node's image for both platforms, each run with `--version` and checked to hold
   `THIRD-PARTY.txt`.
 - `crates`: `cargo publish --dry-run -p leader0-wire -p leader0-client`, and the testkit's pin.
 - `npm`: `npm pack`, which builds the trace codec into the package (`prepack`), and
