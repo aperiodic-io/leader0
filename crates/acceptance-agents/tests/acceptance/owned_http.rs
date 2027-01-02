@@ -168,7 +168,7 @@ async fn appends(w: &mut Mesh, client: String, n: u64, how: String, stream: Stri
         .get(&stream)
         .copied()
         .unwrap_or(0);
-    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let mut enc = leader0_wire::extents::Encoder::new(Default::default());
     for _ in 0..n {
         let seq = w
             .ext

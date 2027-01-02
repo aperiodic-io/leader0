@@ -252,15 +252,27 @@ impl<T: AsyncRead + Unpin> Reader<T> {
     }
 
     /// The body, whole and no more than `max` bytes, or an error.
+    #[cfg(any(test, feature = "fuzz"))]
     pub(crate) async fn body(&mut self, framing: Framing, max: u64) -> Result<Bytes, String> {
-        let over = || format!("a body over {max} bytes");
         let mut out = BytesMut::new();
+        self.body_into(framing, max, &mut out).await?;
+        Ok(out.freeze())
+    }
+
+    /// The body onto the empty `out`, which keeps what arrived of it if it is cut.
+    async fn body_into(
+        &mut self,
+        framing: Framing,
+        max: u64,
+        out: &mut BytesMut,
+    ) -> Result<(), String> {
+        let over = || format!("a body over {max} bytes");
         match framing {
             Framing::Length(n) => {
                 if n > max {
                     return Err(over());
                 }
-                self.take(n, &mut out).await?;
+                self.take(n, out).await?;
             }
             Framing::Chunked => loop {
                 let line = self.until(b"\r\n").await?;
@@ -273,7 +285,7 @@ impl<T: AsyncRead + Unpin> Reader<T> {
                 if n > max.saturating_sub(out.len() as u64) {
                     return Err(over());
                 }
-                self.take(n, &mut out).await?;
+                self.take(n, out).await?;
                 let mut end = BytesMut::new();
                 self.take(2, &mut end).await?;
                 if &end[..] != b"\r\n" {
@@ -281,7 +293,7 @@ impl<T: AsyncRead + Unpin> Reader<T> {
                 }
             },
         }
-        Ok(out.freeze())
+        Ok(())
     }
 }
 
@@ -319,7 +331,7 @@ async fn race<T, F: Future<Output = std::io::Result<T>>>(
 }
 
 /// A number drawn for one connection.
-fn drawn() -> usize {
+pub(crate) fn drawn() -> usize {
     use ring::rand::SecureRandom;
     let mut b = [0; 2];
     // (without randomness the addresses are tried as resolved)
@@ -573,10 +585,17 @@ async fn exchange<R: AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
 impl Response {
     /// The body, whole and no more than `max` bytes. The connection is kept if nothing is
     /// left on it.
-    pub async fn body(mut self, max: u64) -> Result<Bytes, Fail> {
-        let read = tokio::time::timeout(self.attempt, self.conn.r.body(self.framing, max)).await;
-        let body = read
-            .unwrap_or_else(|_| Err("timed out".into()))
+    pub async fn body(self, max: u64) -> Result<Bytes, Fail> {
+        let mut out = BytesMut::new();
+        self.body_into(max, &mut out).await?;
+        Ok(out.freeze())
+    }
+
+    /// `body` onto the empty `out`, which keeps what arrived of it if it is cut or too slow.
+    pub async fn body_into(mut self, max: u64, out: &mut BytesMut) -> Result<(), Fail> {
+        let read = self.conn.r.body_into(self.framing, max, out);
+        let read = tokio::time::timeout(self.attempt, read).await;
+        read.unwrap_or_else(|_| Err("timed out".into()))
             .map_err(Fail::Unknown)?;
         if self.head.kept() && self.conn.r.buf.is_empty() {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
@@ -585,7 +604,7 @@ impl Response {
                 idle.push((self.conn, now()));
             }
         }
-        Ok(body)
+        Ok(())
     }
 }
 

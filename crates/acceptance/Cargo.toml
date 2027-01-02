@@ -18,7 +18,6 @@ leader0-wire = { path = "../wire", default-features = false }
 leader0-export = { path = "../export", features = ["test-util"] }
 leader0-storage = { path = "../storage" }
 # (an extents stream's events: the encoder a producer of them uses)
-leader0-wire-agents = { path = "../wire-agents" }
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
 anyhow = "1"
 bytes = "1"

@@ -10,6 +10,10 @@ mod model_export_hold;
 #[cfg(test)]
 mod model_ids;
 #[cfg(test)]
+mod model_iceberg;
+#[cfg(test)]
+mod model_iceberg_review;
+#[cfg(test)]
 mod model_power;
 #[cfg(test)]
 mod props_bounds;
@@ -10036,7 +10040,7 @@ fn a_frame_of_a_payer_past_its_half_does_not_hold_up_the_others_for_the_room_tha
 #[test]
 fn a_cell_gives_back_each_event_of_an_extents_stream_as_it_was_sent() {
     use leader0_wire::chunks::chunks;
-    use leader0_wire_agents::extents::{Encoder, Extents};
+    use leader0_wire::extents::{Encoder, Extents};
     let cell = Cell::new(1, |c| {
         c.streams = [(
             "x/*".to_string(),

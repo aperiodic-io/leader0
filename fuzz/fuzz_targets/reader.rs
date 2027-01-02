@@ -4,7 +4,7 @@
 #![no_main]
 use leader0_client::Event;
 use leader0_wire::proto::LogId;
-use leader0_wire_agents::extents::Readers;
+use leader0_wire::extents::Readers;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
