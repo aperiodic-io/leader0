@@ -1676,7 +1676,6 @@ dependencies = [
  "leader0-client",
  "leader0-export",
  "leader0-export-agents",
- "leader0-node",
  "leader0-object",
  "leader0-storage",
  "leader0-wire",

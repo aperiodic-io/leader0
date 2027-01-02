@@ -747,7 +747,6 @@ dependencies = [
  "hashbrown",
  "leader0-export",
  "leader0-export-agents",
- "leader0-node",
  "leader0-object",
  "leader0-storage",
  "leader0-wire",
@@ -831,36 +830,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "leader0-node"
-version = "0.9.0"
-dependencies = [
- "anyhow",
- "apache-avro",
- "blake3",
- "bytes",
- "clap",
- "crc32c",
- "futures",
- "leader0-export",
- "leader0-object",
- "leader0-storage",
- "leader0-wire",
- "libc",
- "litemap",
- "miniz_oxide",
- "parking_lot",
- "parquet",
- "rand 0.9.5",
- "redb",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "xxhash-rust",
-]
-
-[[package]]
 name = "leader0-object"
 version = "0.9.0"
 dependencies = [
@@ -941,12 +910,6 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
-
-[[package]]
-name = "litemap"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "lock_api"
