@@ -70,10 +70,14 @@ pub struct Op {
     pub len: usize,
     /// An append that opens its stream as one kept whole (`Stream::whole`): the high bit of its kind.
     pub whole: bool,
+    /// An append that opens its stream as a tiered one (`Stream::tier`): the bit below it.
+    pub tier: bool,
 }
 
 /// The bit of an op's kind that says it is `Op::whole`.
 const WHOLE: u8 = 0x80;
+/// The bit that says it is `Op::tier`.
+const TIER: u8 = 0x40;
 
 impl Op {
     /// The cell wrote it itself (`Core::note`), for no node's client: those have tags from 1 on.
@@ -88,16 +92,22 @@ pub fn put(out: &mut Vec<u8>, kind: Kind, origin: u32, tag: u64, body: &[&[u8]])
 
 /// As `put`; `whole`: an append of a stream that is kept whole, whoever's config or snapshot comes after.
 pub fn put_as(out: &mut Vec<u8>, kind: Kind, whole: bool, origin: u32, tag: u64, body: &[&[u8]]) {
+    put_opening(out, kind, (whole, false), origin, tag, body)
+}
+
+/// As `put_as`; `opens.1`: and of a stream that is tiered, likewise (`Stream::tier`).
+pub fn put_opening(
+    out: &mut Vec<u8>,
+    kind: Kind,
+    opens: (bool, bool),
+    origin: u32,
+    tag: u64,
+    body: &[&[u8]],
+) {
     let len: usize = body.iter().map(|b| b.len()).sum();
     debug_assert!(len <= MAX_BODY);
-    out.push(
-        kind as u8
-            | if whole && kind == Kind::Append {
-                WHOLE
-            } else {
-                0
-            },
-    );
+    let bit = |on: bool, b: u8| if on && kind == Kind::Append { b } else { 0 };
+    out.push(kind as u8 | bit(opens.0, WHOLE) | bit(opens.1, TIER));
     out.extend(origin.to_le_bytes());
     out.extend(tag.to_le_bytes());
     out.extend((len as u32).to_le_bytes());
@@ -119,9 +129,9 @@ pub fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// The op at `at`, or None if the bytes are not one.
 pub fn op_at(b: &[u8], at: usize) -> Option<Op> {
     let byte = *b.get(at)?;
-    let kind = Kind::of(byte & !WHOLE)?;
-    let whole = byte & WHOLE != 0;
-    if whole && kind != Kind::Append {
+    let kind = Kind::of(byte & !(WHOLE | TIER))?;
+    let (whole, tier) = (byte & WHOLE != 0, byte & TIER != 0);
+    if (whole || tier) && kind != Kind::Append {
         return None;
     }
     let (origin, tag) = (u32_at(b, at + 1)?, u64_at(b, at + 5)?);
@@ -134,6 +144,7 @@ pub fn op_at(b: &[u8], at: usize) -> Option<Op> {
         at,
         len,
         whole,
+        tier,
     })
 }
 
@@ -146,6 +157,7 @@ pub fn recorded(b: &[u8], o: &Op) -> Option<(std::ops::Range<usize>, Op)> {
         kind: Kind::Delete,
         at,
         len: end - at,
+        // (and tiered neither: a `Recorded` op says neither, `op_at`)
         whole: false,
         ..*o
     };
@@ -276,6 +288,31 @@ mod props {
         }
     }
 
+    /// Why: that a stream is tiered is said by the append that opens it, as whether it is kept whole
+    /// is, so that no node's config decides it after (docs/SIMPLIFICATION.md, T): the bit below that one.
+    /// Both may be said; no other kind has either.
+    #[test]
+    fn an_append_says_whether_it_opens_a_tiered_stream() {
+        for kind in KINDS {
+            for opens in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut b = vec![];
+                put_opening(&mut b, kind, opens, 3, 4, &[b"body"]);
+                let o = op_at(&b, 0).unwrap();
+                let append = kind == Kind::Append;
+                assert_eq!(
+                    (o.kind, o.whole, o.tier),
+                    (kind, opens.0 && append, opens.1 && append)
+                );
+                assert_eq!(
+                    (o.origin, o.tag, &b[o.at..o.at + o.len]),
+                    (3, 4, &b"body"[..])
+                );
+                b[0] |= TIER;
+                assert_eq!(op_at(&b, 0).is_some(), append);
+            }
+        }
+    }
+
     proptest! {
         /// Why: every node decides from these bytes, so all must read the same ops of them, and
         /// a group cut short must be refused whole and not half applied.
@@ -324,7 +361,7 @@ mod props {
             }
             // (nor is a delete with its record more than its op)
             for at in 0..=b.len() {
-                let o = Op { kind: Kind::Recorded, origin: 1, tag: 2, at, len: b.len() - at, whole: false };
+                let o = Op { kind: Kind::Recorded, origin: 1, tag: 2, at, len: b.len() - at, whole: false, tier: false };
                 if let Some((r, d)) = recorded(&b, &o) {
                     prop_assert!(r.start == at + 4 && r.end == d.at && d.at + d.len == b.len());
                 }

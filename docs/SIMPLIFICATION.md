@@ -285,7 +285,10 @@ keeps past the disk's age limit, until `remote_retention_ms`:
    read, and a sweep of the packs no index names, which the model leaves out).
 2. **An index of what the archive holds of a tiered stream** (stream → run, pack, range). It is
    kept in the table, so a node given a snapshot has it (`CellTier`'s `in_table`); a run's `State`
-   need not carry it, for a restore reads every run's packs. About 1 PR.
+   need not carry it, for a restore reads every run's packs. About 1 PR. First, done: whether a
+   stream is tiered is a fact of the stream (`Stream::tier`), set by the append that opens it as
+   `Stream::whole` is, and kept by snapshots, moves and restores, so that no leader's config ends a
+   stream's history.
 3. **The cold read:** a cursor read below the disk's floor is served by a ranged GET of the pack.
    A pack gone under the read is looked up again. 1 PR.
 4. **The archive's own retention:** compaction drops what is past `remote_retention_ms` for a

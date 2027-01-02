@@ -536,14 +536,36 @@ after it has applied the log as far as the leader has it (`catch_up`); an old pa
 the op naming its rewrite is applied, and its run's state put again first (`reap_after_apply`,
 `restate`), over the state the compaction read or not at all (`state_as_read`: one that led may put it
 after the new leader's compaction of the same run, and name again a pack that one reaped). The floors
-are the leader's config's, by an op, as the cell's retention is today: a leader whose config leaves the
-tier out ends the stream's history for every node. A late put of a run of a node that no longer leads holds as it is (its state's marks are an older table's, and
+are the leader's config's, by an op, as the cell's retention is today. Whether the stream is tiered is
+not any config's: it is a fact of the stream (`Stream::tier`, below), so a leader whose config leaves
+the tier out ends no stream's history; its `remote_retention_ms` still sets how long the archive keeps
+it, which node 1 of the model, raising the remote floor with the disk's, stands for. A late put of a run of a node that no longer leads holds as it is (its state's marks are an older table's, and
 its op is never proposed), and no run's op rolls the index back (ops apply in the order decided, and
 take the most of each). Not verified: a torn put (`CellBucket`'s); an emptied run's state dropped (none
 is: a restore would see a gap); the store down; the disk's room while a restore's copy is stored
 again; a read racing a delete; more than one tiered stream; the sweep of what no index names (a late
 run's packs, a rewrite whose op was dropped): without one in the code, deleted batches in them stay in
 the bucket.
+
+## Tiered streams on a cell: whether a stream is tiered (`Stream::tier`)
+
+Step T of docs/SIMPLIFICATION.md (its model is `CellTier`, `crates/models/src/cell_tier.rs`). Whether a
+stream is tiered is a fact of the stream, set by the append that opens it (`Op::tier`, the bit below
+`Op::whole`'s in the op's kind, from the class of the node that took the write), and ended only by the
+stream's deletion, so that no node's config, the leader's neither, ends its history. Property and model
+tests: `op::props::an_append_says_whether_it_opens_a_tiered_stream` (the bit on an append alone, read
+back); `table::model_table::a_stream_is_tiered_as_the_append_that_opens_it_says_and_nothing_after_it`
+(random appends saying either, deletes and a row's round trip, against a reference);
+`seg::model::a_row_keeps_whether_its_stream_is_kept_whole_or_tiered` (snapshot format 28; 27 is read as
+not tiered); `dedup::model::a_group_that_is_rewritten_keeps_what_each_append_says_of_its_stream`;
+`mv::model_mv::a_tiered_stream_is_so_where_it_is_moved_to` (a move's and a restore's `Row`);
+`node::model_node::a_tiered_class_says_so_of_the_streams_it_opens_and_no_config_after_takes_it_back` (a
+node restarted with the class gone, and another set);
+`table::model_table::a_stream_whose_logs_went_keeps_whether_it_is_tiered` (retention's `Stream::crowded`
+lets every log go and opens nothing: its failing first was the review's find). Not verified: the fuzz targets' ops say no tier
+(they say whole); and no scenario sets it, for a cell refuses `tier` by name until its cold read and
+retention are built.
+
 
 ## A node whose disk lost what it synced: `CellRewind`'s `keeps_match` (`crates/models/src/cell_rewind.rs`)
 
