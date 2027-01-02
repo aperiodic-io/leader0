@@ -186,9 +186,11 @@ fn a_tenant_moves_under_load_whoever_dies() {
         });
         let (mut token, mut killed) = (0, 0);
         // one move after another, there and back, each with the mover killed a step later. A move
-        // copies all the tenant has, in pulls of what the target's log takes, and that grows as the
-        // clients write: a pull past a copy's second is no new place to die, or on a slow machine
-        // (llvm-cov's) the moves would have more steps than the kills come to
+        // copies all the tenant has, in passes (a list, then pulls of what the target's log takes),
+        // and there are more of them as the clients write: a pass is as many as the machine is slow
+        // for them (up to `mover::PASSES`). A copy step past four in a row, the next pass's list
+        // too, is no new place to die, or on a slow machine (llvm-cov's) the moves would have more
+        // steps than the kills come to
         for dies in 0.. {
             let home = w.home.load(Relaxed);
             let [a, b] = &mut cells;
@@ -199,7 +201,7 @@ fn a_tenant_moves_under_load_whoever_dies() {
             let mut down = None;
             let got: Result<Moved> = {
                 let mut told = |what: &str| {
-                    let copies = |s: &str| matches!(s, "pull" | "import");
+                    let copies = |s: &str| matches!(s, "list" | "pull" | "import");
                     let again = copies(what)
                         && steps.len() >= 4
                         && steps[steps.len() - 4..].iter().all(|s| copies(s));

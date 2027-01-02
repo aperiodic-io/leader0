@@ -268,8 +268,11 @@ a cell refuses compacted streams; the export's PUTs under the node's upload limi
 (`the_export_s_puts_go_through_the_node_s_upload_limit`): nothing in the cell sets
 `Exporter::uploads`, a difference from the old node (no data lost); and one stream's unreadable
 summary not failing the others (`a_stream_that_never_reads_again_...`): a cell's `Host::held` is
-always `Ok` and a failed `read` fails the whole pass, so the isolation the old node had does not
-exist there (a difference; the cell's `model_export` does not cover it either).
+always `Ok`, it keeps no summary. A log whose read fails (a damaged entry) is isolated as such a
+summary was: it waits, noted where it stands, the table's other logs are exported, and the pass
+says which log it was (`Exporter::read_log`, failed first:
+`model_export_node::a_stream_that_does_not_read_stops_no_other_stream_of_its_table`, and
+`features/export.feature`'s scenario of a damaged record, on both binaries).
 
 Not verified, and why. The cell's test models (`core::model_cell`, `node::model_node` and the
 modules under them, `mv::model_mv`) are test code, as their parents declare them. What their

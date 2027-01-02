@@ -2289,9 +2289,15 @@ impl<X: Ext> Exporter<X> {
             tokio::task::yield_now().await;
             // (what is read reached `target_file_bytes`: committed before the log is read
             // on, so a backlog is never in memory whole)
-            while logs.contains(&log) && !self.read_log(node, &log, synced, now, st).await? {
-                self.commit(node, st, vec![], now).await?;
-                self.fill(node, now, logs, st).await?;
+            while logs.contains(&log) {
+                match self.read_log(node, &log, synced, now, st).await? {
+                    Some(true) => break,
+                    Some(false) => {
+                        self.commit(node, st, vec![], now).await?;
+                        self.fill(node, now, logs, st).await?;
+                    }
+                    None => _ = logs.remove(&log),
+                }
             }
         }
         // (a stream that waits was not read: a copy of an id it holds may be there still)
@@ -2416,7 +2422,8 @@ impl<X: Ext> Exporter<X> {
     /// The batches of `log` past where it stands, below `synced`, read into what waits: from
     /// the node's disk, from `PCAP` where a tier class's left it, or (`tier: false`) counted as
     /// skipped. Each event of a log not deleted, and not a copy within the window, is a row.
-    /// False: it stopped once what waits reached `target_file_bytes`, its end not read.
+    /// False: it stopped once what waits reached `target_file_bytes`, its end not read. None: the
+    /// log did not read, and waits where it stands (`State::unread` says why).
     async fn read_log<H: Host>(
         &self,
         node: &H,
@@ -2424,7 +2431,7 @@ impl<X: Ext> Exporter<X> {
         synced: leader0_storage::Lsn,
         now: u64,
         st: &mut State<X>,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         let mark_at = match self.cfg.format {
             ExportFormat::Delta => st
                 .table
@@ -2448,7 +2455,17 @@ impl<X: Ext> Exporter<X> {
         };
         let (mut full, mut held) = (false, false);
         while !full && !held {
-            let next = node.next(log, at, synced, READ_BYTES).await?;
+            // (a log that does not read (a damaged entry) waits, noted, where it stands, and the
+            // rest of the table goes on: the pass's error once it has, as `readable`'s)
+            let next = match node.next(log, at, synced, READ_BYTES).await {
+                Ok(next) => next,
+                Err(e) => {
+                    st.read.insert(log.clone(), (at, mark));
+                    st.unread.get_or_insert(e.context(format!("{log:?}")));
+                    _ = st.waits.insert(log.stream.clone());
+                    return Ok(None);
+                }
+            };
             let floor = next.floor.max(self.floor(node, &log.stream));
             let got = match next.got {
                 Ok(got) => got,
@@ -2496,7 +2513,7 @@ impl<X: Ext> Exporter<X> {
             );
         }
         st.read.insert(log.clone(), (at, mark));
-        Ok(!full)
+        Ok(Some(!full))
     }
 
     /// The root table's state (scope `_`), as a test reads it after a pass.

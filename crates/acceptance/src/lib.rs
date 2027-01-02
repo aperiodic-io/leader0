@@ -810,9 +810,11 @@ pub async fn cluster(
         w.wait_ready(i).await;
     }
     // (a first start of the control plane needs every node once: a scenario that then
-    // takes nodes away starts from a control plane that formed)
+    // takes nodes away starts from a control plane that formed. A cell's one log is its control
+    // plane: a node answers `Status` before a leader is elected, and one killed in that first
+    // election left an append with no majority to answer it)
     let deadline = Instant::now() + Duration::from_secs(60);
-    for i in (0..n).filter(|_| control) {
+    for i in (0..n).filter(|_| control || n > 1) {
         while gauge(w, i, "leader0_control_leader_known").await != 1.0
             || gauge(w, i, "leader0_control_rejoining").await != 0.0
         {
