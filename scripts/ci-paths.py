@@ -10,6 +10,7 @@ usage: scripts/ci-paths.py                 # checks every tracked file
        scripts/ci-paths.py needs <range>   # the workflows that a change (a...b) must run
        scripts/ci-paths.py packages <range>  # the packages whose build holds a change
        scripts/ci-paths.py ci-scope <range>  # ci.yml's `test` and `fuzz` jobs: what a pull request reaches
+       scripts/ci-paths.py since <sha>      # ci-scope of a push to main, of what changed since the last green run's head
        scripts/ci-paths.py starts-a-node <package>...  # those whose tests start a node process
        scripts/ci-paths.py inputs <package>  # a hash of what decides its proofs' result
        scripts/ci-paths.py released <range>  # true if a change (a...b) can change a release's artifacts
@@ -232,7 +233,7 @@ def fuzzed(files):
     """Whether a change reaches a fuzz target: fuzz/, a crate that one is built from (any feature),
     what decides every build. (The fuzz workspaces lock for themselves: not the root's Cargo.lock.)"""
     deps = closure(named([tomllib.load(open(m, "rb")) for m in FUZZ]), optional=True)
-    top = ("fuzz/", "crates/cell/fuzz/", ".github/", ".config/", "Cargo.toml", "rust-toolchain.toml", "scripts/fuzz-targets.sh")
+    top = ("fuzz/", "crates/cell/fuzz/", ".github/", ".config/", "Cargo.toml", "rust-toolchain.toml", "scripts/fuzz-targets.sh", "scripts/ci-paths.py")
     return any(f.startswith((*top, *deps)) for f in files)
 
 
@@ -241,13 +242,14 @@ def fuzzed(files):
 # one-node binary and the gateway are built for them: what those are built from, the wire crate
 # among it, reaches all.
 SDKS = {"typescript": ["clients/typescript/"], "python": ["clients/python/"], "go": ["clients/go/"]}
-SHARED = ["clients/conformance/", "clients/fixtures/"]
+# (clients/codec/: the codec every SDK's ci.sh builds beside itself, clients/codec/build.sh)
+SHARED = ["clients/conformance/", "clients/fixtures/", "clients/codec/"]
 BUILT = ["leader0-cell", "leader0-node-agents", "leader0-gateway-community"]
 
 
 def sdks(files):
     """The SDKs whose gate a change reaches (the root's Cargo.lock and toolchain, and the workflows, reach all)."""
-    every = (*SHARED, *closure(BUILT, optional=True), ".github/", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".config/")
+    every = (*SHARED, *closure(BUILT, optional=True), ".github/", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".config/", "scripts/ci-paths.py")
     if any(f.startswith(every) for f in files):
         return sorted(SDKS)
     return sorted(k for k, d in SDKS.items() if any(f.startswith(tuple(d)) for f in files))
@@ -262,6 +264,24 @@ def ci_scope(files):
     cargo = "--workspace --exclude leader0-models" if names is None else " ".join(f"-p {n}" for n in names)
     return [f"mode={mode}", f"cargo={cargo}", f"packages={' '.join(names or [])}", f"node={str(names is None or 'leader0-node' in names).lower()}", f"fuzz={str(fuzzed(files)).lower()}",
             f"typescript={str('typescript' in (k := sdks(files))).lower()}", f"pygo={str('python' in k or 'go' in k).lower()}"]
+
+
+# What runs when nothing says what changed: every package, every fuzz target, every SDK.
+EVERYTHING = ["mode=all", "cargo=--workspace --exclude leader0-models", "packages=", "node=true", "fuzz=true", "typescript=true", "pygo=true"]
+
+
+def since(base):
+    """A push to main runs `fuzz` and the SDKs' jobs for what changed since `base`, the head of the
+    last run of ci.yml on main that passed (whose own run held what changed before it, so nothing
+    a run skipped is left unrun); everything where that head is unknown or not in the checkout."""
+    known = base and subprocess.run(["git", "cat-file", "-e", f"{base}^{{commit}}"], capture_output=True).returncode == 0
+    return ci_scope(changed(f"{base}..HEAD")) if known else EVERYTHING
+
+
+def always_on_main(text):
+    """The jobs of a workflow that run every target on a push to main, without asking what
+    changed since the last green run."""
+    return [j for j in ("fuzz", "clients") if re.search(rf"^  {j}:\n(?:(?:    .*)?\n)*?.*(?:echo fuzz=true|printf 'typescript=true)", text, re.M)]
 
 
 def undrafted(text, light=()):
@@ -333,6 +353,9 @@ def main():
     if sys.argv[1:2] == ["ci-scope"]:
         print(*ci_scope(changed(sys.argv[2])), sep="\n")
         return
+    if sys.argv[1:2] == ["since"]:
+        print(*since(sys.argv[2] if len(sys.argv) > 2 else ""), sep="\n")
+        return
     if sys.argv[1:2] == ["starts-a-node"]:
         print(*starts_a_node(sys.argv[2:]), sep="\n")
         return
@@ -359,6 +382,7 @@ def main():
     text = {w: open(f".github/workflows/{w}.yml").read() for w in ("ci", "models", "perf-gate", "release", *present())}
     drafts = [(w, j) for w, t in text.items() for j in undrafted(t, {"ci": ["lint"], "apps": ["lint"]}.get(w, ()))]
     idle = [f for f in files if is_docs(f) and runs(ci, f)]
+    every = always_on_main(text["ci"])
     cached = cached_reports(text["ci"])
     if sys.argv[1:] == ["test"]:
         # a filter that leaves the storage crate out, and one with no exception for the pages the
@@ -401,6 +425,8 @@ def main():
         assert sdks(["docs/x.md", "crates/models/src/wal.rs"]) == [] and sdks(["clients/python/a.py"]) == ["python"]
         assert sdks(["clients/go/a.go"]) == ["go"] and sdks(["crates/wire/src/lib.rs"]) == ["go", "python", "typescript"]
         assert sdks(["clients/conformance/follow.json"]) == ["go", "python", "typescript"] and sdks(["crates/router/src/lib.rs"]) == []
+        # (the codec both SDKs' ci.sh build: clients/codec/build.sh)
+        assert sdks(["clients/codec/src/lib.rs"]) == ["go", "python", "typescript"]
         assert "pygo=true" in ci_scope(["clients/go/a.go"]) and "typescript=false" in ci_scope(["clients/go/a.go"])
         assert runs(ci, "Cargo.toml") and not runs(ci, "README.md") and not runs(ci, "docs/x/y.png")
         assert unmeasured(perf + ["!crates/wire/**"]) == ["crates/wire/"]
@@ -435,6 +461,9 @@ def main():
         assert undrafted(text["ci"]) == ["lint"] and "gates" in text["ci"]
         assert undrafted(text["models"].replace("if: ${{ !github.event.pull_request.draft }}", "", 1)) == ["tests"]
         assert undrafted(text["perf-gate"].replace(", ready_for_review", "")) == ["types: ready_for_review"]
+        # a push to main runs what changed since the last green run, and all where that is not known
+        assert since("") == EVERYTHING and since("0" * 40) == EVERYTHING and since("HEAD")[0] == "mode=none" and "fuzz=false" in since("HEAD")
+        assert always_on_main("  fuzz:\n    x: 1\n          else echo fuzz=true >> o\n") == ["fuzz"] and always_on_main("  fuzz:\n    x: 1\n  clients:\n          printf 'typescript=true\\n'") == ["clients"]
         # a shard's coverage report is not a cache entry
         assert cached_reports("uses: actions/cache/save@x # v4\n        with: { path: lcov-1, key: lcov-x }\n") and not cached_reports("uses: actions/upload-artifact@x\n  with: { name: lcov-1 }")
         # release.yml's dry run builds for what a release ships, not for the gateway's products
@@ -454,9 +483,11 @@ def main():
     ended = [w for w in ("ci", "models", *present()) if "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" not in text[w]]
     for w in ended:
         print(f"::error::{w}.yml: a push to main ends the run of the one before it")
+    for j in every:
+        print(f"::error::ci.yml: `{j}` runs every target on a push to main: `scripts/ci-paths.py since <the last green head>`, and all only where that is unknown")
     for _ in cached:
         print("::error::ci.yml: a coverage report goes through the cache, where other pushes' entries evict it: use upload-artifact and download-artifact (retention-days: 1)")
-    if left or idle or slow or slow_apps or drafts or ended or cached:
+    if left or idle or slow or slow_apps or drafts or ended or every or cached:
         sys.exit(1)
     print(f"scripts/ci-paths.py: ok ({len(files)} files)")
 
