@@ -6,7 +6,7 @@ Feature: A single node keeps the promises a cluster keeps
   promise on a node of its own, configured as an operator of one node writes it: no peers,
   no tokens, no control plane.
 
-  # (the one-node binary of the old engine itself, which goes with it: docs/SIMPLIFICATION.md, E6 and E7)
+  # (the one-node binary of the old engine itself, which goes with it)
   @community @node
   Scenario: The Community binary keeps its edition in any build: its init writes one copy, and its node serves
     Given a 1-node cluster with 1 MiB segments

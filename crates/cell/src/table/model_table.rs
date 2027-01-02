@@ -2037,8 +2037,8 @@ fn a_refused_append_that_says_whole_does_not_make_its_stream_so() {
 }
 
 /// Why: whether a stream is tiered is a fact of the stream, said by the append that opens it, so that a
-/// node whose config says otherwise, leading or not, ends no stream's history (docs/SIMPLIFICATION.md, T:
-/// `CellTier`'s tiered stream). A later append says nothing of it, whichever way; a delete empties the
+/// node whose config says otherwise, leading or not, ends no stream's history
+/// (`CellTier`'s tiered stream). A later append says nothing of it, whichever way; a delete empties the
 /// stream, and the append after it opens it again as it says. A snapshot's row keeps it.
 #[derive(Clone, Debug)]
 enum Tier {

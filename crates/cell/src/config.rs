@@ -1,5 +1,5 @@
 //! A node's config file, as an operator writes it (`node-N.json`, `leader0-node init`'s): what a
-//! cell serves, and nothing else (docs/SIMPLIFICATION.md, step E2). A setting that a cell does
+//! cell serves, and nothing else (docs/ARCHITECTURE.md, "Not built yet"). A setting that a cell does
 //! not serve is refused by its name, with why: dropped, not built yet, the leaderless mesh's, or
 //! not a setting at all. The engine still takes the releases before's `NodeConfig`, which this
 //! one becomes (`CellConfig::node`) until it has its own.
@@ -114,7 +114,7 @@ pub struct CellClass {
     pub extents: Option<bool>,
 }
 
-/// Dropped for good (docs/SIMPLIFICATION.md, "One engine"), and what holds instead.
+/// Dropped for good (docs/ARCHITECTURE.md, "Not built yet"), and what holds instead.
 const DROPPED: [(&str, &str); 4] = [
     (
         "copy_ratio",
@@ -340,7 +340,7 @@ mod props {
             .map_or_else(String::new, |e| format!("{e:#}"))
     }
 
-    /// Why: an operator who sets a setting that was dropped (docs/SIMPLIFICATION.md) is told
+    /// Why: an operator who sets a setting that was dropped (`DROPPED`) is told
     /// it is gone, by its name, and not left to think the node keeps it.
     #[test]
     fn a_dropped_setting_is_refused_by_name_as_dropped() {
