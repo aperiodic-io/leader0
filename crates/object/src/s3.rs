@@ -326,6 +326,14 @@ impl S3 {
                 return Err(refuse(format!("{name}: a setting that is not taken")));
             }
         }
+        // (a container's endpoint of the options is the last word: the environment's, of either
+        // kind, goes)
+        let container = ["container_full_uri", "container_relative_uri"];
+        let named =
+            |n: &String| setting(&n.to_ascii_lowercase()).is_some_and(|s| container.contains(&s));
+        if options.keys().any(named) {
+            container.iter().for_each(|s| drop(set.remove(s)));
+        }
         for (name, value) in options {
             let lower = name.to_ascii_lowercase();
             if let Some(s) = setting(&lower) {
