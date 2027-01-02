@@ -2589,7 +2589,7 @@ byte for byte. A pack gone under the read is skipped. A list names such a stream
 group's position on it lasts as long as the archive keeps what is before it. The leader's
 `remote_retention_ms` goes in each retention op as a floor per class (`Limits::remote`). The op
 drops from the index what is older than that, and a delete drops the stream's index. The archive's
-pass then deletes this run's tiered packs that no index entry names (a sweep, at most every 5 s),
+pass then deletes this run's tiered packs that no index entry names (a sweep, at each pass),
 and only packs the log has said are stored, so a pack whose op is not yet applied stays. A delete
 is an op, so it needs no store: its packs go once the store is back. A restore reads every
 tiered pack it lists, so a restored cell keeps the history. Nothing is compacted: a pack is kept

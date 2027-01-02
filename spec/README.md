@@ -581,14 +581,16 @@ read with no index); `read::model::a_cold_read_gives_what_the_packs_hold_below_t
 (against a reference, with the floor gate removed it fails);
 `core::model_cell::a_tiered_stream_s_batches_off_the_disks_are_where_its_index_says` (12 seeds of the
 cell's simulation with a real `file://` bucket, a tiered stream, drops, deletes and leader changes:
-every stored live batch is in a present pack, and a sweep took packs). That last test found a bug
+every stored live batch is in a present pack, read by the cold read's ranged GET, and in what a
+restore of the bucket reads; a sweep took packs, left an object of no run's alone, and a listing
+that fails (a name that is no UTF-8) fails the sweep and not the pass). That last test found a bug
 the model cannot see: a sealed snapshot is built from the rows its entries touched (`seg::Touched`),
 and an `Indexed` op touched none, so the next snapshot lost the index. `node::model_node::a_tiered_class_needs_a_store_and_only_it_has_a_store_s_age`
 covers the config's refusals. Scenarios: `tiered.feature`. Not verified beyond the model's list: an
 index past one op's size is not logged (the run is put, its op is not proposed, and its packs are
 swept); moves do not carry the index (a moved tiered stream reads from the disk only); a restore may
 bring back batches past the remote floor that no sweep had taken yet; the sweep lists the whole
-run's line each time (at most every 5 s).
+run's line at each pass.
 
 ## Tiered streams on a cell: whether a stream is tiered (`Stream::tier`)
 

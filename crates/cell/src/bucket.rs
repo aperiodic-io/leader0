@@ -127,15 +127,24 @@ pub fn unpack(pack: &Bytes) -> Result<Vec<(Bytes, u64)>> {
     Ok(out)
 }
 
+/// A cell's pack's chunks: each one's log, sequences `from..to`, and place `off..off + len` in the pack.
+/// A mark is another's: a cell's archive has none.
+fn chunks_of(pack: &[u8]) -> Result<Vec<(LogId, [u64; 4])>> {
+    let of = |(log, e)| match e {
+        Entry::Chunk {
+            from, to, off, len, ..
+        } => Ok((log, [from, to, off, len])),
+        _ => anyhow::bail!("a mark in a cell's pack"),
+    };
+    pack_index(pack, pack.len() as u64)?
+        .into_iter()
+        .map(of)
+        .collect()
+}
+
 /// `unpack`, a chunk's batches at a time: a restore holds no pack's batches beside the pack.
 fn each(pack: &Bytes, mut keep: impl FnMut(Vec<(Bytes, u64)>) -> Result<()>) -> Result<()> {
-    for (log, e) in pack_index(pack, pack.len() as u64)? {
-        let Entry::Chunk {
-            from, to, off, len, ..
-        } = e
-        else {
-            anyhow::bail!("a mark in a cell's pack");
-        };
+    for (log, [from, to, off, len]) in chunks_of(pack)? {
         // (`pack_index` saw that the chunk lies within the pack)
         let chunk = decode_chunk(&pack[off as usize..(off + len) as usize], &log, from, to)?;
         keep(chunk.batches.into_iter().zip(chunk.accept_ms).collect())?;
@@ -232,14 +241,7 @@ struct Store {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
     deadline: Duration,
-    /// When the last sweep was.
-    swept: std::sync::Mutex<Option<std::time::Instant>>,
 }
-
-/// How often a pass sweeps, at the most: a sweep lists the line's objects.
-// ponytail: a listing of every run of the line, states too, once in this; list from the oldest pack the
-// index names once a line has so many runs that it shows
-const SWEEP: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 
 impl Bucket for Store {
     fn store(&self) -> &Arc<dyn ObjectStore> {
@@ -274,7 +276,6 @@ impl Store {
             store,
             prefix,
             deadline,
-            swept: Default::default(),
         };
         Ok((store, rt))
     }
@@ -390,13 +391,7 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         for (scope, pack) in packs(due)? {
             let name = of.name(&format!("{scope}.t{}", index.len()));
-            for (log, e) in pack_index(&pack, pack.len() as u64)? {
-                let Entry::Chunk {
-                    from, to, off, len, ..
-                } = e
-                else {
-                    bail!("a mark in a pack of a run's");
-                };
+            for (log, [from, to, off, len]) in chunks_of(&pack)? {
                 let of_it = |(id, _): &&(leader0_export::proto::BatchId, u64)| {
                     id.log == log && (from..to).contains(&id.first_seq)
                 };
@@ -424,14 +419,10 @@ impl Store {
     /// says are stored (`CellTier`'s sweep: by then no op names them again, `sweep_stored`; and by the
     /// table, not the node's config, `cut_by_table`). Of this line of the cell alone: another's is of
     /// other entries under the same numbers.
+    // ponytail: a listing of every run of the line, states too, at each pass (one an `interval_ms` at
+    // most, or a sealed segment's); list from the oldest pack the index names once a line has so many
+    // runs that it shows
     async fn sweep(&self, sealed: &Sealed, table: &crate::table::Table) -> Result<()> {
-        {
-            let mut at = self.swept.lock().unwrap_or_else(|e| e.into_inner());
-            if at.is_some_and(|at| crate::node::now() - at < SWEEP) {
-                return Ok(());
-            }
-            *at = Some(crate::node::now());
-        }
         let named: BTreeSet<&str> = (table.index.values().flatten()).map(|c| &*c.pack).collect();
         let line = Of {
             line: sealed.line.clone(),

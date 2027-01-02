@@ -3386,12 +3386,14 @@ fn nothing_is_dropped_that_the_archive_has_not() {
 /// live chunk is in (`sweep_stored`).
 #[test]
 fn a_tiered_stream_s_batches_off_the_disks_are_where_its_index_says() {
-    let (mut found, mut swept) = (0, 0);
+    let (mut found, mut swept, mut restored, mut stored_past_it) = (0, 0, 0, 0);
     for seed in 0..12 {
         let mut s = Sim::new(seed);
         (s.retains, s.keeps, s.archive) = (Some(20 << 10), None, Some(400));
         // (the archive keeps them for good, or for a few seconds)
         s.tiered = Some(if seed % 2 == 0 { u64::MAX >> 1 } else { 3_000 });
+        // (batches of some size, so a pass's of the stream fill more than a pack)
+        s.bulk = if seed % 3 == 0 { 300 } else { 0 };
         for n in 0..N {
             s.stop(n);
             s.start(n);
@@ -3400,10 +3402,24 @@ fn a_tiered_stream_s_batches_off_the_disks_are_where_its_index_says() {
         let url = format!("file://{}", dir.path().display());
         let cfg = serde_json::from_value(serde_json::json!({ "url": url })).unwrap();
         let put = bucket::archive(&cfg).unwrap();
+        let get = bucket::packs_of(&cfg).unwrap();
         let mut on: [Option<(archive::Sealed, usize)>; N as usize] = Default::default();
-        let mut ever = BTreeSet::new();
+        let (mut ever, mut stranger) = (BTreeSet::new(), None::<std::path::PathBuf>);
+        // (a name that is no UTF-8 in the line's place a while: no listing reads, so no sweep, and the
+        // passes store all the same)
+        let mut odd = None;
         for i in 0..8_000 {
             s.step(i < 6_000);
+            use std::os::unix::ffi::OsStrExt;
+            match (i, &stranger, &odd) {
+                (3_000, Some(at), None) => {
+                    let at = at.with_file_name(std::ffi::OsStr::from_bytes(b"\xffodd"));
+                    std::fs::write(&at, b"").unwrap();
+                    odd = Some(at);
+                }
+                (4_000, _, Some(at)) => std::fs::remove_file(at).unwrap(),
+                _ => {}
+            }
             let n = s.rng.random_range(0..N);
             match on[n as usize].take() {
                 None => {
@@ -3413,7 +3429,15 @@ fn a_tiered_stream_s_batches_off_the_disks_are_where_its_index_says() {
                 }
                 Some((r, 0)) => {
                     let Ok(p) = put(&r) else { continue };
+                    stored_past_it += (3_000..4_000).contains(&i) as usize;
                     ever.extend(p.index.iter().map(|c| c.1.pack.to_string()));
+                    // (an object of no run's in the line's place: no sweep takes it)
+                    if let (None, Some(c)) = (&stranger, p.index.first()) {
+                        let line = dir.path().join(c.1.pack.split_once('/').unwrap().0);
+                        let at = line.join("notes");
+                        std::fs::write(&at, b"an operator's").unwrap();
+                        stranger = Some(at);
+                    }
                     if let Some(c) = &mut s.nodes[n as usize].core {
                         c.indexed(r.first, p.last, &p.index);
                     }
@@ -3437,6 +3461,7 @@ fn a_tiered_stream_s_batches_off_the_disks_are_where_its_index_says() {
             if i == 7_999 {
                 swept += ever.difference(&packs).count();
             }
+            let mut kept = vec![];
             for (k, ident) in &s.acked {
                 let Some(&at) = s.at.get(k) else { continue };
                 let floor = t.left.limits.last().map_or(0, |l| l.1.remote_of(&k.0));
@@ -3452,23 +3477,43 @@ fn a_tiered_stream_s_batches_off_the_disks_are_where_its_index_says() {
                 let c = t.index.get(&*k.0).and_then(|of| of.iter().find(has));
                 let c =
                     c.unwrap_or_else(|| panic!("seed {seed}: {k:?} of entry {at} is in no chunk"));
-                let pack = std::fs::read(dir.path().join(&*c.pack)).unwrap();
+                // (by the ranged GET a cold read makes)
+                let b = get(&c.pack, c.off, c.len).unwrap().expect("the pack");
                 let log = LogId {
                     stream: k.0.clone(),
                     writer: k.1.clone(),
                     epoch: 1,
                 };
-                let b = &pack[c.off as usize..(c.off + c.len) as usize];
-                let chunk = leader0_export::archive::decode_chunk(b, &log, c.from, c.to).unwrap();
+                let chunk = leader0_export::archive::decode_chunk(&b, &log, c.from, c.to).unwrap();
                 assert!(
                     chunk.batches.iter().any(|b| op::ident(b) == *ident),
                     "seed {seed}: {k:?}"
                 );
                 found += 1;
+                if i == 7_999 {
+                    kept.push(*ident);
+                }
+            }
+            // (and a cell restored from the bucket has them: it reads every tiered pack)
+            if i == 7_999 {
+                let (_, got) = bucket::read(&cfg).unwrap();
+                let got: BTreeSet<_> = got.iter().map(|b| op::ident(&b.0)).collect();
+                for ident in &kept {
+                    assert!(got.contains(ident), "seed {seed}: not restored");
+                }
+                restored += kept.len();
             }
         }
+        // (a pack that is gone is none, not an error: a cold read skips it)
+        let gone = ever.difference(&tiered_packs(dir.path())).next().cloned();
+        assert!(gone.is_none_or(|p| get(&p, 0, 1).unwrap().is_none()));
+        assert!(stranger.is_some_and(|at| at.exists()), "seed {seed}");
     }
-    assert!(found > 500 && swept > 50, "{found} {swept}");
+    assert!(
+        found > 500 && swept > 50 && restored > 50,
+        "{found} {swept} {restored}"
+    );
+    assert!(stored_past_it > 5, "{stored_past_it} passes stored past a listing that fails");
 }
 
 /// The tiered streams' packs in a bucket of `file://dir`, by their names under it.
