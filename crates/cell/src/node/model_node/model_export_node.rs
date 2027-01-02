@@ -1081,3 +1081,353 @@ fn a_checkpoint_keeps_the_tombstones_within_their_grace() {
         "the merge's two, within grace"
     );
 }
+
+/// The table's live files, a partition's directory each (E5: what compaction leaves).
+fn files_by_partition(n: &Rig<Cell>) -> BTreeMap<String, usize> {
+    let x = Exporter::open(
+        &serde_json::from_value(serde_json::json!({ "url": n.url.clone() })).unwrap(),
+    )
+    .unwrap();
+    let mut out = BTreeMap::new();
+    for p in
+        n.rt.block_on(x.read_log_table(&x.prefix))
+            .unwrap()
+            .files
+            .keys()
+    {
+        *out.entry(p.rsplit_once('/').unwrap().0.to_string())
+            .or_default() += 1;
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+enum Step {
+    /// an event with key `k` (none: 0), `n` of them in a batch
+    Append(u8, u8),
+    Pass,
+    Delete,
+    FailCommit,
+    Restart,
+    /// a delete of the writers before one whose event is in the table, merged with theirs:
+    /// its record came after that writer's event
+    LateDelete,
+    /// E5: a pass whose compaction stops after its merged file is put (a crash
+    /// mid-compaction), and the log's commits behind its checkpoint deleted
+    FailCompact,
+    Clean,
+    /// a pass whose compaction a delete overtakes (`Faults::overtaken`): dropped
+    Overtaken,
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        4 => (0u8..4, 1u8..3).prop_map(|(k, n)| Step::Append(k, n)),
+        3 => Just(Step::Pass),
+        1 => Just(Step::Delete),
+        1 => Just(Step::LateDelete),
+        1 => Just(Step::FailCommit),
+        1 => Just(Step::Restart),
+        1 => Just(Step::FailCompact),
+        1 => Just(Step::Clean),
+        1 => Just(Step::Overtaken),
+    ]
+}
+
+fn want(sent: &[Event], floor: u64) -> Vec<Event> {
+    let mut ids = std::collections::HashSet::new();
+    let live = sent.iter().filter(|e| e.0 >= floor);
+    let mut out: Vec<Event> = live
+        .filter(|e| e.2.is_empty() || ids.insert(e.2.clone()))
+        .cloned()
+        .collect();
+    out.sort();
+    out
+}
+
+/// A pass, the first of which may be refused (a log another node committed): the next is not.
+fn settle(n: &mut Rig<Cell>) {
+    if n.try_pass_at(leader0_wire::cursor::now_ms()).is_err() {
+        n.pass();
+    }
+}
+
+fn run(steps: Vec<Step>) {
+    // (`b` is a node told of nothing: the writer of what a delete is learnt of late)
+    let mut node = node(None, serde_json::json!({}));
+    let mut late = Rig::open(
+        "delta",
+        config(serde_json::json!({})),
+        &["s"],
+        Some(&node.table.clone()),
+    );
+    let (mut sent, mut epoch, mut seq, mut floor, mut n) = (vec![], 1u64, 0u64, 0u64, 0u32);
+    let now = || leader0_wire::cursor::now_ms();
+    for s in steps {
+        match s {
+            Step::Append(k, count) => {
+                let id = LogId {
+                    stream: "s".into(),
+                    writer: "w".into(),
+                    epoch,
+                };
+                let events: Vec<(u64, Vec<u8>, Vec<u8>)> = (0..count)
+                    .map(|_| {
+                        n += 1;
+                        let key = if k == 0 { vec![] } else { vec![b'k', b'0' + k] };
+                        (
+                            1_796_428_800_000_000 + n as u64,
+                            key,
+                            format!("{{\"n\":{n}}}").into_bytes(),
+                        )
+                    })
+                    .collect();
+                let refs: Vec<(u64, &[u8], &[u8])> =
+                    events.iter().map(|e| (e.0, &e.1[..], &e.2[..])).collect();
+                let b = Batch::encode_keyed(&id, seq, &refs).unwrap();
+                node.put_on(&id, &b, seq, count as u64);
+                for (i, e) in events.into_iter().enumerate() {
+                    sent.push((epoch, seq + i as u64, e.1, e.2));
+                }
+                seq += count as u64;
+            }
+            Step::Pass => {
+                settle(&mut node);
+                let got = table(&node);
+                let want = want(&sent, floor);
+                let mut ids = std::collections::HashSet::new();
+                for e in &got {
+                    assert!(want.contains(e), "{e:?} not of {want:?}");
+                    assert!(e.2.is_empty() || ids.insert(e.2.clone()), "{e:?} twice");
+                }
+                assert!(got.windows(2).all(|w| w[0] != w[1]), "a row twice");
+                // (E5: a partition's small files merged, the pass's own among them)
+                let files = files_by_partition(&node);
+                assert!(files.values().all(|&n| n <= 1), "{files:?}");
+            }
+            Step::FailCompact => {
+                node.x.faults.lock().fail_compact = true;
+                let _ = node.try_pass_at(now());
+                node.x.faults.lock().fail_compact = false;
+            }
+            Step::Clean => clean_log(&node.table),
+            Step::Overtaken => {
+                node.x.faults.lock().overtaken = 1;
+                settle(&mut node);
+                node.x.faults.lock().overtaken = 0;
+            }
+            Step::Delete => {
+                let f = node.delete("s");
+                if f > 0 {
+                    (floor, epoch, seq) = (f, f, 0);
+                }
+            }
+            Step::LateDelete => {
+                // (a cell's delete floors the epochs it holds: the node holds one, if it held none)
+                if seq == 0 {
+                    n += 1;
+                    let id = LogId {
+                        stream: "s".into(),
+                        writer: "w".into(),
+                        epoch,
+                    };
+                    let e = format!("{{\"n\":{n}}}").into_bytes();
+                    let at = 1_796_428_800_000_000 + n as u64;
+                    let b = Batch::encode_keyed(&id, 0, &[(at, b"", &e)]).unwrap();
+                    node.put_on(&id, &b, 0, 1);
+                    sent.push((epoch, 0, vec![], e));
+                }
+                // (the writer of the next epoch, told of nothing, exports its event: in the
+                // table with the older ones, perhaps in a file of theirs)
+                let (old, n0) = (epoch, n + 1);
+                (epoch, seq, n) = (epoch + 1, 1, n0);
+                let id = LogId {
+                    stream: "s".into(),
+                    writer: "w".into(),
+                    epoch,
+                };
+                let e = format!("{{\"n\":{n}}}").into_bytes();
+                let at = 1_796_428_800_000_000 + n as u64;
+                let b = Batch::encode_keyed(&id, 0, &[(at, b"", &e)]).unwrap();
+                late.put_on(&id, &b, 0, 1);
+                sent.push((epoch, 0, vec![], e));
+                late.pass_at(now());
+                // (then the delete, of the node that holds the older epochs: its record came
+                // after that writer's event, and the node has the writer's log too)
+                let f = node.delete("s");
+                assert_eq!(f, old + 1);
+                node.put_on(&id, &b, 0, 1);
+                // (its pass is refused once, the log having been committed by another node)
+                _ = node.try_pass_at(now());
+                assert_eq!(f, epoch);
+                floor = f;
+            }
+            Step::FailCommit => {
+                node.x.faults.lock().fail_commit = true;
+                let _ = node.try_pass_at(now());
+                node.x.faults.lock().fail_commit = false;
+            }
+            Step::Restart => node = node.reopen(),
+        }
+    }
+    settle(&mut node);
+    assert_eq!(table(&node), want(&sent, floor));
+    // a deleted stream's files leave the store too (their grace is 0 here)
+    settle(&mut node);
+    let files = walk(&node.table);
+    let files: Vec<String> = files
+        .iter()
+        .map(|f| f.to_string_lossy().into_owned())
+        .collect();
+    let mut live = 0;
+    let t = Exporter::open(
+        &serde_json::from_value(config(serde_json::json!({ "url": node.url.clone() }))).unwrap(),
+    )
+    .unwrap();
+    let state = node.rt.block_on(t.read_log_table(&t.prefix)).unwrap();
+    for p in state.files.keys() {
+        assert!(
+            files.iter().any(|f| f.ends_with(p.as_str())),
+            "{p} not in the store"
+        );
+        live += 1;
+    }
+    let parquet = files
+        .iter()
+        .filter(|f| f.ends_with(".parquet") && !f.contains("_delta_log"))
+        .count();
+    assert!(parquet >= live);
+    // (E5: a checkpoint every 2 commits, and the last named)
+    let last = std::fs::read(node.table.join("_delta_log/_last_checkpoint"));
+    assert_eq!(last.is_ok(), state.next > 2, "version {}", state.next - 1);
+    // (each checkpoint at a multiple of 2, and the last named with its actions' count)
+    let log = node.table.join("_delta_log");
+    for e in std::fs::read_dir(&log).unwrap() {
+        let name = e.unwrap().file_name().into_string().unwrap();
+        if let Some(v) = name.strip_suffix(".checkpoint.parquet") {
+            assert_eq!(v.parse::<u64>().unwrap() % 2, 0, "{name}");
+        }
+    }
+    if let Ok(last) = last {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let last: serde_json::Value = serde_json::from_slice(&last).unwrap();
+        let v = last["version"].as_u64().unwrap();
+        let cp = std::fs::read(log.join(format!("{v:020}.checkpoint.parquet"))).unwrap();
+        let rows = SerializedFileReader::new(Bytes::from(cp.clone()))
+            .unwrap()
+            .metadata()
+            .file_metadata()
+            .num_rows();
+        assert_eq!(last["size"].as_i64(), Some(rows));
+        // (review of an earlier change: no tombstone past its grace, 0 here, in a checkpoint)
+        let at = Table::of_checkpoint(Bytes::from(cp), v).unwrap();
+        assert!(at.removed.is_empty(), "{v}: {:?}", at.removed);
+    }
+    // (and none held once its file is deleted: the table's tombstones stay bounded)
+    let empty = node.rt.block_on(async {
+        node.x
+            .root()
+            .await
+            .table
+            .as_ref()
+            .unwrap()
+            .removed
+            .is_empty()
+    });
+    assert!(empty);
+    // (review of an earlier change: a _last_checkpoint that names a checkpoint not there, as a writer of
+    // an older version leaves it, is passed over for the newest there)
+    std::fs::write(log.join("_last_checkpoint"), br#"{"version":1,"size":2}"#).unwrap();
+    let again = Exporter::open(
+        &serde_json::from_value(config(serde_json::json!({ "url": node.url.clone() }))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        node.rt
+            .block_on(again.read_log_table(&again.prefix))
+            .unwrap(),
+        state
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+    #[test]
+    fn the_export_takes_the_reference_s_steps(steps in prop::collection::vec(step(), 1..14)) {
+        run(steps);
+    }
+}
+
+/// Why (E5, mutants): compaction merges a partition's small files only up to
+/// `target_file_bytes` of them (eight files of a kilobyte's event each are not one file at a
+/// target of 6000 bytes, and none grows past it), and a merge of files of a deleted stream
+/// drops their rows. (Rows of a class with remote retention that are within it: a cell has
+/// no remote retention, `tier` being refused.)
+#[test]
+fn a_merge_stops_at_the_target_size() {
+    let more =
+        serde_json::json!({ "compact_files": 2, "compact_grace_ms": 0, "target_file_bytes": 6000 });
+    let mut n = Rig::with("delta", more);
+    let l = w_log("s", "w");
+    let url = format!("file://{}", n.table.display());
+    for seq in 0..8u64 {
+        let e: Vec<u8> = (0..1000).map(|_| rand::random::<u8>()).collect();
+        let b = Batch::encode(&l, seq, &[(seq + 1, &e[..])]).unwrap();
+        n.put_on(&l, &b, seq, 1);
+        n.pass();
+    }
+    let x = Exporter::open(&serde_json::from_value(serde_json::json!({ "url": url })).unwrap())
+        .unwrap();
+    let t = n.rt.block_on(x.read_log_table(&x.prefix)).unwrap();
+    let sizes: Vec<u64> = t.files.values().map(|f| f.size).collect();
+    // (a file of one event is 2,588 bytes: two merge, a third would pass the target)
+    assert!(
+        t.files.len() > 1 && t.files.len() < 8,
+        "merged up to the target: {sizes:?}"
+    );
+    assert!(
+        sizes.iter().all(|&s| s <= 6000),
+        "no merge past the target: {sizes:?}"
+    );
+    assert_eq!(seqs(&n), (0..8).collect::<Vec<_>>(), "each row once");
+    // (deleted, then compacted before a commit removes the files: the merge drops every
+    // row, its removes a change of the data)
+    assert_eq!(n.delete("s"), 2);
+    n.serve(|rt, x, host| {
+        rt.block_on(async {
+            let mut states = x.state.lock().await;
+            let st = states.get_mut("_").unwrap();
+            let picked: Vec<(String, File)> = (st.table.as_ref().unwrap().files.iter())
+                .take(2)
+                .map(|(p, f)| (p.clone(), f.clone()))
+                .collect();
+            let dir = picked[0].0.rsplit_once('/').unwrap().0.to_string();
+            let now = leader0_wire::cursor::now_ms();
+            x.merge(host, st, &dir, picked, now).await.unwrap();
+        })
+    });
+    assert!(seqs(&n).len() < 8, "a merge dropped deleted rows");
+}
+
+/// Why (mutant): what waits is committed at exactly `target_file_bytes`, not one byte past
+/// it: a row of a 100-byte payload counts `B` bytes, so a target of `B` commits it, one of
+/// `B + 1` does not.
+#[test]
+fn what_waits_is_committed_at_exactly_the_target() {
+    let held = |target: u64| {
+        let more = serde_json::json!({ "max_delay_ms": 60_000, "target_file_bytes": target });
+        let mut n = Rig::with("delta", more);
+        let l = w_log("s", "w");
+        n.put_on(
+            &l,
+            &Batch::encode(&l, 0, &[(1, &[b'x'; 100][..])]).unwrap(),
+            0,
+            1,
+        );
+        n.pass_at(leader0_wire::cursor::now_ms());
+        seqs(&n).len()
+    };
+    let b = (1..400).rev().find(|&t| held(t) == 1).unwrap();
+    assert_eq!(held(b + 1), 0);
+    assert_eq!(b, 164, "a row of this size");
+}
