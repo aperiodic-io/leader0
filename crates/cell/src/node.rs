@@ -411,7 +411,7 @@ enum Back {
     /// A group is on the disk, or no more will be.
     Wrote,
     /// The first entry of what the archive was given, and the last that it has.
-    Stored(u64, Result<(u64, u64)>),
+    Stored(u64, Result<crate::archive::Put>),
     /// A scrub came upon it, or is done: who asked for it.
     Rotten(u64, Damaged),
     Scrubbed(u64, (usize, u64), Result<Found>),
@@ -566,6 +566,8 @@ pub struct Node {
     /// The archive, and whether a thread is at it.
     pub(crate) archive: Option<Archive>,
     storing: bool,
+    /// The archive's packs, which a cold read of a tiered stream is served from (`read::Cold`).
+    pub(crate) packs: Option<crate::bucket::Packs>,
     scrubs: Option<Scrubs>,
     next: usize,
     /// Those with bytes to read, or that may have.
@@ -879,6 +881,17 @@ fn keeps(cfg: &NodeConfig) -> BTreeMap<String, Option<(u64, Option<u64>)>> {
     }
 }
 
+/// What the archive keeps of each tiered class, or stream, for how long (`remote_retention_ms`): one that
+/// does not say is kept there for good.
+fn remotes(cfg: &NodeConfig) -> BTreeMap<String, u64> {
+    let ms = |(k, s): (&String, &StreamConfig)| Some((k.clone(), s.remote_retention_ms?));
+    cfg.streams
+        .iter()
+        .filter(|s| s.1.tier)
+        .filter_map(ms)
+        .collect()
+}
+
 /// What this build has none of, refused before anything is written.
 fn check(cfg: &NodeConfig) -> Result<()> {
     tls::check(cfg)?;
@@ -936,6 +949,30 @@ fn check(cfg: &NodeConfig) -> Result<()> {
             cfg.retention_bytes.is_none(),
             "retention_bytes: the node's cap would cut streams.{k}, an extents class, which is \
              kept whole; leave it out"
+        );
+    }
+    // (issue #497, T: a tiered class is kept in the archive past its age on the disk)
+    for (k, s) in cfg.streams.iter().filter(|(_, s)| s.tier) {
+        ensure!(
+            !s.extents,
+            "streams.{k}: an extents class is kept whole on the disk, and not tiered"
+        );
+        ensure!(
+            !s.owned,
+            "streams.{k}.owned: a tiered class takes no owner (its checkpoint is to stay on the disk)"
+        );
+        ensure!(
+            cfg.object_store.is_some(),
+            "streams.{k}.tier: a tiered class is kept in the object store past its age on the \
+             disk, and the node has no object_store"
+        );
+    }
+    if let Some((k, _)) =
+        (cfg.streams.iter()).find(|(_, s)| s.remote_retention_ms.is_some() && !s.tier)
+    {
+        bail!(
+            "streams.{k}.remote_retention_ms is how long the object store keeps a tiered class: \
+             say tier: true, or leave it out"
         );
     }
     say!(
@@ -1039,6 +1076,7 @@ fn core_cfg(cfg: &NodeConfig, shares: Shares) -> Result<Config> {
         retention_bytes: cfg.retention_bytes,
         retention_ms: cfg.retention_ms,
         keeps: keeps(cfg),
+        remotes: remotes(cfg),
         archive: None,
         shares: Arc::new(shares),
         retention_interval_ms: cfg.retention_interval_ms,
@@ -1331,6 +1369,8 @@ impl Node {
             (None, Some(s)) => Some((s.interval_ms, crate::bucket::archive(s)?)),
             (None, None) => None,
         };
+        let packs = cfg.object_store.as_ref().map(crate::bucket::packs_of);
+        let packs = packs.transpose()?;
         let tls = cfg.tls.as_ref().map(Tls::open).transpose()?.map(Arc::new);
         let local = crate::edition::open(&cfg)?;
         leader0_wire::serve::private_dir(&cfg.data_dir)?;
@@ -1473,6 +1513,7 @@ impl Node {
             sealing: None,
             archive: archive.map(|a| a.1),
             storing: false,
+            packs,
             scrubs: None,
             next: 16,
             ready: vec![],
@@ -2014,9 +2055,9 @@ impl Node {
             Back::Stored(first, got) => {
                 self.storing = false;
                 match got {
-                    Ok((last, chunks)) => {
-                        self.count.chunks += chunks;
-                        self.core.stored(first, last)
+                    Ok(put) => {
+                        self.count.chunks += put.chunks;
+                        self.core.indexed(first, put.last, &put.index)
                     }
                     Err(e) => {
                         say!(

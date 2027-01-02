@@ -301,6 +301,7 @@ impl Keys {
                     | Kind::Command
                     | Kind::Drop
                     | Kind::Stored
+                    | Kind::Indexed
             ) {
                 self.quiet = u64::MAX;
             }
@@ -480,6 +481,7 @@ mod model {
         serde_json::to_vec(&(
             to,
             crate::table::Limits {
+                remote: Default::default(),
                 halved: 0,
                 most,
                 taken: None,

@@ -11,50 +11,41 @@
 //! is what is committed (`Tbl`, the table after the last op applied) and each node's view of it: the
 //! leader's is the log (it applies as it commits, and a node applies all that is committed before it
 //! leads), a follower's some table the log had before (applying is a jump to the newest, so every
-//! earlier table is a follower's view at some time). The leader decides a floor, a pass's op and a
-//! compaction's as an op (`pending`) that is applied later, after other ops, or dropped by a leader
-//! change: what it decided from is not what the op is applied to. A pass reads the table, then puts its
-//! packs and its state, then proposes its op: each a step, and the put may die (the next pass puts it
-//! again) or land after an election, on the node that no longer leads. Such a node goes on with what it
-//! began in the bucket (that put, its compaction's state and reap), beside the new leader's own pass and
-//! compaction, and proposes nothing more. A
-//! follower may be replaced empty and given the leader's snapshot.
+//! earlier table is a follower's view at some time). The leader decides a floor and a pass's op as an
+//! op (`pending`) that is applied later, after other ops, or dropped by a leader change: what it decided
+//! from is not what the op is applied to. A pass reads the table, then puts its packs and its state,
+//! then proposes its op: each a step, and the put may die (the next pass puts it again) or land after an
+//! election, on the node that no longer leads. Such a node goes on with what it began in the bucket
+//! (that put, a sweep), beside the new leader's own, and proposes nothing more. A follower may be
+//! replaced empty and given the leader's snapshot.
 //!
-//! The bucket: packs (never one name twice) and runs, each with a state: the marks of the table it was
-//! put from and the packs it names. A restore is `CellBucket`'s: every run's packs, as far as the newest
-//! state (by the entry it was put at) says is live. A move's copy, and a restore's, reads a stream
+//! The bucket: packs (never one name twice) and runs, each with a state that names its packs. A restore
+//! takes every pack of `A`'s that the bucket lists, and every run's packs. A move's copy, and a restore's, reads a stream
 //! through the same read path (`Readable` covers its cold reads) from where `FromStart` says.
 //!
-//! Each rule, what it is for, and the code it is to be (none built yet: the names are the plan's):
+//! A tiered stream's batches are put in packs of their own, one for each run, and a pack is never
+//! written again: the index names, of each batch, the pack that first stored it, till the batch is dead.
+//! Then the index lets go of it (at the op that ends the last live batch of its chunk: a floor's, a
+//! delete's), and a pack that no index names goes by a sweep. So there is no compaction: a pack goes whole, once none of it is live.
+//!
+//! Each rule, what it is for, and the code it is (`crates/cell`):
 //! - `stored_first`: the disk drops a batch only once a run that holds it is logged as stored
-//!   (`CellBucket`'s rule, `Core::drop`; off: `Kept`).
-//! - `in_table`: the archive's index (stream → pack) is in the table, so in a snapshot (off: a node's
-//!   own, from the ops it applied; one given a snapshot has none of what came before: `Readable`).
-//! - `catch_up`: a cold read whose pack is gone (a 404) applies the log as far as the leader has it
-//!   before it looks again (off: a node behind looks in the index it had: `Readable`).
-//! - `retry_while`: and looks again while that names another pack (off, once: two compactions within
-//!   one read take the rewrite the retry was given: `Readable`, the old model's find).
-//! - `reap_after_apply`: a compaction deletes the old pack only once its op, naming the rewrite, is
-//!   applied on the node that reaps (off: a leader change drops the op, the index names a pack gone:
-//!   `Kept`).
-//! - `restate`: the rewrite is named by a state of its run, put before the old pack goes (off: a restore
-//!   finds a pack its run's state names gone: `Restores`).
-//! - `state_as_read`: and only over the state the compaction read (a conditional put, or the like), or the
-//!   compaction is given up: one that led may put it late, over what the new leader's compaction of the
-//!   same run said (off: it names again a pack the other reaped: `Restores`). Every other put of the
-//!   archive is of a new name (`PutMode::Create`); this is the one that writes over an object.
-//! - `cut_as_stored`: compaction drops only below the floors a stored run's state has, not the table's
-//!   own (off: the newest state in the bucket says live what was dropped, and a restore has a hole:
-//!   `Restores`). So a pass is due for a floor's op alone, with no batch to store (`bucket::upload`'s
-//!   runs are of entries, and a floor is one).
-//! - `cut_by_table`: and by the table's floors, never the node's own config (node 1's says `A` is not
-//!   tiered; off: it cuts `A` at the disk's floor: `Kept`).
+//!   (`CellBucket`'s rule, `Core::over`; off: `Kept`).
+//! - `in_table`: the archive's index (stream → pack) is in the table, so in a snapshot (`Table::index`,
+//!   `seg::put_head`; off: a node's own, from the ops it applied; one given a snapshot has none of what
+//!   came before, and its sweep deletes the packs it does not know of: `Restores`).
+//! - `sweep_stored`: a sweep deletes only a pack of a run that the table says is stored, as well as
+//!   unnamed (`bucket::Store::sweep`; off: it deletes the packs of a pass whose op is not applied yet,
+//!   which then names them: `Restores`). So an op indexes only what is past what is stored (`Table::indexed`):
+//!   once a run's entries are stored, nothing names its packs again.
+//! - `cut_by_table`: a sweep goes by the table's index, never the node's own config (node 1's says `A`
+//!   is not tiered; off: it deletes `A`'s packs below its disk's floor: `Kept`).
 //! - `floors_gate`: a cold read is served only what the node's table says is live, not whatever a pack
-//!   still has (compaction comes later; off: `NoResurrect`).
+//!   still has (a sweep comes later; `read::Cold`; off: `NoResurrect`).
 //! - `start_at_remote`: a read from the start of a tiered stream begins at its remote floor (off: at the
 //!   disk's, past batches the archive keeps: `FromStart`).
-//! - `split`: a busy stream (`A`, past `split_stream_bytes`) is in packs of its own (off: a compaction for
-//!   its age limit rewrites `B`'s batch too: `OthersWhole`).
+//! - `split`: a tiered stream is in packs of its own (`bucket::packs`' `tiered`; off: a sweep of its pack
+//!   takes `B`'s batch too: `OthersWhole`).
 //! - `paced_pass`: the upload cap paces the pass's puts, off the append path (off: on it, an append waits
 //!   for the cap: `AckFree`). The archive's lag, and so the disk's retention, waits instead; every
 //!   interleaving of a late pass is in the model already.
@@ -63,30 +54,31 @@
 //! does not answer. The old engine asked because a node replaced empty knew nothing of a log the store
 //! held; a cell's table has every batch's place and the delete is an op of its log, applied at its place
 //! (`Delete` below asks nothing, and `NoResurrect` and `Restores` hold). Nor need the index be in a run's
-//! state for a restore: a restore reads every run's packs, as `CellBucket`'s does, and a restored cell
-//! archives what it was given again; only the floors and the deletes, in the state already, are needed.
+//! state for a restore: a restore reads every tiered pack the bucket lists, and every run's packs, as
+//! `CellBucket`'s does. Nor a compaction: with a pack of its own for each run, a tiered stream's packs
+//! are as old as the runs they are of, and go whole; one with live batches left stays, and a read is
+//! served only those (`floors_gate`). A compaction's rewrite is what asked for the first model's rules of a
+//! read that catches up and looks again, a reap after the op that names the rewrite, and a state put again
+//! over only the one read: with no rewrite, no pack a table names is gone while the batch is live, and a
+//! read that finds its pack gone was of a dead batch.
 //!
-//! A late put holds as it is: its state has the marks of an older table, so it is not the newest a
-//! restore takes once a later one is there, and before that a restore is of the table it read, as if
-//! it had landed in time; its op is never proposed. Nor can a run's op roll the index back: ops are
-//! applied in the order they were decided, each run ends at the table its pass read, and the op takes
-//! the most of each and indexes only what is past what is stored.
+//! A late put holds as it is: its packs are named by no op (a pass's op is not proposed once its node
+//! no longer leads), and they go by the sweep once what they hold is stored. Nor can a run's op roll
+//! the index back: ops are applied in the order they were decided, and each indexes only what is past
+//! what is stored.
 //!
-//! Not modelled: a torn put (`CellBucket`'s `confirm`, `by_union`); runs an emptied run's state
-//! is dropped from (none is: a run's state stays, with no packs, or a restore would see a gap); the
-//! store down (a read says try again, a pass and a compaction wait); the disk's room while a restore's
-//! copy is stored again (`CellRoom`'s); what no index names (a late run's packs, a rewrite whose op was
-//! dropped), which compaction never looks at, so the code must sweep it or deleted batches stay in the
-//! bucket; a death within a reap (its state is put without the old pack's name before the pack goes); a read racing a delete (it may return what it began on, as a
-//! node behind shows what its view has); more than one tiered stream (`split` stands for them).
+//! Not modelled: a torn put (`CellBucket`'s `confirm`, `by_union`); the store down (a read says try
+//! again, a pass and a sweep wait); the disk's room while a restore's copy is stored again (`CellRoom`'s); a
+//! read racing a delete (it may return what it began on, as a node behind shows what its view has); more
+//! than one tiered stream (`split` stands for them); packs of another line of the cell (a cell made
+//! again from one disk), which the sweep leaves.
 //!
 //! `Kept`: every batch of `A` live in the table and off the disk is in a pack the table's index names.
 //! `Readable`: a cold read of a live batch returns it. `NoResurrect`: none returns one its node's table
 //! says is not live. `FromStart`: a read from the start begins at the first live batch. `Restores`: the
-//! bucket's packs a restore takes are there, and give every batch of `A` the newest state says is
-//! live (`B`'s is `CellBucket`'s `Lost`).
-//! `OthersWhole`: no compaction copies a batch of a stream it drops nothing of. `AckFree`: no append
-//! waits for the upload cap.
+//! bucket has every batch of `A` that is stored and live (`B`'s is `CellBucket`'s `Lost`).
+//! `OthersWhole`: no sweep takes a batch of a stream that is not tiered. `AckFree`: no append waits
+//! for the upload cap.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -115,9 +107,6 @@ struct Tbl {
     rem: u8,
     del: u8,
     gone: bool,
-    /// The floors of the newest stored run's state (`cut_as_stored`).
-    cut_a: u8,
-    cut_b: u8,
     /// The pack that holds each batch (`NONE`: none).
     idx: [u8; NB],
 }
@@ -133,12 +122,10 @@ impl Tbl {
     }
 }
 
-/// A run's state: the marks of the table it was put from, and the packs it names.
+/// A run: how far the table it was put from has each stream, and its packs.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 struct Run {
     to: (u8, u8),
-    floor_a: u8,
-    disk_b: u8,
     packs: u8,
     /// Its state is in the bucket (it is put last).
     put: bool,
@@ -154,22 +141,7 @@ struct Pack {
 enum Op {
     Stored(u8),
     Floor { disk_a: u8, disk_b: u8, rem: u8 },
-    Compacted { old: u8, new: u8, drop: u8 },
     Delete,
-}
-
-/// A compaction: its rewrite put (`new`, `NONE`: dropped whole), the packs its run's state named then
-/// (`base`); that state put again naming the rewrite (`stated`); its op proposed, and applied.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-struct Comp {
-    node: u8,
-    old: u8,
-    new: u8,
-    drop: u8,
-    base: u8,
-    stated: bool,
-    proposed: bool,
-    applied: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -200,16 +172,14 @@ struct St {
     runs: [Option<Run>; RUNS],
     /// Each node's pass (two may be at it: the leader, and one that led): its node, its run, and the packs it is to put (none: put, its op to propose).
     pass: [Option<(u8, u8, [u8; 2])>; 2],
-    comp: [Option<Comp>; 2],
     read: Option<Read>,
     budget: u8,
     terms: u8,
-    comps: u8,
     replaces: u8,
     reads: u8,
     failed: bool,
     served_dead: bool,
-    others_copied: bool,
+    others_lost: bool,
     ack_held: bool,
 }
 
@@ -221,17 +191,11 @@ struct Tier {
     passes: usize,
     delete: bool,
     terms: u8,
-    comps: u8,
     replaces: u8,
     reads: u8,
     stored_first: bool,
     in_table: bool,
-    catch_up: bool,
-    retry_while: bool,
-    reap_after_apply: bool,
-    restate: bool,
-    state_as_read: bool,
-    cut_as_stored: bool,
+    sweep_stored: bool,
     cut_by_table: bool,
     floors_gate: bool,
     start_at_remote: bool,
@@ -245,17 +209,11 @@ const TIER: Tier = Tier {
     passes: 2,
     delete: true,
     terms: 1,
-    comps: 2,
     replaces: 1,
     reads: 1,
     stored_first: true,
     in_table: true,
-    catch_up: true,
-    retry_while: true,
-    reap_after_apply: true,
-    restate: true,
-    state_as_read: true,
-    cut_as_stored: true,
+    sweep_stored: true,
     cut_by_table: true,
     floors_gate: true,
     start_at_remote: true,
@@ -278,35 +236,27 @@ impl Tier {
         }
     }
 
-    /// `Core::apply` of an op: every node does the same with it, whatever its config.
+    /// `Table::apply` of an op: every node does the same with it, whatever its config.
     fn apply(s: &mut St, op: Op) {
         let t = &mut s.log;
         match op {
             Op::Stored(r) => {
                 let run = s.runs[r as usize].expect("a run's state is put before its op");
                 // (it begins no later than what is stored, `CellBucket`'s `in_turn`: its pass read the
-                // leader's table, and the ops of passes are applied in the order they were put)
-                for b in 0..NB {
-                    let (at, to) = match b < A as usize {
-                        true => (t.a_st, run.to.0),
-                        false => (t.b_st, run.to.1),
-                    };
-                    let k = if b < A as usize { b as u8 } else { 0 };
-                    if k < at || k >= to {
+                // leader's table, and the ops of passes are applied in the order they were put. It
+                // indexes only what is past what is stored, `Table::indexed`, and live)
+                for k in t.a_st..run.to.0 {
+                    if !t.live(k as usize) {
                         continue;
                     }
-                    // (the run's pack of the stream, for the range: whether it holds each batch of
-                    // it is `Kept`'s to see)
-                    let of = if b < A as usize { ALL_A } else { BIT_B };
+                    // (the run's pack of the stream: whether it holds the batch is `Kept`'s to see)
                     let held = (0..SLOTS).find(|&p| {
-                        run.packs & bit(p) != 0 && s.packs[p].is_some_and(|p| p.mask & of != 0)
+                        run.packs & bit(p) != 0 && s.packs[p].is_some_and(|p| p.mask & ALL_A != 0)
                     });
-                    t.idx[b] = held.map_or(NONE, |p| p as u8);
+                    t.idx[k as usize] = held.map_or(NONE, |p| p as u8);
                 }
                 t.a_st = t.a_st.max(run.to.0);
                 t.b_st = t.b_st.max(run.to.1);
-                t.cut_a = t.cut_a.max(run.floor_a);
-                t.cut_b = t.cut_b.max(run.disk_b);
             }
             Op::Floor {
                 disk_a,
@@ -317,25 +267,18 @@ impl Tier {
                 t.disk_b = t.disk_b.max(disk_b);
                 t.rem = t.rem.max(rem);
             }
-            Op::Compacted { old, new, drop } => {
-                for b in 0..NB {
-                    if t.idx[b] == old {
-                        t.idx[b] = if drop & bit(b) != 0 { NONE } else { new };
-                    }
-                }
-                for c in s
-                    .comp
-                    .iter_mut()
-                    .flatten()
-                    .filter(|c| c.old == old && c.new == new)
-                {
-                    c.applied = true;
-                }
-            }
             Op::Delete => {
                 if !t.gone {
                     (t.del, t.gone) = (t.a_end, true);
                 }
+            }
+        }
+        // (the index lets go of a pack's chunk once none of it is live, `Table::unindex`: a chunk is of
+        // several batches, and one that is live keeps the rest named too)
+        for k in 0..A as usize {
+            let p = t.idx[k];
+            if p != NONE && (0..A as usize).all(|j| t.idx[j] != p || !t.live(j)) {
+                t.idx[k] = NONE;
             }
         }
     }
@@ -429,9 +372,7 @@ impl Tier {
         else {
             return;
         };
-        // (due for what the log has past the last stored run: a floor's op too)
-        let marks = (v.floor_a(), v.disk_b) != (v.cut_a, v.cut_b);
-        if s.pass[l].is_some() || (v.a_st == v.a_end && v.b_st == v.b_end && !marks) {
+        if s.pass[l].is_some() || (v.a_st == v.a_end && v.b_st == v.b_end) {
             return;
         }
         // (what its disk has of them: past `stored_first`, not all)
@@ -448,8 +389,6 @@ impl Tier {
         };
         n.runs[r] = Some(Run {
             to: (v.a_end, v.b_end),
-            floor_a: v.floor_a(),
-            disk_b: v.disk_b,
             packs: 0,
             put: false,
         });
@@ -457,84 +396,44 @@ impl Tier {
         out.push(n);
     }
 
-    /// A compaction (the archive's own retention): a pack the leader's index names, rewritten with what
-    /// is above the cut.
-    fn compact(&self, s: &St, out: &mut Vec<St>) {
-        let l = s.leader as usize;
-        let v = s.nodes[l].view;
-        if s.comp[l].is_some() || s.comps == 0 || s.next as usize >= SLOTS {
-            return;
-        }
-        let (mut cut_a, cut_b) = match self.cut_as_stored {
-            true => (v.cut_a, v.cut_b),
-            false => (v.floor_a(), v.disk_b),
-        };
-        if !self.cut_by_table && l == 1 {
-            cut_a = cut_a.max(v.disk_a);
-        }
-        let dead = (0..cut_a.min(A)).fold(0, |m, k| m | bit(k as usize))
-            | if cut_b > 0 { BIT_B } else { 0 };
-        // (a pack named twice gives the same states twice, which the search takes once)
-        for &p in s.nodes[l].idx.iter().filter(|&&p| p != NONE) {
-            let Some(pack) = s.packs[p as usize] else {
-                continue;
-            };
-            let drop = pack.mask & dead;
-            if drop == 0 {
-                continue;
+    /// A sweep (`bucket::Store::sweep`, the archive's own retention): a node deletes a pack of `A`'s that
+    /// its table's index names nowhere, of a run its table says is stored. A node that led may be at it
+    /// still, by the table it had: its view.
+    fn sweep(&self, s: &St, out: &mut Vec<St>) {
+        for (i, node) in s.nodes.iter().enumerate() {
+            let v = node.view;
+            for (p, pack) in s.packs.iter().enumerate() {
+                let Some(pack) = pack.filter(|k| k.mask & ALL_A != 0) else {
+                    continue;
+                };
+                let Some(run) = s.runs[pack.run as usize] else {
+                    continue;
+                };
+                let named = node.idx[..A as usize].contains(&(p as u8));
+                let stored = run.to.0 <= v.a_st && run.to.1 <= v.b_st;
+                // (node 1's config says `A` is not tiered: what is off its disk is its to drop)
+                let by_config = !self.cut_by_table
+                    && i == 1
+                    && (0..A as usize).all(|k| pack.mask & bit(k) == 0 || (k as u8) < v.disk_a);
+                if (named || (self.sweep_stored && !stored)) && !by_config {
+                    continue;
+                }
+                let mut n = s.clone();
+                n.packs[p] = None;
+                n.others_lost |= pack.mask & BIT_B != 0;
+                out.push(n);
             }
-            let keep = pack.mask & !drop;
-            let mut n = s.clone();
-            n.comps -= 1;
-            let new = match keep {
-                0 => NONE,
-                _ => Self::put(&mut n, keep, pack.run),
-            };
-            let base = s.runs[pack.run as usize].expect("a pack's run").packs;
-            let copies_a = keep & ALL_A != 0 && drop & ALL_A == 0;
-            let copies_b = keep & BIT_B != 0 && drop & BIT_B == 0;
-            n.others_copied |= copies_a || copies_b;
-            n.comp[l] = Some(Comp {
-                base,
-                stated: new == NONE || !self.restate,
-                node: l as u8,
-                old: p,
-                new,
-                drop,
-                proposed: false,
-                applied: false,
-            });
-            out.push(n);
         }
     }
 
-    fn read_end(&self, s: &St, r: Read, out: &mut Vec<St>) {
-        let (i, k) = (r.node as usize, r.k as usize);
+    fn read_end(s: &St, r: Read, out: &mut Vec<St>) {
+        let k = r.k as usize;
         let mut n = s.clone();
         n.read = None;
-        let has =
-            |s: &St, p: u8| p != NONE && s.packs[p as usize].is_some_and(|p| p.mask & bit(k) != 0);
-        if has(s, r.slot) {
-            n.served_dead |= r.dead;
-            out.push(n);
-            return;
-        }
-        // a 404 (or no pack at all): look again
-        if self.catch_up {
-            self.catch_up(&mut n, i);
-        }
-        let again = n.nodes[i].idx[k];
-        if !n.nodes[i].view.live(k) && self.floors_gate {
-            // (it went meanwhile: the read is refused)
-        } else if !r.last && again != r.slot {
-            n.read = Some(Read {
-                slot: again,
-                last: !self.retry_while,
-                // (as it began: with `floors_gate` it is live still, or was refused above)
-                ..r
-            });
-        } else if s.log.live(k) {
-            n.failed = true;
+        match r.slot != NONE && s.packs[r.slot as usize].is_some_and(|p| p.mask & bit(k) != 0) {
+            true => n.served_dead |= r.dead,
+            // (a 404, or no pack at all: refused, to be asked again. Of a live batch, a failure)
+            false => n.failed |= s.log.live(k),
         }
         out.push(n);
     }
@@ -561,16 +460,14 @@ impl Model for Tier {
             next: 0,
             runs: [None; RUNS],
             pass: [None; 2],
-            comp: [None; 2],
             read: None,
             budget: 1,
             terms: self.terms,
-            comps: self.comps,
             replaces: self.replaces,
             reads: self.reads,
             failed: false,
             served_dead: false,
-            others_copied: false,
+            others_lost: false,
             ack_held: false,
         }]
     }
@@ -582,7 +479,7 @@ impl Model for Tier {
         if s.next as usize + 2 <= SLOTS {
             self.pass(s, out);
         }
-        self.compact(s, out);
+        self.sweep(s, out);
         // Commit: the first op proposed, applied to the log.
         if let Some(op) = s.pending[0] {
             let mut n = s.clone();
@@ -624,56 +521,6 @@ impl Model for Tier {
                 }
             }
         }
-        for c in s.comp.into_iter().flatten() {
-            let mut n = s.clone();
-            if !c.stated {
-                // Its run's state put again, on the node that began it, though another leads by now.
-                let w = s.packs[c.new as usize].expect("a rewrite").run as usize;
-                let run = n.runs[w].as_mut().expect("a pack's run");
-                if self.state_as_read && run.packs != c.base {
-                    n.comp[c.node as usize] = None;
-                } else {
-                    run.packs = c.base | bit(c.new as usize);
-                    n.comp[c.node as usize] = Some(Comp { stated: true, ..c });
-                }
-                out.push(n);
-            } else if !c.proposed {
-                // Its op, or it is given up (its node no longer leads).
-                let op = Op::Compacted {
-                    old: c.old,
-                    new: c.new,
-                    drop: c.drop,
-                };
-                if c.node != l {
-                    n.comp[c.node as usize] = None;
-                    out.push(n);
-                } else if Self::push(&mut n, op) {
-                    n.comp[c.node as usize] = Some(Comp {
-                        proposed: true,
-                        ..c
-                    });
-                    out.push(n);
-                }
-            } else if !self.reap_after_apply
-                // (its node has applied it: its table names the old pack nowhere, which no op
-                // after it does again)
-                || (c.applied && !s.nodes[c.node as usize].view.idx.contains(&c.old))
-            {
-                // Reap (`Packer::reap`): the old pack, and its name from its run's state.
-                n.comp[c.node as usize] = None;
-                // (another node's compaction of the same pack may have reaped it)
-                let Some(run) = s.packs[c.old as usize].map(|p| p.run) else {
-                    out.push(n);
-                    continue;
-                };
-                n.packs[c.old as usize] = None;
-                if self.restate {
-                    let run = n.runs[run as usize].as_mut().expect("a pack's run");
-                    run.packs &= !bit(c.old as usize);
-                }
-                out.push(n);
-            }
-        }
         for i in 0..2 {
             // Apply
             if s.nodes[i].view != s.log {
@@ -712,7 +559,7 @@ impl Model for Tier {
             }
         }
         if let Some(r) = s.read {
-            self.read_end(s, r, out);
+            Self::read_end(s, r, out);
         }
         // Lead: the other node; what was proposed and not committed kept or dropped.
         if s.terms > 0 {
@@ -724,10 +571,6 @@ impl Model for Tier {
                 self.catch_up(&mut n, to);
                 if drop {
                     n.pending = [None; 2];
-                    // (a compaction whose op is gone reaps nothing: its node is told so)
-                    if self.reap_after_apply {
-                        n.comp = n.comp.map(|c| c.filter(|c| !c.proposed || c.applied));
-                    }
                 }
                 out.push(n);
             }
@@ -766,25 +609,12 @@ impl Model for Tier {
                 return Err("FromStart");
             }
         }
-        // A restore: every run's packs, as far as the newest state says is live.
-        let runs = s.runs.iter().flatten().filter(|r| r.put);
-        if let Some(newest) = runs.clone().max_by_key(|r| (r.to, r.floor_a, r.disk_b)) {
-            let mut got = 0;
-            for r in runs {
-                for p in (0..SLOTS).filter(|&p| r.packs & bit(p) != 0) {
-                    match s.packs[p] {
-                        Some(p) => got |= p.mask,
-                        None => return Err("Restores"),
-                    }
-                }
-            }
-            // (of `A`: a stream that is not tiered is `CellBucket`'s)
-            let live = (newest.floor_a..newest.to.0).fold(0, |m, k| m | bit(k as usize));
-            if got & live != live {
-                return Err("Restores");
-            }
+        // A restore: every pack of `A`'s the bucket lists, and every run's (`B`'s is `CellBucket`'s).
+        let got = s.packs.iter().flatten().fold(0, |m, p| m | p.mask);
+        if (0..t.a_st.min(A) as usize).any(|k| t.live(k) && got & bit(k) == 0) {
+            return Err("Restores");
         }
-        if s.others_copied {
+        if s.others_lost {
             return Err("OthersWhole");
         }
         if s.ack_held {
@@ -812,15 +642,10 @@ pub fn cases() -> Vec<Case> {
     cases! {
         "MC_tier", None, false, TIER;
         "MC_tier_two_streams", None, false, Tier { b: 1, delete: false, ..TIER };
-        "MC_tier_blind_restate", Some("Restores"), false, Tier { state_as_read: false, ..TIER };
         "Nightly_tier", None, true, Tier { passes: RUNS, ..TIER };
         "MC_tier_drops_first", Some("Kept"), false, Tier { stored_first: false, ..TIER };
-        "MC_tier_own_index", Some("Readable"), false, Tier { in_table: false, ..TIER };
-        "MC_tier_no_catch_up", Some("Readable"), false, Tier { catch_up: false, ..TIER };
-        "MC_tier_retry_once", Some("Readable"), false, Tier { retry_while: false, passes: 3, terms: 0, replaces: 0, delete: false, ..TIER };
-        "MC_tier_reaps_early", Some("Kept"), false, Tier { reap_after_apply: false, ..TIER };
-        "MC_tier_no_restate", Some("Restores"), false, Tier { restate: false, ..TIER };
-        "MC_tier_cut_by_log", Some("Restores"), false, Tier { cut_as_stored: false, ..TIER };
+        "MC_tier_own_index", Some("Restores"), false, Tier { in_table: false, ..TIER };
+        "MC_tier_sweeps_unstored", Some("Restores"), false, Tier { sweep_stored: false, ..TIER };
         "MC_tier_cut_by_config", Some("Kept"), false, Tier { cut_by_table: false, ..TIER };
         "MC_tier_no_floors_gate", Some("NoResurrect"), false, Tier { floors_gate: false, ..TIER };
         "MC_tier_start_on_disk", Some("FromStart"), false, Tier { start_at_remote: false, ..TIER };
@@ -847,27 +672,22 @@ mod tests {
             })
             .collect();
         let want = [
-            ("cell_tier/MC_tier", None, 2_290_184),
-            ("cell_tier/MC_tier_two_streams", None, 8_022_548),
-            ("cell_tier/MC_tier_blind_restate", Some("Restores"), 916_694),
+            ("cell_tier/MC_tier", None, 888_790),
+            ("cell_tier/MC_tier_two_streams", None, 3_263_630),
             ("cell_tier/MC_tier_drops_first", Some("Kept"), 103),
-            ("cell_tier/MC_tier_own_index", Some("Readable"), 16_757),
-            ("cell_tier/MC_tier_no_catch_up", Some("Readable"), 1_261_730),
-            ("cell_tier/MC_tier_retry_once", Some("Readable"), 1_391_030),
-            ("cell_tier/MC_tier_reaps_early", Some("Kept"), 651_921),
-            ("cell_tier/MC_tier_no_restate", Some("Restores"), 22_762),
-            ("cell_tier/MC_tier_cut_by_log", Some("Restores"), 24_157),
-            ("cell_tier/MC_tier_cut_by_config", Some("Kept"), 28_017),
+            ("cell_tier/MC_tier_own_index", Some("Restores"), 2044),
+            ("cell_tier/MC_tier_sweeps_unstored", Some("Restores"), 1131),
+            ("cell_tier/MC_tier_cut_by_config", Some("Kept"), 7465),
             (
                 "cell_tier/MC_tier_no_floors_gate",
                 Some("NoResurrect"),
-                15_655,
+                18_774,
             ),
-            ("cell_tier/MC_tier_start_on_disk", Some("FromStart"), 2222),
+            ("cell_tier/MC_tier_start_on_disk", Some("FromStart"), 2004),
             (
                 "cell_tier/MC_tier_shared_packs",
                 Some("OthersWhole"),
-                132_160,
+                10_312,
             ),
             ("cell_tier/MC_tier_cap_on_appends", Some("AckFree"), 18),
         ];

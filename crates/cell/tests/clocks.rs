@@ -21,6 +21,7 @@ impl Leader<'_> {
             ..leader0_storage::Config::new(dir.join(leader0_cell::core::LOG))
         };
         let cfg = Config {
+            remotes: Default::default(),
             node: 0,
             nodes: vec![0],
             log,

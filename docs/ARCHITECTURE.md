@@ -2574,6 +2574,29 @@ is refused `packs` (the retired packs store, by name), a tier class
 without `object_store`, and the node's own `retention_ms` beside a tier class. `Class::tier` keeps its JSON name `pack`;
 `Class::remote_retention_ms` takes the control snapshot to format 7.
 
+**A cell's tiered streams** (`tier: true` on a class, `remote_retention_ms` optional; the model
+`CellTier`, written first; `crates/cell/src/bucket.rs`, `read.rs`). That paragraph above is the
+old engine's. A cell has one path to its store, the archive. Whether a stream is tiered is a fact
+of the stream (`Stream::tier`), set by the append that opens it. No leader's config can change it.
+The leader puts a tiered stream's batches in packs of its own as it archives the log (`{run}.t{n}`,
+next to its run's packs, one stream per pack). It never rewrites them, and no run's state names
+them. The op that says the archive has the log (`op::Kind::Indexed`: `Stored` plus where each
+batch is) puts them in the table's index (`Table::index`), which snapshots keep (format 29). So
+every node has it once it applies the op, a node given a snapshot too. Retention takes the
+segments off the disks as for any stream, once the archive has them (`stored_first`). A cursor read
+below what the disk holds is served from the index by a ranged GET of the pack (`read::Cold`),
+byte for byte. A pack gone under the read is skipped. A list names such a stream, and a reader
+group's position on it lasts as long as the archive keeps what is before it. The leader's
+`remote_retention_ms` goes in each retention op as a floor per class (`Limits::remote`). The op
+drops from the index what is older than that, and a delete drops the stream's index. The archive's
+pass then deletes this run's tiered packs that no index entry names (a sweep, at each pass),
+and only packs the log has said are stored, so a pack whose op is not yet applied stays. A delete
+is an op, so it needs no store: its packs go once the store is back. A restore reads every
+tiered pack it lists, so a restored cell keeps the history. Nothing is compacted: a pack is kept
+whole until none of its batches is kept (`CellTier` says why nothing more is needed). A tiered class
+takes no `extents` or `owned`, and needs `object_store`. `remote_retention_ms` without `tier` is
+refused. Not built yet: a busy stream's own packs, and the upload limit ("Not built yet").
+
 
 - **A stream is in the archive once.** One of the stream's nodes archives it: the first of
   the stream's list (`placement`) whose heartbeat in the destination is fresh. A batch on
@@ -2970,7 +2993,6 @@ packs alone are read and do nothing. A restore from the archive is built. What i
 - **Fair group filling between prefixes.** Until it is back one busy prefix can make a small writer under another wait behind its backlog. Scenarios removed: "A small writer is acknowledged ahead of a neighbour's backlog of several groups". They come back with the feature.
 - **A bound on when deleted bytes leave the disk and the store (`delete_within_ms`, and a store's retention).** Until it is back there is no promise when deleted or expired bytes are gone from the disk or the store, and the store is told of neither a delete nor retention. Near a full disk a delete frees no room soon: it waits for the log's oldest segments to go. Scenarios removed: "A delete's rewrite of old batches past a dedup key's hides it from no restart within the window"; "A delete reaches the store as a mark, and the packs are rid of the deleted stream's bytes"; "Retention reaches the store as a mark, and the packs are rid of what it dropped"; "Writes are refused near a full disk, taken again once a delete frees room, and nothing acknowledged is lost". They come back with the feature.
 - **A key for each node (`node_key`, `require_node_keys`).** Until it is back nodes are told apart by the shared peer token alone: one node cannot be shut out without changing it on all. Scenarios removed: "A node whose key the operator takes out of the list is refused by the others, which go on". They come back with the feature.
-- **Tiered streams (`tier`, `remote_retention_ms`).** Until they are back no stream can keep history in the object store that has left the disk, and be read from there. Scenarios removed: "A tiered stream read from the start after its age limit on the node is served whole from the store, and listed"; "A tiered stream's writer goes on past the age limit while what is past it leaves the disk, through kills, and a cursor reads it all back"; "A tiered stream reads whole across a compaction of its pack, the node killed, and the node replaced empty"; "With the store unreachable a tiered stream stays on the node, and a mirrored one goes by its age limit"; "Restarted with the store unreachable, a node reads a tiered stream it holds from its disk"; "With the store unreachable a tiered stream's delete is refused, to be tried again, and a mirrored one's goes through"; "A tiered stream kept in the store for a time loses its oldest batches there, and a read says where it begins". They come back with the feature.
 - **A busy stream's own packs and a limit on uploads (`split_stream_bytes`, `upload_bytes_per_sec`).** Until they are back a busy stream shares its packs with the others, and uploads cannot be slowed to spare appends. Scenarios removed: "A busy stream's batches go to packs of its own, so its age limit leaves the other streams' packs as they were, and they read whole"; "With an upload limit, appends keep their latency while a backlog uploads, and the node says its uploads waited". They come back with the feature.
 - **Moving a tenant from one cell to another.** The mover is built (`crates/cell/src/mover.rs`, the model `CellMove`), and no command runs it. Until it is, a cell's tenants stay in it: more capacity is a new cell for new tenants. Nor does a cell take a node out for good or a fourth node: it is of the nodes its configs name, one or three (`leader0-node voters` and `place` are refused by name; docs/runbooks/replace-a-node.md).
 - **A panicking append failing alone.** A panic in a read's job fails that read (`node::caught`) and the node goes on; a panic on the log's thread aborts the node (`panics`), which restarts whole. An append that panics in the node's loop ends the node (exit status 101) too: one bad append takes it down, and what it acknowledged is held when it comes back (`panic.feature`).

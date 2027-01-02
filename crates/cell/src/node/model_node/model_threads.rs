@@ -181,7 +181,11 @@ fn an_archive_put_that_gets_no_thread_stops_the_node_and_comes_after() {
     let put = move |s: &crate::archive::Sealed| {
         p.fetch_add(1, Relaxed);
         let (h, _) = s.table()?;
-        Ok((h.upto, 1))
+        Ok(crate::archive::Put {
+            last: h.upto,
+            chunks: 1,
+            index: vec![],
+        })
     };
     let mut cell = Cell::archived(1, |_| {}, Some((300, Arc::new(put))));
     cell.refuse(0, &["archive"]);
