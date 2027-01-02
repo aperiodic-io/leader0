@@ -10,6 +10,8 @@ type Rows = Vec<(String, Vec<u8>, Vec<u8>)>;
 
 fn table(rt: &tokio::runtime::Runtime, cfg: &ExportConfig) -> Rows {
     let x: Exporter = Exporter::open(cfg).unwrap();
+    // (a table this makes, if the node has not yet, is stamped as a scope's, as the node's are)
+    _ = x.route.set(Box::new(|_: &str| None));
     let got = rt.block_on(async {
         let at = x.prefix();
         let table = x.replay(at, cfg.schema_string(), cfg.layout()).await?;
@@ -33,6 +35,8 @@ fn table(rt: &tokio::runtime::Runtime, cfg: &ExportConfig) -> Rows {
 /// How many files the table holds, once it reads: an emptied table is one that reads with none.
 fn files(rt: &tokio::runtime::Runtime, cfg: &ExportConfig) -> Option<usize> {
     let x: Exporter = Exporter::open(cfg).unwrap();
+    // (a table this makes, if the node has not yet, is stamped as a scope's, as the node's are)
+    _ = x.route.set(Box::new(|_: &str| None));
     let table = rt.block_on(x.replay(x.prefix(), cfg.schema_string(), cfg.layout()));
     table.ok().map(|t| t.files.len())
 }
@@ -411,6 +415,354 @@ fn each_scope_has_a_table_of_its_own_and_a_deleted_one_s_is_emptied() {
         files(&rt, &at("acme")) == Some(0)
     });
     assert_eq!(rows("_"), ["x"]);
+}
+
+/// Why: where the edition keeps a table a scope, the table of a stream with no tenant (`_`) is
+/// merged and checkpointed as a node alone's one table is: a partition's files into one, and a
+/// checkpoint in its Delta log. (They were looked for at the export's root, where no table is.)
+#[test]
+fn a_scope_s_table_is_merged_and_checkpointed_as_a_node_alone_s_is() {
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |scope: &str| -> ExportConfig {
+        let url = format!("file://{}/{scope}", out.path().display());
+        let x = serde_json::json!({
+            "url": url, "interval_ms": 20, "max_delay_ms": 0, "compact_grace_ms": 0,
+            "compact_files": 2, "checkpoint_interval": 1,
+        });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        c.control = true;
+        c.export = Some(at(""));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("raw.*".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    for seq in 0..6u64 {
+        let b = Batch::encode(&log("raw.t", "w", 1), seq, &[(0, &b"a"[..])]).unwrap();
+        assert_eq!(to.store(2, &b), AckStatus::Ok);
+        until("its row in the table", || {
+            table(&rt, &at("_")).len() as u64 > seq
+        });
+    }
+    until("a partition's files merged into one", || {
+        files(&rt, &at("_")) == Some(1)
+    });
+    let log = out.path().join("_/_delta_log");
+    until("a checkpoint", || {
+        std::fs::read_dir(&log).is_ok_and(|d| {
+            d.flatten()
+                .any(|e| e.file_name().to_string_lossy().contains("checkpoint"))
+        })
+    });
+}
+
+/// A directory and all that is in it, copied.
+fn copy_all(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let to = to.join(e.file_name());
+        match e.path().is_dir() {
+            true => copy_all(&e.path(), &to),
+            false => _ = std::fs::copy(e.path(), to).unwrap(),
+        }
+    }
+}
+
+/// What a directory holds, file by file.
+fn held(d: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut all = std::collections::BTreeMap::new();
+    let mut todo = vec![d.to_path_buf()];
+    while let Some(at) = todo.pop() {
+        for e in std::fs::read_dir(&at).unwrap().flatten() {
+            match e.path().is_dir() {
+                true => todo.push(e.path()),
+                false => _ = all.insert(e.path(), std::fs::read(e.path()).unwrap()),
+            }
+        }
+    }
+    all
+}
+
+/// Why: a compactor beside the nodes is given the export's url, as the nodes are: where the edition
+/// keeps a table a scope, the tables are under it, and it merges each. (It looked for one at the url
+/// and said there was none, the nodes' files left as many as they were written.)
+#[test]
+fn a_compactor_given_the_url_merges_each_scope_s_table() {
+    use leader0_export::export::compactor::Compactors;
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |scope: &str, files: usize| -> ExportConfig {
+        let url = format!("file://{}/{scope}", out.path().display());
+        let x = serde_json::json!({
+            "url": url, "interval_ms": 20, "max_delay_ms": 0, "compact_grace_ms": 0,
+            "compact_files": files,
+        });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        c.control = true;
+        c.export = Some(at("", 0));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("raw.*".into(), of.clone()), ("acme/*".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    assert_eq!(name_it(&mut to, "scope:acme"), None);
+    for seq in 0..6u64 {
+        for s in ["raw.t", "acme/s"] {
+            let b = Batch::encode(&log(s, "w", 1), seq, &[(0, &b"a"[..])]).unwrap();
+            assert_eq!(to.store(2, &b), AckStatus::Ok);
+        }
+        until("its rows in the tables", || {
+            [("_", 1), ("acme", 1)]
+                .iter()
+                .all(|(scope, _)| table(&rt, &at(scope, 0)).len() as u64 > seq)
+        });
+    }
+    assert!(files(&rt, &at("_", 0)) > Some(1));
+    let mut c = Compactors::open(&at("", 2)).unwrap();
+    rt.block_on(c.pass(leader0_wire::cursor::now_ms())).unwrap();
+    // (the nodes' own tables are read again by the next pass: a merge's files are its own)
+    assert_eq!(files(&rt, &at("_", 0)), Some(1));
+    assert_eq!(files(&rt, &at("acme", 0)), Some(1));
+}
+
+/// Why: a compactor given the url of one table, a node alone's or a cell's with no scopes, merges
+/// it as it did: the directories in it (its log, its partitions) are no scope's.
+#[test]
+fn a_compactor_given_the_url_of_one_table_merges_it() {
+    use leader0_export::export::compactor::Compactors;
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |files: usize| -> ExportConfig {
+        let url = format!("file://{}", out.path().display());
+        let x = serde_json::json!({
+            "url": url, "interval_ms": 20, "max_delay_ms": 0, "compact_grace_ms": 0,
+            "compact_files": files,
+        });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        c.export = Some(at(0));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("raw.*".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    for seq in 0..4u64 {
+        let b = Batch::encode(&log("raw.t", "w", 1), seq, &[(0, &b"a"[..])]).unwrap();
+        assert_eq!(to.store(2, &b), AckStatus::Ok);
+        until("its row in the table", || {
+            table(&rt, &at(0)).len() as u64 > seq
+        });
+    }
+    let mut c = Compactors::open(&at(2)).unwrap();
+    // (the daemon waits the config's interval between passes)
+    assert_eq!(c.interval(), Duration::from_millis(20));
+    rt.block_on(c.pass(leader0_wire::cursor::now_ms())).unwrap();
+    assert_eq!(files(&rt, &at(0)), Some(1));
+    // (and the url of no table at all is a pass that finds none, and says so)
+    let none = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", none.path().display());
+    let cfg = ExportConfig { url, ..at(2) };
+    let mut c = Compactors::open(&cfg).unwrap();
+    rt.block_on(c.pass(leader0_wire::cursor::now_ms())).unwrap();
+}
+
+/// Why: one scope's table that does not read is that table's, not every scope's: the others are
+/// merged, and the pass says which failed.
+#[test]
+fn a_compactor_goes_on_past_a_scope_whose_table_does_not_read() {
+    use leader0_export::export::compactor::Compactors;
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |scope: &str, files: usize| -> ExportConfig {
+        let url = format!("file://{}/{scope}", out.path().display());
+        let x = serde_json::json!({
+            "url": url, "interval_ms": 20, "max_delay_ms": 0, "compact_grace_ms": 0,
+            "compact_files": files,
+        });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        c.control = true;
+        c.export = Some(at("", 0));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("raw.*".into(), of.clone()), ("acme/*".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    assert_eq!(name_it(&mut to, "scope:acme"), None);
+    for seq in 0..4u64 {
+        for s in ["raw.t", "acme/s"] {
+            let b = Batch::encode(&log(s, "w", 1), seq, &[(0, &b"a"[..])]).unwrap();
+            assert_eq!(to.store(2, &b), AckStatus::Ok);
+        }
+        until("its rows in the tables", || {
+            ["_", "acme"]
+                .iter()
+                .all(|scope| table(&rt, &at(scope, 0)).len() as u64 > seq)
+        });
+    }
+    // (acme's log is damaged where the compactor reads it)
+    let log = out.path().join("acme/_delta_log");
+    let newest = std::fs::read_dir(&log)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .max()
+        .unwrap();
+    std::fs::write(&newest, b"{not json").unwrap();
+    let mut c = Compactors::open(&at("", 2)).unwrap();
+    let said = rt
+        .block_on(c.pass(leader0_wire::cursor::now_ms()))
+        .unwrap_err();
+    assert!(format!("{said:#}").contains("acme"), "{said:#}");
+    assert_eq!(files(&rt, &at("_", 0)), Some(1));
+}
+
+/// Why: a directory under the url that holds a Delta log and is no scope's (a copy, a backup) does
+/// not take the place of the url's own table, which is merged all the same.
+#[test]
+fn a_compactor_merges_the_url_s_own_table_beside_a_directory_that_is_no_scope() {
+    use leader0_export::export::compactor::Compactors;
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |files: usize| -> ExportConfig {
+        let url = format!("file://{}", out.path().display());
+        let x = serde_json::json!({
+            "url": url, "interval_ms": 20, "max_delay_ms": 0, "compact_grace_ms": 0,
+            "compact_files": files,
+        });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        c.export = Some(at(0));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("raw.*".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    for seq in 0..4u64 {
+        let b = Batch::encode(&log("raw.t", "w", 1), seq, &[(0, &b"a"[..])]).unwrap();
+        assert_eq!(to.store(2, &b), AckStatus::Ok);
+        until("its row in the table", || {
+            table(&rt, &at(0)).len() as u64 > seq
+        });
+    }
+    // (a whole copy of the table, its data files too, in a directory of its own whose name is one a
+    // tenant's id may have)
+    let copy = out.path().join("backup");
+    let scratch = tempfile::tempdir().unwrap();
+    copy_all(out.path(), scratch.path());
+    copy_all(scratch.path(), &copy.join("t"));
+    let was = held(&copy);
+    assert!(
+        was.keys()
+            .any(|k| k.extension().is_some_and(|x| x == "parquet"))
+    );
+    let mut c = Compactors::open(&at(2)).unwrap();
+    rt.block_on(c.pass(leader0_wire::cursor::now_ms())).unwrap();
+    assert_eq!(files(&rt, &at(0)), Some(1));
+    // (the copy is no scope of the export: none of its files is merged or goes)
+    assert_eq!(held(&copy), was);
+}
+
+/// Why: a table a scope says which scope it is (its metaData), so that a copy of one under another
+/// directory, whose name a tenant's id may have, is not taken for a scope's and merged or purged.
+#[test]
+fn a_compactor_leaves_a_copy_of_a_scope_s_table_under_another_name() {
+    use leader0_export::export::compactor::Compactors;
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |scope: &str, files: usize| -> ExportConfig {
+        let url = format!("file://{}/{scope}", out.path().display());
+        let x = serde_json::json!({
+            "url": url, "interval_ms": 20, "max_delay_ms": 0, "compact_grace_ms": 0,
+            "compact_files": files,
+        });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        c.control = true;
+        c.export = Some(at("", 0));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("acme/*".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    assert_eq!(name_it(&mut to, "scope:acme"), None);
+    for seq in 0..4u64 {
+        let b = Batch::encode(&log("acme/s", "w", 1), seq, &[(0, &b"a"[..])]).unwrap();
+        assert_eq!(to.store(2, &b), AckStatus::Ok);
+        until("its row in the table", || {
+            table(&rt, &at("acme", 0)).len() as u64 > seq
+        });
+    }
+    copy_all(&out.path().join("acme"), &out.path().join("backup"));
+    let mut c = Compactors::open(&at("", 2)).unwrap();
+    rt.block_on(c.pass(leader0_wire::cursor::now_ms())).unwrap();
+    assert_eq!(files(&rt, &at("acme", 0)), Some(1));
+    assert_eq!(files(&rt, &at("backup", 0)), Some(4));
+}
+
+/// Why: the url's own table that does not read is said by `--once`'s exit, though scopes are merged.
+#[test]
+fn a_compactor_says_of_the_url_s_own_table_that_does_not_read() {
+    use leader0_export::export::compactor::Compactors;
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |scope: &str, files: usize| -> ExportConfig {
+        let url = format!("file://{}/{scope}", out.path().display());
+        let x = serde_json::json!({
+            "url": url, "interval_ms": 20, "max_delay_ms": 0, "compact_grace_ms": 0,
+            "compact_files": files,
+        });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        c.control = true;
+        c.export = Some(at("", 0));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("acme/*".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    assert_eq!(name_it(&mut to, "scope:acme"), None);
+    let b = Batch::encode(&log("acme/s", "w", 1), 0, &[(0, &b"a"[..])]).unwrap();
+    assert_eq!(to.store(2, &b), AckStatus::Ok);
+    until("its row in the table", || {
+        table(&rt, &at("acme", 0)).len() == 1
+    });
+    let root = out.path().join("_delta_log");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(format!("{:020}.json", 0)), b"{not json").unwrap();
+    let mut c = Compactors::open(&at("", 2)).unwrap();
+    assert!(rt.block_on(c.pass(leader0_wire::cursor::now_ms())).is_err());
 }
 
 /// Why: a scope's table is the leader's to keep though no log goes to it now: a node that comes to
