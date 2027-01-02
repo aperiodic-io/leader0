@@ -6,7 +6,8 @@
 //! lands once (`live_check`).
 //!
 //! Limitations of the prototype: a Delta table of events (no Iceberg, no kind a build adds); one
-//! table a process; `remote_retention_ms` is not known here, so an event past it goes with the
+//! table a process (`Compactor`; `Compactors` takes each scope's under a url where the nodes keep
+//! a table a scope); `remote_retention_ms` is not known here, so an event past it goes with the
 //! newest it is merged with, of the day it was accepted on (`picks`); and a floor stands in the
 //! table though the one node that knew it lost its disk: a writer that then takes an older epoch
 //! has its events dropped.
@@ -115,5 +116,82 @@ impl Compactor {
     fn picks(&self, table: &Table) -> Vec<(String, Vec<(String, File)>)> {
         self.x.picks_by(table, |f| f.max_accept_ms / DAY_MS)
     }
+    }
+}
+
+/// The compactor of the tables a url holds: the url's own, or, where the nodes keep a table a scope
+/// (`<url>/<scope>`, `Exporter::prefix_of`), each scope's, found at every pass (a scope's first
+/// commit may come while it runs). One `Compactor` a table.
+pub struct Compactors {
+    cfg: ExportConfig,
+    /// The url's own, opened at the start (its config is refused there); None: the url is no table's.
+    base: Compactor,
+    /// Each scope's, by its name.
+    scopes: std::collections::BTreeMap<String, Compactor>,
+}
+
+impl Compactors {
+    /// Of the url `cfg` names, as `Compactor::open` refuses a config.
+    pub fn open(cfg: &ExportConfig) -> Result<Compactors> {
+        Ok(Compactors {
+            base: Compactor::open(cfg)?,
+            cfg: cfg.clone(),
+            scopes: Default::default(),
+        })
+    }
+
+    /// How often it is to pass.
+    pub fn interval(&self) -> Duration {
+        self.base.interval()
+    }
+
+    /// The names under the url that hold a Delta table of their own.
+    async fn found(&self) -> Result<Vec<String>> {
+        let at = self.base.x.prefix.clone();
+        let store = self.base.x.store().clone();
+        let listed = self
+            .base
+            .x
+            .call("LIST", store.list_with_delimiter(Some(&at)))
+            .await;
+        let mut found = vec![];
+        for p in listed?.common_prefixes {
+            let Some(name) = p.filename().map(str::to_string) else {
+                continue;
+            };
+            // (a partition's directory, or the log, is none)
+            if name.starts_with('_') && name != "_" || name.contains('=') {
+                continue;
+            }
+            if self.base.x.read_log_table(&p).await?.next > 0 {
+                found.push(name);
+            }
+        }
+        Ok(found)
+    }
+
+    /// A pass of each table: the url's own if it is one, and each scope's. The first that fails is
+    /// the pass's error, once the others are done.
+    pub async fn pass(&mut self, now: u64) -> Result<()> {
+        let mut failed = Ok(());
+        for name in self.found().await? {
+            if !self.scopes.contains_key(&name) {
+                let url = format!("{}/{name}", self.cfg.url.trim_end_matches('/'));
+                let cfg = ExportConfig {
+                    url,
+                    ..self.cfg.clone()
+                };
+                self.scopes.insert(name, Compactor::open(&cfg)?);
+            }
+        }
+        // (the url's own, when it is no scope's parent: the one table of a node alone)
+        if self.scopes.is_empty() {
+            return self.base.pass(now).await;
+        }
+        for (name, c) in &mut self.scopes {
+            let r = c.pass(now).await.with_context(|| format!("table {name}"));
+            failed = failed.and(r);
+        }
+        failed
     }
 }

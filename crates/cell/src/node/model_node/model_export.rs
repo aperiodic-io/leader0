@@ -413,6 +413,98 @@ fn each_scope_has_a_table_of_its_own_and_a_deleted_one_s_is_emptied() {
     assert_eq!(rows("_"), ["x"]);
 }
 
+/// Why: where the edition keeps a table a scope, the table of a stream with no tenant (`_`) is
+/// merged and checkpointed as a node alone's one table is: a partition's files into one, and a
+/// checkpoint in its Delta log. (They were looked for at the export's root, where no table is.)
+#[test]
+fn a_scope_s_table_is_merged_and_checkpointed_as_a_node_alone_s_is() {
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |scope: &str| -> ExportConfig {
+        let url = format!("file://{}/{scope}", out.path().display());
+        let x = serde_json::json!({
+            "url": url, "interval_ms": 20, "max_delay_ms": 0, "compact_grace_ms": 0,
+            "compact_files": 2, "checkpoint_interval": 1,
+        });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        c.control = true;
+        c.export = Some(at(""));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("raw.*".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    for seq in 0..6u64 {
+        let b = Batch::encode(&log("raw.t", "w", 1), seq, &[(0, &b"a"[..])]).unwrap();
+        assert_eq!(to.store(2, &b), AckStatus::Ok);
+        until("its row in the table", || {
+            table(&rt, &at("_")).len() as u64 > seq
+        });
+    }
+    until("a partition's files merged into one", || {
+        files(&rt, &at("_")) == Some(1)
+    });
+    let log = out.path().join("_/_delta_log");
+    until("a checkpoint", || {
+        std::fs::read_dir(&log).is_ok_and(|d| {
+            d.flatten()
+                .any(|e| e.file_name().to_string_lossy().contains("checkpoint"))
+        })
+    });
+}
+
+/// Why: a compactor beside the nodes is given the export's url, as the nodes are: where the edition
+/// keeps a table a scope, the tables are under it, and it merges each. (It looked for one at the url
+/// and said there was none, the nodes' files left as many as they were written.)
+#[test]
+fn a_compactor_given_the_url_merges_each_scope_s_table() {
+    use leader0_export::export::compactor::Compactors;
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |scope: &str, files: usize| -> ExportConfig {
+        let url = format!("file://{}/{scope}", out.path().display());
+        let x = serde_json::json!({
+            "url": url, "interval_ms": 20, "max_delay_ms": 0, "compact_grace_ms": 0,
+            "compact_files": files,
+        });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        c.control = true;
+        c.export = Some(at("", 0));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("raw.*".into(), of.clone()), ("acme/*".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    assert_eq!(name_it(&mut to, "scope:acme"), None);
+    for seq in 0..6u64 {
+        for s in ["raw.t", "acme/s"] {
+            let b = Batch::encode(&log(s, "w", 1), seq, &[(0, &b"a"[..])]).unwrap();
+            assert_eq!(to.store(2, &b), AckStatus::Ok);
+        }
+        until("its rows in the tables", || {
+            [("_", 1), ("acme", 1)]
+                .iter()
+                .all(|(scope, _)| table(&rt, &at(scope, 0)).len() as u64 > seq)
+        });
+    }
+    assert!(files(&rt, &at("_", 0)) > Some(1));
+    let mut c = Compactors::open(&at("", 2)).unwrap();
+    rt.block_on(c.pass(leader0_wire::cursor::now_ms())).unwrap();
+    // (the nodes' own tables are read again by the next pass: a merge's files are its own)
+    assert_eq!(files(&rt, &at("_", 0)), Some(1));
+    assert_eq!(files(&rt, &at("acme", 0)), Some(1));
+}
+
 /// Why: a scope's table is the leader's to keep though no log goes to it now: a node that comes to
 /// lead, which knows no table yet, still takes a deleted stream's rows out of its scope's.
 #[test]
