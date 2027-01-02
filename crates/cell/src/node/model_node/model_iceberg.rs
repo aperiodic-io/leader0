@@ -52,6 +52,8 @@ fn rows_of<H: Host>(r: &Rig<H>) -> Vec<(Part, Row)> {
 pub(crate) enum Fault {
     Precondition,
     Fail,
+    /// Another writer's PUT lands just before this one, which the store then answers.
+    Taken,
 }
 
 impl Fault {
@@ -61,7 +63,7 @@ impl Fault {
                 path: path.into(),
                 source: std::io::Error::other("fault").into(),
             },
-            Fault::Fail => object_store::Error::Generic {
+            Fault::Fail | Fault::Taken => object_store::Error::Generic {
                 store: "script",
                 source: std::io::Error::other("fault").into(),
             },
@@ -135,7 +137,9 @@ impl object_store::ObjectStore for ScriptStore {
                     None
                 }
             };
-            if let Some(f) = fault {
+            if let Some(Fault::Taken) = fault {
+                (self.inner.put_opts(location, payload.clone(), opts.clone())).await?;
+            } else if let Some(f) = fault {
                 return Err(f.err(location.as_ref()));
             }
             self.inner.put_opts(location, payload, opts).await

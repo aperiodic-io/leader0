@@ -8,6 +8,8 @@ mod model_export;
 #[cfg(test)]
 mod model_export_hold;
 #[cfg(test)]
+mod model_export_node;
+#[cfg(test)]
 mod model_iceberg;
 #[cfg(test)]
 mod model_iceberg_review;
