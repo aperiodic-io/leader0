@@ -19,6 +19,7 @@ fn config(dir: &Path) -> Config {
         retention_ms: None,
         archive: None,
         keeps: Default::default(),
+        remotes: BTreeMap::new(),
         retention_interval_ms: 200,
         waits_ms: 800,
         dedup: None,

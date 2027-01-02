@@ -306,6 +306,21 @@ pub struct Fill {
     pub recs: Vec<Rec>,
 }
 
+/// A chunk of a tiered stream's writer log in a pack of the archive (`bucket::Store::upload`): its batches
+/// from `from` to `to` (their first numbers), the newest accepted at `ms`, `len` bytes at `off` in `pack`
+/// (an object's name under the store's prefix).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chunk {
+    pub writer: Box<str>,
+    pub epoch: u64,
+    pub from: u64,
+    pub to: u64,
+    pub ms: u64,
+    pub pack: Box<str>,
+    pub off: u64,
+    pub len: u64,
+}
+
 /// What each stream keeps, as a drop says it: by the stream's name, else by its longest class
 /// (`a/*`). None: what the log has, and no more.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,6 +338,11 @@ pub struct Limits {
     /// each node to go by its own, two that differ would take different batches of the same log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<u64>,
+    /// Of each tiered stream, by its name or its longest class: no batch accepted before this time is in the
+    /// archive any more (its `remote_retention_ms`; `CellTier`'s remote floor, which the leader's config
+    /// says, as it does the rest). One it does not name is kept there for good.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remote: BTreeMap<String, u64>,
 }
 
 /// The newest batches of a stream: this many bytes of them, in the log and past it, and none
@@ -333,12 +353,21 @@ pub struct Keep {
     pub from_ms: u64,
 }
 
+/// What `of` says of `name`: by its name, else its longest class (`a/*`).
+fn by_class<'a, T>(of: &'a BTreeMap<String, T>, name: &str) -> Option<&'a T> {
+    let class = |(k, _): &(&String, _)| k.strip_suffix('*').is_some_and(|k| name.starts_with(k));
+    let class = || of.iter().filter(class).max_by_key(|(k, _)| k.len());
+    of.get(name).or_else(|| Some(class()?.1))
+}
+
 impl Limits {
     fn of(&self, name: &str) -> Option<Keep> {
-        let class =
-            |(k, _): &(&String, _)| k.strip_suffix('*').is_some_and(|k| name.starts_with(k));
-        let class = || self.most.iter().filter(class).max_by_key(|(k, _)| k.len());
-        *self.most.get(name).or_else(|| Some(class()?.1))?
+        *by_class(&self.most, name)?
+    }
+
+    /// The archive's floor of tiered stream `name`: the time before which none of its batches is kept.
+    pub fn remote_of(&self, name: &str) -> u64 {
+        by_class(&self.remote, name).copied().unwrap_or(0)
     }
     /// Whether no stream keeps more by these than by `was`.
     fn within(&self, was: &Limits) -> bool {
@@ -412,6 +441,9 @@ impl Left {
     fn drop(&mut self, mut idx: u64, to: u64, mut l: Limits) {
         for k in l.most.values_mut().flatten() {
             k.from_ms = k.from_ms.min(self.ms);
+        }
+        for ms in l.remote.values_mut() {
+            *ms = (*ms).min(self.ms);
         }
         // (what they took before there was an archive does not come back: rules `once`, `if_limited` of
         // `CellOwed`, cell_owed.rs)
@@ -608,6 +640,13 @@ fn tenants(stream: &str) -> bool {
 
 #[derive(Default)]
 pub struct Table {
+    /// Where the archive holds each tiered stream's batches (`Stream::tier`), by its name: what a cold
+    /// read goes by, and what a sweep of the bucket keeps (`CellTier`'s `in_table`). Its ops say it
+    /// (`indexed`), and it is in a snapshot.
+    ///
+    /// ponytail: a chunk for each of a stream's writers in each run, some hundred bytes, all in memory and
+    /// in each snapshot; by pack, or on disk, if tiered streams are ever kept for long at a pass a second
+    pub index: BTreeMap<Box<str>, Vec<Chunk>>,
     /// ponytail: one array, which is copied as it doubles: 28 ms at a million streams, on the thread
     /// that says the node is alive. In pages, once a cell is to have several millions.
     pub streams: Vec<Stream>,
@@ -1013,7 +1052,10 @@ impl Table {
         let bad = Done::Refused(Refusal::Malformed);
         let accept_ms = self.stamp(idx, accept_ms);
         // (what a client sends makes no position older: rule `over_floor` of `CellAges`)
-        self.ages += matches!(op.kind, Kind::Drop | Kind::Move | Kind::Stored) as u64;
+        self.ages += matches!(
+            op.kind,
+            Kind::Drop | Kind::Move | Kind::Stored | Kind::Indexed
+        ) as u64;
         let (skip, name) = match op.kind {
             Kind::Own => (9, None),
             _ => (0, body.get(8..).and_then(|n| std::str::from_utf8(n).ok())),
@@ -1136,6 +1178,7 @@ impl Table {
                     if self.left.oldest > was {
                         self.forget();
                     }
+                    self.unindex();
                     Done::Committed
                 }
                 Err(_) => bad,
@@ -1153,6 +1196,23 @@ impl Table {
                 }
                 _ => bad,
             },
+            Kind::Indexed => {
+                let chunks = body
+                    .get(16..)
+                    .map(serde_json::from_slice::<Vec<(Box<str>, Chunk)>>);
+                match (u64_at(body, 0), u64_at(body, 8), chunks) {
+                    (Some(first), Some(last), Some(Ok(chunks)))
+                        if first <= self.left.stored + 1 && last < idx =>
+                    {
+                        if last > self.left.stored {
+                            self.indexed(chunks);
+                        }
+                        self.left.stored = self.left.stored.max(last);
+                        Done::Committed
+                    }
+                    _ => bad,
+                }
+            }
             Kind::Full => Done::Refused(Refusal::Share(u64_at(body, 0).unwrap_or(0))),
             Kind::Again => match u64_at(body, 0) {
                 Some(epoch) => {
@@ -1378,6 +1438,42 @@ impl Table {
         !own.is_some_and(|e| by < e) && newest.is_some()
     }
 
+    /// A run's chunks of the tiered streams, in the index: of a run that stores what was not stored, or
+    /// a sweep may have taken its packs (`CellTier`'s `sweep_stored`). Of a stream that is tiered, of its
+    /// writers since its delete, past the archive's floor; one that a chunk there covers adds nothing (two
+    /// runs may put the same batches).
+    fn indexed(&mut self, chunks: Vec<(Box<str>, Chunk)>) {
+        for (name, c) in chunks {
+            let floor = self.left.limits.last().map_or(0, |l| l.1.remote_of(&name));
+            let tiered = self
+                .get(&name)
+                .is_some_and(|s| s.tier && c.epoch >= s.floor);
+            if !tiered || c.ms < floor {
+                continue;
+            }
+            let of = self.index.entry(name).or_default();
+            let covers = |e: &Chunk| {
+                (&e.writer, e.epoch) == (&c.writer, c.epoch) && e.from <= c.from && c.to <= e.to
+            };
+            if !of.iter().any(covers) {
+                of.push(c);
+            }
+        }
+    }
+
+    /// Lets go of the chunks whose newest batch is past the archive's floor, as the last drop says it
+    /// (`CellTier`'s: a pack no chunk names goes by a sweep).
+    fn unindex(&mut self) {
+        let Some((_, l)) = self.left.limits.last() else {
+            return;
+        };
+        self.index.retain(|name, of| {
+            let floor = l.remote_of(name);
+            of.retain(|c| c.ms >= floor);
+            !of.is_empty()
+        });
+    }
+
     fn delete(&mut self, name: &str, by: u64) -> Done {
         let Some(at) = self.find(name) else {
             return Done::Deleted(0);
@@ -1402,6 +1498,7 @@ impl Table {
     pub(crate) fn clear(&mut self, at: u32) {
         self.gone += 1;
         let s = &mut self.streams[at as usize];
+        self.index.remove(&s.name);
         for l in &s.logs {
             self.gapped.remove(&(at, l.lid));
         }

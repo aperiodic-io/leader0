@@ -151,6 +151,9 @@ pub struct Config {
     /// Streams, and classes of them, that keep this many bytes of their newest batches, and none
     /// for longer than so many ms (`Limits`): the leader's says it for the cell.
     pub keeps: BTreeMap<String, Option<(u64, Option<u64>)>>,
+    /// Tiered classes, and streams, that the archive keeps for so many ms (`remote_retention_ms`,
+    /// `Limits::remote`): the leader's says it for the cell.
+    pub remotes: BTreeMap<String, u64>,
     /// How often what is past its age goes.
     pub retention_interval_ms: u64,
     /// There is an archive: nothing is dropped that it has not, and a segment ends too once what is
@@ -648,7 +651,11 @@ pub struct Core<R> {
 /// nobody waits for it.
 fn frees(g: &[u8]) -> bool {
     // (it is `alone`: the first op's kind says it)
-    let own = |&k: &u8| k == Kind::Drop as u8 || k == Kind::Stored as u8;
+    let own = |&k: &u8| {
+        [Kind::Drop, Kind::Stored, Kind::Indexed]
+            .map(|k| k as u8)
+            .contains(&k)
+    };
     g.get(op::GROUP_HEAD).is_some_and(own)
 }
 
@@ -2004,6 +2011,14 @@ impl<R> Core<R> {
             (k.clone(), c.map(|(most, _)| Keep { most, from_ms }))
         };
         let most = self.cfg.keeps.iter().map(keep).collect();
+        // (the archive's floor of a tiered class, raised as a disk's age is: `CellTier`'s `rem`)
+        let remote = |(k, &ms): (&String, &u64)| {
+            let had = was.remote.get(k).copied().unwrap_or(0);
+            let from = now_ms.saturating_sub(ms);
+            let due = from >= had.saturating_add(self.cfg.retention_interval_ms) || to.is_some();
+            (k.clone(), if due { from.max(had) } else { had })
+        };
+        let remote = self.cfg.remotes.iter().map(remote).collect();
         // (all that is kept is to be half the cap at most, or the log would have no room)
         let least = self.wal.after(self.may_drop());
         let to = to.map(|to| to.min(least.unwrap_or(u64::MAX)));
@@ -2025,6 +2040,7 @@ impl<R> Core<R> {
             // `always_said` of `CellOwed`)
             taken: self.cfg.archive.map(|_| was.taken.unwrap_or(0)),
             logs: self.logs(),
+            remote,
         };
         if to.is_none() && limits == was {
             // (and by now the table knows of the archive, if there is one: rule `stored_first`)
@@ -3122,7 +3138,10 @@ fn indexes(cfg: &Config) -> Result<u64> {
 pub(crate) fn clients(b: &[u8]) -> bool {
     let own = |o: &op::Op| match o.kind {
         Kind::Command => (o.origin, o.tag) == (0, 0),
-        k => matches!(k, Kind::Drop | Kind::Stored | Kind::Again | Kind::Full),
+        k => matches!(
+            k,
+            Kind::Drop | Kind::Stored | Kind::Indexed | Kind::Again | Kind::Full
+        ),
     };
     op::ops(b, op::GROUP_HEAD).is_some_and(|ops| !ops.iter().all(own))
 }
@@ -3131,7 +3150,7 @@ pub(crate) fn clients(b: &[u8]) -> bool {
 /// segment later than the leader lets go of nothing by the leader's drop, and is to have another after
 /// it. So a quiet cell drops once in its age)
 fn lasts(b: &[u8]) -> bool {
-    let not = |o: &op::Op| matches!(o.kind, Kind::Stored | Kind::Again);
+    let not = |o: &op::Op| matches!(o.kind, Kind::Stored | Kind::Indexed | Kind::Again);
     op::ops(b, op::GROUP_HEAD).is_some_and(|ops| !ops.iter().all(not))
 }
 

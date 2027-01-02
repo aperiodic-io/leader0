@@ -270,6 +270,7 @@ impl Sim {
             retention_ms: self.age,
             shares: self.shares.clone(),
             archive: self.archive,
+            remotes: BTreeMap::new(),
             keeps: (self.keeps.iter())
                 .map(|k| (k.0.into(), Some((k.1, k.2))))
                 .collect(),

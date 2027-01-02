@@ -873,6 +873,17 @@ fn keeps(cfg: &NodeConfig) -> BTreeMap<String, Option<(u64, Option<u64>)>> {
     }
 }
 
+/// What the archive keeps of each tiered class, or stream, for how long (`remote_retention_ms`): one that
+/// does not say is kept there for good.
+fn remotes(cfg: &NodeConfig) -> BTreeMap<String, u64> {
+    let ms = |(k, s): (&String, &StreamConfig)| Some((k.clone(), s.remote_retention_ms?));
+    cfg.streams
+        .iter()
+        .filter(|s| s.1.tier)
+        .filter_map(ms)
+        .collect()
+}
+
 /// What this build has none of, refused before anything is written.
 fn check(cfg: &NodeConfig) -> Result<()> {
     tls::check(cfg)?;
@@ -1033,6 +1044,7 @@ fn core_cfg(cfg: &NodeConfig, shares: Shares) -> Result<Config> {
         retention_bytes: cfg.retention_bytes,
         retention_ms: cfg.retention_ms,
         keeps: keeps(cfg),
+        remotes: remotes(cfg),
         archive: None,
         shares: Arc::new(shares),
         retention_interval_ms: cfg.retention_interval_ms,
