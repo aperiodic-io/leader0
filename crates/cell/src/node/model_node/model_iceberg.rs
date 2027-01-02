@@ -39,7 +39,7 @@ fn defaults(extra: serde_json::Value) -> serde_json::Value {
 }
 
 /// A node of the streams `streams`, its table Iceberg's.
-fn open(streams: &[&str], extra: serde_json::Value) -> Rig<impl Host> {
+fn open(streams: &[&str], extra: serde_json::Value) -> Rig<crate::export::Cell> {
     Rig::open("iceberg", defaults(extra), streams, None)
 }
 

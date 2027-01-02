@@ -5210,8 +5210,8 @@ fn lone_of(shares: Shares, with: impl Fn(&mut NodeConfig)) -> (tempfile::TempDir
     lone_in(tempfile::tempdir().unwrap(), shares, with)
 }
 
-/// `lone_of` on `dir`, which may hold what an earlier node of it left.
-fn lone_in(
+/// A node on this test's thread, its data in `dir`: one that was there is recovered.
+pub fn lone_in(
     dir: tempfile::TempDir,
     shares: Shares,
     with: impl Fn(&mut NodeConfig),
