@@ -9,7 +9,7 @@ use crate::peer::{Peer, Rate};
 use crate::read::{self, Place, View, batches};
 use crate::scrub::Found;
 use crate::seg::Segs;
-use crate::table::{Done, Log, MOST_HELD, Rec, Refusal, Stream};
+use crate::table::{Done, Log, MOST_HELD, MOST_HELD_ALL, Rec, Refusal, Stream};
 use crate::wal::Store;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -1168,9 +1168,10 @@ impl Node {
                 "the tenant holds {held} of {max} reader groups: commit under one of them"
             )),
             Some(Done::Refused(Refusal::Positions)) => Err(format!(
-                "the positions of these streams' reader groups take the {} MiB that they may, or twice that with the logs \
-                 that groups add: use a group that is there, for the logs it has",
-                MOST_HELD >> 20
+                "the positions of reader groups take the {} MiB that they may of the streams of one name, or the {} MiB \
+                 of all, or twice that with the logs that groups add: use a group that is there, for the logs it has",
+                MOST_HELD >> 20,
+                MOST_HELD_ALL >> 20
             )),
             Some(Done::Refused(r)) => Err(format!("refused: {r:?}")),
             Some(Done::Ruled(Err(e))) => Err(format!("the delete is not recorded: {e}")),
@@ -1727,7 +1728,9 @@ impl Node {
                 if let Some(v) = v.filter(more) {
                     let cold = v.on_disk();
                     let again = c.clone();
+                    let name = stream.clone();
                     let run: Run = Box::new(move |segs, store| {
+                        crate::panics::fault(|| format!("cursor read {name}"));
                         let (recs, _) = v.clone().records(segs)?;
                         let got = batches(place(&v, segs, store), &recs, most)?;
                         if got.is_empty() && !waited {
@@ -1744,8 +1747,9 @@ impl Node {
                             false => Got::Frame(Kind::Batches, vec![body.into()]),
                         })
                     });
-                    // (of the segment in memory: its entries are in the page cache, as good as)
-                    if !cold && let Ok(g) = run(&self.core.segs, &self.core.wal.store) {
+                    // (of the segment in memory: its entries are in the page cache, as good as. Read on
+                    // the loop, whose panic would end the node: one is left to the job, answered there)
+                    if !cold && let Some(g) = on_loop(&run, &self.core.segs, &self.core.wal.store) {
                         self.made += held;
                         self.got(Who::Client(to, asked), self.by(), Ok(g));
                         return Ok(());
@@ -2853,6 +2857,13 @@ impl Node {
     }
 }
 
+/// What `run` got, read on the loop's own thread, if it got it: its error or its panic is left to
+/// a job of the read threads, which says it to its client (`node::caught`), so no read ends the node.
+fn on_loop(run: &Run, segs: &Segs, store: &Store) -> Option<Got> {
+    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(segs, store)));
+    got.ok()?.ok()
+}
+
 #[cfg(test)]
 mod model {
     use super::*;
@@ -3120,6 +3131,23 @@ mod props {
     use super::*;
     use leader0_wire::cursor::FOLDED;
     use proptest::prelude::*;
+
+    /// Why: a read of the segment in memory runs on the loop's thread, where a panic ends the node:
+    /// one that panics or fails there is no answer of its own, but left to a job, which says it.
+    #[test]
+    fn a_read_on_the_loop_that_panics_is_left_to_a_job() {
+        let (_dir, n, ..) = crate::node::model_node::lone(|_| {});
+        let (segs, store) = (&n.core.segs, &n.core.wal.store);
+        let ok: Run = Box::new(|_, _| Ok(Got::Frame(Kind::Batches, vec![])));
+        assert!(matches!(
+            on_loop(&ok, segs, store),
+            Some(Got::Frame(Kind::Batches, _))
+        ));
+        let failed: Run = Box::new(|_, _| Err(anyhow::anyhow!("no")));
+        assert!(on_loop(&failed, segs, store).is_none());
+        let panics: Run = Box::new(|_, _| panic!("a read that panics"));
+        assert!(on_loop(&panics, segs, store).is_none());
+    }
 
     /// Why: an answer that a frame does not hold is a frame of its own error, which a client
     /// reads, not one that its reader refuses whole and drops the connection for.

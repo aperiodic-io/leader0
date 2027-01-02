@@ -921,6 +921,37 @@ pub async fn huge_commit(w: &mut Mesh, n: usize, stream: String) {
     judge(w, r);
 }
 
+/// Each position names `n` writers of 100 bytes each: some 670 KiB at 4096, as a node counts it.
+#[when(
+    regex = r#"^a client commits positions of (\d+) writers under (\d+) groups to each of (\d+) streams, each of a name of its own$"#
+)]
+pub async fn many_names(w: &mut Mesh, n: usize, groups: usize, streams: usize) {
+    let cursor: Vec<_> = (0..n).map(|j| (format!("{j:0>100}"), 1, 1)).collect();
+    for s in 0..streams {
+        for g in 0..groups {
+            let c = Control::Commit {
+                group: format!("g{g}"),
+                stream: format!("name{s}"),
+                cursor: cursor.clone(),
+                generation: 0,
+                missed: vec![],
+            };
+            let r = ask(w, 0, &c).await;
+            if let Err(e) = &r {
+                let e = format!("{e:#}");
+                assert!(e.contains("reader groups take"), "{e} at {s}, {g}");
+            }
+            judge(w, r);
+        }
+    }
+}
+
+#[then(regex = r"^the node took at least (\d+) and refused at least (\d+) of those requests$")]
+pub async fn took_and_refused(w: &mut Mesh, took: usize, refused: usize) {
+    let (all, no) = w.mem.refused;
+    assert!(all - no >= took && no >= refused, "{no} of {all} refused");
+}
+
 #[when(regex = r#"^a client fetches (\d+) batches of stream "([\w/-]+)" by id in one request$"#)]
 pub async fn huge_fetch(w: &mut Mesh, n: usize, stream: String) {
     let log = log_of(&stream, "w0");

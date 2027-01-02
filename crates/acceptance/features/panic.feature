@@ -2,7 +2,8 @@
 Feature: A node whose core thread panics stops and comes back whole; a read that panics fails alone
   A panic on the log's thread, which commits the log, would leave a node that answers reads and
   takes writes it never syncs. The node aborts instead, its supervisor restarts it, and its start
-  recovers the log. A panic in a read's job fails that read, and the node goes on serving. A
+  recovers the log. A panic in a read's job fails that read, and the node goes on serving, as does one in a read
+  made on the node's loop. A
   panic in the node's own loop ends the node, which restarts whole. (The panics are the node's
   `test-util` faults, set in its environment: `LEADER0_PANIC_AT`.)
 
@@ -36,6 +37,17 @@ Feature: A node whose core thread panics stops and comes back whole; a read that
     And a writer appends 20 batches of 4000 bytes to stream "session-1" with 1 copy
     Then a read of stream "boom" from node 0 fails, and node 0 still runs
     And node 0 holds exactly the writer's 20 batches
+
+  # A cursor read of the segment in memory is read on the loop's own thread, as good as the page
+  # cache: a panic there is left to a read thread's job, which fails that read alone.
+  @core
+  Scenario: A cursor read of the newest records that panics fails alone, and the node goes on serving
+    Given a 1-node cluster with 1 MiB segments
+    When node 0 is restarted to panic in a cursor read of stream "boom"
+    And a writer appends 5 batches of 100 bytes to stream "boom" with 1 copy
+    Then a cursor read of stream "boom" from node 0 fails, and node 0 still runs
+    When a writer appends 5 batches of 100 bytes to stream "session-1" with 1 copy
+    Then every acknowledged batch is held by all 1 nodes
 
   # A cell's loop is one thread: an append that panics there ends the node, and nothing is
   # acknowledged after it.

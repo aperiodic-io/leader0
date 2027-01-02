@@ -577,6 +577,10 @@ pub type At = (Kept, u64, u64);
 // this); the positions of a name would need an order by age for more
 pub const MOST_HELD: usize = if cfg!(test) { 256 << 10 } else { 32 << 20 };
 
+/// The most bytes that the positions of all names take, for one more to be added: a token of the empty prefix reaches
+/// streams of every name, and would hold `MOST_HELD` in each. Those there are may grow to twice that too.
+pub const MOST_HELD_ALL: usize = 4 * MOST_HELD;
+
 /// The memory that a position takes, near enough.
 fn size((group, stream): &(String, String), ((_, reads), ..): &At) -> usize {
     256 + group.len() + stream.len() + reads.size()
@@ -620,6 +624,8 @@ pub struct Table {
     pub(crate) kept: BTreeMap<(String, String), At>,
     /// The reader groups that have some, by their streams' `name`.
     groups: BTreeMap<String, Groups>,
+    /// What the positions of all of them take (`size`): the `bytes` of all `groups`.
+    pub(crate) held: usize,
     /// How many entries were applied that some may be past their age since, but for the edition's: those
     /// raise a floor.
     ages: u64,
@@ -864,6 +870,7 @@ impl Table {
             g.tenants += (n[1] == 1) as usize;
         }
         g.bytes += size(&key, &p);
+        self.held += size(&key, &p);
         self.kept.insert(key, p);
     }
 
@@ -874,6 +881,7 @@ impl Table {
             && let Some(n) = g.of.get_mut(&key.0)
         {
             g.bytes -= size(key, &was);
+            self.held -= size(key, &was);
             n[0] -= 1;
             if tenants(&key.1) {
                 n[1] -= 1;
@@ -912,12 +920,32 @@ impl Table {
     /// Why `key`'s position, `there` or not, may not take `more` bytes: the positions of its streams' `name`
     /// take as much as they may. Rules `at_apply`, `holders`, `live` and `there` of `CellGroups`: what is past its
     /// age is let go of only as there would be no room, and each node says the same, whatever it let go of before.
+    ///
+    /// The positions of all names have a bound too (`MOST_HELD_ALL`), by the same rules: what is past its age is let
+    /// go of, of every name, only as there would be no room.
+    // Limitation: a commit that the bound of all refuses goes through every name (`make_clean` of each, which
+    // returns at once for one that is clean): some 100,000 names at the most
     fn room(&mut self, key: &(String, String), there: bool, more: usize) -> Option<Refusal> {
-        let most = if there { 2 * MOST_HELD } else { MOST_HELD };
+        let (most, most_all) = match there {
+            true => (2 * MOST_HELD, 2 * MOST_HELD_ALL),
+            false => (MOST_HELD, MOST_HELD_ALL),
+        };
         let full = |t: &Self| t.groups.get(name(&key.1)).map_or(0, |g| g.bytes) + more > most;
-        if more > 0 && full(self) {
+        if more == 0 {
+            return None;
+        }
+        if full(self) {
             self.make_clean(&key.1);
-            return full(self).then_some(Refusal::Positions);
+            if full(self) {
+                return Some(Refusal::Positions);
+            }
+        }
+        if self.held + more > most_all {
+            let names: Vec<String> = self.groups.keys().cloned().collect();
+            for n in names {
+                self.make_clean(&n);
+            }
+            return (self.held + more > most_all).then_some(Refusal::Positions);
         }
         None
     }
@@ -1464,6 +1492,7 @@ impl Table {
         }
         if let Some(g) = self.groups.get_mut(name(&key.1)) {
             g.bytes = g.bytes + more - less;
+            self.held = self.held + more - less;
         }
         if let Some(((_, reads), at, ms)) = self.kept.get_mut(&key) {
             reads.change(by);

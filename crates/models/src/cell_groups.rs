@@ -24,6 +24,9 @@
 //! positions (`bytes`). One is not asked about if it is there already; and the node lets go of what is past its age only
 //! as the bound would refuse one, for that is costly, and what it counts till then is no less than what is held.
 //!   - `there`: a position that is past its age is not there already, though the node has it still.
+//!
+//! The positions of all names have such a bound too (`MOST_HELD_ALL`, `Table::room`), by the same rules: the one name
+//! here stands for all of them, and the node lets go of what is past its age, of every name, only as it would refuse one.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 

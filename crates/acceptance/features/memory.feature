@@ -94,6 +94,21 @@ Feature: A node stays within its memory, whatever is asked of it
     And no node was killed or exited, every node answers, and no node's memory passed 160 MiB
 
   @core
+  Scenario: Reader groups' positions in streams of many names stay within the node's bound
+    Expected: the positions of the streams of one name have a bound, and so have those of all
+    names together, which a token of the empty prefix (the cluster's) reaches: a commit that would
+    start one more past it is refused, saying so, and the node holds what it took. 8 names of 40
+    positions of some 670 KiB each (as the node counts them) are some 210 MiB, past the 128 MiB
+    of all names, where each name's 27 MiB is under its own 32 MiB. (Before: all were taken, and
+    the node was killed at its limit.) A debug build peaked at 784 MiB: the entries of the
+    commits are in its log too, and a position takes more than the node counts of it.
+    Given a 1-node cluster of nodes limited to 1024 MiB of memory each, with 8 MiB segments and:
+      | tail_cache_bytes | 4194304 |
+    When a client commits positions of 4096 writers under 40 groups to each of 8 streams, each of a name of its own
+    Then the node took at least 190 and refused at least 100 of those requests
+    And no node was killed or exited, every node answers, and no node's memory passed 896 MiB
+
+  @core
   Scenario: A log at its cap, under writers that restart, holds its memory
     Expected: once the log is at `retention_bytes`, every pass drops the oldest segment and
     keeps what stream "slow" still retains in it, and a writer that restarts begins new writer
@@ -178,7 +193,7 @@ Feature: A node stays within its memory, whatever is asked of it
     Given a 1-node cluster of nodes limited to 512 MiB of memory each, with 64 MiB segments and 2048 MiB retention and:
       | tail_cache_bytes | 4194304  |
     When 16 connections each append 64 batches of 8000 KiB to stream "big", 64 in flight
-    Then no node was killed or exited, every node answers, and no node's memory passed 448 MiB
+    Then no node was killed or exited, every node answers, and no node's memory passed 100 MiB
 
   @stress @core
   Scenario: Many connections of stalled feeds and reads
