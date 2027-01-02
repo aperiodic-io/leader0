@@ -51,7 +51,7 @@ const (
 	// the peer protocol this client speaks, as leader0's PEER_PROTOCOL (crates/wire/src/proto.rs):
 	// 5, a Latest answer says each value's order; 6, a feed of one stream needs a cursor (which
 	// this client does not open); 7, a read may ask for its batches' node times (kindTimedBatches);
-	// 8, a position says its record's order (newestPosition); 9, a commit says its generation
+	// 8, a position says its record's order; 9, a commit says its generation
 	// and a position answers it (the Resume model's rule A, Rewind); 10, a status names at most
 	// STATUS_LOGS logs and says how many there are (this client reads no status); 11, an owned
 	// stream's operation is one kindOwner request (owned.go); 12, an ack names its nodes by id
@@ -460,8 +460,9 @@ type control struct {
 	// a commit's generation (leader0's Control::Commit, peer protocol 9): a node keeps the join
 	// of a group's commits of its highest (the Resume model's rule A)
 	Generation uint64 `json:"generation,omitempty"`
-	// what a commit's reader missed (Missed, peer protocol 17)
-	Missed wireMissed `json:"missed,omitempty"`
+	// what a commit's reader missed (peer protocol 17): always empty, so left out (a cell keeps
+	// no record of it)
+	Missed json.RawMessage `json:"missed,omitempty"`
 }
 
 // decodeTimedBatches is a kindTimedBatches body: a u32 count, that many u64 node times (ms; 0:
@@ -505,8 +506,7 @@ type subscribeMany struct {
 	Remove []string `json:"remove,omitempty"`
 }
 
-// Changed is what a change of a Follow's set did: one part of its answer (one from the feed's
-// node, one from each node carrying some of its streams), each naming its streams. Refused
+// Changed is what a change of a Follow's set did: one part of its answer, naming its streams. Refused
 // pairs a stream with why.
 type Changed struct {
 	Added   []string    `json:"added"`
@@ -531,12 +531,12 @@ type controlResp struct {
 	// those whose batch before that cursor, or before the gap, its retention took (from 16)
 	Taken   wireCursor     `json:"taken"`
 	Entries [][2]wireBytes `json:"entries"` // Vec<(Vec<u8>, Vec<u8>)>: arrays of numbers
-	// each entry's order, the node keeps its newest by (absent from a node before it)
+	// each entry's order, the node keeps its newest by
 	Order []latestOrder `json:"order"`
 	// a position's generation (0 from a node before 9)
 	Generation uint64 `json:"generation"`
-	// what a position's readers missed (absent if nothing, and from a node before it)
-	Missed wireMissed `json:"missed"`
+	// what a position's readers missed (absent if nothing; a cell says nothing there), not read
+	Missed json.RawMessage `json:"missed"`
 	// the node's floor of the stream: its delete took every writer log below it (0 from a node
 	// of 4)
 	Floor uint64 `json:"floor"`
@@ -643,14 +643,9 @@ type latestAnswer struct {
 
 // mergeLatest is nodes' answers merged: each key's newest by the order its node answers with it,
 // the smaller value of two of one order, and none below the highest floor among the answers
-// (Rust's merge_latest; crates/models/src/latest.rs, `floors`), with that floor. An answer without its order (a node from before it) is not merged by
-// a guess: the first answer is then taken alone, as before.
+// (Rust's merge_latest; crates/models/src/latest.rs, `floors`), with that floor. Every node of the
+// peer protocols the client takes says each value's order (an entry without one is not merged).
 func mergeLatest(answers []latestAnswer) latestAnswer {
-	for _, a := range answers {
-		if len(a.order) != len(a.entries) {
-			return answers[0]
-		}
-	}
 	var floor uint64
 	for _, a := range answers {
 		floor = max(floor, a.floor)
@@ -659,7 +654,7 @@ func mergeLatest(answers []latestAnswer) latestAnswer {
 	var out []Entry
 	var orders []latestOrder
 	for _, a := range answers {
-		for i, e := range a.entries {
+		for i, e := range a.entries[:min(len(a.entries), len(a.order))] {
 			o := a.order[i]
 			if o.epoch < floor {
 				continue // a deleted value, from a node behind the delete

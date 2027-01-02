@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 // Why (ListChange rule asks_again, crates/models/src/lists.rs): a consumer keeps where a stream is
@@ -294,21 +293,11 @@ func TestNodesOfOtherNamesSayTheCopiesAndTheWindow(t *testing.T) {
 	}
 }
 
-// Why: a producer whose first ask of where its stream is was refused (a node that just restarted
-// says nothing till it heard a peer) kept the copies of its one address for good: each later batch
-// was acknowledged on one node alone.
-func TestAProducerAsksAgainTillANodeSaysWhereItsStreamIs(t *testing.T) {
-	for _, on := range []bool{false, true} { // (each batch acknowledged first; or flushed on, one always unanswered)
-		copies, asks := restartedNode(t, on)
-		if copies[0] != 1 || copies[len(copies)-1] != 2 || asks != 2 || !on && len(copies) != 3 {
-			t.Fatalf("flushed on: %v: copies %v, asked %d times", on, copies, asks)
-		}
-	}
-}
-
-// restartedNode is the copies a producer's batches asked for, and how often it asked where its
-// stream is, of a node that refused the first ask.
-func restartedNode(t *testing.T, on bool) ([]byte, int) {
+// Why: a producer asks the nodes whom they follow once, at its first append (R21; clients/
+// ARCHITECTURE.md), and never again because of how its appends were answered. One whose ask was
+// refused (a node that just restarted says nothing till it heard a peer) sends with the copies of
+// the nodes given; the client's next producer asks again, and takes the copies the nodes say.
+func TestAProducerAsksWhereItsStreamIsOnceAtItsFirstAppend(t *testing.T) {
 	var mu sync.Mutex
 	var copies []byte
 	asks := 0
@@ -316,7 +305,6 @@ func restartedNode(t *testing.T, on bool) ([]byte, int) {
 		mu.Lock()
 		defer mu.Unlock()
 		if kind == kindAppend {
-			time.Sleep(5 * time.Millisecond)
 			copies = append(copies, body[0])
 			return kindAck, []byte{ackByID, 2, 0, 0, 0, 0, 0, 0}, true // (ok)
 		}
@@ -331,27 +319,22 @@ func restartedNode(t *testing.T, on bool) ([]byte, int) {
 	}
 	defer cl.Close()
 	p := cl.Producer("s", "w")
-	n := 3
-	if on {
-		n = 40
-	}
-	for range n {
+	for range 3 {
 		p.Send(1, nil, []byte("x"))
-		if err := p.Flush(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if on {
-			time.Sleep(time.Millisecond)
-		} else if err := p.Sync(context.Background()); err != nil {
+		if err := p.Sync(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := p.Sync(context.Background()); err != nil {
+	q := cl.Producer("s", "w2")
+	q.Send(1, nil, []byte("y"))
+	if err := q.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	return copies, asks
+	if !slices.Equal(copies, []byte{1, 1, 1, 2}) || asks != 2 {
+		t.Fatalf("copies %v, asked %d times", copies, asks)
+	}
 }
 
 // Why: a batch held went out with the copies of the batch whose answer let it go: one sent before a

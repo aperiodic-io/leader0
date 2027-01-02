@@ -1499,19 +1499,12 @@ Limits.
   consumer of parts (`set_parts`) gets a second copy's parts as they come, then an abort in
   place of the last. Events keyed as an SDK of 0.9.0 keys them (the id on the first of several
   chunks) are not looked up: each copy is delivered.
-- **A Rust consumer's position says what it missed** (`Missed`, `crates/wire/src/cursor.rs`): the
-  events before it that the consumer passed over without having them whole (it began inside one,
-  or the node it read had lost a part), by the sequence of their last chunk, and, for a consumer
-  chunked or not, a floor where it went on past what retention took. A consumer that starts there
-  takes every other event before it, in the window, for one delivered, and delivers a missed one
-  from another copy (`ChunkedRead`, `crates/models/src/chunked_read.rs`, rules `missed` and
-  `jumped`). An event the node it read had dropped as a duplicate is one of them, unless the
-  consumer delivered another copy of it: the stored batch keeps the event's key (rule `dropped`).
-  `commit` stores it; a caller that keeps `cursor` itself keeps `missed` beside it
-  (`set_missed`), as an agent's `Checkpoint` does. The Go SDK's consumer, which puts no chunks
-  back together, says the floor and the dropped ones, and reads all of it (`Missed`, `SetMissed`). A position names 8 events a writer log
-  (`MISSED_MAX`), past which the floor rises over the lowest: an event below the floor may be
-  delivered twice.
+- **A consumer's position does not say what it missed.** A consumer that resumes past the last
+  chunk of an event whose first chunks retention took, or that it began inside, takes another
+  copy of that event within the dedup window for one delivered. The SDKs kept a record of such
+  events beside a position (`Missed`) for the engine before the cell; a cell stores none (a
+  commit's `missed` is left out, a position's is empty), and the SDKs keep none now. The wire's
+  field stays until wire v2.
 - The bytes of a 64 MiB event are in the producer's memory twice while it is sent (the
   caller's and the buffered chunks), and once in the consumer's.
 

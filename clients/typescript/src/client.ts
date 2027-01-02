@@ -4,7 +4,7 @@
 
 import { u64 } from "./bytes.ts";
 import { Conn, parseAddr, type Addr, type DialOptions, type Frame } from "./conn.ts";
-import { Cursor, joinPositions } from "./cursor.ts";
+import { Cursor } from "./cursor.ts";
 import {
   ClosedError,
   TransportError,
@@ -46,7 +46,6 @@ import {
   ACK_BY_ID,
   ackLen,
 } from "./wire.ts";
-import { xxh3_64 } from "./xxh3.ts";
 
 export interface ClientOptions {
   /** How long a request waits for its node's answer, and a dial for its node (ms; 1500). */
@@ -171,9 +170,6 @@ export interface Quorum {
   short: string;
 }
 
-/** How long appends that begin at a node go on at the one that took one in its place. */
-const AWAY_FOR_MS = 10_000;
-
 export class Client {
   readonly rpcTimeoutMs: number;
   readonly appendDeadlineMs: number;
@@ -186,8 +182,8 @@ export class Client {
   readonly #dialing: (Promise<Conn> | null)[];
   /** connections let go of that requests wait on yet (`call`) */
   readonly #left = new Set<Conn>();
-  /** preferred node -> the node that took an append in its place, and until when */
-  readonly #detours = new Map<number, { node: number; until: number }>();
+  /** the node its requests go to first: the one that answered it last (`first`) */
+  #at = 0;
   #closed = false;
   /** @internal whom the nodes follow (R21) */
   readonly following = new Following(this);
@@ -249,25 +245,18 @@ export class Client {
     return c && !c.closed ? c : undefined;
   }
 
-  /** The node a stream's requests try first: xxh3(stream) % nodes, as every SDK picks it. */
-  preferred(stream: string): number {
-    return Number(xxh3_64(stream) % BigInt(this.#addrs.length));
-  }
-
   /**
-   * The node an append that begins at `preferred` is sent to first: a node that did not settle
-   * one lately is left for the one that did (a node cut off from its cluster answers only after
-   * its timeout, if it does).
+   * @internal The node a request goes to first, of every stream alike: the one that answered this
+   * client last (Rust's `Client::first`). Any node of a cell takes any request; the next is asked
+   * only in place of one that failed.
    */
-  from(preferred: number): number {
-    const d = this.#detours.get(preferred);
-    return d && performance.now() < d.until ? d.node : preferred;
+  first(): number {
+    return this.#at % this.#addrs.length;
   }
 
-  /** Where the retries of a batch sent to `sentTo` begin: the node that has since taken one in `home`'s place, else the next one. */
-  after(home: number, sentTo: number): number {
-    const node = this.from(home);
-    return node !== sentTo ? node : sentTo + 1;
+  /** @internal Node i answered: the next request goes there first. */
+  answered(i: number): void {
+    if (i >= 0 && i < this.#addrs.length) this.#at = i;
   }
 
   get closed(): boolean {
@@ -382,8 +371,18 @@ export class Client {
     return doc;
   }
 
-  /** A control request to the first node that answers, from `start` round-robin (`Client.control`). */
-  async control(start: number, body: Uint8Array): Promise<{ node: number; doc: JsonObject }> {
+  /**
+   * A control request to the first node that answers, from `start` (the one that answered last)
+   * round-robin (`Client.control`): that node is the next request's first.
+   */
+  async control(body: Uint8Array, start = this.first()): Promise<{ node: number; doc: JsonObject }> {
+    const r = await this.#inTurn(start, body);
+    this.answered(r.node);
+    return r;
+  }
+
+  /** `control`, that leaves the next request's first node as it is. */
+  async #inTurn(start: number, body: Uint8Array): Promise<{ node: number; doc: JsonObject }> {
     const n = this.#addrs.length;
     let last: unknown = new TransportError("leader0: no node answered");
     for (let k = 0; k < n; k++) {
@@ -406,16 +405,11 @@ export class Client {
 
   /**
    * Sends an Append body (u8 copies | batch) from node `node` on, round-robin, until it settles
-   * or the deadline (`appendQueued`): null if stored, else why not. `home`: the preferred node,
-   * where `node` is already one after it.
+   * or the deadline (`appendQueued`): null if stored, else why not. The next node is tried only
+   * in place of one that did not settle it.
    */
-  async appendFrom(node: number, body: Uint8Array, t: Tries, deadline: number, home?: number): Promise<Leader0Error | null> {
+  async appendFrom(node: number, body: Uint8Array, t: Tries, deadline: number): Promise<Leader0Error | null> {
     const n = this.#addrs.length;
-    const passed = home !== undefined;
-    if (home === undefined) {
-      home = node % n;
-      node = this.from(home);
-    }
     for (;;) {
       t.attempt++;
       t.node = node % n;
@@ -425,13 +419,7 @@ export class Client {
       } catch (e) {
         out = settle(t, undefined, e);
       }
-      if (out !== undefined) {
-        if (out === null && (passed || t.attempt > 1)) {
-          if (node % n === home) this.#detours.delete(home);
-          else if (this.from(home) !== node % n) this.#detours.set(home, { node: node % n, until: performance.now() + AWAY_FOR_MS });
-        }
-        return out;
-      }
+      if (out !== undefined) return out;
       if (Date.now() >= deadline) {
         t.expired = true;
         const why = `after ${t.attempt} attempts: ${t.last?.message}`;
@@ -446,8 +434,8 @@ export class Client {
 
   /**
    * Appends one batch of writer log (stream, writer, epoch), its events numbered from firstSeq:
-   * its identity. Tried on the stream's preferred node, then the next, with the same bytes (a
-   * retry the node takes as a duplicate) until appendDeadlineMs. RefusedError: none of it is
+   * its identity. Tried on the node that answered this client last, then the next, with the same
+   * bytes (a retry the node takes as a duplicate) until appendDeadlineMs. RefusedError: none of it is
    * stored; OutcomeUnknownError: it may be; NotSentError: no node could be dialled.
    */
   async append(
@@ -461,13 +449,16 @@ export class Client {
     if (this.#closed) throw new ClosedError();
     const b = encodeBatch(stream, writer, epoch, firstSeq, events, options.codec ?? Codec.None);
     const body = appendBody(this.copiesOf(options.copies), b);
-    const err = await this.appendFrom(this.preferred(stream), body, newTries(), Date.now() + this.appendDeadlineMs);
+    const t = newTries();
+    const err = await this.appendFrom(this.first(), body, t, Date.now() + this.appendDeadlineMs);
     if (err) throw err;
+    this.answered(t.node!);
   }
 
   /**
-   * Appends several batches: those of one preferred node in one AppendMany frame (an ack each),
-   * each one that does not settle there retried alone as append retries. Each batch's outcome, in
+   * Appends several batches in AppendMany frames (an ack each) to the node that answered this
+   * client last, each one that does not settle there retried alone from the next node, as append
+   * retries. Each batch's outcome, in
    * order: null if stored, else its error.
    */
   async appendMany(batches: readonly BatchIn[], options: AppendOptions = {}): Promise<(Leader0Error | null)[]> {
@@ -487,36 +478,32 @@ export class Client {
         done[i] = true;
       }
     });
-    // each preferred node's batches in frames of at most MAX_PARTS_PER_FRAME and of its bytes:
-    // an ack each, in order (crates/models/src/append_many.rs)
+    // the batches in frames of at most MAX_PARTS_PER_FRAME and of its bytes: an ack each, in
+    // order (crates/models/src/append_many.rs)
     const frames: Promise<void>[] = [];
-    const sentTo: number[] = [];
-    for (let node = 0; node < this.#addrs.length; node++) {
-      const mine = batches.map((_, i) => i).filter((i) => !done[i] && this.preferred(batches[i].stream) === node);
-      let at = 0;
-      const to = this.from(node);
-      while (at < mine.length) {
-        const parts: number[] = [];
-        let size = 0;
-        while (at < mine.length && parts.length < MAX_PARTS_PER_FRAME) {
-          const len = 4 + bodies[mine[at]].length;
-          if (parts.length && size + len > MAX_FRAME_BYTES - 1024) break;
-          parts.push(mine[at++]);
-          size += len;
-        }
-        for (const i of parts) sentTo[i] = to;
-        frames.push(this.#appendFrame(to, parts, bodies, tries, out, done));
+    const to = this.first();
+    const mine = batches.map((_, i) => i).filter((i) => !done[i]);
+    for (let at = 0; at < mine.length; ) {
+      const parts: number[] = [];
+      let size = 0;
+      while (at < mine.length && parts.length < MAX_PARTS_PER_FRAME) {
+        const len = 4 + bodies[mine[at]].length;
+        if (parts.length && size + len > MAX_FRAME_BYTES - 1024) break;
+        parts.push(mine[at++]);
+        size += len;
       }
+      frames.push(this.#appendFrame(to, parts, bodies, tries, out, done));
     }
     await Promise.all(frames);
     // what did not settle there, alone, from the next node
     await Promise.all(
-      batches.map(async (b, i) => {
-        if (done[i]) return;
-        const home = this.preferred(b.stream);
-        out[i] = await this.appendFrom(this.after(home, sentTo[i]), bodies[i], tries[i], deadline, home);
+      batches.map(async (_, i) => {
+        if (!done[i]) out[i] = await this.appendFrom(to + 1, bodies[i], tries[i], deadline);
       }),
     );
+    // (the node that stored one is the next request's first: `to`, of those the frames settled)
+    const stored = out.map((x, i) => (x === null ? (tries[i].node ?? to) : undefined)).filter((x) => x !== undefined);
+    if (stored.length) this.answered(stored.includes(to) ? to : stored[0]);
     return out;
   }
 
@@ -577,7 +564,7 @@ export class Client {
    * asked first, first. If none names one this client has, every node of the client's from start.
    */
   async readers(stream: string, start: number): Promise<Readers> {
-    return this.readersOf(start, this.control(start, ctlStream("nodes", stream)));
+    return this.readersOf(start, this.control(ctlStream("nodes", stream), start));
   }
 
   /** @internal `readers`, by what a node answers where the stream is. */
@@ -611,7 +598,7 @@ export class Client {
 
   /** The stream's nodes by the names the first node that answers from `start` has for them; its own, which it does not say, as this client has it. */
   async names(stream: string, start: number): Promise<string[]> {
-    const { node: asked, doc } = await this.control(start, ctlStream("nodes", stream));
+    const { node: asked, doc } = await this.control(ctlStream("nodes", stream), start);
     const nodes = Array.isArray(doc.nodes) ? doc.nodes : [];
     return nodes.map((m) => (isObject(m) && typeof m.addr === "string" && m.addr) || this.#addrs[asked].text);
   }
@@ -621,7 +608,7 @@ export class Client {
    * below which they take no batch of it (`Client::newest`). 0 if none answers (R18).
    */
   async newest(stream: string, writer: string): Promise<bigint> {
-    const its = await this.readers(stream, this.preferred(stream)).then(
+    const its = await this.readers(stream, this.first()).then(
       (r) => r.its,
       () => [], // (the client closed)
     );
@@ -641,55 +628,27 @@ export class Client {
 
   // ---- positions ----
 
-  /** The group's position from enough of the client's nodes (`position`), with its generation; null if none has one. */
+  /**
+   * The group's position (`position`), with its generation; null if it has none. One node's
+   * answer, the first that answers: a node of a cell answers it once it has applied all that the
+   * leader had committed when it was asked (a barrier), so it holds every commit acknowledged
+   * before the request, whichever node took that commit.
+   */
   async positionOf(stream: string, group: string): Promise<{ cursor: Cursor | null; generation: bigint }> {
-    const n = this.#addrs.length;
-    const start = this.preferred(stream);
-    const need = needOf(n);
-    const req = ctlPosition(group, stream);
-    let answered = 0;
-    let found = false;
-    let best = new Cursor();
-    let gen = 0n;
-    let last: unknown;
-    for (let k = 0; k < n && answered < need; k++) {
-      const i = (start + k) % n;
-      let doc: JsonValue;
-      try {
-        const f = await this.call(i, K.Control, req);
-        if (f.kind !== K.ControlResp) continue;
-        doc = parseJson(f.body);
-      } catch (e) {
-        if (e instanceof ClosedError) throw e;
-        last = e;
-        continue;
-      }
-      if (!isObject(doc) || doc.op !== "cursor") continue;
-      const g = doc.generation === undefined ? 0n : asU64(doc.generation);
-      if (g === undefined) continue;
-      answered++;
-      if (!Array.isArray(doc.cursor)) continue;
-      const c = cursorFromJson(doc.cursor);
-      // the join of two of a group's positions (`joinPositions`): the higher generation's whole;
-      // of one, per writer log the further, in its normal form (Go's `newestPosition`)
-      const j = found ? joinPositions(gen, best, g, c) : joinPositions(g, c, g, c);
-      best = j.cursor;
-      gen = j.generation;
-      found = true;
-    }
-    if (answered === 0) {
-      throw new TransportError(`leader0: no node answered for the position of ${group} on ${stream}: ${(last as Error)?.message}`, { cause: last });
-    }
-    return { cursor: found ? best : null, generation: gen };
+    const { node, doc } = await this.control(ctlPosition(group, stream));
+    const generation = doc.op === "cursor" ? (doc.generation === undefined ? 0n : asU64(doc.generation)) : undefined;
+    if (generation === undefined) throw new ProtocolError(`leader0: ${this.addr(node)}: unexpected answer to the position of ${group} on ${stream}`);
+    return { cursor: Array.isArray(doc.cursor) ? cursorFromJson(doc.cursor) : null, generation };
   }
 
-  /** A group's committed position on a stream, or null if none. It is read from the nodes this client was given, not the stream's: give it every node. */
+  /** A group's committed position on a stream, or null if none. */
   async position(stream: string, group: string): Promise<Cursor | null> {
     return (await this.positionOf(stream, group)).cursor;
   }
 
-  async commitAt(node: number, stream: string, group: string, cursor: Cursor, generation: bigint): Promise<void> {
-    const { doc } = await this.control(node, ctlCommit(group, stream, cursor, generation));
+  /** Stores `cursor` as the group's position under `generation`. */
+  async commitAt(stream: string, group: string, cursor: Cursor, generation: bigint): Promise<void> {
+    const { doc } = await this.control(ctlCommit(group, stream, cursor, generation));
     if (doc.op !== "committed") throw new ProtocolError(`leader0: unexpected ${String(doc.op)} answer to a commit`);
   }
 
@@ -699,7 +658,7 @@ export class Client {
    */
   async rewind(stream: string, group: string, cursor: Cursor = new Cursor()): Promise<void> {
     const { generation } = await this.positionOf(stream, group);
-    await this.commitAt(this.preferred(stream), stream, group, cursor, generation + 1n);
+    await this.commitAt(stream, group, cursor, generation + 1n);
   }
 
   // ---- reads ----
@@ -719,7 +678,7 @@ export class Client {
     return Tail.open(this, stream, from ?? new Cursor());
   }
 
-  /** A live feed of a set of streams, each on its preferred node, merged here (Go's Follow). */
+  /** A live feed of a set of streams, on one connection of its own (Go's Follow). */
   async follow(streams: readonly string[]): Promise<Follow> {
     return Follow.open(this, streams);
   }
@@ -728,7 +687,7 @@ export class Client {
 
   /** A compacted stream's newest value of every key, by key, merged from enough of its nodes. */
   async latest(stream: string): Promise<Entry[]> {
-    const { its, need, short } = this.quorum(await this.readers(stream, this.preferred(stream)));
+    const { its, need, short } = this.quorum(await this.readers(stream, this.first()));
     const answers: JsonValue[] = [];
     const req = ctlStream("latest", stream);
     let last: unknown;
@@ -754,7 +713,7 @@ export class Client {
     const names: string[] = [];
     let after = "";
     for (;;) {
-      const { doc } = await this.control(0, ctlStreams(prefix, after, 1000));
+      const { doc } = await this.control(ctlStreams(prefix, after, 1000));
       const page = doc.names;
       if (doc.op !== "streams" || !Array.isArray(page) || !page.every((x) => typeof x === "string")) {
         throw new ProtocolError("leader0: unexpected answer to streams");
@@ -765,25 +724,26 @@ export class Client {
     }
   }
 
+  /** `deletedBelow`, asked of node `start` first (and the next request's first left as it is). */
   async #floorAt(start: number, stream: string): Promise<bigint> {
-    return deletedEpoch((await this.control(start % this.#addrs.length, ctlStream("floor", stream))).doc);
+    return deletedEpoch((await this.#inTurn(start % this.#addrs.length, ctlStream("floor", stream))).doc);
   }
 
   /** The epoch the stream is deleted below (0: never deleted). */
   async deletedBelow(stream: string): Promise<bigint> {
-    return this.#floorAt(this.preferred(stream), stream);
+    return this.#floorAt(this.first(), stream);
   }
 
   /**
    * Deletes the stream, every writer log of it on every node: the epoch a new writer of the name
-   * needs (at or above it). Sent to one node at most, the first from the stream's that takes the
-   * dial (a delete applied again would delete a writer that started in between). If it does not
+   * needs (at or above it). Sent to one node at most, the first from the one that answered this
+   * client last that takes the dial (a delete applied again would delete a writer that started in between). If it does not
    * answer, the floor risen since says it took effect; else OutcomeUnknownError (deletedBelow
    * tells later).
    */
   async delete(stream: string): Promise<bigint> {
     const n = this.#addrs.length;
-    const first = this.preferred(stream);
+    const first = this.first();
     let before: bigint | undefined;
     try {
       before = await this.#floorAt(first + 1, stream);
@@ -800,7 +760,9 @@ export class Client {
       try {
         const f = await this.call(node, K.Control, req);
         if (f.kind !== K.ControlResp) throw new ProtocolError(`leader0: unexpected frame kind ${f.kind} to a delete`);
-        return deletedEpoch(parseJson(f.body));
+        const below = deletedEpoch(parseJson(f.body));
+        this.answered(node);
+        return below;
       } catch (e) {
         err = e;
         if (!notSent(e)) break;

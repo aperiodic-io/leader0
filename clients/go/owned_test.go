@@ -567,7 +567,7 @@ func TestAClaimWaitsOutPeersThatStallForAMoment(t *testing.T) {
 	cl := connect(t, c)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	node := cl.preferred("stall")
+	node := 0 // (the node a claim goes to first: the one that answered the client last)
 	signal := func(after []int, sig syscall.Signal) {
 		for _, k := range after {
 			if err := c.procs[(node+k)%3].cmd.Process.Signal(sig); err != nil {
@@ -576,6 +576,7 @@ func TestAClaimWaitsOutPeersThatStallForAMoment(t *testing.T) {
 		}
 	}
 	for _, after := range [][]int{{1}, {1, 2}} {
+		node = cl.first()
 		signal(after, syscall.SIGSTOP)
 		type claim struct {
 			o   *Owner

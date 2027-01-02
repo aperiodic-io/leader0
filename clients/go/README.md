@@ -16,6 +16,9 @@ A release of the module is a tag of that repository named for its directory:
 
 ## Usage
 
+Every request goes to the node that answered the client last, and to the next of the nodes it
+was given only when that one fails: any node of a cell answers for the whole cell.
+
 ```go
 import leader0 "github.com/aperiodic-io/leader0/clients/go"
 
@@ -35,8 +38,7 @@ err = c.Commit(ctx)
 
 Compacted streams work the same way: `p.Put(timeUs, key, value)` to write and
 `cl.Latest(ctx, stream)` to read the newest value of every key. `cl.Follow` is a live feed of
-any number of streams: each stream is fed from its preferred node, so subscribers spread over
-the nodes, and their feeds are merged (in order per stream, in no order across streams).
+any number of streams, from one node (in order per stream, in no order across streams).
 `cl.Streams(ctx, prefix)` lists the streams that hold something; `cl.Delete(ctx, stream)` deletes
 one, sent to one node only (a delete applied twice would delete a writer that started in
 between): unanswered, it is `ErrOutcomeUnknown` unless the stream's floor rose, and
@@ -46,7 +48,7 @@ between): unanswered, it is `ErrOutcomeUnknown` unless the stream's floor rose, 
 
 | You want | Use | It |
 |---|---|---|
-| Live events of many streams, as they are stored | `cl.Follow(ctx, streams)`, then `Next` | waits on the node (pushed); has no position: one opened again starts from now. It has a part on each of its streams' preferred nodes and ends when any of them goes, so a node's restart ends every `Follow`: for nothing missed across one, use `Tail` |
+| Live events of many streams, as they are stored | `cl.Follow(ctx, streams)`, then `Next` | waits on the node (pushed); has no position: one opened again starts from now. It is on one node and ends when that node goes, so a node's restart ends every `Follow` on it: for nothing missed across one, use `Tail` |
 | Every event of one stream once, from a position, as it is stored | `cl.Tail(ctx, stream, cursor)`, then `Next` | waits on the node (pushed); keeps its position (`Cursor`): one opened again from it, on any node, gives the rest |
 | Every event once, at your own pace, with a group's commits and a dedup window | `cl.Consumer`, then `Poll` | answers at once, with nothing when caught up: poll again, or wait on a `Tail` |
 

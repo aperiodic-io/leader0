@@ -1,5 +1,6 @@
 // A reader of one stream (Go's Consumer): from a cursor valid on every
-// node, from the stream's nodes, the one read last first; an empty poll is the end only when
+// node, from the stream's nodes, the one read last first (at first, the one that answered its
+// client last); an empty poll is the end only when
 // enough of them say so (EndCoversAcked).
 
 import { type Client, needOf, type Quorum } from "./client.ts";
@@ -46,7 +47,7 @@ export class Consumer {
     this.stream = stream;
     this.group = group;
     this.#cursor = cursor.clone();
-    this.#node = c.preferred(stream);
+    this.#node = c.first();
     this.#gen = generation;
   }
 
@@ -129,6 +130,7 @@ export class Consumer {
       }
       if (got.batches > 0) {
         this.#node = i;
+        c.answered(i);
         this.#cursor = got.cursor;
         return got;
       }
@@ -150,7 +152,7 @@ export class Consumer {
   async commit(): Promise<void> {
     if (this.group === null) throw new InvalidArgumentError("leader0: a consumer at a cursor has no group to commit to");
     if (this.#gen === undefined) this.#gen = (await this.#c.positionOf(this.stream, this.group)).generation;
-    await this.#c.commitAt(this.#node, this.stream, this.group, this.#cursor, this.#gen);
+    await this.#c.commitAt(this.stream, this.group, this.#cursor, this.#gen);
   }
 }
 
@@ -161,10 +163,10 @@ export class Consumer {
  * (crates/models/src/start_time.rs, rule `quorum`).
  */
 async function cursorAt(c: Client, stream: string, timeMs: bigint): Promise<Cursor> {
-  const { its, total } = await c.readers(stream, c.preferred(stream));
+  const { its, total } = await c.readers(stream, c.first());
   // (no node said where the stream is: the request's own error, if it failed)
   if (total === 0) {
-    await c.control(c.preferred(stream), ctlStream("nodes", stream));
+    await c.control(ctlStream("nodes", stream));
     throw new TransportError(`leader0: where a reader of ${stream} starts: no node says where the stream is`);
   }
   // (of the stream's nodes, not of those of them this client was given)
@@ -172,7 +174,7 @@ async function cursorAt(c: Client, stream: string, timeMs: bigint): Promise<Curs
   const need = needOf(Math.max(total, its.length));
   if (its.length < need) {
     // (the names only help: without them the error is this one still)
-    const names = await c.names(stream, c.preferred(stream)).then((n) => n.join(", "), () => "(none said)");
+    const names = await c.names(stream, c.first()).then((n) => n.join(", "), () => "(none said)");
     throw new TransportError(`leader0: where a reader of ${stream} starts needs ${need} nodes, and this client was given the addresses of ${its.length} of the stream's: spell them as the nodes name themselves: ${names}`);
   }
   const req = ctlCursorAt(stream, asU64(timeMs) ?? END);

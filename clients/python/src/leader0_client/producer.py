@@ -73,7 +73,7 @@ class Producer:
         self._fl_bytes = 0
         self._link: Link | None = None
         self._asked = False
-        self._home = c.preferred(stream)
+        self._home = c._first()
         self._at = self._home  # the node the connection is to
         self._moves = Home(c, stream, self._home, self)
         self._shut = False  # closed, and nothing sent since: the node it was connected to did not fail
@@ -164,32 +164,30 @@ class Producer:
         self._shut = True
 
     async def _home_once(self) -> None:
-        """Once: the stream's nodes, and as many copies as they say, two at most. Without a dedup
-        window a writer's log goes to a node of its own among them (xxh3 of stream NUL writer);
-        with one, every writer's to the first, whose index meets each copy of an event. Where nodes
-        name their leader, to the first they list, whatever the writer (R21, rule 1)."""
+        """Once, at the first append, and never again: whom the nodes follow (``Control::Nodes``),
+        and as many copies as the nodes they list make, two at most (else as many as the nodes
+        given). The home: the node listed first where they name a leader (R21, rule 1), else the
+        node that answered; R21's own moves follow the leader from there."""
         if self._asked:
             return
+        self._asked = True
         c = self._c
-        start = c.preferred(self.stream)
+        start = c._first()
         try:
             asked, d = await c._follow.where(self.stream, start)
         except Closed:
             raise
         except Leader0Error:
             asked, d = start, {}
-        its, total, dedup, ok = c._its(start, asked, d)
-        if total:  # (by whatever names; what a node said stands while none says)
+        ns = d.get("nodes") if d.get("op") == "nodes" else None
+        total = len(ns) if isinstance(ns, list) else 0
+        if total:
             self._copies = min(total, 2)
         first = c._follow.member(asked, d["nodes"][0]) if total and c._follow.leads() else None
-        if not ok and first is None:
-            return  # (asked again by the next flush)
-        key = self.stream.encode() + b"\0" + self.writer.encode()
-        self._home = its[0] if dedup or len(its) < 2 else its[codec.xxh3_64(key) % len(its)]
+        self._home = asked if first is None else first
         if not self._moves.out and not self._moves.count:  # (else its appends have a home already)
             # (the first the node lists, unless the home stored one of its own: rules 1 and 6)
             self._moves.begin(self._home if first is None else self._moves.listed(first))
-        self._asked = True
 
     def _lost(self) -> None:
         """The producer's connection gone: each batch waiting on it for its ack may be stored (it
@@ -223,7 +221,7 @@ class Producer:
         c = self._c
         loop = asyncio.get_running_loop()
         self._shut = False
-        node = c._from(self._home)
+        node = self._home
         # (with batches unanswered on its connection, open or not, leaving would let this one
         # overtake them: it moves once none is)
         waiting = any(x.fut is not None for x in self._flights)
@@ -286,8 +284,9 @@ class Producer:
             # (never answered on the window: unknown at its deadline, sent again by the next sync)
             f.deadline = loop.time() + c.append_deadline
             raise StillInFlight(f"leader0: append outcome unknown so far, sent again: {f.tries.last}", f.tries.unknown)
-        node = c._from(self._home) if self._shut else c._after(self._home, self._at)
-        out = await c._append_from(node, f.body, f.tries, f.deadline, self._home)
+        # (from the home, else the next after the node it was sent to)
+        node = self._home if self._shut or self._home != self._at else self._at + 1
+        out = await c._append_from(node, f.body, f.tries, f.deadline)
         if f.tries.expired:
             f.tries.expired = False
             f.deadline = loop.time() + c.append_deadline  # (its next try's)

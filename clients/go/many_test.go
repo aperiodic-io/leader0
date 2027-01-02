@@ -150,7 +150,7 @@ func appendAll(t *testing.T, cl *Client, n int, unknown func(int) bool) {
 			if unknown(i) {
 				b[0] = 'u'
 			}
-			if err := cl.append(context.Background(), 0, b, 2); err != nil {
+			if err := cl.append(context.Background(), b, 2); err != nil {
 				t.Errorf("batch %d: %v", i, err)
 			}
 		}()
@@ -181,7 +181,7 @@ func TestAppendsWaitingForANodeShareAFrameAndAnUnknownOneIsRetried(t *testing.T)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if err := cl.append(context.Background(), 0, []byte(name(i)), 2); err != nil {
+				if err := cl.append(context.Background(), []byte(name(i)), 2); err != nil {
 					t.Errorf("batch %d: %v", i, err)
 				}
 			}()
@@ -252,7 +252,7 @@ func TestANodeWhoseHelloSaysAnOlderProtocolIsRefusedNamingIt(t *testing.T) {
 		n := &fakeNode{protocol: old, alone: map[string]int{}}
 		a := n.serve(t)
 		cl, _ := Connect([]string{a}, "t")
-		err := cl.append(context.Background(), 0, []byte("b0"), 2)
+		err := cl.append(context.Background(), []byte("b0"), 2)
 		cl.Close()
 		want := fmt.Sprintf("peer protocol %d", old)
 		if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), fmt.Sprintf("speaks %d", peerProtocol)) {
@@ -272,7 +272,7 @@ func TestAnOlderNodesRefusalAnswersAnAppendOnlyWhenNothingElseMayHaveStoredIt(t 
 	old := (&fakeNode{alone: map[string]int{}}).serve(t)
 	cl, _ := Connect([]string{unknown, old}, "t")
 	cl.AppendWindow = 0
-	err := cl.append(context.Background(), 0, []byte("b0"), 2)
+	err := cl.append(context.Background(), []byte("b0"), 2)
 	cl.Close()
 	if err == nil || !strings.Contains(err.Error(), "outcome unknown") || !strings.Contains(err.Error(), "peer protocol 0") {
 		t.Fatalf("%v", err)

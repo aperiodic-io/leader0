@@ -85,12 +85,12 @@ func TestARefusalAfterAnAttemptOfUnknownOutcomeIsTheOutcomeUnknown(t *testing.T)
 		t.Fatal(err)
 	}
 	defer cl.Close()
-	err = cl.append(context.Background(), 0, []byte("batch"), 2)
+	err = cl.append(context.Background(), []byte("batch"), 2)
 	if !errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, ErrRefused) {
 		t.Fatalf("%v; want the outcome unknown, not refused", err)
 	}
 	n.Store(1)
-	if err := cl.append(context.Background(), 0, []byte("batch"), 2); !errors.Is(err, ErrRefused) {
+	if err := cl.append(context.Background(), []byte("batch"), 2); !errors.Is(err, ErrRefused) {
 		t.Fatalf("%v; want refused: no attempt before it", err)
 	}
 }
@@ -103,7 +103,7 @@ func TestANodeThatCannotBeDialledWasSentNothing(t *testing.T) {
 	})
 	for _, leads := range []bool{false, true} {
 		cl := deadlined(t, leads, "tcp://127.0.0.1:1", refuses)
-		if err := cl.append(context.Background(), 0, []byte("batch"), 2); !errors.Is(err, ErrRefused) || errors.Is(err, ErrOutcomeUnknown) {
+		if err := cl.append(context.Background(), []byte("batch"), 2); !errors.Is(err, ErrRefused) || errors.Is(err, ErrOutcomeUnknown) {
 			t.Fatalf("leads %v: %v; want refused", leads, err)
 		}
 	}
@@ -130,14 +130,14 @@ func TestAnAppendIsNotSentAtItsDeadlineOnlyIfNoNodeTookIt(t *testing.T) {
 	dead := "tcp://127.0.0.1:1"
 	for _, leads := range []bool{false, true} {
 		cl := deadlined(t, leads, dead, dead)
-		if err := cl.append(context.Background(), 0, []byte("batch"), 2); !errors.As(err, new(NotSent)) || strings.Contains(err.Error(), "unknown") {
+		if err := cl.append(context.Background(), []byte("batch"), 2); !errors.As(err, new(NotSent)) || strings.Contains(err.Error(), "unknown") {
 			t.Fatalf("leads %v, no node: %v; want not sent", leads, err)
 		}
 		took := make(chan struct{}, 100)
 		mute, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) { took <- struct{}{}; return 0, nil, false })
 		cl = deadlined(t, leads, mute, dead)
 		cl.AppendDeadline = 70 * time.Millisecond // (its last attempt is at the dead node)
-		err := cl.append(context.Background(), 0, []byte("batch"), 2)
+		err := cl.append(context.Background(), []byte("batch"), 2)
 		if <-took; errors.As(err, new(NotSent)) || !strings.Contains(err.Error(), "unknown") {
 			t.Fatalf("leads %v, a node took it: %v; want its outcome unknown", leads, err)
 		}
@@ -279,7 +279,7 @@ func TestAnAppendEveryNodeAnswersUnknownBacksOffBetweenRounds(t *testing.T) {
 	}
 	defer cl.Close()
 	cl.AppendDeadline = time.Second
-	if err := cl.append(context.Background(), 0, []byte("batch"), 2); err == nil {
+	if err := cl.append(context.Background(), []byte("batch"), 2); err == nil {
 		t.Fatal("acked")
 	}
 	if got := n.Load(); got < 3 || got > 10 {

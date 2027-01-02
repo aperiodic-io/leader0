@@ -222,7 +222,7 @@ async fn event(
     let body = Bytes::from(serde_json::to_vec(&Control::ReadEvent { log, seq })?);
     let of = || format!("{stream}/{writer} seq {seq}");
     let mc = client.mesh();
-    let asked = mc.read_event(client.preferred(stream), body, mc.rpc_timeout);
+    let asked = mc.read_event(client.first_node(), body, mc.rpc_timeout);
     let f = RpcClient::answer(asked.await.with_context(of)?).with_context(of)?;
     match serde_json::from_slice(&f.body) {
         _ if f.kind == Kind::Batches => Ok(Some(f.body)),
@@ -244,7 +244,7 @@ pub async fn fork(
     to: &str,
     epoch: u64,
 ) -> Result<(Option<Owner>, u64)> {
-    fork_on(client, client.preferred(to), from, at, to, epoch).await
+    fork_on(client, client.first_node(), from, at, to, epoch).await
 }
 
 /// `fork`, run by node `node` (the first from it that takes the dial): a test's, which picks

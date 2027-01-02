@@ -715,8 +715,8 @@ impl Gateway {
                         };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
                     }
-                    // (and its group's position, of as many nodes as meet every two copies of a
-                    // commit: the Resume model in crates/models/src/consumers.rs)
+                    // (and its group's position, of one node: a cell answers it after a barrier
+                    // with its leader)
                     Control::Position {
                         ref group,
                         ref stream,
@@ -2241,49 +2241,6 @@ mod model_latest {
                 let e = format!("{:#}", c.commit().await.unwrap_err());
                 assert!(!e.contains("names only writer logs"), "{e}");
             }
-        }
-    }
-
-    /// Why: a tenant's SDK reopens its group through the gateway as through one node, and the
-    /// gateway asked one node, which can be one that missed the commit (the one-node read
-    /// Jepsen's cursor workload caught; a late commit is the ordering rule's,
-    /// `MC_resume_node_time`): it reads as many as meet every two copies of a commit and
-    /// answers the newest by its order (the Resume model in crates/models/src/consumers.rs),
-    /// wherever the node behind is.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_group_reopens_through_the_door_at_a_commit_one_node_missed() {
-        let at = |seq, time| ControlResp::Cursor {
-            taken: vec![],
-            cursor: Some(vec![("w".into(), 1, seq)]),
-            order: vec![(time, "w".into(), 1, 0)],
-            generation: 0,
-            gaps: vec![],
-            missed: vec![],
-        };
-        let behind = node(at(15, 1)).await;
-        let (a, b) = (node(at(18, 2)).await, node(at(18, 2)).await);
-        for nodes in [[&behind, &a, &b], [&a, &behind, &b], [&a, &b, &behind]] {
-            let config = format!(
-                r#"{{"nodes": {}, "node_token": "tok",
-                    "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}]}}"#,
-                serde_json::to_string(&nodes).unwrap()
-            );
-            let cfg: Config = serde_json::from_str(&config).unwrap();
-            let admit = Counted::new();
-            let shared = Shared::open(&cfg, move |_| admit as Arc<dyn Admit>).unwrap();
-            let gw = Gateway::open_with(cfg, shared);
-            let door = gw
-                .spawn_listener("127.0.0.1:0".parse().unwrap())
-                .await
-                .unwrap();
-            let sdk = leader0_client::Client::connect(&[format!("tcp://{door}")], "acme").unwrap();
-            let start = leader0_client::Start::Committed {
-                or: Box::new(leader0_client::Start::Beginning),
-            };
-            let c = sdk.consumer("acme/s", "g", start).await.unwrap();
-            let got: Vec<u64> = c.cursor().values().copied().collect();
-            let at = nodes.iter().position(|n| *n == &behind);
-            assert_eq!(got, [18], "the node behind at {at:?}");
         }
     }
 }

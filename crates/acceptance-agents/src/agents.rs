@@ -164,18 +164,17 @@ async fn session_agent(
     let client = sdk(w);
     if w.ext.get::<Agents>().agent.is_none() {
         // a start: from the newest checkpoint, else the input's start
-        let (cursor, missed) = match client.restore(&store, &id).await.unwrap() {
+        let cursor = match client.restore(&store, &id).await.unwrap() {
             Some(cp) => {
                 assert_eq!(
                     cp.state,
                     format!("answered {}", w.ext.get::<Agents>().answered.len()).as_bytes()
                 );
-                (cp.cursor, cp.missed)
+                cp.cursor
             }
             None => Default::default(),
         };
-        let mut agent = client.consumer_at(&input, cursor);
-        agent.set_missed(missed);
+        let agent = client.consumer_at(&input, cursor);
         w.ext.get::<Agents>().agent = Some(agent);
     }
     let mut agent = w.ext.get::<Agents>().agent.take().unwrap();
@@ -193,7 +192,7 @@ async fn session_agent(
         let cp = agent::Checkpoint {
             stream: input,
             cursor: c.cursor().clone(),
-            missed: c.missed().clone(),
+            missed: Default::default(),
             state,
         };
         let mut p = client.producer(&store, &format!("agent-{id}"));

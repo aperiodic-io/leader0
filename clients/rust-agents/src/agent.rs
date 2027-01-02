@@ -10,8 +10,7 @@
 //!   every agent stream), each followed from a cursor.
 //! - **Checkpoint**: [`Messages::checkpoint`] puts a reader's stream, cursor and state on a
 //!   compacted stream under a key (the newest per key survives); [`Mailboxes::restore`] reads
-//!   it back, and the reader goes on with `consumer_at(&cp.stream, cp.cursor)` and
-//!   `set_missed(cp.missed)`.
+//!   it back, and the reader goes on with `consumer_at(&cp.stream, cp.cursor)`.
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -41,8 +40,9 @@ pub struct Message {
     pub body: Bytes,
 }
 
-/// A reader's place, as a checkpoint holds it: the stream it reads, its cursor, what it
-/// missed before that (`Consumer::missed`, `Consumer::set_missed`), its state.
+/// A reader's place, as a checkpoint holds it: the stream it reads, its cursor, its state, and
+/// the field of what it missed that a checkpoint of an earlier release filled (the SDK keeps no
+/// such record now: written empty, and read as any checkpoint says it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checkpoint {
     pub stream: String,

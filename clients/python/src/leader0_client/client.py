@@ -68,7 +68,7 @@ class Client(Mesh):
     ) -> None:
         """Appends one batch of writer log (stream, writer, epoch), its events numbered from
         ``first_seq``: its identity. Durable on ``copies`` nodes (0: two, or one with one node)
-        when it returns. Tried on the stream's preferred node, then the next, with the same bytes
+        when it returns. Tried on the node that answered the client last, then the next, with the same bytes
         (a retry the node takes as a duplicate) until ``append_deadline``.
 
         Raises :class:`Refused` (none of it is stored), :class:`OutcomeUnknown` (it may be), or
@@ -77,7 +77,7 @@ class Client(Mesh):
         t = Tries()
         loop = asyncio.get_running_loop()
         out = await self._append_from(
-            self.preferred(stream), bytes([self._copies(copies)]) + b, t, loop.time() + self.append_deadline
+            self._first(), bytes([self._copies(copies)]) + b, t, loop.time() + self.append_deadline
         )
         if out is not None:
             raise out
@@ -85,10 +85,10 @@ class Client(Mesh):
     async def append_many(
         self, batches: Sequence[BatchIn], codec: Codec = Codec.NONE, copies: int = 0
     ) -> list[Leader0Error | None]:
-        """Appends several batches: those of one preferred node in one AppendMany frame (an ack
-        each), each one that does not settle there retried alone as :meth:`append` retries. Each
-        batch's outcome, in order: None (stored) or its error."""
-        n, cp = len(self._addrs), self._copies(copies)
+        """Appends several batches in AppendMany frames to the node that answered the client last
+        (an ack each), each one that does not settle there retried alone from the next node as
+        :meth:`append` retries. Each batch's outcome, in order: None (stored) or its error."""
+        cp = self._copies(copies)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.append_deadline
         out: list[Leader0Error | None] = [None] * len(batches)
@@ -100,43 +100,40 @@ class Client(Mesh):
                 bodies[i] = bytes([cp]) + _codec.encode_batch(b.stream, b.writer, b.epoch, b.first_seq, b.events, codec)
             except Leader0Error as e:
                 out[i], done[i] = e, True
-        sent_to: dict[int, int] = {}
-        # each preferred node's batches in frames of at most MAX_PARTS_PER_FRAME and of its bytes:
-        # an ack each, in order (crates/models/src/append_many.rs)
-        for node in range(n):
-            mine = [i for i, b in enumerate(batches) if not done[i] and self.preferred(b.stream) == node]
-            to = self._from(node)
-            while mine:
-                parts: list[int] = []
-                size = 0
-                while mine and len(parts) < _codec.MAX_PARTS_PER_FRAME:
-                    if parts and size + 4 + len(bodies[mine[0]]) > _codec.MAX_FRAME_BYTES - 1024:
-                        break
-                    size += 4 + len(bodies[mine[0]])
-                    parts.append(mine.pop(0))
-                one = len(parts) == 1
-                acks: list[bytes] = []
-                err: Leader0Error | None = None
-                try:
-                    if one:
-                        kind, resp = await self._call(to, _codec.K_APPEND, bodies[parts[0]])
-                        acks = [resp]
-                    else:
-                        kind, resp = await self._call(
-                            to, _codec.K_APPEND_MANY, _codec.append_many_body(bodies[i] for i in parts)
-                        )
-                        if kind != _codec.K_ACK:
-                            raise ProtocolError(f"leader0: an answer of kind {kind} to appends")
-                        acks = _codec.split_acks(resp, len(parts))
-                except Leader0Error as e:
-                    err, kind = e, 0
-                for j, i in enumerate(parts):
-                    tries[i].attempt = 1
-                    sent_to[i] = to
-                    if err is not None:
-                        done[i], out[i] = self._settle(tries[i], err)
-                    else:
-                        done[i], out[i] = self._settle(tries[i], None, kind, acks[j])
+        # the batches in frames of at most MAX_PARTS_PER_FRAME and of its bytes: an ack each, in
+        # order (crates/models/src/append_many.rs)
+        to = self._first()
+        mine = [i for i in range(len(batches)) if not done[i]]
+        while mine:
+            parts: list[int] = []
+            size = 0
+            while mine and len(parts) < _codec.MAX_PARTS_PER_FRAME:
+                if parts and size + 4 + len(bodies[mine[0]]) > _codec.MAX_FRAME_BYTES - 1024:
+                    break
+                size += 4 + len(bodies[mine[0]])
+                parts.append(mine.pop(0))
+            one = len(parts) == 1
+            acks: list[bytes] = []
+            err: Leader0Error | None = None
+            try:
+                if one:
+                    kind, resp = await self._call(to, _codec.K_APPEND, bodies[parts[0]])
+                    acks = [resp]
+                else:
+                    kind, resp = await self._call(
+                        to, _codec.K_APPEND_MANY, _codec.append_many_body(bodies[i] for i in parts)
+                    )
+                    if kind != _codec.K_ACK:
+                        raise ProtocolError(f"leader0: an answer of kind {kind} to appends")
+                    acks = _codec.split_acks(resp, len(parts))
+            except Leader0Error as e:
+                err, kind = e, 0
+            for j, i in enumerate(parts):
+                tries[i].attempt = 1
+                if err is not None:
+                    done[i], out[i] = self._settle(tries[i], err)
+                else:
+                    done[i], out[i] = self._settle(tries[i], None, kind, acks[j])
         # what did not settle there, alone, from the next node: the logs as the caller first
         # names them, each in sequence order, for one behind another of its log is acked only
         # once that one is stored
@@ -149,8 +146,7 @@ class Client(Mesh):
             return first[b.stream, b.writer, b.epoch], b.first_seq
 
         for i in sorted((i for i in range(len(batches)) if not done[i]), key=place):
-            home = self.preferred(batches[i].stream)
-            out[i] = await self._append_from(self._after(home, sent_to[i]), bodies[i], tries[i], deadline, home)
+            out[i] = await self._append_from(to + 1, bodies[i], tries[i], deadline)
         return out
 
     def producer(self, stream: str, writer: str, *, epoch: int | None = None, next_seq: int = 0) -> Producer:
@@ -159,15 +155,15 @@ class Client(Mesh):
         return Producer(self, stream, writer, _codec.epoch_now() if epoch is None else epoch, next_seq)
 
     async def position(self, stream: str, group: str) -> Cursor | None:
-        """A group's committed position on a stream: None if none. It is read from the nodes this
-        client was given, not the stream's: give it every node."""
+        """A group's committed position on a stream: None if none. One node's answer, the first that
+        answers: a node of a cell holds every commit acknowledged before it is asked."""
         return (await self._position(stream, group))[0]
 
     async def rewind(self, stream: str, group: str, cursor: Cursor | None) -> None:
         """Takes a group back to ``cursor`` on purpose (None: the start), as a commit of its next
         generation, which every node keeps over any of the one before."""
         _, g = await self._position(stream, group)
-        await self._commit(self.preferred(stream), stream, group, cursor or Cursor(), g + 1)
+        await self._commit(stream, group, cursor or Cursor(), g + 1)
 
     async def consumer(
         self, stream: str, group: str | None = None, start: Start = Start.BEGINNING, *, time_ms: int = 0
@@ -196,26 +192,22 @@ class Client(Mesh):
 
     async def tail(self, stream: str, cursor: Cursor | None = None) -> Tail:
         """A live feed of one stream from a cursor (None: the stream's start), on a connection of
-        its own: on the stream's preferred node or the next that takes it."""
+        its own: on the node that answered the client last, or the next that takes it."""
         _codec.check_name(stream)
         t = Tail(self, stream, cursor.copy() if cursor else Cursor())
         await t._open()
         return t
 
     async def follow(self, streams: Sequence[str]) -> Follow:
-        """A live feed of a set of streams (Go's Follow, Rust's subscribe_many): a part on each
-        stream's preferred node (or the next that takes it), merged here. A feed has no position:
-        one opened again starts from now. Events of one stream come in order; of two, in none."""
+        """A live feed of a set of streams (Go's Follow, Rust's subscribe_many), on a connection of
+        its own to the node that answered the client last (or the next that takes it). A feed has
+        no position: one opened again starts from now. Events of one stream come in order; of two,
+        in none."""
         for s in streams:
             _codec.check_name(s)
         f = Follow(self)
         try:
-            for node in range(len(self._addrs)):
-                group = [s for s in streams if self.preferred(s) == node]
-                if group:
-                    await f._part(node, group)
-            if not f._parts:
-                await f._part(0, [])  # (an empty set: one, a change fills it)
+            await f._open(list(streams))
         except BaseException:
             await f.close()
             raise
@@ -223,7 +215,7 @@ class Client(Mesh):
 
     async def latest(self, stream: str) -> list[tuple[bytes, bytes]]:
         """A compacted stream's newest value of every key, by key, merged from enough of its nodes."""
-        its, total, _, _ = await self._readers(stream, self.preferred(stream))
+        its, total, _, _ = await self._readers(stream, self._first())
         its, need, short = self._quorum(its, total)
         req = _codec.ctl_stream("latest", stream)
         docs: list[dict[str, Any]] = []
@@ -250,7 +242,7 @@ class Client(Mesh):
         names: list[str] = []
         after = ""
         while True:
-            _, d = await self._control(0, _codec.ctl_streams(prefix, after, 1000))
+            _, d = await self._control(_codec.ctl_streams(prefix, after, 1000))
             ns = d.get("names")
             if d.get("op") != "streams" or not isinstance(ns, list) or not all(isinstance(x, str) for x in ns):
                 raise ProtocolError("leader0: unexpected answer to streams")
@@ -261,18 +253,19 @@ class Client(Mesh):
 
     async def deleted_below(self, stream: str) -> int:
         """The epoch the stream is deleted below (0: never)."""
-        return await self._floor_at(self.preferred(stream), stream)
+        return await self._floor_at(self._first(), stream)
 
     async def delete(self, stream: str) -> int:
         """Deletes the stream, every writer log of it on every node: the epoch it is deleted below,
         which a new writer of the name needs (at or above it).
 
-        Sent to one node at most, the first from the stream's that takes the dial: a delete
+        Sent to one node at most, the first from the node that answered the client last that
+        takes the dial: a delete
         applied again would delete a writer that started in between. Unanswered, the stream's
         floor is asked of another: risen since, the delete took effect; else
         :class:`OutcomeUnknown` (:meth:`deleted_below` tells later). No node dialled:
         :class:`NotSent`."""
-        n, node = len(self._addrs), self.preferred(stream)
+        n, node = len(self._addrs), self._first()
         try:  # (asked of the next node: the delete's own may be the one that fails it)
             before: int | None = await self._floor_at(node + 1, stream)
         except Closed:
@@ -301,6 +294,7 @@ class Client(Mesh):
                 break
             if kind != _codec.K_CONTROL_RESP:
                 raise ProtocolError(f"leader0: an answer of frame kind {kind} to a delete")
+            self._answered((node + k) % n)
             return self._deleted_epoch(_codec.parse_json(b) or {})
         if isinstance(err, NotSent):
             raise err
@@ -321,7 +315,8 @@ class Client(Mesh):
         it: a majority of its nodes promise. :class:`OwnerRefused` "fenced" if a majority promised
         a newer owner, "deleted" if the stream is deleted below epoch."""
         _codec.check_name(stream)
-        node, h, _ = await self._owner(self.preferred(stream), {"op": "claim", "stream": stream, "epoch": epoch})
+        node, h, _ = await self._owner(self._first(), {"op": "claim", "stream": stream, "epoch": epoch})
+        self._answered(node)
         ck = h.get("ckpt")
         if h["is"] != "claimed" or not _codec.is_u64(h.get("len")) or not (ck is None or _codec.is_u64(ck)):
             raise ProtocolError("leader0: unexpected answer to a claim")
