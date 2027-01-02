@@ -5,12 +5,13 @@
 use super::*;
 
 #[when(
-    regex = r#"^node (\d+) is restarted to panic (?:on its WAL thread at its next write|in (a read of|an append to) stream "([\w/-]+)")$"#
+    regex = r#"^node (\d+) is restarted to panic (?:on its WAL thread at its next write|in (a read of|a cursor read of|an append to) stream "([\w/-]+)")$"#
 )]
 pub async fn restarted_to_panic(w: &mut Mesh, i: usize, what: String, stream: String) {
     let at = match what.as_str() {
         "" => "wal".to_string(),
         "an append to" => format!("append {stream}"),
+        "a cursor read of" => format!("cursor read {stream}"),
         _ => format!("read {stream}"),
     };
     w.kill(i);
@@ -46,12 +47,26 @@ pub async fn aborts(w: &mut Mesh, i: usize, secs: u64) {
     }
 }
 
-#[then(regex = r#"^a read of stream "([\w/-]+)" from node (\d+) fails, and node \d+ still runs$"#)]
-pub async fn read_fails_alone(w: &mut Mesh, stream: String, i: usize) {
-    let read = Control::Read {
-        stream: stream.clone(),
-        from_time_us: 0,
-        limit: 10,
+#[then(
+    regex = r#"^a (read|cursor read) of stream "([\w/-]+)" from node (\d+) fails, and node \d+ still runs$"#
+)]
+pub async fn read_fails_alone(w: &mut Mesh, how: String, stream: String, i: usize) {
+    let read = match how.as_str() {
+        "read" => Control::Read {
+            stream: stream.clone(),
+            from_time_us: 0,
+            limit: 10,
+        },
+        _ => Control::ReadCursor {
+            stream: stream.clone(),
+            cursor: vec![],
+            max_bytes: 1 << 20,
+            times: false,
+        },
+    };
+    let at = match how.as_str() {
+        "read" => format!("read {stream}"),
+        _ => format!("cursor read {stream}"),
     };
     let client = w.client();
     let answered = tokio::time::timeout(Duration::from_secs(5), client.control(i, &read));
@@ -60,10 +75,7 @@ pub async fn read_fails_alone(w: &mut Mesh, stream: String, i: usize) {
         "the read was answered"
     );
     let log = w.node_log(i);
-    assert!(
-        log.contains(&format!("a test's fault at read {stream}")),
-        "{log}"
-    );
+    assert!(log.contains(&format!("a test's fault at {at}")), "{log}");
     let st = w.procs.lock().unwrap()[i]
         .as_mut()
         .unwrap()

@@ -1242,6 +1242,83 @@ fn positions_fill_their_bound_to_the_byte() {
     ));
 }
 
+/// Why: a token of the empty prefix reaches streams of every name, and each name's bound alone would let it fill
+/// the node's memory with names: the positions of all of them have a bound too, which a commit past it is refused by,
+/// whatever its name holds, and which what is past its age is let go of to make room under.
+#[test]
+fn positions_of_all_names_fill_the_cells_bound() {
+    let key = |g: &str, s: &str| (g.to_string(), s.to_string());
+    let of = |k: &(String, String), bytes: usize| {
+        let none = size(k, &((0, vec![].into()), 0, 0));
+        (0, vec![("w".repeat(bytes - none - 64), 1, 1)])
+    };
+    let mut t = Table::new(1);
+    let each = MOST_HELD / 2;
+    let names = MOST_HELD_ALL / each;
+    for i in 0..names {
+        let k = key("g", &format!("n{i}"));
+        let done = t.commit(k.clone(), of(&k, each), (1 + i as u64, 1));
+        assert!(matches!(done, Done::Committed), "{i}");
+    }
+    let k = key("g", "past");
+    let past = t.commit(k.clone(), of(&k, 1024), (100, 1));
+    assert!(matches!(past, Done::Refused(Refusal::Positions)));
+    assert!(t.position(&k).is_none());
+    assert_eq!(t.groups.values().map(|g| g.bytes).sum::<usize>(), t.held);
+}
+
+/// Why: what is past its age is held no more: once it is let go of, of every name, a commit that fills the bound of
+/// all to the byte is taken, as on a node that had let go of it before.
+#[test]
+fn positions_past_their_age_make_room_under_the_cells_bound_to_the_byte() {
+    use crate::edition::model::Names;
+    let key = |g: &str, s: &str| (g.to_string(), s.to_string());
+    let of = |k: &(String, String), bytes: usize| {
+        let none = size(k, &((0, vec![].into()), 0, 0));
+        (0, vec![("w".repeat(bytes - none - 64), 1, 1)])
+    };
+    let mut t = Table::new(1);
+    t.edition = Box::new(Names::default());
+    let apply = |t: &mut Table, idx: u64, kind: Kind, body: Vec<u8>| {
+        let mut b = idx.to_le_bytes().to_vec();
+        op::put(&mut b, kind, 1, 1, &[&body]);
+        let mut no = None;
+        crate::seg::apply(t, idx, &b.into(), &mut |_, _| {}, |_, _, _, d| {
+            if let Done::Refused(r) = d {
+                no = Some(r);
+            }
+        })
+        .unwrap();
+        no
+    };
+    let commit = |t: &mut Table, idx, k: &(String, String), bytes| {
+        let (g, c) = of(k, bytes);
+        apply(
+            t,
+            idx,
+            Kind::Commit,
+            serde_json::to_vec(&(&k.0, &k.1, g, c)).unwrap(),
+        )
+    };
+    let each = MOST_HELD / 2;
+    let names = MOST_HELD_ALL / each;
+    // (the first of them is of a tenant, whose streams age)
+    let old = key("g", "t/a");
+    assert_eq!(commit(&mut t, 1, &old, each), None);
+    for i in 1..names {
+        assert_eq!(
+            commit(&mut t, 1 + i as u64, &key("g", &format!("n{i}")), each),
+            None
+        );
+    }
+    let aged = format!("aged:t/:{}", names + 2).into_bytes();
+    assert_eq!(apply(&mut t, names as u64 + 1, Kind::Command, aged), None);
+    let k = key("g", "last");
+    assert_eq!(commit(&mut t, names as u64 + 2, &k, each), None);
+    assert_eq!(t.held, MOST_HELD_ALL);
+    assert!(t.position(&old).is_none() && t.position(&k).is_some());
+}
+
 proptest! {
     /// Why: a group's next readers go on from the higher generation's position. What it takes is counted as it is, or
     /// a node that started since, and counted anew, rules otherwise on the next one than the rest.
@@ -1257,6 +1334,7 @@ proptest! {
             prop_assert!(matches!(t.commit(key.clone(), (g, c), (idx, 1)), Done::Committed));
             prop_assert_eq!(t.position(&key), Some(&((want.0, want.1.clone().into()), idx, 1)));
             prop_assert_eq!(t.groups["t"].bytes, size(&key, &t.kept[&key]));
+            prop_assert_eq!(t.held, size(&key, &t.kept[&key]));
         }
     }
 }
@@ -1268,18 +1346,19 @@ proptest! {
     #[test]
     fn positions_take_no_more_than_their_bound(
         steps in prop::collection::vec(prop_oneof![
-            12 => (0usize..5, 0usize..4, 0usize..6, 9_000usize..40_000).prop_map(|(g, s, n, l)| Bytes::Commit(g, s, n, l)),
+            12 => (0usize..5, 0usize..7, 0usize..6, 9_000usize..40_000).prop_map(|(g, s, n, l)| Bytes::Commit(g, s, n, l)),
             1 => Just(Bytes::Age),
-            1 => (0usize..4).prop_map(Bytes::Gone),
+            1 => (0usize..7).prop_map(Bytes::Gone),
             2 => (1usize..4).prop_map(Bytes::Sweep),
             1 => Just(Bytes::Start),
         ], 1..60),
     ) {
         use crate::edition::model::{Names, names};
-        const OF: [&str; 4] = ["t", "t.a", "t/b", "t/c/d"];
+        // (the first four of one name, each of the others of a name of its own: their bound is the cell's)
+        const OF: [&str; 7] = ["t", "t.a", "t/b", "t/c/d", "u", "v/a", "w.x"];
         let mut nodes = [Table::new(1), Table::new(1)];
         nodes.iter_mut().for_each(|t| t.edition = Box::new(Names::default()));
-        let mut gone = [false; 4];
+        let mut gone = [false; OF.len()];
         for (idx, step) in (1u64..).zip(steps) {
             let mut want = None;
             let (kind, body) = match step {
@@ -1291,15 +1370,20 @@ proptest! {
                 Bytes::Commit(g, s, n, l) => {
                     let key = (format!("g{g}"), OF[s].to_string());
                     let c: WireCursor = (0..n).map(|i| (format!("{i}{}", "w".repeat(l)), 1, 1)).collect();
-                    let held: usize = nodes[1].positions(None).map(|(k, p)| size(k, p)).sum();
+                    let all_held: usize = nodes[1].positions(None).map(|(k, p)| size(k, p)).sum();
+                    let held: usize = nodes[1].positions(None).filter(|(k, _)| name(&k.1) == name(&key.1)).map(|(k, p)| size(k, p)).sum();
                     // (logs are named by their length: a cursor of another has others)
                     let had = nodes[1].position(&key).cloned();
                     let mut all = had.clone().map_or(vec![], |p| p.0.1.wire());
                     all.extend(c.iter().filter(|c| !all.iter().any(|a| a.0 == c.0)).cloned().collect::<Vec<_>>());
                     let now = size(&key, &((0, all.into()), 0, 0));
                     let was = had.as_ref().map_or(0, |p| size(&key, p));
-                    let most = if had.is_some() { 2 * MOST_HELD } else { MOST_HELD };
-                    want = (now > was && held - was + now > most).then_some(Refusal::Positions);
+                    let (most, most_all) = match had.is_some() {
+                        true => (2 * MOST_HELD, 2 * MOST_HELD_ALL),
+                        false => (MOST_HELD, MOST_HELD_ALL),
+                    };
+                    let over = held - was + now > most || all_held - was + now > most_all;
+                    want = (now > was && over).then_some(Refusal::Positions);
                     (Kind::Commit, serde_json::to_vec(&(&key.0, &key.1, 0, c)).unwrap())
                 }
                 Bytes::Age => (Kind::Command, format!("aged:t/:{}", idx + 1).into()),
@@ -1330,12 +1414,15 @@ proptest! {
                 prop_assert_eq!(no, want);
             }
             prop_assert!(nodes[0].positions(None).eq(nodes[1].positions(None)));
+            let of = |n: &str| nodes[1].positions(None).filter(|(k, _)| name(&k.1) == n).map(|(k, p)| size(k, p)).sum::<usize>();
+            prop_assert!(["t", "u", "v", "w"].iter().all(|n| of(n) <= 2 * MOST_HELD));
             let held: usize = nodes[1].positions(None).map(|(k, p)| size(k, p)).sum();
-            prop_assert!(held <= 2 * MOST_HELD);
+            prop_assert!(held <= 2 * MOST_HELD_ALL);
         }
         for t in &mut nodes {
             let all: usize = t.kept.iter().map(|(k, p)| size(k, p)).sum();
             prop_assert_eq!(t.groups.values().map(|g| g.bytes).sum::<usize>(), all);
+            prop_assert_eq!(t.held, all);
         }
     }
 

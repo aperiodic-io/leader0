@@ -1,6 +1,8 @@
 //! What a panic takes down on a node. Release builds unwind. A panic in a job of the read threads,
 //! the seal, the copy or the archive is caught and answered as that job's error
-//! (`node::caught`); a panic in the loop's own thread ends the process. A panic on the log thread
+//! (`node::caught`), and so is one in a read the loop makes itself, of the segment in memory
+//! (`serve::on_loop`, which leaves it to a job); any other panic in the loop's own thread ends the
+//! process. A panic on the log thread
 //! (`node::Node::open`: it commits every group of the log) would leave a node that answers reads
 //! and takes writes it never syncs, half alive, where a restart recovers it whole: so it aborts
 //! the process, as does a lock found poisoned.
