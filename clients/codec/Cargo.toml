@@ -19,6 +19,11 @@ publish = false
 anyhow = "1"
 zstd = { version = "0.14.4", default-features = false }
 
+# (`src/lib.rs` includes `crates/wire/src/codec.rs` by path: its `anyhow` and `zstd` are this
+# crate's, though no file of this directory names them)
+[package.metadata.cargo-machete]
+ignored = ["anyhow", "zstd"]
+
 [features]
 # the C ABI (`abi`, its `#[no_mangle]` exports): build.sh's libraries for the
 # SDKs alone, not every crate that takes the codec (its tests build it with `cfg(test)`)
