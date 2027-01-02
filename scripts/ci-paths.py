@@ -233,7 +233,7 @@ def fuzzed(files):
     """Whether a change reaches a fuzz target: fuzz/, a crate that one is built from (any feature),
     what decides every build. (The fuzz workspaces lock for themselves: not the root's Cargo.lock.)"""
     deps = closure(named([tomllib.load(open(m, "rb")) for m in FUZZ]), optional=True)
-    top = ("fuzz/", "crates/cell/fuzz/", ".github/", ".config/", "Cargo.toml", "rust-toolchain.toml", "scripts/fuzz-targets.sh")
+    top = ("fuzz/", "crates/cell/fuzz/", ".github/", ".config/", "Cargo.toml", "rust-toolchain.toml", "scripts/fuzz-targets.sh", "scripts/ci-paths.py")
     return any(f.startswith((*top, *deps)) for f in files)
 
 
@@ -249,7 +249,7 @@ BUILT = ["leader0-cell", "leader0-node-agents", "leader0-gateway-community"]
 
 def sdks(files):
     """The SDKs whose gate a change reaches (the root's Cargo.lock and toolchain, and the workflows, reach all)."""
-    every = (*SHARED, *closure(BUILT, optional=True), ".github/", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".config/")
+    every = (*SHARED, *closure(BUILT, optional=True), ".github/", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".config/", "scripts/ci-paths.py")
     if any(f.startswith(every) for f in files):
         return sorted(SDKS)
     return sorted(k for k, d in SDKS.items() if any(f.startswith(tuple(d)) for f in files))
