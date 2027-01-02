@@ -259,6 +259,18 @@ should take (node restarts in the cluster model need a `Node` that can stop).
 
 ### The cell engine's lines no formal check runs (`crates/cell`)
 
+Not verified, and why (the export's `model_export`, ported in `model_node/model_export_hold.rs`
+and `model_export_node.rs`): a Delta long at the top of the range (`a_log_past_a_delta_long_is_held_...`,
+`a_log_retention_trims_past_a_delta_long_...`), as a cell's log cannot begin at a sequence near
+`i64::MAX`; a tier log gone from disk and store (`a_tier_log_gone_from_disk_...`), as a cell
+refuses `tier`; a compacted stream's keys (`every_put_of_a_compacted_stream_s_key_is_a_row`), as
+a cell refuses compacted streams; the export's PUTs under the node's upload limit
+(`the_export_s_puts_go_through_the_node_s_upload_limit`): nothing in the cell sets
+`Exporter::uploads`, a difference from the old node (no data lost); and one stream's unreadable
+summary not failing the others (`a_stream_that_never_reads_again_...`): a cell's `Host::held` is
+always `Ok` and a failed `read` fails the whole pass, so the isolation the old node had does not
+exist there (a difference; the cell's `model_export` does not cover it either).
+
 Not verified, and why. The cell's test models (`core::model_cell`, `node::model_node` and the
 modules under them, `mv::model_mv`) are test code, as their parents declare them. What their
 model tests reach of the product: each answer of another kind than asked (`mover.rs`,

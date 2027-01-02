@@ -1,1 +1,1 @@
-- test(export): the export's node tests of `model_export` (commits after the log was cleaned up, versions taken, deleted rows, two nodes exporting one log, a tenant's table, merges and checkpoints) and its reference proptest, with its extra steps, now run on a cell
+- test(export): the export's node tests of `model_export` (commits after the log was cleaned up, versions taken, deleted rows, remote retention, two nodes exporting one log, a tenant's table, merges and checkpoints) and its reference proptest, with its extra steps, now run on a cell

@@ -986,22 +986,27 @@ fn what_a_failed_pass_had_read_is_read_again_and_no_other_pass_looks_at_everythi
     let at = leader0_wire::cursor::now_ms();
     n.pass_at(at);
     assert!(n.x.dirty.noted().1.is_empty());
-    // (a look would find that every stream reads)
+    let looks = |n: &mut Rig<Cell>| n.serve(|_, _, host| host.looks.load(Relaxed));
+    let first = looks(&mut n);
+    assert!(first > 0, "the first pass looked at every stream");
+    // (a look would find that every stream reads: its next is not due, and a pass of a
+    // loaded table makes none)
     let hour = Duration::from_secs(3600);
     n.rt.block_on(async {
         *n.x.looked.lock().await = leader0_export::pass::Unread::until(now() + hour)
     });
     n.pass_at(at);
-    assert!(
-        n.rt.block_on(async { n.x.looked.lock().await.waits() }),
-        "a look, of a loaded table"
-    );
+    assert_eq!(looks(&mut n), first, "no look, of a loaded table");
     n.rt.block_on(async { *n.x.looked.lock().await = Default::default() });
     n.x.faults.lock().fail_commit = true;
     assert!(n.try_pass_at(at + 20_000).is_err());
-    for i in 0..2 {
-        n.pass_at(at + 20_000 * (i + 2));
-    }
+    let failed = looks(&mut n);
+    n.pass_at(at + 40_000);
+    assert!(
+        looks(&mut n) > failed,
+        "a pass after a failed one looks again"
+    );
+    n.pass_at(at + 60_000);
     assert_eq!(seqs(&n).len(), 1);
 }
 
@@ -1145,9 +1150,15 @@ fn want(sent: &[Event], floor: u64) -> Vec<Event> {
     out
 }
 
-/// A pass, the first of which may be refused (a log another node committed): the next is not.
+/// A pass, the first of which may be refused for a log another node committed since it read
+/// the table (the old proptest had none: a cell's delete made one of them certain); the next
+/// is not, and any other error fails the test.
 fn settle(n: &mut Rig<Cell>) {
-    if n.try_pass_at(leader0_wire::cursor::now_ms()).is_err() {
+    if let Err(e) = n.try_pass_at(leader0_wire::cursor::now_ms()) {
+        assert!(
+            format!("{e:#}").contains("committed by another node"),
+            "{e:#}"
+        );
         n.pass();
     }
 }
@@ -1361,13 +1372,19 @@ proptest! {
 /// Why (E5, mutants): compaction merges a partition's small files only up to
 /// `target_file_bytes` of them (eight files of a kilobyte's event each are not one file at a
 /// target of 6000 bytes, and none grows past it), and a merge of files of a deleted stream
-/// drops their rows. (Rows of a class with remote retention that are within it: a cell has
-/// no remote retention, `tier` being refused.)
+/// drops their rows. It keeps the rows of a class with remote retention that are within it,
+/// and drops those past it.
 #[test]
 fn a_merge_stops_at_the_target_size() {
     let more =
         serde_json::json!({ "compact_files": 2, "compact_grace_ms": 0, "target_file_bytes": 6000 });
-    let mut n = Rig::with("delta", more);
+    let class = StreamConfig {
+        export: true,
+        retention_ms: Some(3_600_000),
+        remote_retention_ms: Some(3_600_000),
+        ..Default::default()
+    };
+    let mut n = Rig::open_as("delta", config(more), class, &["s"], None);
     let l = w_log("s", "w");
     let url = format!("file://{}", n.table.display());
     for seq in 0..8u64 {
@@ -1389,7 +1406,28 @@ fn a_merge_stops_at_the_target_size() {
         sizes.iter().all(|&s| s <= 6000),
         "no merge past the target: {sizes:?}"
     );
-    assert_eq!(seqs(&n), (0..8).collect::<Vec<_>>(), "each row once");
+    assert_eq!(
+        seqs(&n),
+        (0..8).collect::<Vec<_>>(),
+        "each row once, none expired"
+    );
+    // (two files merged two hours on, past the class's remote retention: the merge keeps
+    // no row of them)
+    let before = seqs(&n).len();
+    n.serve(|rt, x, host| {
+        rt.block_on(async {
+            let mut states = x.state.lock().await;
+            let st = states.get_mut("_").unwrap();
+            let picked: Vec<(String, File)> = (st.table.as_ref().unwrap().files.iter())
+                .take(2)
+                .map(|(p, f)| (p.clone(), f.clone()))
+                .collect();
+            let dir = picked[0].0.rsplit_once('/').unwrap().0.to_string();
+            let now = leader0_wire::cursor::now_ms() + 2 * 3_600_000;
+            x.merge(host, st, &dir, picked, now).await.unwrap();
+        })
+    });
+    assert!(seqs(&n).len() < before, "a merge kept rows past retention");
     // (deleted, then compacted before a commit removes the files: the merge drops every
     // row, its removes a change of the data)
     assert_eq!(n.delete("s"), 2);
@@ -1410,8 +1448,8 @@ fn a_merge_stops_at_the_target_size() {
 }
 
 /// Why (mutant): what waits is committed at exactly `target_file_bytes`, not one byte past
-/// it: a row of a 100-byte payload counts `B` bytes, so a target of `B` commits it, one of
-/// `B + 1` does not.
+/// it: a row of a 100-byte payload counts 164 bytes, so a target of 164 commits it, one of
+/// 165 does not.
 #[test]
 fn what_waits_is_committed_at_exactly_the_target() {
     let held = |target: u64| {
@@ -1427,7 +1465,6 @@ fn what_waits_is_committed_at_exactly_the_target() {
         n.pass_at(leader0_wire::cursor::now_ms());
         seqs(&n).len()
     };
-    let b = (1..400).rev().find(|&t| held(t) == 1).unwrap();
-    assert_eq!(held(b + 1), 0);
-    assert_eq!(b, 164, "a row of this size");
+    assert_eq!(held(164), 1);
+    assert_eq!(held(165), 0);
 }
