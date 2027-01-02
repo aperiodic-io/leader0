@@ -184,17 +184,13 @@ const CLASS_DROPPED: [(&str, &str); 2] = [
     ("compacted", "dropped: compacted streams are not before 1.0"),
     (
         "pack",
-        "dropped: the packs store is gone; its place is a class's tier, which a cell has not built yet",
+        "dropped: the packs store is gone; its place is a class's tier",
     ),
 ];
-const CLASS_NOT_BUILT: [(&str, &str); 3] = [
-    (
-        "copies",
-        "a number of copies of its own: every stream has the cell's",
-    ),
-    ("tier", "tiered streams"),
-    ("remote_retention_ms", "tiered streams"),
-];
+const CLASS_NOT_BUILT: [(&str, &str); 1] = [(
+    "copies",
+    "a number of copies of its own: every stream has the cell's",
+)];
 
 /// Each setting of `v` that a cell refuses by name, with why.
 fn refused(v: &Value) -> Vec<String> {
@@ -392,14 +388,6 @@ mod props {
                 "streams.a/*.copies",
                 json!({ "streams": { "a/*": { "copies": 1 } } }),
             ),
-            (
-                "streams.a/*.tier",
-                json!({ "streams": { "a/*": { "tier": true } } }),
-            ),
-            (
-                "streams.a/*.remote_retention_ms",
-                json!({ "streams": { "a/*": { "remote_retention_ms": 1 } } }),
-            ),
         ] {
             let said = refused(more);
             assert!(
@@ -562,9 +550,9 @@ mod props {
     #[test]
     fn every_setting_refused_is_named_not_the_first_alone() {
         let said = refused(json!({
-            "replace_after_ms": 1, "copy_ratio": 0.5, "streams": { "a": { "tier": true } },
+            "replace_after_ms": 1, "copy_ratio": 0.5, "streams": { "a": { "copies": 1 } },
         }));
-        for name in ["replace_after_ms", "copy_ratio", "streams.a.tier"] {
+        for name in ["replace_after_ms", "copy_ratio", "streams.a.copies"] {
             assert!(said.contains(name), "{name}: {said:?}");
         }
     }

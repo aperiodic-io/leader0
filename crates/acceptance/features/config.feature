@@ -40,8 +40,17 @@ Feature: A node's config holds what the cell serves, and a setting it does not i
     Examples:
       | field               | value | said          |
       | pack                | true  | dropped       |
-      | tier                | true  | not built yet |
-      | remote_retention_ms | 60000 | not built yet |
+
+  Scenario Outline: A node whose class is tiered without what it needs refuses to start, saying what it lacks
+    Given a 1-node cluster with 1 MiB segments
+    When node 0 is stopped
+    And the operator writes "<field>": <value> into the class "acme/*" of node 0's config
+    Then node 0 refuses to start, saying "streams.acme/*.<said>"
+
+    Examples:
+      | field               | value | said                                                                                                    |
+      | tier                | true  | tier: a tiered class is kept in the object store past its age on the disk, and the node has no object_store |
+      | remote_retention_ms | 60000 | remote_retention_ms is how long the object store keeps a tiered class                                   |
 
   Scenario Outline: A node whose extents class sets <field> refuses to start, saying the class is kept whole
     Given a 1-node cluster with 1 MiB segments, where stream "acme/*" is extents

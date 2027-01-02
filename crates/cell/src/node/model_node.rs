@@ -10174,3 +10174,47 @@ fn a_tiered_class_says_so_of_the_streams_it_opens_and_no_config_after_takes_it_b
     assert_eq!(got, [Some(true), Some(false), Some(true)]);
     drop(dir);
 }
+
+/// Why: a tiered class is kept in the object store past its age on the disk, and read from there
+/// (docs/SIMPLIFICATION.md, T): one with no store to keep it in, or a store's age for a class that is not
+/// tiered, would be a setting that does nothing, so each is refused by name. The archive's age of each
+/// tiered class is the leader's to say (`Limits::remote`), and a class with none keeps it for good.
+#[test]
+fn a_tiered_class_needs_a_store_and_only_it_has_a_store_s_age() {
+    let of = |json: &str| serde_json::from_str::<StreamConfig>(json).unwrap();
+    let mut c = NodeConfig::single(0, "d", "/nowhere".into(), "own".into());
+    (c.target_copies, c.retention_ms) = (1, Some(50));
+    c.streams.insert(
+        "x/*".into(),
+        of(r#"{"tier": true, "remote_retention_ms": 9}"#),
+    );
+    c.streams.insert("y/*".into(), of(r#"{"tier": true}"#));
+    let e = check(&c).unwrap_err().to_string();
+    assert!(
+        (e.contains("streams.x/*.tier") || e.contains("streams.y/*.tier"))
+            && e.contains("object_store"),
+        "{e}"
+    );
+    c.object_store =
+        Some(serde_json::from_value(serde_json::json!({ "url": "file:///s" })).unwrap());
+    check(&c).unwrap();
+    assert_eq!(remotes(&c), [("x/*".to_string(), 9)].into());
+    c.streams
+        .insert("z/*".into(), of(r#"{"remote_retention_ms": 9}"#));
+    let e = check(&c).unwrap_err().to_string();
+    assert!(
+        e.contains("streams.z/*.remote_retention_ms") && e.contains("tier"),
+        "{e}"
+    );
+    c.streams
+        .insert("z/*".into(), of(r#"{"extents": true, "tier": true}"#));
+    let e = check(&c).unwrap_err().to_string();
+    assert!(e.contains("streams.z/*") && e.contains("tiered"), "{e}");
+    c.streams
+        .insert("z/*".into(), of(r#"{"owned": true, "tier": true}"#));
+    let e = check(&c).unwrap_err().to_string();
+    assert!(
+        e.contains("streams.z/*.owned") && e.contains("tiered"),
+        "{e}"
+    );
+}

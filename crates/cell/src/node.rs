@@ -945,6 +945,30 @@ fn check(cfg: &NodeConfig) -> Result<()> {
              kept whole; leave it out"
         );
     }
+    // (docs/SIMPLIFICATION.md, T: a tiered class is kept in the archive past its age on the disk)
+    for (k, s) in cfg.streams.iter().filter(|(_, s)| s.tier) {
+        ensure!(
+            !s.extents,
+            "streams.{k}: an extents class is kept whole on the disk, and not tiered"
+        );
+        ensure!(
+            !s.owned,
+            "streams.{k}.owned: a tiered class takes no owner (its checkpoint is to stay on the disk)"
+        );
+        ensure!(
+            cfg.object_store.is_some(),
+            "streams.{k}.tier: a tiered class is kept in the object store past its age on the \
+             disk, and the node has no object_store"
+        );
+    }
+    if let Some((k, _)) =
+        (cfg.streams.iter()).find(|(_, s)| s.remote_retention_ms.is_some() && !s.tier)
+    {
+        bail!(
+            "streams.{k}.remote_retention_ms is how long the object store keeps a tiered class: \
+             say tier: true, or leave it out"
+        );
+    }
     say!(
         "a deleted stream's bytes leave the disk as the log's oldest segments do, not within \
          delete_within_ms"
