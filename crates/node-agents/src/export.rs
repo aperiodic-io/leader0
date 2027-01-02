@@ -16,7 +16,7 @@ use {
     leader0_node::node::StreamConfig,
     leader0_node::obj::Bucket,
     leader0_node::proto::{Batch, Event, LogId},
-    leader0_wire_agents::extents::Readers,
+    leader0_wire::extents::Readers,
     object_store::PutMode,
     object_store::path::Path,
     std::collections::{BTreeMap, BTreeSet, HashMap, HashSet},

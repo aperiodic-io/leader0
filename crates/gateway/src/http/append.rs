@@ -161,7 +161,7 @@ impl Http {
             Some(((writer, epoch, seq), time_us)) => {
                 // (an event this door would not take whole it does not take encoded: every
                 // reader rebuilds it)
-                match leader0_wire_agents::extents::check(&body, seq) {
+                match leader0_wire::extents::check(&body, seq) {
                     Err(why) => {
                         let why = format!("not an encoded event: {why}");
                         return refuse(StatusCode::BAD_REQUEST, why);

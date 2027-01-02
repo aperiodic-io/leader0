@@ -138,15 +138,18 @@ pub async fn duckdb_reads(
     day: String,
 ) {
     let ws = w.writers.iter().rev().find(|x| x.stream == stream).unwrap();
-    let sql = format!(
-        "INSTALL delta; LOAD delta; SELECT topic, dt, stream, writer, seq, octet_length(payload) AS len \
-         FROM delta_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
-        table(w).display()
-    );
+    // (its table is where the build puts it, under a scope or not: known once it holds a commit)
+    let sql = |w: &Mesh| {
+        format!(
+            "INSTALL delta; LOAD delta; SELECT topic, dt, stream, writer, seq, octet_length(payload) AS len \
+             FROM delta_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
+            table_of(w, &stream).display()
+        )
+    };
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         let out = Command::new("duckdb")
-            .args(["-json", "-c", &sql])
+            .args(["-json", "-c", &sql(w)])
             .output()
             .expect("the duckdb CLI on PATH (scripts/duckdb.sh)");
         let text = String::from_utf8_lossy(&out.stdout);
@@ -213,11 +216,12 @@ pub async fn killed_compacting(w: &mut Mesh, i: usize, times: usize, batches: u6
     regex = r#"^within (\d+) seconds each of the export table's partitions of stream "([\w./-]+)" is one file$"#
 )]
 pub async fn one_file(w: &mut Mesh, secs: u64, stream: String) {
-    let url = format!("file://{}", table(w).display());
     let dir = format!("topic={}/", escape(&stream));
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
-        let live = match format_of(&table(w)) {
+        let at = table_of(w, &stream);
+        let url = format!("file://{}", at.display());
+        let live = match format_of(&at) {
             "iceberg" => live_files_iceberg(&url).await.unwrap(),
             _ => leader0_export::export::live_files(&url).await.unwrap(),
         };
@@ -375,12 +379,12 @@ pub async fn config_exports_format(w: &mut Mesh, i: usize, format: String) {
     regex = r#"^within (\d+) seconds DuckDB's delta_scan of the export table reads stream "([\w./-]+)"'s (\d+) events once each$"#
 )]
 pub async fn duckdb_reads_once(w: &mut Mesh, secs: u64, stream: String, n: u64) {
-    let sql = format!(
-        "SELECT seq FROM delta_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
-        table(w).display()
-    );
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
+        let sql = format!(
+            "SELECT seq FROM delta_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
+            table_of(w, &stream).display()
+        );
         let got: Vec<u64> = duckdb(&sql)
             .iter()
             .map(|r| r["seq"].as_u64().unwrap())
@@ -532,8 +536,8 @@ pub async fn bomb_held(
     most: usize,
     name: String,
 ) {
-    let url = format!("file://{}", table(w).display());
     within(w, secs, &stream, |r| r.len() >= n).await;
+    let url = format!("file://{}", table_of(w, &stream).display());
     let all = scan(&url).await.unwrap();
     assert_eq!(all.len(), n, "each once");
     let mut other = 0;
@@ -721,13 +725,13 @@ pub async fn duckdb_reads_iceberg(
     day: String,
 ) {
     let ws = w.writers.iter().rev().find(|x| x.stream == stream).unwrap();
-    let sql = format!(
-        "SELECT topic, dt, stream, writer, seq, octet_length(payload) AS len \
-         FROM iceberg_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
-        table(w).display()
-    );
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
+        let sql = format!(
+            "SELECT topic, dt, stream, writer, seq, octet_length(payload) AS len \
+             FROM iceberg_scan('{}') WHERE topic = '{stream}' ORDER BY seq",
+            table_of(w, &stream).display()
+        );
         let got = duckdb_ext("iceberg", &sql);
         let want: Vec<u64> = (0..n as u64).collect();
         let seqs: Vec<u64> = got.iter().map(|r| r["seq"].as_u64().unwrap()).collect();

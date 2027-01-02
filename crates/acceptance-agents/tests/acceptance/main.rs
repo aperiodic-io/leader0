@@ -59,6 +59,7 @@ async fn main() {
         panic!("{}", again.exec());
     }
     let suite = Suite {
+        node: core_node.clone(),
         core_node,
         community_node: "leader0-node-single-agents",
         class: extents_class,

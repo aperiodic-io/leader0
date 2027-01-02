@@ -84,7 +84,7 @@ pub const MAX_EVENT: usize = 64 << 20;
 /// for this many times its length, and none builds more than its room.
 pub const JSON_FACTOR: usize = 128;
 /// The content type of an append whose body is an event the client encoded
-/// (`leader0_wire_agents::extents::Encoder::encode`), sent with its `Idempotency-Key`.
+/// (`leader0_wire::extents::Encoder::encode`), sent with its `Idempotency-Key`.
 pub const EXTENTS: &str = "application/x-leader0-extents";
 /// Bytes of stored batches a read looks at by default, and at most. What a page holds is
 /// bounded apart from it: the events of a read rebuild to about
@@ -112,7 +112,7 @@ const KEEP_ALIVE: Duration = Duration::from_secs(15);
 // Limitation: a decoder an owner, up to the codec's arena bound each; drop idle ones if owners pile up
 struct Held {
     owner: Owner,
-    arena: Option<(leader0_wire_agents::extents::Decoder, u64)>,
+    arena: Option<(leader0_wire::extents::Decoder, u64)>,
 }
 
 struct Writer {

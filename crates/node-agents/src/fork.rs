@@ -4,9 +4,9 @@
 use anyhow::Result;
 use bytes::Bytes;
 use leader0_node::owner::{Copy, ForkHost, batches, best, from_zero, run_of};
+use leader0_wire::fork::{ForkRefused, fork_event, resume_step};
 use leader0_wire::proto::Control;
 use leader0_wire::proto::{Batch, OWNER};
-use leader0_wire_agents::fork::{ForkRefused, fork_event, resume_step};
 
 /// The bytes of the batches a fork copies at most in one append (`Owner::append`'s frame
 /// takes 16 MiB, in JSON numbers up to four bytes a byte).
@@ -278,7 +278,7 @@ mod props_fork {
         let (o, bytes) = fork(&h, "a", at, "b", 1).await.unwrap();
         let o = o.expect("a fork's owner");
         let after = leader0_wire::cursor::now_ms() * 1000;
-        let fe = leader0_wire_agents::fork::fork_event("a", at);
+        let fe = leader0_wire::fork::fork_event("a", at);
         assert_eq!(bytes, 3 * big.len() as u64 + fe.len() as u64);
         assert_eq!(h.next_seq(&o), at + 1);
         read_to(&h, "b", at + 1).await;
