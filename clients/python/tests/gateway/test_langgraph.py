@@ -246,6 +246,15 @@ class Saver(unittest.TestCase):
                 put(a, "t", number(3), number(1), values={"x": (1, "x" * 2000)})
         self.assertEqual([t.config["configurable"]["checkpoint_id"] for t in b.list(config("t"))], ["0002", "0001"])
 
+    def test_a_thread_whose_stream_retention_trimmed_is_an_error_not_an_empty_thread(self):
+        # Why: a thread that was written and is no more there is not one never written: read as
+        # empty, its next run would begin from nothing and lose what it held, in silence.
+        a = self.saver()
+        self.door.trimmed.add("acme/" + a._name("t"))
+        with self.assertRaises(Leader0Error) as e:
+            a.get_tuple(config("t"))
+        self.assertEqual(e.exception.status, 410)
+
     def test_a_thread_deleted_by_another_process_begins_again(self):
         # Why: a process that held the thread must not answer from it, nor store on it, and one
         # deleted and made again as long is not the one it held.
