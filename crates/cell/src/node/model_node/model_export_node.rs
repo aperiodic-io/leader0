@@ -7,6 +7,7 @@ use super::rig::Rig;
 use super::*;
 use crate::export::Cell;
 use leader0_export::export::*;
+use leader0_export::export::{File, Table};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -775,5 +776,308 @@ fn a_stream_another_node_exports_waits_and_is_read_once_this_node_does() {
         rows.len(),
         3,
         "read once this node exports it, to its tenant's table"
+    );
+}
+
+/// A route of a test: stream `mine` to its tenant's table (the part before its `/`), the
+/// others to none, as a cluster says where this node is the archiver of `mine` alone.
+fn route_of(mine: &'static str) -> Route {
+    Box::new(move |s: &str| (s == mine).then(|| (s.split('/').next().unwrap().to_string(), false)))
+}
+
+/// Why (E3, review of an earlier change; the ExportShared model's `rebase`): a tenant's table has a
+/// writer a stream, its archiver, so two nodes commit to it by design. A commit whose version
+/// the other writer took reads what it missed and commits at the next: no pass fails, and
+/// each event is in the table once (the reference), however the passes interleave.
+#[test]
+fn two_writers_of_one_table_commit_their_own_logs_and_no_pass_fails() {
+    let steps = prop::collection::vec(0u8..4, 1..16);
+    proptest!(ProptestConfig { cases: 12, ..ProptestConfig::default() }, |(steps in steps)| {
+        let a = Rig::open("delta", serde_json::json!({}), &["t1/*"], None);
+        let b = Rig::open("delta", serde_json::json!({}), &["t1/*"], Some(&a.table.clone()));
+        let mut nodes = [a, b];
+        let names = ["t1/a", "t1/b"];
+        for (node, name) in nodes.iter().zip(names) {
+            assert!(node.x.route.set(route_of(name)).is_ok());
+        }
+        let url = format!("file://{}/t1", nodes[0].table.display());
+        let mut seqs = [0u64; 2];
+        let mut steps = steps;
+        // (each passes at the end, twice: the table holds every event)
+        steps.extend([2, 3, 2, 3]);
+        for what in steps {
+            match what {
+                // (the same batch on both, as replicas hold it)
+                0 | 1 => {
+                    let l = what as usize;
+                    let log = w_log(names[l], "w");
+                    let b = Batch::encode(&log, seqs[l], &[(seqs[l] + 1, b"e")]).unwrap();
+                    for node in &mut nodes {
+                        node.put_on(&log, &b, seqs[l], 1);
+                    }
+                    seqs[l] += 1;
+                }
+                i => nodes[i as usize - 2].pass(),
+            }
+            let rows = if nodes[0].table.join("t1").exists() {
+                nodes[0].rt.block_on(scan(&url)).unwrap()
+            } else {
+                vec![]
+            };
+            let mut got: Vec<(String, u64)> = rows.iter().map(|r| (r.1.stream.clone(), r.1.seq)).collect();
+            got.sort();
+            assert!(got.windows(2).all(|w| w[0] != w[1]), "an event twice: {got:?}");
+        }
+        let rows = nodes[0].rt.block_on(scan(&url)).unwrap();
+        let mut got: Vec<(String, u64)> = rows.iter().map(|r| (r.1.stream.clone(), r.1.seq)).collect();
+        got.sort();
+        let want: Vec<(String, u64)> = (0..2).flat_map(|l| (0..seqs[l]).map(move |s| (names[l].to_string(), s))).collect();
+        assert_eq!(got, want);
+    });
+}
+
+/// Why (E3, review of an earlier change; the ExportShared model's `note_held`): a node restarted while
+/// another node exports a stream it holds knows nothing noted; once it takes the stream
+/// over, the stream's tail is read from the table's watermark, though nothing is appended
+/// to it again.
+#[test]
+fn a_node_restarted_takes_over_a_stream_s_tail_with_no_append_after() {
+    let mut n = Rig::open("delta", serde_json::json!({}), &["t1/*"], None);
+    let l = w_log("t1/s", "w");
+    for seq in 0..3u64 {
+        let b = Batch::encode(&l, seq, &[(seq + 1, b"x")]).unwrap();
+        n.put_on(&l, &b, seq, 1);
+    }
+    let mut n = n.reopen();
+    let mine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let m = mine.clone();
+    let route = move |s: &str| m.load(Relaxed).then(|| (s[..2].to_string(), false));
+    assert!(n.x.route.set(Box::new(route)).is_ok());
+    n.pass();
+    mine.store(true, Relaxed);
+    n.pass();
+    let tenant = format!("file://{}/t1", n.table.display());
+    assert_eq!(
+        n.rt.block_on(scan(&tenant)).unwrap().len(),
+        3,
+        "the tail taken over"
+    );
+}
+
+/// Why: every append is noted for the export, the logs of streams no export class names among
+/// them; a pass settles those at once, so none waits for ever.
+#[test]
+fn a_log_of_no_export_class_waits_no_pass() {
+    let mut n = Rig::with("delta", serde_json::json!({}));
+    let l = w_log("other", "w");
+    let b = Batch::encode(&l, 0, &[(1, b"x")]).unwrap();
+    n.put_on(&l, &b, 0, 1);
+    n.x.dirty.note_at(&l, leader0_wire::cursor::now_ms());
+    assert!(!n.x.dirty.all().is_empty(), "noted");
+    n.pass();
+    assert!(n.x.dirty.all().is_empty(), "settled");
+}
+
+/// Why (E3, review of an earlier change): a pass that fails settles none of the logs of its table, so
+/// the export's lag goes on growing while the store is down; and it is counted.
+#[test]
+fn a_failed_pass_leaves_its_logs_waiting_and_its_lag_growing() {
+    let mut n = Rig::with("delta", serde_json::json!({}));
+    let l = w_log("s", "w");
+    let b = Batch::encode(&l, 0, &[(1, b"x")]).unwrap();
+    n.put_on(&l, &b, 0, 1);
+    n.x.dirty.note_at(&l, leader0_wire::cursor::now_ms() - 5000);
+    n.x.faults.lock().fail_commit = true;
+    assert!(n.try_pass_at(leader0_wire::cursor::now_ms()).is_err());
+    assert_eq!(n.x.stats.failures.load(Relaxed), 1);
+    let mut m = String::new();
+    n.x.metrics(&mut m);
+    let lag = m
+        .lines()
+        .find_map(|l| l.strip_prefix("leader0_export_lag_seconds "));
+    let lag: f64 = lag.unwrap().parse().unwrap();
+    assert!(lag >= 5.0, "the log still waits: {m}");
+}
+
+/// Why (E3, review of an earlier change): on a cluster every table is under the export's url, each in
+/// a directory of its own (`_`: the streams of no tenant), so none nests inside another (a
+/// VACUUM of one would take the others' files), and a table no stream goes to is not made.
+#[test]
+fn a_cluster_s_tables_sit_side_by_side_and_one_no_stream_goes_to_is_not_made() {
+    let mut n = Rig::open("delta", serde_json::json!({}), &["*"], None);
+    let mine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let m = mine.clone();
+    let route = move |s: &str| {
+        m.load(Relaxed)
+            .then(|| (s.split_once('/').map_or("_", |t| t.0).to_string(), false))
+    };
+    assert!(n.x.route.set(Box::new(route)).is_ok());
+    for stream in ["s", "t1/s"] {
+        let l = w_log(stream, "w");
+        let b = Batch::encode(&l, 0, &[(1, b"x")]).unwrap();
+        n.put_on(&l, &b, 0, 1);
+    }
+    n.pass();
+    assert!(walk(&n.table).is_empty(), "no table");
+    mine.store(true, Relaxed);
+    n.pass();
+    assert!(!n.table.join("_delta_log").exists(), "no table at the url");
+    for t in ["_", "t1"] {
+        let url = format!("file://{}/{t}", n.table.display());
+        assert_eq!(n.rt.block_on(scan(&url)).unwrap().len(), 1, "{t}");
+    }
+}
+
+/// Why (E3, review of an earlier change): a deleted tenant's table is emptied by its streams' exporter
+/// (each file removed, then deleted from the store), what its streams held since is not
+/// written, and their logs wait no more.
+#[test]
+fn a_deleted_tenant_s_table_is_emptied_and_its_logs_settled() {
+    let more = serde_json::json!({ "compact_grace_ms": 0 });
+    let mut n = Rig::open("delta", more, &["t1/*"], None);
+    let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let g = gone.clone();
+    let route = move |_: &str| Some(("t1".to_string(), g.load(Relaxed)));
+    assert!(n.x.route.set(Box::new(route)).is_ok());
+    let l = w_log("t1/s", "w");
+    let append = |n: &mut Rig<Cell>, seq: u64| {
+        let b = Batch::encode(&l, seq, &[(seq + 1, b"x")]).unwrap();
+        n.put_on(&l, &b, seq, 1);
+    };
+    append(&mut n, 0);
+    n.pass();
+    let tenant = format!("file://{}/t1", n.table.display());
+    assert_eq!(n.rt.block_on(scan(&tenant)).unwrap().len(), 1);
+    gone.store(true, Relaxed);
+    append(&mut n, 1);
+    n.pass();
+    n.pass();
+    assert_eq!(n.rt.block_on(scan(&tenant)).unwrap().len(), 0, "emptied");
+    let parquet = walk(&n.table)
+        .into_iter()
+        .filter(|f| f.to_string_lossy().ends_with(".parquet"));
+    assert_eq!(parquet.count(), 0, "its files deleted from the store");
+    assert!(n.x.dirty.all().is_empty(), "its logs wait no more");
+}
+
+/// Why: a pass that loaded its table notes no log again. `State::loaded` was set by the
+/// Iceberg pass alone, so a Delta export noted every held log on every pass.
+#[test]
+fn a_delta_pass_that_loaded_its_table_is_loaded() {
+    let mut n = Rig::with("delta", serde_json::json!({}));
+    n.pass();
+    let loaded = n.rt.block_on(async {
+        let states = n.x.state.lock().await;
+        !states.is_empty() && states.values().all(|s| s.loaded)
+    });
+    assert!(loaded);
+}
+
+/// Why (the ExportShared model, `note_held`): a pass that fails forgets what it had read and
+/// not committed, and those logs are noted no more. The next looks at everything the node
+/// holds, or their events are in no table until a restart. One whose table is loaded does
+/// not: a look walks every stream.
+#[test]
+fn what_a_failed_pass_had_read_is_read_again_and_no_other_pass_looks_at_everything() {
+    let mut n = Rig::with("delta", serde_json::json!({ "max_delay_ms": 10_000 }));
+    let l = w_log("s", "w");
+    n.put_on(&l, &Batch::encode(&l, 0, &[(1, b"x")]).unwrap(), 0, 1);
+    // read, and too little waits for a commit
+    let at = leader0_wire::cursor::now_ms();
+    n.pass_at(at);
+    assert!(n.x.dirty.noted().1.is_empty());
+    // (a look would find that every stream reads)
+    let hour = Duration::from_secs(3600);
+    n.rt.block_on(async {
+        *n.x.looked.lock().await = leader0_export::pass::Unread::until(now() + hour)
+    });
+    n.pass_at(at);
+    assert!(
+        n.rt.block_on(async { n.x.looked.lock().await.waits() }),
+        "a look, of a loaded table"
+    );
+    n.rt.block_on(async { *n.x.looked.lock().await = Default::default() });
+    n.x.faults.lock().fail_commit = true;
+    assert!(n.try_pass_at(at + 20_000).is_err());
+    for i in 0..2 {
+        n.pass_at(at + 20_000 * (i + 2));
+    }
+    assert_eq!(seqs(&n).len(), 1);
+}
+
+/// Why (E5, the ExportCompact model's `live_check`, on every build): a compaction refused
+/// because another node committed meanwhile reads the versions it missed, and finding a
+/// file it merges no longer live (the other node merged it) drops its own merge.
+#[test]
+fn a_merge_of_files_another_node_merged_is_dropped() {
+    let more =
+        |files: u64| serde_json::json!({ "compact_files": files, "compact_grace_ms": 60_000 });
+    let mut na = Rig::with("delta", more(0));
+    let mut nb = Rig::open("delta", more(3), &["s"], Some(&na.table.clone()));
+    let l = w_log("s", "w");
+    for seq in 0..3u64 {
+        let b = Batch::encode(&l, seq, &[(seq + 1, b"e")]).unwrap();
+        na.put_on(&l, &b, seq, 1);
+        nb.put_on(&l, &b, seq, 1);
+        // (A commits the first two; B the third, then merges all three)
+        match seq < 2 {
+            true => na.pass(),
+            false => nb.pass(),
+        }
+    }
+    let url = format!("file://{}", na.table.display());
+    assert_eq!(
+        na.rt.block_on(live_files(&url)).unwrap().len(),
+        1,
+        "B merged"
+    );
+    na.serve(|rt, x, host| {
+        rt.block_on(async {
+            let mut states = x.state.lock().await;
+            let st = states.get_mut("_").unwrap();
+            let picked: Vec<(String, File)> = (st.table.as_ref().unwrap().files.iter())
+                .map(|(p, f)| (p.clone(), f.clone()))
+                .collect();
+            assert_eq!(picked.len(), 2, "A's view, before B's merge");
+            let dir = picked[0].0.rsplit_once('/').unwrap().0.to_string();
+            // (first overtaken by a delete: dropped before its commit, the table as it was)
+            x.faults.lock().overtaken = 1;
+            let now = leader0_wire::cursor::now_ms();
+            x.merge(host, st, &dir, picked.clone(), now).await.unwrap();
+            assert_eq!(st.table.as_ref().unwrap().files.len(), 2, "no commit");
+            let now = leader0_wire::cursor::now_ms();
+            x.merge(host, st, &dir, picked, now).await.unwrap();
+        })
+    });
+    assert_eq!(na.rt.block_on(live_files(&url)).unwrap().len(), 1);
+    assert_eq!(seqs(&na), [0, 1, 2], "each event once");
+}
+
+/// Why (mutants of an earlier change's review): a checkpoint keeps the tombstones of files removed
+/// within `compact_grace_ms`, as a reader of the version before still reads them.
+#[test]
+fn a_checkpoint_keeps_the_tombstones_within_their_grace() {
+    let more = serde_json::json!({ "compact_files": 2, "checkpoint_interval": 1, "compact_grace_ms": 60_000 });
+    let mut n = Rig::with("delta", more);
+    let l = w_log("s", "w");
+    for seq in 0..2u64 {
+        let b = Batch::encode(&l, seq, &[(seq + 1, b"e")]).unwrap();
+        n.put_on(&l, &b, seq, 1);
+        n.pass();
+    }
+    let dir = n.table.join("_delta_log");
+    let newest = (std::fs::read_dir(&dir).unwrap())
+        .filter_map(|e| {
+            let n = e.unwrap().file_name().into_string().unwrap();
+            n.strip_suffix(".checkpoint.parquet")?.parse::<u64>().ok()
+        })
+        .max()
+        .unwrap();
+    let cp = std::fs::read(dir.join(format!("{newest:020}.checkpoint.parquet"))).unwrap();
+    let t = Table::of_checkpoint(Bytes::from(cp), newest).unwrap();
+    assert_eq!(
+        (t.files.len(), t.removed.len()),
+        (1, 2),
+        "the merge's two, within grace"
     );
 }
