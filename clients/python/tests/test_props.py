@@ -237,10 +237,13 @@ def test_a_start_is_not_a_gap_that_every_node_names() -> None:
     assert codec.start_at([(c(50), c(0), Cursor()), (c(55), Cursor(), Cursor())]) == c(55)
 
 
-def test_latest_merge_takes_one_answer_without_its_order() -> None:
+def test_latest_merge_refuses_answers_that_do_not_read() -> None:
+    """An answer without its order is of no node this client takes (every one of peer protocol 19
+    says it): it does not read, where it was once taken alone."""
     a = {"entries": [[[1], [2]]]}
     b = {"entries": [[[1], [3]]], "order": [[9, "w", 1, 1]]}
-    assert codec.merge_latest([a, b]) == [(b"\x01", b"\x02")]
+    with pytest.raises(errors.ProtocolError):
+        codec.merge_latest([a, b])
     with pytest.raises(errors.ProtocolError):
         codec.merge_latest([{"entries": [[[300], [1]]], "order": [[1, "w", 1, 1]]}])
     with pytest.raises(errors.ProtocolError):
@@ -322,51 +325,3 @@ def test_a_claim_after_a_refusal_is_past_its_fence_and_the_clock(now: int, fence
     assert e >= now
     assert e > fence or fence == codec.U64
     assert e in (now, min(fence + 1, codec.U64))
-
-
-# The join of two of a group's positions (``join_positions``; the Resume model's rule A, ``ResumeLogs``'
-# ``LogFloor``, crates/models/src/consumers.rs; crates/wire/src/cursor.rs ``join_positions``), against a
-# reference: where a cursor reads a log is its entry, else "for good" below a later epoch's fold mark.
-FOLDED = codec.U64
-
-
-def reads_at(c: Cursor, w: str, e: int) -> int:
-    if (w, e) in c:
-        return c.get(w, e)
-    return FOLDED if any(x == w and y > e and s == FOLDED for x, y, s in c) else 0
-
-
-small_cursors = st.lists(
-    st.tuples(st.sampled_from("ab"), st.integers(1, 4), st.sampled_from([0, 1, 5, FOLDED])), max_size=8
-).map(lambda es: Cursor({(w, e): s for w, e, s in es}))
-
-
-def form(c: Cursor) -> list[tuple[str, int, int]]:
-    return sorted(c)
-
-
-@given(small_cursors, small_cursors, small_cursors, st.integers(0, 1), st.integers(0, 1))
-def test_a_groups_positions_join_to_the_further_each_reads_per_log(
-    a: Cursor, b: Cursor, c: Cursor, ga: int, gb: int
-) -> None:
-    """Why: the join is a pointwise max of where each reads a log, in one form whatever the order
-    (rule A, crates/wire/src/cursor.rs ``join_positions``): every node's join is then the same."""
-    g, ab = codec.join_positions(ga, a, gb, b)
-    assert g == max(ga, gb)
-    assert form(ab) == form(codec.join_positions(gb, b, ga, a)[1])
-    # (every log they could name, and epochs on either side: one neither names must not turn read)
-    for w, e in [(w, e) for w in "abc" for e in (0, 1, 2, 3, 4, 5, codec.U64)]:
-        want = max(reads_at(a, w, e), reads_at(b, w, e)) if ga == gb else reads_at(a if ga > gb else b, w, e)
-        assert reads_at(ab, w, e) == want
-    assert form(codec.join_positions(g, ab, g, ab)[1]) == form(ab)
-    left = codec.join_positions(0, codec.join_positions(0, a, 0, b)[1], 0, c)[1]
-    right = codec.join_positions(0, a, 0, codec.join_positions(0, b, 0, c)[1])[1]
-    assert form(left) == form(right)
-
-
-def test_a_position_that_a_fold_left_out_does_not_come_back_from_an_answer_that_names_the_log() -> None:
-    """Why: a log a fold dropped stays read (Go's ``joinPositions``): an older answer naming it does not bring it back."""
-    folded, old = Cursor([("w", 2, FOLDED)]), Cursor([("w", 1, 5)])
-    assert form(codec.join_positions(0, folded, 0, old)[1]) == [("w", 2, FOLDED)]
-    both = Cursor([("w", 1, FOLDED), ("w", 2, FOLDED)])
-    assert codec.join_positions(1, both, 0, old) == (1, folded)

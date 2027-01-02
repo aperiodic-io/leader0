@@ -1,5 +1,6 @@
-"""The mesh layer (clients/ARCHITECTURE.md): the client's nodes. A stream goes to
-xxh3_64(stream) % n first (R17); a stream's nodes are asked of a node (`nodes`); an append fails
+"""The mesh layer (clients/ARCHITECTURE.md): the client's nodes. Every request goes first to the
+node that answered the client last, and to the next only in place of one that fails: any node of a
+cell takes any request (R17); a stream's nodes are asked of a node (`nodes`); an append fails
 over to the next node with its very bytes, backing off after each round, till its deadline (R1,
 R2, R4); a request that reached no node is NotSent and never makes an outcome unknown (R5); a
 refusal after an attempt that may have stored it is OutcomeUnknown (R3); quorums of
@@ -44,8 +45,6 @@ RPC_TIMEOUT = 1.5
 
 
 APPEND_DEADLINE = 30.0
-# how long appends that begin at a node go on at the one that took one in its place
-AWAY_FOR = 10.0
 
 
 def need_of(n: int) -> int:
@@ -102,7 +101,7 @@ class Mesh:
         self._ca_file, self._server_name, self._ssl = ca_file, server_name, ssl_context
         self._links: list[Link | None] = [None] * len(self._addrs)
         self._left: weakref.WeakSet[Link] = weakref.WeakSet()  # those kept for what waits on them only
-        self._detours: dict[int, tuple[int, float]] = {}  # preferred node -> (node, until)
+        self._at = 0  # the node that answered last: every request's first (``_first``)
         self._locks = [asyncio.Lock() for _ in self._addrs]
         self._closed = False
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -133,9 +132,16 @@ class Mesh:
         t.add_done_callback(self._tasks.discard)
         return t
 
-    def preferred(self, stream: str) -> int:
-        """The node a stream's requests try first: xxh3(stream) % nodes, as every SDK picks it."""
-        return codec.xxh3_64(stream.encode()) % len(self._addrs)
+    def _first(self) -> int:
+        """The node a request goes to first: the one that answered this client last, of every
+        stream alike (Rust's ``Client::first``). Any node of a cell takes any request."""
+        return self._at % len(self._addrs)
+
+    def _answered(self, i: int) -> None:
+        """Node i answered: the next request goes there first (one of the nodes given: those
+        learnt from answers are reached as a stream's nodes)."""
+        if i < len(self._addrs):
+            self._at = i
 
     def _tls(self) -> ssl.SSLContext:
         if self._ssl is None:
@@ -280,7 +286,14 @@ class Mesh:
             self._follow.heard(follows(d) is not None)
         return d
 
-    async def _control(self, start: int, req: bytes) -> tuple[int, dict[str, Any]]:
+    async def _control(self, req: bytes) -> tuple[int, dict[str, Any]]:
+        """A control request to the first node that answers, from ``_first`` round-robin: that node
+        is the next request's first (Rust's ``Client::control``)."""
+        i, d = await self._round(self._first(), req)
+        self._answered(i)
+        return i, d
+
+    async def _round(self, start: int, req: bytes) -> tuple[int, dict[str, Any]]:
         """A control request to the first node that answers, from ``start`` round-robin."""
         n = len(self._addrs)
         last: Leader0Error = NotSent("leader0: no node answered")
@@ -322,31 +335,12 @@ class Mesh:
         t.last = OutcomeUnknown(f"leader0: append outcome unknown (status {s}, {ack[1]} copies)")
         return False, None
 
-    def _from(self, preferred: int) -> int:
-        """The node an append that begins at ``preferred`` is sent to first: a node that did not
-        settle one lately is left for the one that did (a node cut off from its cluster answers
-        only after its timeout, if it does)."""
-        node, until = self._detours.get(preferred, (preferred, 0.0))
-        return node if asyncio.get_running_loop().time() < until else preferred
-
-    def _after(self, home: int, sent_to: int) -> int:
-        """Where the retries of a batch sent to ``sent_to`` begin: the node that has since taken
-        one in ``home``'s place, else the next one."""
-        node = self._from(home)
-        return node if node != sent_to else sent_to + 1
-
-    async def _append_from(
-        self, node: int, body: bytes, t: Tries, deadline: float, home: int | None = None
-    ) -> Leader0Error | None:
+    async def _append_from(self, node: int, body: bytes, t: Tries, deadline: float) -> Leader0Error | None:
         """Sends an Append body (u8 copies | batch) from ``node`` on, round-robin, the same bytes,
-        until it settles or the deadline (``appendQueued``)."""
+        until it settles or the deadline (``appendQueued``); the node that stored it is the next
+        request's first."""
         n = len(self._addrs)
         loop = asyncio.get_running_loop()
-        # (``home``: the preferred node, where ``node`` is already the one after it)
-        passed = home is not None  # (the preferred node was tried, and did not settle it)
-        if home is None:
-            home = node % n
-            node = self._from(home)
         if t.at is not None:  # (a wait for it was given up: it has the rest of its time there, then goes on)
             node, since = t.at
             if loop.time() - since >= self.rpc_timeout:
@@ -360,11 +354,8 @@ class Mesh:
             except Leader0Error as e:
                 settled, out = self._settle(t, e)
             if settled:
-                if out is None and (passed or t.attempt > 1):
-                    if node % n == home:
-                        self._detours.pop(home, None)
-                    elif self._from(home) != node % n:  # (set once for its time, not renewed)
-                        self._detours[home] = (node % n, loop.time() + AWAY_FOR)
+                if out is None:
+                    self._answered(node % n)
                 return out
             if loop.time() >= deadline:
                 t.expired = True
@@ -382,11 +373,11 @@ class Mesh:
 
     async def _readers(self, stream: str, start: int) -> tuple[list[int], int, bool, bool]:
         """The stream's nodes as the first node that answers from ``start`` has them (``nodesOf``),
-        as this client's indexes, the one asked first first; how many the stream has (0: no
-        node said); whether they keep a dedup window; whether a node named one this client has. If
-        none did, every node from start."""
+        as this client's indexes (one it was not given learnt at the address the node names), the
+        one asked first first; how many the stream has (0: no node said); whether they keep a dedup
+        window; whether a node named one. If none did, every node from start."""
         try:
-            asked, d = await self._control(start, codec.ctl_stream("nodes", stream))
+            asked, d = await self._round(start, codec.ctl_stream("nodes", stream))
         except Closed:
             raise
         except Leader0Error:
@@ -403,14 +394,11 @@ class Mesh:
         if d.get("op") == "nodes" and isinstance(ns, list):
             total = len(ns)
             dedup = isinstance(d.get("dedup"), list)
+            leads = follows(d) is not None
             for m in ns:
-                a = m.get("addr") if isinstance(m, dict) else None
-                if not isinstance(a, str) or len(its) >= n:
-                    continue
-                for i, mine in enumerate(self._addrs):
-                    if (not a and i == asked) or (a and a == mine.text):
-                        its.append(i)
-                        break
+                i = self._follow.member(asked, m) if leads else self._node_at(asked, m)
+                if i is not None and i not in its:
+                    its.append(i)
         if not its:
             return [(start + i) % n for i in range(n)], total, False, False
         if start in its:
@@ -418,19 +406,37 @@ class Mesh:
             its[0], its[k] = its[k], its[0]
         return its, total, dedup, True
 
+    def _node_at(self, asked: int, m: Any) -> int | None:
+        """Where node ``m`` of node ``asked``'s answer is here: ``asked`` itself (no address), one
+        the client has at its address, or one learnt there (Rust's ``MeshClient::node_at``)."""
+        a = m.get("addr") if isinstance(m, dict) else None
+        if not isinstance(a, str):
+            return None
+        if not a:
+            return asked
+        at = next((k for k, x in enumerate(self._all) if x.text == a), None)
+        if at is None:
+            try:
+                self._all.append(split_addr(a))
+            except InvalidArgument:
+                return None
+            self._links.append(None)
+            self._locks.append(asyncio.Lock())
+            at = len(self._all) - 1
+        return at
+
     def _quorum(self, its: list[int], total: int) -> tuple[list[int], int, str]:
         """The nodes to ask for what every acknowledged batch is in, and how many must answer: of the
         stream's ``total`` nodes, all but one (0: no node said, and it is on as many as ``its``).
-        ``its`` first; the client's others too, if the stream
-        has more nodes than those (one this client was not given, or knows by another name): one that
-        does not hold the stream passes a read on, and gives no "nothing more" and no newest values.
-        Then an error says so too (the last)."""
+        ``its`` first (those the client was not given learnt where the nodes name them); then the
+        client's others that the nodes did not name, asked only for want of those (it may know one
+        by another name than the nodes have: one named where the client cannot reach it). If fewer
+        than ``total`` are named, an error says so too (the last)."""
         short = ""
         total = total or len(its)
         if len(its) < total:
-            short = f" (the stream has {total} nodes, and this client was given the addresses of {len(its)})"
-            its = its + [i for i in range(len(self._addrs)) if i not in its]
-        return its, need_of(total), short
+            short = f" (the stream has {total} nodes, and the nodes named {len(its)} that this client reaches)"
+        return its + [i for i in range(len(self._addrs)) if i not in its], need_of(total), short
 
     async def _newest(self, stream: str, writer: str) -> int:
         """The newest epoch of ``writer`` the stream's nodes that answer ``Control::Ends`` name:
@@ -438,7 +444,7 @@ class Mesh:
         answer, or answers what does not read, is passed over; 0 if none answers. It raises
         nothing but a cancellation."""
         try:
-            its, _, _, ok = await self._readers(stream, self.preferred(stream))
+            its, _, _, ok = await self._readers(stream, self._first())
         except Exception:
             return 0
         if not ok:
@@ -460,50 +466,37 @@ class Mesh:
         return max(await asyncio.gather(*(of(i) for i in its)))
 
     async def _position(self, stream: str, group: str) -> tuple[Cursor | None, int]:
-        """The group's position from enough of the client's nodes (``position``), and its
-        generation: None if none has one."""
+        """The group's position and its generation (``position``): None if it has none. One node's
+        answer, the first that answers from ``_first``: a node of a cell answers it once it has
+        applied all that the leader had committed when it was asked (a barrier), so it holds every
+        commit acknowledged before the request, whichever node took that commit."""
         req = codec.ctl_position(group, stream)
-        n, start = len(self._addrs), self.preferred(stream)
-        need, answered = need_of(n), 0
-        best: Cursor | None = None
-        gen = 0
-        bad: Leader0Error | None = None
-        last: Leader0Error | None = None
+        n, start = len(self._addrs), self._first()
+        last: Leader0Error = NotSent("leader0: no node")
         for k in range(n):
-            if answered >= need:
-                break
+            i = (start + k) % n
             try:
-                kind, b = await self._call((start + k) % n, codec.K_CONTROL, req)
+                kind, b = await self._call(i, codec.K_CONTROL, req)
                 d = codec.parse_json(b) if kind == codec.K_CONTROL_RESP else None
+                g = d.get("generation", 0) if isinstance(d, dict) else None
+                if not isinstance(d, dict) or d.get("op") != "cursor" or not codec.is_u64(g):
+                    raise ProtocolError(f"leader0: {self._all[i].text}: an unexpected answer to a position")
+                cur = d.get("cursor")
+                x = None if cur is None else Cursor.from_json(cur)
             except Closed:
                 raise
             except Leader0Error as e:
                 last = e
                 continue
-            if not isinstance(d, dict) or d.get("op") != "cursor":
-                continue
-            g = d.get("generation") or 0
-            if not codec.is_u64(g):
-                continue
-            answered += 1
-            if d.get("cursor") is None:
-                continue
-            try:
-                x = Cursor.from_json(d["cursor"])
-            except ProtocolError as e:
-                bad = e
-                continue
-            # (the join of two of a group's positions: the higher generation's whole; of one, per
-            # writer log the further, in its normal form: Go's ``newestPosition``)
-            gen, best = codec.join_positions(g, x, g, x) if best is None else codec.join_positions(gen, best, g, x)
-        if bad is not None:
-            raise bad
-        if answered == 0:
-            raise TransportError(f"leader0: no node answered for the position of {group} on {stream}: {last}")
-        return best, gen
+            assert isinstance(g, int)
+            self._answered(i)
+            return x, g
+        if isinstance(last, ProtocolError):
+            raise last
+        raise TransportError(f"leader0: no node answered for the position of {group} on {stream}: {last}")
 
-    async def _commit(self, node: int, stream: str, group: str, cursor: Cursor, gen: int) -> None:
-        _, d = await self._control(node, codec.ctl_commit(group, stream, cursor, gen))
+    async def _commit(self, stream: str, group: str, cursor: Cursor, gen: int) -> None:
+        _, d = await self._control(codec.ctl_commit(group, stream, cursor, gen))
         if d.get("op") != "committed":
             raise ProtocolError(f"leader0: unexpected {d.get('op')!r} answer to a commit")
 
@@ -512,16 +505,16 @@ class Mesh:
         from as many of the stream's nodes as meet every two that acknowledged a batch: one node
         behind, or that holds nothing of the stream yet, answers a start before events logged long
         before that time (crates/models/src/start_time.rs, rule ``quorum``)."""
-        its, total, _, _ = await self._readers(stream, self.preferred(stream))
+        its, total, _, _ = await self._readers(stream, self._first())
         if not total:  # (no node said where the stream is: the request's own error, if it failed)
-            await self._control(self.preferred(stream), codec.ctl_stream("nodes", stream))
+            await self._control(codec.ctl_stream("nodes", stream))
             raise TransportError(f"leader0: where a reader of {stream} starts: no node says where the stream is")
         # (of the stream's nodes, not of those of them this client was given; with none of the names
         # its own, any address may not be the stream's)
         need = need_of(max(total, len(its)))
         if len(its) < need:
             try:  # (the names only help: without them the error is this one still)
-                asked, said_of = await self._control(self.preferred(stream), codec.ctl_stream("nodes", stream))
+                asked, said_of = await self._control(codec.ctl_stream("nodes", stream))
                 said = (m.get("addr") if isinstance(m, dict) else None for m in said_of.get("nodes") or [])
                 names = ", ".join(str(a or self._addrs[asked].text) for a in said)
             except Leader0Error:
@@ -531,6 +524,7 @@ class Mesh:
                 f"addresses of {len(its)} of the stream's: spell them as the nodes name themselves: {names}"
             )
         req = codec.ctl_cursor_at(stream, time_ms)
+        its = self._quorum(its, total)[0]
         answers: list[tuple[Cursor, Cursor, Cursor]] = []
         last: Leader0Error = TransportError(f"leader0: no node answered where a start in {stream} is")
         for i in its:
@@ -556,7 +550,7 @@ class Mesh:
         raise ProtocolError(f"leader0: unexpected answer: {str(d)[:100]}")
 
     async def _floor_at(self, start: int, stream: str) -> int:
-        _, d = await self._control(start % len(self._addrs), codec.ctl_stream("floor", stream))
+        _, d = await self._round(start % len(self._addrs), codec.ctl_stream("floor", stream))
         return self._deleted_epoch(d)
 
     async def _owner(self, node: int, head: dict[str, Any], tail: bytes = b"") -> tuple[int, dict[str, Any], bytes]:

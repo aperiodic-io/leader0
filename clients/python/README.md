@@ -65,7 +65,7 @@ with sync.Client(nodes, "my-token") as c:
 | | |
 |---|---|
 | Appends | `append` (a batch of an identity you choose: stream, writer, epoch, first sequence), `append_many` (several, in one AppendMany frame per node, with an outcome for each), `producer` (numbers its log: `send`, `put`, `flush` without waiting, `sync`) |
-| Reads | `consumer` (from the beginning, the end, a time, or a group's position; caught up only when enough of the stream's nodes say so), `consumer_at`, `position`, `rewind`, `tail` (a live feed of one stream from a cursor), `follow` (a live feed of a set of streams, one part on each stream's preferred node, changed while it runs) |
+| Reads | `consumer` (from the beginning, the end, a time, or a group's position; caught up only when enough of the stream's nodes say so), `consumer_at`, `position`, `rewind`, `tail` (a live feed of one stream from a cursor), `follow` (a live feed of a set of streams on one node, changed while it runs) |
 | Streams | `latest` (a compacted stream's newest value of each key, merged from enough nodes), `streams`, `delete`, `deleted_below` |
 | Owned streams | `own`, `takeover`, `Owner.append` / `checkpoint` / `handoff` / `read` / `told` / `read_checkpoint` / `last_handoff` |
 | Codec | `leader0_client.codec`: batches, frames, cursors, control requests, xxh3, dedup keys |
@@ -80,7 +80,7 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
 |---|---|
 | `codec` (and `_xxh3`) | frames, batches, control JSON, owner frames, cursors, xxh3, dedup keys (R14, R16) |
 | `connection` | one socket to one node, requests matched to answers by id, a feed's frames queued |
-| `mesh` | routing (R17), a stream's nodes, the dial and its hello (R10), failover with backoff and the same bytes (R1 to R5), quorums (R11), an owner's request to the next node (R8) |
+| `mesh` | routing (R17: the node that answered last first), a stream's nodes, the dial and its hello (R10), failover with backoff and the same bytes (R1 to R5), quorums (R11), an owner's request to the next node (R8) |
 | `follow` | a producer's home, and its moves to the leader a node names (R21) |
 | `producer` | a writer log's numbering and window, outcomes oldest first (R9) |
 | `reader` | consumers, cursors (R11, R12), tails (R13), follows |
@@ -90,12 +90,18 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
 
 ## How it behaves
 
-- **Routing.** A stream's requests go first to its preferred node, `xxh3(stream) % nodes`, the
-  same choice every SDK makes. A failed append goes to the next node with the same bytes (the
-  node takes the retry as a duplicate), with backoff after each round, until `append_deadline`
-  (30 s). Reads ask the stream's nodes in the order a node lists them (`nodes`), starting with
-  the one read last. A producer sends to a home node among the stream's nodes and fails over
-  the same way.
+- **Routing.** Any node of a cell takes any request: every request (a control, a read, a tail or
+  a feed, a delete, a claim, a commit, an append) goes first to the node that answered the client
+  last, of every stream alike, and to the next of the nodes given only when that one fails; the
+  node that answered is the next request's first. A failed append goes to the next node with the
+  same bytes (the node takes the retry as a duplicate), with backoff after each round, until
+  `append_deadline` (30 s). A read that must hear from several nodes (a poll's "nothing more",
+  `latest`, a start at the end or a time) asks the stream's nodes as a node lists them (`nodes`),
+  those the client was not given learnt at the addresses they are named by, starting with the
+  one read last. A group's position (`position`, a consumer from its commit) is one node's answer:
+  a node of a cell answers it after a barrier with the leader, so it holds every commit
+  acknowledged before. A producer asks where its stream is once, at its first append, and sends
+  to its home, failing over the same way.
 - **Following a leader.** Where the nodes say which leader they follow (R21), a producer starts at
   the node that a node lists first. Its unanswered batches move, in their order and with the same
   bytes, to the leader another node names once their own has been silent for about 75 ms, follows
@@ -129,8 +135,8 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
   `NotSent`. A request a node took and did not answer may have been applied, and an append
   raises `OutcomeUnknown` once its deadline passes. A refusal that follows an attempt whose
   outcome was unknown is also `OutcomeUnknown`, its `refused` naming the refusal's reason.
-- **Delete.** A delete is sent to one node at most: the first, starting at the stream's
-  preferred node, that takes the dial. Applied twice, a delete would also delete a writer that
+- **Delete.** A delete is sent to one node at most: the first, starting at the node that
+  answered the client last, that takes the dial. Applied twice, a delete would also delete a writer that
   started in between. If the node does not answer, another node is asked for the stream's floor.
   If the floor has risen, the delete took effect. Otherwise the call raises `OutcomeUnknown`, and
   `deleted_below` tells you later. If no node could be dialled, it raises `NotSent`.
