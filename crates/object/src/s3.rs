@@ -6,7 +6,7 @@
 //! The credentials are the static ones of the options or the environment. Not yet the store
 //! `open` gives: that is still the library's.
 
-use crate::http::{Client, Endpoint, Fail, Response, proxy_for, system_tls};
+use crate::http::{Client, Endpoint, Fail, Framing, Response, proxy_for, system_tls};
 use crate::path::Path;
 use crate::sigv4::{self, uri_encode};
 use crate::time::Time;
@@ -124,6 +124,9 @@ struct Refused {
     status: Option<u16>,
     code: String,
     what: String,
+    /// A write an attempt before may have done: one answered busy, whose object is read back
+    /// before another's is said to be there (`put_now`).
+    busy: bool,
 }
 
 struct Inner {
@@ -470,6 +473,8 @@ impl S3 {
     async fn call(&self, ask: &Ask, attempts: &mut Attempts) -> Result<Response, Refused> {
         // whether an attempt before this one may have been done
         let mut maybe = false;
+        // whether an attempt before this one was answered busy (S3Put's `read_back`)
+        let mut busy = false;
         loop {
             let (mut status, mut code, mut message) = (None, String::new(), String::new());
             let failed;
@@ -495,6 +500,7 @@ impl S3 {
             let unsure = !matches!(end, End::Unsent { .. }) && !nothing_done(end);
             if sent_again(ask.conditional, end) && attempts.again().await {
                 maybe |= unsure;
+                busy |= matches!(end, End::Status(429, _) | End::Status(503, "SlowDown"));
                 continue;
             }
             let method = ask.method;
@@ -509,7 +515,12 @@ impl S3 {
             if ask.writes() && (maybe || failed.is_none() && unsure) {
                 what.push_str(" (the outcome is not known)");
             }
-            return Err(Refused { status, code, what });
+            return Err(Refused {
+                status,
+                code,
+                what,
+                busy,
+            });
         }
     }
 
@@ -541,7 +552,7 @@ impl S3 {
         }
         ask.conditional = mode != PutMode::Overwrite;
         ask.payload = sigv4::sha256_hex(&bytes);
-        ask.body = bytes;
+        ask.body = bytes.clone();
         match self.call(&ask, &mut self.attempts()).await {
             Ok(r) => {
                 let e_tag = r.head.header("etag").filter(|t| !t.is_empty());
@@ -554,21 +565,47 @@ impl S3 {
                     e_tag: Some(e_tag.to_string()),
                     version: r.head.header("x-amz-version-id").map(str::to_string),
                 };
-                // (the status says stored: what is left of the answer only frees the connection)
-                let _ = r.body(ERROR).await;
+                // (the status says stored: what is left of the answer only frees the connection,
+                // and is waited for only where there is none; else the connection goes)
+                if r.head.framing(false) == Some(Framing::Length(0)) {
+                    let _ = r.body(ERROR).await;
+                }
                 Ok(done)
             }
-            Err(e) => Err(match (e.status, e.code.as_str(), mode) {
-                (Some(304 | 412), _, PutMode::Create) => Error::AlreadyExists {
-                    path: path.to_string(),
-                    source: e.what.into(),
-                },
-                (Some(404), "NoSuchKey", PutMode::Update(_)) => Error::Precondition {
-                    path: path.to_string(),
-                    source: e.what.into(),
-                },
-                _ => Self::error(path, e),
-            }),
+            Err(e)
+                if e.busy && matches!(e.status, Some(304 | 412)) && mode != PutMode::Overwrite =>
+            {
+                match self.ours(path, &bytes).await {
+                    Some(done) => Ok(done),
+                    None => Err(Self::refused_put(path, e, mode)),
+                }
+            }
+            Err(e) => Err(Self::refused_put(path, e, mode)),
+        }
+    }
+
+    /// After a busy answer, a conditional PUT's object read back: if it holds our bytes, it is
+    /// our write, stored (S3Put's `read_back`).
+    async fn ours(&self, path: &Path, mine: &Bytes) -> Option<PutResult> {
+        let got = self.get(path).await.ok()?;
+        let (e_tag, version) = (got.meta.e_tag.clone(), got.meta.version.clone());
+        if got.meta.size != mine.len() as u64 {
+            return None;
+        }
+        (got.bytes().await.ok()? == *mine).then_some(PutResult { e_tag, version })
+    }
+
+    fn refused_put(path: &Path, e: Refused, mode: PutMode) -> Error {
+        match (e.status, e.code.as_str(), mode) {
+            (Some(304 | 412), _, PutMode::Create) => Error::AlreadyExists {
+                path: path.to_string(),
+                source: e.what.into(),
+            },
+            (Some(404), "NoSuchKey", PutMode::Update(_)) => Error::Precondition {
+                path: path.to_string(),
+                source: e.what.into(),
+            },
+            _ => Self::error(path, e),
         }
     }
 
@@ -851,7 +888,8 @@ fn parse_list(body: &[u8]) -> Option<Listed> {
                 Err(_) => bad = true,
             },
             ("/IsTruncated", Some(v)) => cut = v.parse::<bool>().ok(),
-            ("/NextContinuationToken", Some(v)) => next = Some(v),
+            // (an empty one names no page: the last page's, where the list was not cut)
+            ("/NextContinuationToken", Some(v)) => next = Some(v).filter(|v| !v.is_empty()),
             _ => {}
         }
     })?;
