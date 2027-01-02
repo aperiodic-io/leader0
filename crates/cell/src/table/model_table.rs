@@ -2283,3 +2283,71 @@ proptest! {
         }
     }
 }
+
+/// Why: a tiered stream whose batches have all left the disk is read from the archive still: a list of
+/// the streams names it, and a reader group's position on it lasts as long as the archive keeps what is
+/// before it (`Limits::remote`), not the disk's age. One that is not tiered goes by the disk's.
+#[test]
+fn a_tiered_stream_the_archive_holds_is_listed_and_its_positions_last_as_long() {
+    for tier in [true, false] {
+        let mut t = Table::new(1);
+        let idx = std::cell::Cell::new(0);
+        let put = |t: &mut Table, ms: u64, kind: Kind, body: &[&[u8]], opens: bool| {
+            idx.set(idx.get() + 1);
+            let mut b = ms.to_le_bytes().to_vec();
+            op::put_opening(&mut b, kind, (false, opens), 0, idx.get(), body);
+            crate::seg::apply(t, idx.get(), &b.into(), &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+        };
+        let a = batch("x/s", "w", 1, 0, 1, 0);
+        put(&mut t, 1000, Kind::Append, &[&a], tier);
+        let p = ("g", "x/s", 1000u64, vec![("w".to_string(), 1u64, 1u64)]);
+        let p = serde_json::to_vec(&p).unwrap();
+        put(&mut t, 1100, Kind::Commit, &[&p], false);
+        let key = ("g".to_string(), "x/s".to_string());
+        assert!(t.position(&key).is_some(), "a position");
+        let c = Chunk {
+            writer: "w".into(),
+            epoch: 1,
+            from: 0,
+            to: 1,
+            ms: 1000,
+            pack: "p".into(),
+            off: 0,
+            len: 1,
+        };
+        let json = serde_json::to_vec(&vec![(Box::<str>::from("x/s"), c)]).unwrap();
+        let last = idx.get();
+        put(
+            &mut t,
+            1200,
+            Kind::Indexed,
+            &[&1u64.to_le_bytes(), &last.to_le_bytes(), &json],
+            false,
+        );
+        // (the disk's age takes it, and the archive's floor is before it, then past it)
+        for (remote, kept) in [(500, tier), (5000, false)] {
+            let limits = Limits {
+                most: [(
+                    "x/*".to_string(),
+                    Some(Keep {
+                        most: 1 << 20,
+                        from_ms: 5000,
+                    }),
+                )]
+                .into(),
+                remote: [("x/*".to_string(), remote)].into(),
+                ..Limits::default()
+            };
+            let body = serde_json::to_vec(&(idx.get() + 1, limits)).unwrap();
+            put(&mut t, 9000, Kind::Drop, &[&body], false);
+            let s = t.get("x/s").unwrap();
+            assert_eq!(t.holds(s), kept, "tier {tier}, floor {remote}");
+            let key = ("g".to_string(), "x/s".to_string());
+            assert_eq!(
+                t.position(&key).is_some(),
+                kept,
+                "tier {tier}, floor {remote}"
+            );
+        }
+    }
+}

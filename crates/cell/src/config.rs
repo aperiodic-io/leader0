@@ -112,6 +112,12 @@ pub struct CellClass {
     /// Each event is stored as what it adds to those before it: the class is kept whole, till it is deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extents: Option<bool>,
+    /// Kept in the archive past its age on the disk, and read from there (docs/SIMPLIFICATION.md, T).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<bool>,
+    /// How long the archive keeps a tiered class's batches: none, for good.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_retention_ms: Option<u64>,
 }
 
 /// Dropped for good (docs/SIMPLIFICATION.md, "One engine"), and what holds instead.
@@ -580,6 +586,7 @@ mod props {
             rpc in 1u64..1 << 20,
             copies in 1u8..=3,
             class in proptest::option::of((1u64..1 << 30, any::<bool>(), any::<bool>())),
+            tier in proptest::option::of(proptest::option::of(1u64..1 << 40)),
         ) {
             let mut more = json!({
                 "segment_size": segment, "retention_bytes": bytes, "dedup_window_ms": dedup,
@@ -587,6 +594,9 @@ mod props {
             });
             if let Some((ms, export, owned)) = class {
                 more["streams"] = json!({ "a/*": { "retention_ms": ms, "export": export, "owned": owned } });
+            }
+            if let Some(remote) = tier {
+                more["streams"]["t/*"] = json!({ "tier": true, "remote_retention_ms": remote });
             }
             let b = with(more);
             let (got, _) = read(&b).unwrap();

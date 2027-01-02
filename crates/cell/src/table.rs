@@ -855,7 +855,9 @@ impl Table {
         let sees = self.sees(s);
         // (what waits at a gap has no age till it shows: rule `by_shown`)
         let any = |l: &Log| !l.held.is_empty() || sees.has(l.newest);
-        s.logs.iter().any(any) || s.logs.is_empty() && s.own.is_some()
+        // (and a tiered one whose batches the archive has: `CellTier`)
+        let archived = s.tier && self.index.get(&s.name).is_some_and(|c| !c.is_empty());
+        s.logs.iter().any(any) || s.logs.is_empty() && s.own.is_some() || archived
     }
 
     /// The time that entry `idx` counts as of, of which `ms` was said then.
@@ -868,9 +870,16 @@ impl Table {
     fn expired(&self, (_, stream): &(String, String), p: &At) -> bool {
         let ms = self.counted(p.1, p.2);
         // (nor is one held that no commit can move any more: a deleted tenant's would stay for good)
+        // (a tiered stream's goes by what the archive keeps, not the disk's age: `Limits::remote`)
+        let remote = (self.get(stream).filter(|s| s.tier))
+            .map(|_| self.left.limits.last().map_or(0, |l| l.1.remote_of(stream)));
+        let aged = match remote {
+            Some(floor) => ms < floor,
+            None => p.1 <= self.left.limited_to() && ms < self.left.age_floor(stream),
+        };
         self.edition.gone(stream)
             || ms < past(self.edition.floor(stream), p.1, self.left.aged_to())
-            || p.1 <= self.left.limited_to() && ms < self.left.age_floor(stream)
+            || aged
     }
 
     pub fn position(&self, key: &(String, String)) -> Option<&At> {
