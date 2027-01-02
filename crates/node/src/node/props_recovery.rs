@@ -87,13 +87,7 @@ fn a_start_logs_each_phase_of_its_recovery_and_how_many_steps_it_took() {
     // without a checkpoint: the whole log's index
     std::fs::remove_file(d.path().join("streams.redb")).unwrap();
     let rec = Arc::<Recovery>::default();
-    let (node, said) = logged(|| {
-        rt.block_on(Node::open_with(
-            c.clone(),
-            rec.clone(),
-            false,
-        ))
-    });
+    let (node, said) = logged(|| rt.block_on(Node::open_with(c.clone(), rec.clone(), false)));
     let node = node.unwrap();
     let unit = |phase: &str, steps: u64, unit: &str| (phase.to_string(), steps, unit.to_string());
     assert_eq!(
@@ -147,13 +141,7 @@ fn a_start_logs_each_phase_of_its_recovery_and_how_many_steps_it_took() {
     });
     drop(node);
     let rec = Arc::<Recovery>::default();
-    let (node, said) = logged(|| {
-        rt.block_on(Node::open_with(
-            short,
-            rec.clone(),
-            false,
-        ))
-    });
+    let (node, said) = logged(|| rt.block_on(Node::open_with(short, rec.clone(), false)));
     assert_eq!(node.unwrap().store.totals().0, 80);
     let (far, total) = (
         rec.steps.done.load(Ordering::Relaxed),
