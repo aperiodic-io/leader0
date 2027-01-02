@@ -3,9 +3,9 @@
 //! `S3Put` of `crates/models`). An answer that is not the one a request asks for is an error,
 //! and a write's says when its outcome is not known.
 //!
-//! The credentials are the static ones of the options or the environment. Not yet the store
-//! `open` gives: that is still the library's.
+//! The credentials are static, of a web identity, a container or the instance (`creds`).
 
+use crate::creds::{self, Credentials};
 use crate::http::{Client, Endpoint, Fail, Framing, Response, proxy_for, system_tls};
 use crate::path::Path;
 use crate::sigv4::{self, uri_encode};
@@ -136,9 +136,7 @@ struct Inner {
     /// What a key's path follows: the endpoint's base and, path-style, the bucket.
     base: String,
     region: String,
-    key_id: String,
-    secret: String,
-    token: Option<String>,
+    creds: Credentials,
 }
 
 #[derive(Clone)]
@@ -176,6 +174,16 @@ fn setting(name: &str) -> Option<&'static str> {
         "aws_endpoint_url_s3" => "s3_endpoint",
         "aws_allow_http" | "allow_http" => "allow_http",
         "aws_virtual_hosted_style_request" | "virtual_hosted_style_request" => "virtual_hosted",
+        // (where keys come from when there are no static ones: `creds`)
+        "aws_web_identity_token_file" | "web_identity_token_file" => "web_identity_token_file",
+        "aws_role_arn" | "role_arn" => "role_arn",
+        "aws_role_session_name" | "role_session_name" => "role_session_name",
+        "aws_endpoint_url_sts" | "endpoint_url_sts" => "sts_endpoint",
+        "aws_container_credentials_full_uri" => "container_full_uri",
+        "aws_container_credentials_relative_uri" => "container_relative_uri",
+        "aws_container_authorization_token_file" => "container_token_file",
+        "aws_metadata_endpoint" | "metadata_endpoint" => "metadata_endpoint",
+        "aws_imdsv1_fallback" | "imdsv1_fallback" => "imdsv1_fallback",
         // (what this store does anyway, or never does)
         "aws_conditional_put" | "conditional_put" => "conditional_put",
         "aws_http1_only" | "http1_only" => "http1_only",
@@ -213,19 +221,6 @@ const NOT_TAKEN: [&str; 20] = [
     "user_agent",
 ];
 
-/// The `AWS_*` variables that say where credentials come from: the library took static keys
-/// before any of them, so they matter only where there are none.
-const SOURCES: [&str; 8] = [
-    "container_authorization_token_file",
-    "container_credentials_full_uri",
-    "container_credentials_relative_uri",
-    "endpoint_url_sts",
-    "imdsv1_fallback",
-    "metadata_endpoint",
-    "role_arn",
-    "web_identity_token_file",
-];
-
 fn truth(name: &str, v: Option<&String>) -> Result<bool> {
     match v.map(|v| v.to_ascii_lowercase()).as_deref() {
         None | Some("false" | "0" | "no" | "off" | "n") => Ok(false),
@@ -235,7 +230,7 @@ fn truth(name: &str, v: Option<&String>) -> Result<bool> {
 }
 
 /// `http[s]://host[:port][/base]`: whether TLS, the host (no brackets), the port and the base.
-fn endpoint(url: &str) -> Option<(bool, &str, u16, &str)> {
+pub(crate) fn endpoint(url: &str) -> Option<(bool, &str, u16, &str)> {
     let (https, rest) = match url.split_once("://")? {
         ("https", rest) => (true, rest),
         ("http", rest) => (false, rest),
@@ -320,7 +315,6 @@ impl S3 {
         proxy: &dyn Fn(&str) -> Option<String>,
     ) -> Result<S3> {
         let mut set = BTreeMap::new();
-        let mut sources = None;
         for (name, value) in env {
             let lower = name.to_ascii_lowercase();
             let aws = lower.strip_prefix("aws_").unwrap_or_default();
@@ -330,9 +324,15 @@ impl S3 {
                 set.insert(s, value);
             } else if NOT_TAKEN.contains(&aws) && !off {
                 return Err(refuse(format!("{name}: a setting that is not taken")));
-            } else if SOURCES.contains(&aws) {
-                sources.get_or_insert(name);
             }
+        }
+        // (a container's endpoint of the options is the last word: the environment's, of either
+        // kind, goes)
+        let container = ["container_full_uri", "container_relative_uri"];
+        let named =
+            |n: &String| setting(&n.to_ascii_lowercase()).is_some_and(|s| container.contains(&s));
+        if options.keys().any(named) {
+            container.iter().for_each(|s| drop(set.remove(s)));
         }
         for (name, value) in options {
             let lower = name.to_ascii_lowercase();
@@ -384,18 +384,12 @@ impl S3 {
         ] {
             truth(option, set.get(name))?;
         }
-        if !(set.contains_key("key_id") || set.contains_key("secret"))
-            && let Some(name) = sources
-        {
-            return Err(refuse(format!("{name}: credentials that are not taken")));
-        }
-        let need = |name: &str, option: &str| {
-            (set.get(name).cloned()).ok_or_else(|| refuse(format!("no {option}")))
-        };
-        let (key_id, secret) = (
-            need("key_id", "aws_access_key_id")?,
-            need("secret", "aws_secret_access_key")?,
-        );
+        let creds = Credentials::of(&creds::Settings {
+            get: &|name| set.get(name).cloned(),
+            region: &region,
+            env: proxy,
+        })
+        .map_err(refuse)?;
         let client = Client::new(Endpoint {
             host: host.to_string(),
             port,
@@ -411,9 +405,7 @@ impl S3 {
             client,
             base,
             region,
-            key_id,
-            secret,
-            token: set.get("token").cloned(),
+            creds,
         };
         Ok(S3 {
             inner: Arc::new(inner),
@@ -442,6 +434,8 @@ impl S3 {
     /// One attempt, signed now.
     async fn send(&self, ask: &Ask) -> Result<Response, Fail> {
         let i = &*self.inner;
+        // (nothing is sent without keys; a source may answer the next attempt)
+        let keys = (i.creds.keys().await).map_err(|why| Fail::Unsent { why, again: true })?;
         #[allow(clippy::disallowed_methods)] // the signature says when it was made
         let date = Time::of(SystemTime::now()).sigv4();
         let host = i.client.authority();
@@ -449,7 +443,7 @@ impl S3 {
             ("x-amz-content-sha256", &ask.payload),
             ("x-amz-date", &date),
         ];
-        if let Some(t) = &i.token {
+        if let Some(t) = &keys.token {
             headers.push(("x-amz-security-token", t));
         }
         headers.extend(ask.headers.iter().map(|(n, v)| (*n, v.as_str())));
@@ -462,7 +456,8 @@ impl S3 {
             headers: &signed_headers,
             payload_sha256: &ask.payload,
         };
-        let auth = sigv4::authorization(&signed, &date, &i.region, "s3", &i.key_id, &i.secret);
+        let auth =
+            sigv4::authorization(&signed, &date, &i.region, "s3", &keys.key_id, &keys.secret);
         headers.push(("authorization", &auth));
         let question = if ask.query.is_empty() { "" } else { "?" };
         let target = format!("{}{question}{}", ask.path, ask.query);
@@ -575,9 +570,13 @@ impl S3 {
             Err(e)
                 if e.busy && matches!(e.status, Some(304 | 412)) && mode != PutMode::Overwrite =>
             {
+                // (model S3Put's `read_back`, and `unsure` where the read fails)
                 match self.ours(path, &bytes).await {
-                    Some(done) => Ok(done),
-                    None => Err(Self::refused_put(path, e, mode)),
+                    Ok(Some(done)) => Ok(done),
+                    Ok(None) => Err(Self::refused_put(path, e, mode)),
+                    Err(read) => Err(refuse(format!(
+                        "{path}: a PUT answered busy, then taken, and not read back (the outcome is not known): {read}"
+                    ))),
                 }
             }
             Err(e) => Err(Self::refused_put(path, e, mode)),
@@ -586,13 +585,15 @@ impl S3 {
 
     /// After a busy answer, a conditional PUT's object read back: if it holds our bytes, it is
     /// our write, stored (S3Put's `read_back`).
-    async fn ours(&self, path: &Path, mine: &Bytes) -> Option<PutResult> {
-        let got = self.get(path).await.ok()?;
+    /// Whether the object at `path` holds `mine`: `None` if it holds other bytes, an error if
+    /// it could not be read (or is gone: whose it was is not known).
+    async fn ours(&self, path: &Path, mine: &Bytes) -> Result<Option<PutResult>> {
+        let got = self.get(path).await?;
         let (e_tag, version) = (got.meta.e_tag.clone(), got.meta.version.clone());
         if got.meta.size != mine.len() as u64 {
-            return None;
+            return Ok(None);
         }
-        (got.bytes().await.ok()? == *mine).then_some(PutResult { e_tag, version })
+        Ok((got.bytes().await? == *mine).then_some(PutResult { e_tag, version }))
     }
 
     fn refused_put(path: &Path, e: Refused, mode: PutMode) -> Error {

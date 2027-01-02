@@ -5,13 +5,13 @@ use super::*;
 use std::io::BufRead;
 use std::sync::atomic::AtomicUsize;
 
-pub(crate) const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+pub const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 /// The spans the exporter sent: their ids, and the trace of the one of no conversation.
 #[derive(Debug, Default)]
 pub struct Exported {
-    pub(crate) spans: Vec<String>,
-    pub(crate) trace: String,
+    pub spans: Vec<String>,
+    pub trace: String,
     /// What a tenant appended through the gateway's HTTP door (features/traces-export.feature).
     pub(crate) events: Vec<String>,
     /// Answers the network lost on the way back.

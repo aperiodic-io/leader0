@@ -507,7 +507,7 @@ parallel.
 | **N2** | `spec/README.md`'s sections on the 16 models already deleted (`mesh_a`, `mesh_b`, `voters`, `control`, `lists`, …; the file says nothing runs them), the 157 citations of deleted model paths across the tree (`frames.rs::poll` cites `mesh_b.rs` and `lists.rs`), and `docs/ARCHITECTURE.md`'s sections on `crates/cluster`, already gone (the control plane 253, placement 121, list changes 333, groups 65, replacing a node 73, options 59) | 1,584 + 904 docs | none | 1–2 | — |
 | **N3** | `bench/agentflow`: nothing builds it, and it carries a PostgreSQL backend | 2,518 Rust (1,915 / 603 / 0) + a 1,576-line lock file | none | 1 | owner |
 | **N4** | The 11 scenarios that run in no job (9.1, E5): delete `community-node.feature` (108 lines) with the Community build it tests, and port or delete the 4 memory scenarios now, rather than leave them for E7 | ~170 | none | 1 | — |
-| **N5** | The unwired `object/http.rs` (only a fuzz target calls it), its fuzz target and `rustls-native-certs` | 805 / 1,027 / 0 | none | 1 | owner (#199, #280) |
+| ~~**N5**~~ | Dropped: `object/http.rs` is the client of the S3 store of our own (brief 3: #280, then its keys and the switch of `leader0_object::open`), its fuzz target with it, and `rustls-native-certs` reads the system's roots as reqwest did | — | — | 0 | — |
 | **N6** | Jepsen's `membership` nemesis and `--durability cache`, which the node always refuses; `gate.py`'s 9 probes for merge bases that no longer exist | ~150 + ~30 | none | 1 | — |
 | **N7** | One way to run the Kafka listener: the gateway's `listen_kafka` door. The standalone `leader0-kafka` binary (`main.rs` 44), its 14-field config (11 fields repeat the gateway's) and `admit::Operator` (135) go; `kafka-listener.feature`'s 20 scenarios run on the door | ~300 (estimate; the config's share) | none | 1–2 | owner (it is documented) |
 | **N8** (done) | `leader0-wire-agents` folds into `leader0-wire` (the cell links both; its `fork.rs` is a re-export; `coverage-gate.sh` gates it under `leader0-node-agents`, which E7 deletes); `wire/src/codec.rs`, the agents' trace codec, goes with it | ~50; one crate fewer | none | 1 | — |
@@ -538,7 +538,7 @@ the scripts' self-tests (30–45% of the large gate scripts: they test the gates
 - **N1, N2, N3, N6:** nothing a client or an operator sees. No scenario loses a step it uses.
 - **N4:** the Community build's refusals lose their scenarios with that build (E6, E7). The memory
   bounds the cell fails are recorded in E5's entry already; a scenario comes back with each bound.
-- **N5:** nothing runs `object/http.rs`; an S3 client of our own comes back, if ever, with #280.
+- **N5:** dropped: `object/http.rs` carries every S3 request of the nodes since brief 3's switch.
 - **N7:** an operator who ran `leader0-kafka` alone runs the gateway with a `listen_kafka` door.
   The listener's scenarios and `model_door` stay.
 - **N9, N11:** a client keeps its API and sees fewer connections. Batch identity and same-bytes
@@ -568,7 +568,7 @@ TypeScript, 284), and dropping the LZ4 batch format (~400).
 ### 9.5 Order
 
 1. **Now, each one PR, in parallel:** N1, N2, N4, N6, N8, the first half of S3 (9.1), and N12's
-   first PR: about 5,400 lines. With the owner's answer, N3, N5 and N7: about 4,650 more.
+   first PR: about 5,400 lines. With the owner's answer, N3 and N7: about 2,800 more (N5 is dropped).
 2. **With E4:** N9 and N10; then N11, Rust first, the other three SDKs in parallel.
 3. **Before E7:** N12 done; `cell_feed` (N13) modelled (**done**).
 4. **With E7:** N13, the second half of S3, and the list in 9.6.
