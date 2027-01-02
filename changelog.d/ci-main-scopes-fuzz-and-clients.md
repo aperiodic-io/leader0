@@ -1,0 +1,1 @@
+- ci: a push to main runs `fuzz` and the SDKs' jobs for what changed since the last green run of `ci.yml` on main, not for every push (`scripts/ci-paths.py since`); everything where that run is unknown, and for a dispatch.
