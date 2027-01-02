@@ -74,9 +74,8 @@ impl Compactor {
         } else {
             let table = self.x.read_log_table(&prefix).await?;
             if table.next == 0 {
-                // (a cluster's nodes write a table a scope, each under the url: it is named whole)
                 tracing::warn!(
-                    "no table at {prefix}: no node made it yet, or it is under this url"
+                    "no table at {prefix}: no node made it yet"
                 );
                 return Ok(());
             }
@@ -119,14 +118,15 @@ impl Compactor {
     }
 }
 
-/// The compactor of the tables a url holds: the url's own, or, where the nodes keep a table a scope
-/// (`<url>/<scope>`, `Exporter::prefix_of`), each scope's, found at every pass (a scope's first
-/// commit may come while it runs). One `Compactor` a table.
+/// The compactor of the tables a url holds: the url's own, and, where the nodes keep a table a
+/// scope (`<url>/<scope>`, `Exporter::prefix_of`), each scope's, found at every pass (a scope's
+/// first commit may come while it runs). A scope is a tenant's id or `_`: no other directory is one.
+/// One `Compactor` a table; one table that does not read stops no other's.
 pub struct Compactors {
     cfg: ExportConfig,
-    /// The url's own, opened at the start (its config is refused there); None: the url is no table's.
+    /// The url's own table's.
     base: Compactor,
-    /// Each scope's, by its name.
+    /// Each scope's, by its name, once its table was found.
     scopes: std::collections::BTreeMap<String, Compactor>,
 }
 
@@ -145,53 +145,66 @@ impl Compactors {
         self.base.interval()
     }
 
-    /// The names under the url that hold a Delta table of their own.
-    async fn found(&self) -> Result<Vec<String>> {
+    /// The scopes' names under the url that no `Compactor` is of yet.
+    async fn unknown(&self) -> Result<Vec<String>> {
         let at = self.base.x.prefix.clone();
         let store = self.base.x.store().clone();
         let listed = self
             .base
             .x
             .call("LIST", store.list_with_delimiter(Some(&at)))
-            .await;
-        let mut found = vec![];
-        for p in listed?.common_prefixes {
-            let Some(name) = p.filename().map(str::to_string) else {
-                continue;
-            };
-            // (a partition's directory, or the log, is none)
-            if name.starts_with('_') && name != "_" || name.contains('=') {
-                continue;
-            }
-            if self.base.x.read_log_table(&p).await?.next > 0 {
-                found.push(name);
-            }
-        }
-        Ok(found)
+            .await?;
+        let names = listed.common_prefixes.iter().filter_map(|p| p.filename());
+        let names = names.filter(|n| *n == "_" || leader0_wire::keys::is_id(n));
+        Ok(names
+            .filter(|n| !self.scopes.contains_key(*n))
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// A `Compactor` of scope `name`'s table, if it holds one.
+    async fn of(&self, name: &str) -> Result<Option<Compactor>> {
+        let url = format!("{}/{name}", self.cfg.url.trim_end_matches('/'));
+        let c = Compactor::open(&ExportConfig {
+            url,
+            ..self.cfg.clone()
+        })?;
+        let table = c.x.read_log_table(&c.st.prefix).await?;
+        Ok((table.next > 0).then_some(c))
     }
 
     /// A pass of each table: the url's own if it is one, and each scope's. The first that fails is
     /// the pass's error, once the others are done.
     pub async fn pass(&mut self, now: u64) -> Result<()> {
-        let mut failed = Ok(());
-        for name in self.found().await? {
-            if !self.scopes.contains_key(&name) {
-                let url = format!("{}/{name}", self.cfg.url.trim_end_matches('/'));
-                let cfg = ExportConfig {
-                    url,
-                    ..self.cfg.clone()
-                };
-                self.scopes.insert(name, Compactor::open(&cfg)?);
+        let mut first = None;
+        let names = keep(&mut first, self.unknown().await).unwrap_or_default();
+        for name in names {
+            let found = self
+                .of(&name)
+                .await
+                .with_context(|| format!("table {name}"));
+            if let Some(Some(c)) = keep(&mut first, found) {
+                self.scopes.insert(name, c);
             }
         }
-        // (the url's own, when it is no scope's parent: the one table of a node alone)
-        if self.scopes.is_empty() {
-            return self.base.pass(now).await;
+        // (a url that is a table is merged as it was, whatever is under it; one that holds none
+        // and no scope says so, as `Compactor::pass` does)
+        let own = self.base.st.table.is_some()
+            || (self.base.x.read_log_table(&self.base.st.prefix).await).is_ok_and(|t| t.next > 0);
+        if own || self.scopes.is_empty() {
+            keep(&mut first, self.base.pass(now).await);
         }
         for (name, c) in &mut self.scopes {
-            let r = c.pass(now).await.with_context(|| format!("table {name}"));
-            failed = failed.and(r);
+            keep(
+                &mut first,
+                c.pass(now).await.with_context(|| format!("table {name}")),
+            );
         }
-        failed
+        first.map_or(Ok(()), Err)
     }
+}
+
+/// `r`'s value; its error, if `first` has none yet, is kept to be the pass's.
+fn keep<T>(first: &mut Option<anyhow::Error>, r: Result<T>) -> Option<T> {
+    r.map_err(|e| _ = first.get_or_insert(e)).ok()
 }

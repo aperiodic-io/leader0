@@ -548,6 +548,107 @@ fn a_compactor_given_the_url_of_one_table_merges_it() {
     rt.block_on(c.pass(leader0_wire::cursor::now_ms())).unwrap();
 }
 
+/// Why: one scope's table that does not read is that table's, not every scope's: the others are
+/// merged, and the pass says which failed.
+#[test]
+fn a_compactor_goes_on_past_a_scope_whose_table_does_not_read() {
+    use leader0_export::export::compactor::Compactors;
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |scope: &str, files: usize| -> ExportConfig {
+        let url = format!("file://{}/{scope}", out.path().display());
+        let x = serde_json::json!({
+            "url": url, "interval_ms": 20, "max_delay_ms": 0, "compact_grace_ms": 0,
+            "compact_files": files,
+        });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        c.control = true;
+        c.export = Some(at("", 0));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("raw.*".into(), of.clone()), ("acme/*".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    assert_eq!(name_it(&mut to, "scope:acme"), None);
+    for seq in 0..4u64 {
+        for s in ["raw.t", "acme/s"] {
+            let b = Batch::encode(&log(s, "w", 1), seq, &[(0, &b"a"[..])]).unwrap();
+            assert_eq!(to.store(2, &b), AckStatus::Ok);
+        }
+        until("its rows in the tables", || {
+            ["_", "acme"]
+                .iter()
+                .all(|scope| table(&rt, &at(scope, 0)).len() as u64 > seq)
+        });
+    }
+    // (acme's log is damaged where the compactor reads it)
+    let log = out.path().join("acme/_delta_log");
+    let newest = std::fs::read_dir(&log)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .max()
+        .unwrap();
+    std::fs::write(&newest, b"{not json").unwrap();
+    let mut c = Compactors::open(&at("", 2)).unwrap();
+    let said = rt
+        .block_on(c.pass(leader0_wire::cursor::now_ms()))
+        .unwrap_err();
+    assert!(format!("{said:#}").contains("acme"), "{said:#}");
+    assert_eq!(files(&rt, &at("_", 0)), Some(1));
+}
+
+/// Why: a directory under the url that holds a Delta log and is no scope's (a copy, a backup) does
+/// not take the place of the url's own table, which is merged all the same.
+#[test]
+fn a_compactor_merges_the_url_s_own_table_beside_a_directory_that_is_no_scope() {
+    use leader0_export::export::compactor::Compactors;
+    crate::edition::model::of_the_tests();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let at = |files: usize| -> ExportConfig {
+        let url = format!("file://{}", out.path().display());
+        let x = serde_json::json!({
+            "url": url, "interval_ms": 20, "max_delay_ms": 0, "compact_grace_ms": 0,
+            "compact_files": files,
+        });
+        serde_json::from_value(x).unwrap()
+    };
+    let cell = Cell::new(3, |c| {
+        c.export = Some(at(0));
+        let of = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        c.streams = [("raw.*".into(), of)].into();
+    });
+    let mut to = cell.to(leader(&cell, &[0, 1, 2]));
+    for seq in 0..4u64 {
+        let b = Batch::encode(&log("raw.t", "w", 1), seq, &[(0, &b"a"[..])]).unwrap();
+        assert_eq!(to.store(2, &b), AckStatus::Ok);
+        until("its row in the table", || {
+            table(&rt, &at(0)).len() as u64 > seq
+        });
+    }
+    // (a copy of its log, in a directory of its own)
+    let copy = out.path().join("backup/_delta_log");
+    std::fs::create_dir_all(&copy).unwrap();
+    for e in std::fs::read_dir(out.path().join("_delta_log"))
+        .unwrap()
+        .flatten()
+    {
+        std::fs::copy(e.path(), copy.join(e.file_name())).unwrap();
+    }
+    let mut c = Compactors::open(&at(2)).unwrap();
+    rt.block_on(c.pass(leader0_wire::cursor::now_ms())).unwrap();
+    assert_eq!(files(&rt, &at(0)), Some(1));
+}
+
 /// Why: a scope's table is the leader's to keep though no log goes to it now: a node that comes to
 /// lead, which knows no table yet, still takes a deleted stream's rows out of its scope's.
 #[test]
