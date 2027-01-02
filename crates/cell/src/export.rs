@@ -206,6 +206,9 @@ pub(crate) struct Cell {
     deletes: Mutex<u64>,
     /// Where each stream goes (`routes`), where the export keeps a table a scope.
     routes: Option<Arc<Mutex<Routes>>>,
+    /// How many times the export looked at every log the node holds (`held`), for a test.
+    #[cfg(test)]
+    pub(crate) looks: std::sync::atomic::AtomicU64,
 }
 
 /// A cell's host, which asks its node by `send`.
@@ -244,6 +247,8 @@ impl Cell {
             seen: Default::default(),
             deletes: Default::default(),
             routes: None,
+            #[cfg(test)]
+            looks: Default::default(),
         }
     }
 
@@ -363,6 +368,9 @@ impl Host for Cell {
     }
 
     fn held(&self, _: &mut Unread) -> (Vec<Frontier>, Option<anyhow::Error>) {
+        #[cfg(test)]
+        self.looks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match self.ask(|n| frontiers(n, |_| true)) {
             Ok(mut all) => {
                 all.retain(|f| self.exported(&f.log.stream));

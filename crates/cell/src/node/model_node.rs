@@ -8,6 +8,8 @@ mod model_export;
 #[cfg(test)]
 mod model_export_hold;
 #[cfg(test)]
+mod model_export_node;
+#[cfg(test)]
 mod model_iceberg;
 #[cfg(test)]
 mod model_iceberg_review;
@@ -298,7 +300,19 @@ impl To {
         To::bare(at).greeted(token)
     }
     fn greeted(mut self, token: &str) -> To {
-        let f = self.hello(token, None, Some(PEER_PROTOCOL)).unwrap();
+        let at = self.sock.as_ref().and_then(|s| s.peer_addr().ok());
+        let f = self
+            .hello(token, None, Some(PEER_PROTOCOL))
+            .unwrap_or_else(|e| {
+                let said: Vec<_> = crate::node::CLOSES
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(a, _)| *a == at)
+                    .map(|(_, why)| why.clone())
+                    .collect();
+                panic!("no answer to the hello of {at:?}: {e:#}; that node closed: {said:?}")
+            });
         assert_eq!(f.kind, Kind::Ack);
         self
     }
