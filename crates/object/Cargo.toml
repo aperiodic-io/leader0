@@ -16,13 +16,15 @@ ring = "0.17"
 rustls-native-certs = "0.8"
 bytes = "1"
 futures = "0.3"
+# (the keys a container or the instance answers with)
+serde_json = "1"
 # (a file's close, checked, with no `unsafe` of ours)
 nix = { version = "0.31", default-features = false }
 # S3 alone, until this crate has its own (docs/proposals/dependency-rewrites.md, brief 3): the
 # client, TLS and signing on rustls and ring as the rest of the node.
 object_store = { version = "0.14.2", default-features = false, features = ["aws-base", "reqwest", "ring"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
-tokio = { version = "1", features = ["io-util", "net", "rt", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]

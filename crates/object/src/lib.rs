@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod creds;
 pub mod file;
 pub mod http;
 mod library;
