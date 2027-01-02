@@ -410,3 +410,370 @@ fn a_file_another_node_wrote_again_is_not_left() {
     }
     assert_eq!(epochs(&w), [5]);
 }
+
+/// Why: a commit whose version another writer took (the model's `create`) reads the other's
+/// commit and commits at the next version (ExportShared's `rebase`); one that moved a log this
+/// node read is refused (`txn_check`), and the next pass reads the table again. (What a cell
+/// adds, the export thread's own passes and the config refusals, is in `model_export.rs`.)
+#[test]
+fn a_version_taken_is_read_again() {
+    let mut n = Rig::with("delta", serde_json::json!({}));
+    let log = LogId {
+        stream: "s".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    let put = |n: &mut Rig<Cell>, seq: u64, body: &[u8]| {
+        let b = Batch::encode(&log, seq, &[(seq, body)]).unwrap();
+        n.put_on(&log, &b, seq, 1);
+    };
+    let next = |n: &Rig<Cell>| {
+        n.rt.block_on(async { n.x.state.lock().await["_"].table.as_ref().unwrap().next })
+    };
+    let wrote = |n: &Rig<Cell>, app: &str, version: u64| {
+        let theirs = encode(&[Action {
+            txn: Some(Txn {
+                app_id: app.into(),
+                version,
+                last_updated: None,
+            }),
+            ..Default::default()
+        }]);
+        let at = n.table.join(format!("_delta_log/{:020}.json", next(n)));
+        std::fs::write(at, theirs).unwrap();
+    };
+    let url = format!("file://{}", n.table.display());
+    put(&mut n, 0, b"a");
+    n.pass();
+    // another writer takes the next version
+    wrote(&n, "theirs", 7);
+    put(&mut n, 1, b"b");
+    // (a batch waits for a pass: the lag says how long; the node's note of it is the test's)
+    n.x.dirty.note_at(&log, leader0_wire::cursor::now_ms() - 5);
+    let mut m = String::new();
+    n.x.metrics(&mut m);
+    let lag = m
+        .lines()
+        .find(|l| l.starts_with("leader0_export_lag_seconds "));
+    let lag: f64 = lag.unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+    assert!(lag > 0.0, "{m}");
+    // (caught up: the version after theirs, and no pass failed)
+    n.pass();
+    let mut seqs: Vec<u64> = (n.rt.block_on(scan(&url)).unwrap().iter())
+        .map(|r| r.1.seq)
+        .collect();
+    seqs.sort();
+    assert_eq!(seqs, [0, 1]);
+    let theirs =
+        n.rt.block_on(async { n.x.state.lock().await["_"].table.clone().unwrap().txns });
+    assert_eq!(theirs.get("theirs"), Some(&7));
+    assert_eq!(n.x.stats.failures.load(Relaxed), 0);
+    // a version that moved the watermark of a log this node read (another node exported
+    // it meanwhile): what it read goes, and the table is read again
+    put(&mut n, 2, b"c");
+    wrote(&n, &app_id(&log), 3);
+    let e = n.try_pass_at(leader0_wire::cursor::now_ms()).unwrap_err();
+    assert!(format!("{e:#}").contains("another node"), "{e:#}");
+    n.pass();
+    assert_eq!(
+        n.rt.block_on(scan(&url)).unwrap().len(),
+        2,
+        "seq 2 is the other's"
+    );
+    assert_eq!(n.x.stats.failures.load(Relaxed), 1);
+}
+
+fn w_log(stream: &str, writer: &str) -> LogId {
+    LogId {
+        stream: stream.into(),
+        writer: writer.into(),
+        epoch: 1,
+    }
+}
+
+fn seqs(n: &Rig<Cell>) -> Vec<u64> {
+    let url = format!("file://{}", n.table.display());
+    let mut got: Vec<u64> = (n.rt.block_on(scan(&url)).unwrap().iter())
+        .map(|r| r.1.seq)
+        .collect();
+    got.sort();
+    got
+}
+
+/// Why: a commit the store refuses (not a version taken: its own error) fails the pass,
+/// which forgets what it read; once the store takes commits again, the table holds every
+/// row once (the file put before the refusal an orphan).
+#[test]
+fn a_commit_the_store_refuses_is_made_again_once_it_takes_it() {
+    let mut n = Rig::with("delta", serde_json::json!({}));
+    let l = w_log("s", "w");
+    let put = |n: &mut Rig<Cell>, seq: u64, at: u64, body: &[u8]| {
+        n.put_on(&l, &Batch::encode(&l, seq, &[(at, body)]).unwrap(), seq, 1);
+    };
+    put(&mut n, 0, 0, b"a");
+    n.pass();
+    // (the log's directory a file: a commit's PUT fails, as a store that refuses it)
+    let (dir, aside) = (n.table.join("_delta_log"), n.table.join("aside"));
+    std::fs::rename(&dir, &aside).unwrap();
+    std::fs::write(&dir, b"not a directory").unwrap();
+    put(&mut n, 1, 1, b"b");
+    let e = n.try_pass_at(leader0_wire::cursor::now_ms()).unwrap_err();
+    assert!(!format!("{e:#}").contains("taken"), "{e:#}");
+    let files = |n: &Rig<Cell>| -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let all = walk(&n.table).into_iter();
+        let all = all.filter(|f| f.to_string_lossy().ends_with(".parquet"));
+        all.map(|f| (f.clone(), std::fs::read(f).unwrap()))
+            .collect()
+    };
+    let orphaned = files(&n);
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::rename(&aside, &dir).unwrap();
+    // (an event of the same time: the file's times are the orphan's)
+    put(&mut n, 2, 1, b"c");
+    n.pass();
+    assert_eq!(seqs(&n), [0, 1, 2]);
+    // (the commit made again, at the same version, a superset, puts a file of its own: the
+    // orphan, which a late commit of the first attempt may still name, is as it was put)
+    let now = files(&n);
+    assert!(
+        orphaned.iter().all(|(f, b)| now.get(f) == Some(b)),
+        "an orphan rewritten"
+    );
+    assert_eq!(now.len(), orphaned.len() + 1);
+}
+
+/// Why: a commit with nothing to say (no file, no remove, no watermark moved) writes no
+/// version: an empty commit is no Delta commit, and the replay would refuse it.
+#[test]
+fn a_commit_with_nothing_to_say_writes_no_version() {
+    let mut n = Rig::with("delta", serde_json::json!({}));
+    n.pass();
+    let next = n.serve(|rt, x, host| {
+        rt.block_on(async {
+            let mut st = x.root().await;
+            let next = st.table.as_ref().unwrap().next;
+            let now = leader0_wire::cursor::now_ms();
+            x.commit(host, &mut st, vec![], now).await.unwrap();
+            assert_eq!(st.table.as_ref().unwrap().next, next);
+            next
+        })
+    });
+    let commits = std::fs::read_dir(n.table.join("_delta_log"))
+        .unwrap()
+        .count() as u64;
+    assert_eq!(commits, next);
+    // (a log waiting 5 s is 5 s of lag)
+    n.x.dirty
+        .note_at(&w_log("s", "w"), leader0_wire::cursor::now_ms() - 5000);
+    let mut m = String::new();
+    n.x.metrics(&mut m);
+    let lag: f64 = (m.lines())
+        .find_map(|l| l.strip_prefix("leader0_export_lag_seconds "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((5.0..60.0).contains(&lag), "{lag}");
+}
+
+/// Why: what waits is committed once it reaches `target_file_bytes` or waited
+/// `max_delay_ms`, and not before.
+#[test]
+fn a_commit_waits_for_its_size_or_its_delay() {
+    let more = serde_json::json!({ "max_delay_ms": 60_000, "target_file_bytes": 200 });
+    let mut n = Rig::with("delta", more);
+    let l = w_log("s", "w");
+    let now = leader0_wire::cursor::now_ms();
+    let mut rows = vec![];
+    for seq in 0..3u64 {
+        let b = Batch::encode(&l, seq, &[(seq + 1, &[b'x'; 100][..])]).unwrap();
+        n.put_on(&l, &b, seq, 1);
+        n.pass_at(now);
+        rows.push(seqs(&n).len());
+    }
+    n.pass_at(now + 60_000);
+    rows.push(seqs(&n).len());
+    assert_eq!(
+        rows,
+        [0, 2, 2, 3],
+        "164 bytes wait, 328 go, then the third by its delay"
+    );
+}
+
+/// Why: a batch with no accept time on record (a `PCAP` chunk from before the node kept
+/// them) is taken as accepted at its newest event, not at the epoch: it is neither under
+/// `dt=1970-01-01` nor past remote retention for that alone, and it is counted.
+#[test]
+fn a_batch_with_no_accept_time_is_taken_at_its_newest_event_and_counted() {
+    let n = Rig::with("delta", serde_json::json!({}));
+    let x = &n.x;
+    let day = 86_400_000_000;
+    let l = w_log("s", "w");
+    let b = Batch::parse(Batch::encode(&l, 0, &[(day, b"a"), (2 * day, b"b")]).unwrap()).unwrap();
+    assert_eq!(b.accept_ms, None);
+    assert_eq!(x.accept_of(&b, Some(5)), 5);
+    assert_eq!(x.stats.untimed.load(Relaxed), 0);
+    assert_eq!(x.accept_of(&b, None), 2 * day / 1000);
+    assert_eq!(x.stats.untimed.load(Relaxed), 1);
+    let mut m = String::new();
+    x.metrics(&mut m);
+    assert!(m.contains("leader0_export_untimed_total 1"), "{m}");
+}
+
+/// Why (review of an earlier change; the ExportWindow model's `at_end` and `all_times`): a pass reads a
+/// stream's writer logs one after another, so it reads an event of one log accepted after
+/// another log's it reads later. A copy in the later log, within the window of the first
+/// log's event, is skipped although the first log's newer events were read before it, and
+/// although that id was exported again a window later: the window lets go of nothing while
+/// it reads, and holds every accept time of an id.
+#[test]
+fn a_copy_in_a_log_read_later_is_skipped_whatever_an_earlier_log_read() {
+    let more = serde_json::json!({ "dedup_window_ms": 1000 });
+    let mut n = Rig::open("delta", more, &["s", "t"], None);
+    let mut seq = std::collections::HashMap::new();
+    let mut append = |n: &mut Rig<Cell>, stream: &str, writer: &str, key: &[u8]| {
+        let l = w_log(stream, writer);
+        let s = seq.entry(l.clone()).or_insert(0u64);
+        let b = Batch::encode_keyed(&l, *s, &[(1, key, b"{}")]).unwrap();
+        n.put_on(&l, &b, *s, 1);
+        *s += 1;
+    };
+    // (s: writer a's x, b's copy of it, a's y a window on; t: a's z, b's copy, a's z a
+    // window on: z twice, b's copy within the first's window)
+    append(&mut n, "s", "a", b"x");
+    append(&mut n, "s", "b", b"x");
+    append(&mut n, "t", "a", b"z");
+    append(&mut n, "t", "b", b"z");
+    std::thread::sleep(Duration::from_millis(1100));
+    append(&mut n, "s", "a", b"y");
+    append(&mut n, "t", "a", b"z");
+    n.pass();
+    let url = format!("file://{}", n.table.display());
+    let rows = n.rt.block_on(scan(&url)).unwrap();
+    let mut got: Vec<(String, String, Vec<u8>)> = (rows.into_iter())
+        .map(|(_, r)| (r.stream, r.writer, r.key))
+        .collect();
+    got.sort();
+    let row = |s: &str, w: &str, k: &[u8]| (s.to_string(), w.to_string(), k.to_vec());
+    let want = [
+        row("s", "a", b"x"),
+        row("s", "a", b"y"),
+        row("t", "a", b"z"),
+        row("t", "a", b"z"),
+    ];
+    assert_eq!(got, want);
+}
+
+/// Why (review of an earlier change): a backlog (`export: true` turned on over old data, a history read
+/// back from `PCAP`) is never in memory whole: a pass that has read `target_file_bytes`
+/// commits it and reads on from there, so no file, and nothing waiting, holds more than
+/// that and one batch.
+#[test]
+fn a_backlog_is_committed_as_it_is_read_never_held_whole() {
+    let more = serde_json::json!({ "target_file_bytes": 1000, "max_delay_ms": 60_000 });
+    let mut n = Rig::with("delta", more);
+    let l = w_log("s", "w");
+    for seq in 0..50u64 {
+        let b = Batch::encode(&l, seq, &[(seq + 1, &[b'x'; 100][..])]).unwrap();
+        n.put_on(&l, &b, seq, 1);
+    }
+    let now = leader0_wire::cursor::now_ms();
+    n.pass_at(now);
+    // (164 bytes a row as counted: the seventh reaches 1000, and its file is put; the
+    // fiftieth, alone, waits for its delay)
+    assert_eq!(seqs(&n).len(), 49, "seven files in one pass");
+    n.pass_at(now + 60_000);
+    assert_eq!(seqs(&n).len(), 50);
+    let files: Vec<usize> = (walk(&n.table).into_iter())
+        .filter(|f| f.to_string_lossy().ends_with(".parquet"))
+        .map(|f| rows_of(std::fs::read(f).unwrap().into()).unwrap().len())
+        .collect();
+    assert!(
+        files.len() == 8 && files.iter().all(|&n| n <= 7),
+        "{files:?}"
+    );
+    let empty = n.rt.block_on(async {
+        let st = n.x.root().await;
+        st.rows.is_empty() && st.bytes == 0
+    });
+    assert!(empty);
+}
+
+/// Why (E3, the ExportTakeover model's `lease` off): two nodes hold one log, as a stream's
+/// replicas do, and both export it to one table whoever owns it, an old owner still in
+/// its pass after the lease moved: PutMode::Create of the version after the one read,
+/// and a pass that is refused reads the table again, keep each event in the table once.
+#[test]
+fn two_nodes_exporting_one_log_keep_each_event_once() {
+    let steps = prop::collection::vec((0u8..3, 1u32..3), 1..16);
+    proptest!(ProptestConfig { cases: 12, ..ProptestConfig::default() }, |(steps in steps)| {
+        let a = Rig::with("delta", serde_json::json!({}));
+        let b = Rig::open("delta", serde_json::json!({}), &["s"], Some(&a.table.clone()));
+        let mut nodes = [a, b];
+        let l = w_log("s", "w");
+        let mut seq = 0u64;
+        for (what, n) in steps {
+            match what {
+                // (the same batch on both, as replicas hold it)
+                0 => {
+                    for _ in 0..n {
+                        let b = Batch::encode(&l, seq, &[(seq + 1, b"e")]).unwrap();
+                        for node in &mut nodes {
+                            node.put_on(&l, &b, seq, 1);
+                        }
+                        seq += 1;
+                    }
+                }
+                i => _ = nodes[i as usize - 1].try_pass_at(leader0_wire::cursor::now_ms()),
+            }
+            let got = seqs(&nodes[0]);
+            assert!(got.windows(2).all(|w| w[0] != w[1]), "an event twice: {got:?}");
+            assert!(got.iter().all(|&s| s < seq));
+        }
+        // (each passes until the table holds what it read, a refused pass again)
+        for _ in 0..4 {
+            for node in &mut nodes {
+                let _ = node.try_pass_at(leader0_wire::cursor::now_ms());
+            }
+        }
+        assert_eq!(seqs(&nodes[0]), (0..seq).collect::<Vec<_>>());
+    });
+}
+
+/// Why (E3): a node exports a stream only while its cluster says it does (`route`: the
+/// archive's first fresh node), to its tenant's table; until then the stream's logs wait
+/// noted, its lag not this node's, and once it does (a takeover) they are read from the
+/// table's watermark.
+#[test]
+fn a_stream_another_node_exports_waits_and_is_read_once_this_node_does() {
+    let mut n = Rig::open("delta", serde_json::json!({}), &["t1/*"], None);
+    let mine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let m = mine.clone();
+    let route = move |s: &str| {
+        m.load(Relaxed)
+            .then(|| (s.split('/').next().unwrap().to_string(), false))
+    };
+    assert!(n.x.route.set(Box::new(route)).is_ok());
+    let l = w_log("t1/s", "w");
+    for seq in 0..3u64 {
+        let b = Batch::encode(&l, seq, &[(seq + 1, b"x")]).unwrap();
+        n.put_on(&l, &b, seq, 1);
+    }
+    let tenant = format!("file://{}/t1", n.table.display());
+    n.pass();
+    assert!(!n.table.join("t1").exists(), "another node's");
+    let lag = |x: &Exporter| {
+        let mut m = String::new();
+        x.metrics(&mut m);
+        m.contains("leader0_export_lag_seconds 0\n")
+    };
+    assert!(lag(&n.x), "no lag of a stream another node exports");
+    mine.store(true, Relaxed);
+    assert!(!lag(&n.x), "this node's now, waiting");
+    n.pass();
+    let rows = n.rt.block_on(scan(&tenant)).unwrap();
+    assert_eq!(
+        rows.len(),
+        3,
+        "read once this node exports it, to its tenant's table"
+    );
+}
