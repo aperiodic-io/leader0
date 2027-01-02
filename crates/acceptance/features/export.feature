@@ -147,6 +147,17 @@ Feature: An export class's streams are a Delta or Iceberg table of Parquet files
     Then node 0's log says "a damaged Parquet file" at 3 passes within 30 seconds
     And the export table's Delta log holds what it held when its checkpoint was damaged
 
+  # (the damaged record is read from the disk: the restart the export's config makes empties
+  # the tail cache, and a node alone has no peer to put a copy in its place)
+  Scenario: A stream whose stored batch does not read holds up no other stream of the table, and the node says which
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 600 batches of 4000 bytes to stream "raw.damaged" with 1 copy
+    And a record of node 0's oldest sealed segment is damaged
+    Given the operator exports class "raw.*" of node 0 to a directory every 200 ms
+    When a writer appends 20 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
+    Then within 30 seconds the export table holds the writer's 20 events of stream "raw.trades.binance", each once
+    And node 0's log says "raw.damaged" at 3 passes within 30 seconds
+
   Scenario: A node whose export table holds a file that says it inflates to gigabytes refuses it by name, and goes on serving
     Given a 1-node cluster with 1 MiB segments
     And the operator exports class "raw.*" of node 0 to a directory every 200 ms, with a checkpoint every commit

@@ -1526,3 +1526,76 @@ fn a_file_past_remote_retention_leaves_the_table_whole() {
     });
     assert_eq!(wm, Some(3), "the watermark past it");
 }
+
+/// The node's files that hold `bytes`, and where in each.
+fn holding(d: &std::path::Path, bytes: &[u8]) -> Vec<(std::path::PathBuf, usize)> {
+    (walk(d).into_iter())
+        .filter_map(|p| {
+            let held = std::fs::read(&p).ok()?;
+            let at = held.windows(bytes.len()).position(|w| w == bytes)?;
+            Some((p, at))
+        })
+        .collect()
+}
+
+/// Why: one table holds every exported stream of its scope. A stream whose stored batch does not
+/// read (a damaged entry, before a scrub or a client's read puts a peer's copy in its place)
+/// must not stop the others' rows: they are exported, the pass says which log did not read,
+/// and the damaged one waits, read once it reads again.
+#[test]
+fn a_stream_that_does_not_read_stops_no_other_stream_of_its_table() {
+    for format in ["delta", "iceberg"] {
+        unread_stops_no_other(format);
+    }
+}
+
+/// The rows of the table: each one's stream and sequence.
+fn stream_seqs(n: &Rig<Cell>) -> Vec<(String, u64)> {
+    let rows = match n.format.as_str() {
+        "delta" => n.rt.block_on(scan(&n.url)).unwrap(),
+        _ => n.rt.block_on(scan_iceberg(&n.url)).unwrap(),
+    };
+    let mut got: Vec<_> = rows.into_iter().map(|r| (r.1.stream, r.1.seq)).collect();
+    got.sort();
+    got
+}
+
+fn unread_stops_no_other(format: &str) {
+    let x = serde_json::json!({});
+    // (what it reads is read from the disk: the damage is not in memory)
+    let mut n = Rig::open_with(format, x, &["s", "t"], None, |c| c.tail_cache_bytes = 0);
+    let (s, t) = (w_log("s", "w"), w_log("t", "w"));
+    let bad: &[u8] = b"{\"damaged\":\"the entry of s\"}";
+    n.put_on(&s, &Batch::encode(&s, 0, &[(1, bad)]).unwrap(), 0, 1);
+    n.put_on(&t, &Batch::encode(&t, 0, &[(1, b"t0")]).unwrap(), 0, 1);
+    let at = holding(&n.data(), bad);
+    assert!(!at.is_empty(), "the batch of s is on disk");
+    let flip = |at: &[(std::path::PathBuf, usize)]| {
+        for (p, i) in at {
+            let mut held = std::fs::read(p).unwrap();
+            held[i + 3] ^= 0x20;
+            std::fs::write(p, held).unwrap();
+        }
+    };
+    flip(&at);
+    let e = n.try_pass_at(leader0_wire::cursor::now_ms()).unwrap_err();
+    assert_eq!(
+        stream_seqs(&n),
+        [("t".into(), 0)],
+        "{format}: the other stream is exported"
+    );
+    assert!(
+        format!("{e:#}").contains("\"s\""),
+        "the pass names the log: {e:#}"
+    );
+    // (a stream that does not read is said again at each pass, and stays unread)
+    let t1 = Batch::encode(&t, 1, &[(2, b"t1")]).unwrap();
+    n.put_on(&t, &t1, 1, 1);
+    assert!(n.try_pass_at(leader0_wire::cursor::now_ms()).is_err());
+    assert_eq!(stream_seqs(&n).len(), 2, "{format}");
+    // (once it reads again, its rows follow, each once)
+    flip(&at);
+    n.pass();
+    let want = [("s".to_string(), 0), ("t".into(), 0), ("t".into(), 1)];
+    assert_eq!(stream_seqs(&n), want, "{format}");
+}

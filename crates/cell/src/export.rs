@@ -313,8 +313,8 @@ impl Cell {
             segs: &segs,
             store: &store,
         };
-        // Limitation: an entry that does not read fails the pass, till a client's read or a
-        // scrub has a peer's put in its place
+        // (an entry that does not read is this log's error alone: the pass reads the others, and
+        // this one again once a client's read or a scrub has a peer's put in its place)
         let got = read::batches(at, &recs, max)?;
         let got = got
             .into_iter()

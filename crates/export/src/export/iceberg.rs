@@ -1845,9 +1845,15 @@ impl<X: Ext> Exporter<X> {
         self.fill(node, now, logs, st).await?;
         for log in logs.clone() {
             tokio::task::yield_now().await;
-            while logs.contains(&log) && !self.read_log(node, &log, synced, now, st).await? {
-                self.commit_iceberg(node, st, vec![], now).await?;
-                self.fill(node, now, logs, st).await?;
+            while logs.contains(&log) {
+                match self.read_log(node, &log, synced, now, st).await? {
+                    Some(true) => break,
+                    Some(false) => {
+                        self.commit_iceberg(node, st, vec![], now).await?;
+                        self.fill(node, now, logs, st).await?;
+                    }
+                    None => _ = logs.remove(&log),
+                }
             }
         }
         if let Some(w) = self.window(node).filter(|_| st.waits.is_empty()) {
