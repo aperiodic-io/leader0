@@ -190,7 +190,7 @@ def test():
     assert names(CORE + "owned.feature") == [c + "owned.feature"]
     assert names("docs/OWNED.md", "crates/models/src/owned.rs") == []
     # a suite's run of some files is of those that hold its tags
-    assert tags(SUITES["node"][2][0][1], [CORE + "single-node.feature", CORE + "archive.feature"]) == [CORE + "single-node.feature"]
+    assert tags(SUITES["node"][2][0][1], [CORE + "version.feature", CORE + "archive.feature"]) == [CORE + "version.feature"]
     assert len(tags(SUITES["agents"][2][0][1], [AGENTS + "otlp.feature"])) == 1
     # no suite is of a node's crate, so none builds the node it runs against: BUILDS does, for each
     assert set(BUILDS) == set(SUITES)
