@@ -1,4 +1,4 @@
-//! `CellTier`: tiered streams on a cell (docs/SIMPLIFICATION.md, T), modelled before they are built.
+//! `CellTier`: tiered streams on a cell, modelled before they are built.
 //! A tiered stream's batches stay in the cell's archive (`CellBucket`, `crates/cell/src/bucket.rs`)
 //! past the disk's age limit, until `remote_retention_ms`, and a cursor read below the disk's floor is
 //! served by a ranged GET of the pack the table's index names. The promises are the old `Tiered`

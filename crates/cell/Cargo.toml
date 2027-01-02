@@ -25,7 +25,7 @@ mimalloc = { version = "0.1", default-features = false }
 # (`export` for its setting to be known, and refused, in whatever build)
 leader0-export = { path = "../export", features = ["export"] }
 leader0-node = { path = "../node", features = ["export"] }
-# (the traces export, `Traces`, until E7 moves it: the agents' kind of export, `otel_traces`)
+# (the traces export, `Traces`, the agents' kind of export, `otel_traces`)
 leader0-export-agents = { path = "../export-agents" }
 # (an extents stream's event is rebuilt from its arena: `read::event`)
 leader0-storage = { path = "../storage" }

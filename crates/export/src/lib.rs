@@ -1,5 +1,5 @@
 //! What the cell and the old engine share of `leader0-node`, moved out of it so that the cell no
-//! longer needs it (docs/SIMPLIFICATION.md, step E1).
+//! longer needs it.
 #[cfg(not(target_os = "linux"))]
 compile_error!("the leader0 node runs on Linux only (README.md); the client SDKs build anywhere");
 

@@ -4,11 +4,11 @@ Feature: A node's tiered streams are kept in its object store past the disk's ag
   be tiered (`tier: true`): what leaves the disk by its age limit is read from the store, a busy
   stream goes to packs of its own, and uploads may be held to a rate; a backup of the node says
   the store is not in it. These run on the old engine
-  (`leader0-node-single`) until a cell has tiered streams (docs/SIMPLIFICATION.md, section 4, T):
+  (`leader0-node-single`) until a cell has tiered streams (docs/ARCHITECTURE.md, "Not built yet"):
   they move to it with the feature. What every stream's batches do in a cell's store is
   archive.feature's.
 
-  # (the one-node file backup is dropped: its scenarios go with E7, docs/SIMPLIFICATION.md)
+  # (the one-node file backup is dropped: its scenarios go with the old engine, docs/ARCHITECTURE.md, "Not built yet")
   Scenario: The operator backs up a stopped node that has an object store: the file holds its disk, and says the store is not in it
     Given nodes of the Community edition
     And a 1-node cluster with 1 MiB segments

@@ -289,7 +289,7 @@ mod props {
     }
 
     /// Why: that a stream is tiered is said by the append that opens it, as whether it is kept whole
-    /// is, so that no node's config decides it after (docs/SIMPLIFICATION.md, T): the bit below that one.
+    /// is, so that no node's config decides it after (`Stream::tier`): the bit below that one.
     /// Both may be said; no other kind has either.
     #[test]
     fn an_append_says_whether_it_opens_a_tiered_stream() {

@@ -6025,7 +6025,7 @@ fn a_class_s_streams_lose_what_is_past_its_age_and_take_no_other_writer() {
 
 /// Why: an extents class stores each event as what it adds to the events before it, so what retention takes
 /// out of the middle of a stream cannot be read: a class of the kind is kept whole, till it is deleted
-/// (docs/SIMPLIFICATION.md, E3), and every setting that would trim it is refused by name, not ignored.
+/// (docs/ARCHITECTURE.md, "Not built yet"), and every setting that would trim it is refused by name, not ignored.
 #[test]
 fn an_extents_class_is_kept_whole_and_what_would_trim_it_is_refused() {
     let of = |json: &str| serde_json::from_str::<StreamConfig>(json).unwrap();
@@ -10112,7 +10112,7 @@ fn a_node_counts_the_feeds_it_opened_and_the_ones_it_refused() {
 }
 
 /// Why: whether a stream is tiered is said by the node whose client opened it, by its class, and is from then
-/// on a fact of the stream (`Stream::tier`; docs/SIMPLIFICATION.md, T): a restart with a config that lacks the
+/// on a fact of the stream (`Stream::tier`): a restart with a config that lacks the
 /// class takes it back from no stream, a class set later makes no stream that was opened before it tiered, and
 /// it opens new ones so.
 #[test]

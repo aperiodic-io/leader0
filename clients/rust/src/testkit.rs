@@ -435,8 +435,8 @@ mod props {
         assert_eq!(all.len(), 6, "two nodes given one port: {ports:?}");
     }
 
-    /// Why: the cell refuses a config with a setting it does not serve (`crates/cell/src/config.rs`,
-    /// step E2 of docs/SIMPLIFICATION.md): the mesh's, the dropped, and the not-built-yet. The
+    /// Why: the cell refuses a config with a setting it does not serve (`crates/cell/src/config.rs`):
+    /// the mesh's, the dropped, and the not-built-yet. The
     /// testkit's config is what a current node is started with, so it carries none of them, and
     /// it sets `retention_ms`, which the cell refuses to be without (every stream has an age
     /// limit). Issue #409: the suite did not run against current nodes, the config it wrote among
