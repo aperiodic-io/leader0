@@ -1,11 +1,14 @@
 //! Leader0's Rust SDK.
 //!
 //! - [`Producer`]: batches events of one writer log, each with a dedup key (a Redpanda dedup
-//!   fork's `redpanda-dedup-key`), and appends them durably on 2 nodes. A stream's producers all prefer
-//!   the same node, so two producer replicas' copies of an event meet one dedup index. A failed
-//!   append is retried with the same bytes on the next node, which is idempotent.
+//!   fork's `redpanda-dedup-key`), and appends them durably: to the cell's leader, through the
+//!   node that names it. A failed append is retried with the same bytes on the next node, which is
+//!   idempotent.
 //! - [`Consumer`]: reads a stream from a cursor that is valid on every node, failing over between
 //!   nodes; starts at a committed position, the beginning, the end or a time; commits.
+//!
+//! Every request goes to the node that answered the client last, and to the next of the nodes it
+//! was given only when that one fails: any node of a cell answers for the whole cell.
 //! - [`Client::latest`]: a compacted stream's newest value of every key.
 //! - Events larger than a batch: a producer and a consumer that are both `set_chunked` carry an
 //!   event of any size up to [`MAX_EVENT_BYTES`] as several events of the stream, each with a
@@ -289,64 +292,12 @@ const _: () = assert!(
 /// meanwhile moved the stream, and its old nodes pass requests on by then.
 const NODES_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Why a producer asks again where its stream is (`Producer::moved`).
-const TAKEN_ELSEWHERE: u8 = 1;
-const HOME_PASSED_ON: u8 = 2;
-
-/// Where a producer sends: one of the stream's nodes as the cluster has it (index, id), so an
-/// append is taken there and not passed on: its first, so that a stream's producers meet one
-/// dedup index; or, with no dedup window (`spread`: the stream and writer), the one a hash of
-/// both gives (the Go SDK's), so that one node does not take every writer's appends. Nodes
-/// that do not say (an older version, where every node holds every stream): the node a hash
-/// of the name gives, of no known id.
-fn home(
-    its: anyhow::Result<Vec<(usize, u32)>>,
-    hashed: usize,
-    spread: Option<(&str, &str)>,
-) -> (usize, u32) {
-    let pick = |its: Vec<(usize, u32)>| match (spread, its.len()) {
-        (_, 0) => None,
-        (Some((stream, writer)), n) => {
-            let key = format!("{stream}\0{writer}");
-            Some(its[(xxhash_rust::xxh3::xxh3_64(key.as_bytes()) % n as u64) as usize])
-        }
-        _ => Some(its[0]),
-    };
-    (its.ok().and_then(pick)).unwrap_or((hashed, u32::MAX))
-}
-
-/// The nodes an append is hedged among (`MeshClient::append_to`, which tries them in order):
-/// the stream's, from `start` (the producer's home) on if it is one of them, else in their
-/// order; or every node from `start` on if the cluster does not say. A twin at a node that does
-/// not hold the stream is passed on to the slow ones it was sent for.
-fn tries(its: &[(usize, u32)], start: usize, n: usize) -> Arc<[usize]> {
-    let at = its.iter().position(|m| m.0 == start).unwrap_or(0);
-    match its.is_empty() {
-        true => (0..n).map(|i| (start + i) % n).collect(),
-        false => its[at..].iter().chain(&its[..at]).map(|m| m.0).collect(),
-    }
-}
-
-/// An append sent to `home` was taken by another node: `home` is down, or no longer one of
-/// the stream's nodes (the ack names the nodes that hold the batch, and the node that took
-/// it is always one). The producer asks again where the stream is. So it does once a node takes
-/// a batch and none had said where the stream is (`u32::MAX`): it may ask too few copies.
-fn moved(home: (usize, u32), answered: usize, holders: &[u32]) -> bool {
-    // (a node of no known id is in no ack's list)
-    answered != home.0 || !holders.contains(&home.1)
-}
-
 /// Nodes' answers of a compacted stream's newest values, merged: each key's newest by the
 /// order its node answers with it (`Control::Latest`), the smaller value of two of one order
 /// (a conflicting retry), and none of a writer log below the highest floor among the answers
-/// (crates/models/src/latest.rs, `floors`), with that floor. An answer without its order (a node of
-/// peer protocol 4, during an upgrade) is not merged by a guess: the first answer is then taken
-/// alone, as before.
+/// (crates/models/src/latest.rs, `floors`), with that floor. Every node of the peer protocols
+/// the client takes says each value's order.
 fn merge_latest(answers: Vec<LatestAnswer>) -> LatestAnswer {
-    let unordered = |a: &LatestAnswer| a.1.len() != a.0.len();
-    if answers.iter().any(unordered) {
-        return answers.into_iter().next().unwrap_or_default();
-    }
     let floor = answers.iter().map(|a| a.2).max().unwrap_or(0);
     let mut m: BTreeMap<Vec<u8>, (LatestOrder, Vec<u8>)> = BTreeMap::new();
     for (entries, order, _) in answers {
@@ -370,35 +321,14 @@ pub type LatestAnswer = (Vec<(Vec<u8>, Vec<u8>)>, Vec<LatestOrder>, u64);
 pub type LatestOrder = (u64, String, u64, u64);
 
 /// A node's answer to `Control::Position`: the group's position, its record's order (one, or
-/// none: no position, or a node of peer protocol 7), and its generation (0 from a node before
-/// 9), and the events its readers missed.
+/// none: no position), its generation, and what its readers missed as the node says it (the
+/// wire's field: a cell says nothing there, and the SDK keeps no record of it).
 pub type PositionAnswer = (
     Option<proto::WireCursor>,
     Vec<LatestOrder>,
     u64,
     cursor::Missed,
 );
-
-/// The group's position from nodes' answers to `Control::Position` (the Resume model's
-/// `quorum_read` and rule A, `ResumeLogs`' `LogFloor`): the join of those of the highest
-/// generation (`join_positions`: per writer log the higher seq, less what is below its
-/// writer's floor), each its node's own join, so the join of every commit those nodes hold;
-/// under the newest order any of them says. An answer of no position says nothing of the others.
-fn newest_position(answers: Vec<(usize, PositionAnswer)>) -> PositionAnswer {
-    let held = answers
-        .into_iter()
-        .filter_map(|(_, (c, o, g, m))| Some((c?, o, g, m)));
-    let joined = held.reduce(|(ac, ao, ag, am), (bc, bo, bg, bm)| {
-        let (g, c, m) = cursor::join_positions((ag, ac, am), (bg, bc, bm));
-        let order = match ag.cmp(&bg) {
-            std::cmp::Ordering::Less => bo,
-            std::cmp::Ordering::Greater => ao,
-            std::cmp::Ordering::Equal => ao.into_iter().chain(bo).max().into_iter().collect(),
-        };
-        (c, order, g, m)
-    });
-    joined.map_or_else(Default::default, |(c, o, g, m)| (Some(c), o, g, m))
-}
 
 /// The nodes a consumer reads from, the one it last read from first: the stream's nodes,
 /// or all `n` the client has if the cluster's nodes do not say which they are.
@@ -413,9 +343,8 @@ fn readers(its: anyhow::Result<Vec<(usize, u32)>>, n: usize, last: usize) -> Vec
 #[derive(Clone)]
 pub struct Client {
     mc: Arc<MeshClient>,
-    /// The nodes it was given (`connect`), the first of `mc`'s: a reopen reads these
-    /// (`position`), not every node it learned since.
-    given: usize,
+    /// The node its requests go to first: the one that answered last (`control`).
+    at: Arc<std::sync::atomic::AtomicUsize>,
     /// Each (group, stream)'s generation by rule A, as this client resumed or rewound it last
     /// (`commit`, `rewind`). Limitation: one per group a client commits to, for its life.
     generations: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), u64>>>,
@@ -452,7 +381,7 @@ impl Client {
             .map(|a| a.as_ref().parse())
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(Client {
-            given: addrs.len(),
+            at: Default::default(),
             mc: MeshClient::new(addrs, token.into())?,
             generations: Default::default(),
         })
@@ -509,24 +438,39 @@ impl Client {
         Ok(())
     }
 
-    /// The node a stream's clients try first.
-    #[doc(hidden)]
-    pub fn preferred(&self, stream: &str) -> usize {
-        (xxhash_rust::xxh3::xxh3_64(stream.as_bytes()) % self.mc.node_count() as u64) as usize
+    /// The node a request goes to first: the one that answered this client last, of every
+    /// stream alike. Any node of a cell takes any request.
+    fn first(&self) -> usize {
+        self.at.load(std::sync::atomic::Ordering::Relaxed) % self.mc.node_count()
     }
 
-    /// A control request to the first node that answers, from `start` round-robin.
-    async fn control(&self, start: usize, c: &Control) -> anyhow::Result<(usize, ControlResp)> {
-        let n = self.mc.node_count();
+    /// `first`, for a crate built on this one that asks the nodes itself (`leader0-client-agents`).
+    #[doc(hidden)]
+    pub fn first_node(&self) -> usize {
+        self.first()
+    }
+
+    /// A control request to the first node that answers, from `first` round-robin: that node
+    /// is the next request's first.
+    async fn control(&self, c: &Control) -> anyhow::Result<ControlResp> {
+        let (n, start) = (self.mc.node_count(), self.first());
         let mut last = None;
         for i in 0..n {
             let node = (start + i) % n;
             match self.mc.control(node, c).await {
-                Ok(r) => return Ok((node, r)),
+                Ok(r) => {
+                    self.answered(node);
+                    return Ok(r);
+                }
                 Err(e) => last = Some(e),
             }
         }
         Err(last.unwrap()).context("no node answered")
+    }
+
+    /// Node `node` answered: the next request goes there first.
+    fn answered(&self, node: usize) {
+        self.at.store(node, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The cluster as this client reaches it, for a request the SDK has no call for (a
@@ -568,8 +512,6 @@ impl Client {
             home: None,
             tries: Arc::new([]),
             route: self.mc.new_home(0),
-            moved: Default::default(),
-            asked: crate::clock::now(),
             in_flight: Default::default(),
             flying_bytes: 0,
             unsure: false,
@@ -592,15 +534,13 @@ impl Client {
     }
 
     async fn consumer_(&self, stream: &str, group: &str, start: Start) -> anyhow::Result<Consumer> {
-        let (cursor, missed) = self.resolve(stream, group, start).await?;
+        let cursor = self.resolve(stream, group, start).await?;
         let mut c = self.consumer_at(stream, cursor);
-        c.missed = missed;
         c.group = Some(group.into());
         Ok(c)
     }
 
     /// A consumer from a cursor the caller kept (an archiver keeps it in its own checkpoints).
-    /// Its kept `Consumer::missed` goes with it (`Consumer::set_missed`).
     pub fn consumer_at(&self, stream: &str, cursor: Cursor) -> Consumer {
         Consumer {
             client: self.clone(),
@@ -610,7 +550,7 @@ impl Client {
             cursor,
             fold_at: FOLD_AT,
             fold_after: crate::clock::now(),
-            node: self.preferred(stream),
+            node: self.first(),
             nodes: None,
             chunked: None,
             deltas: false,
@@ -620,55 +560,39 @@ impl Client {
             rebuilt: false,
             gapped: vec![],
             dedup_cap: DEDUP_MAX_ENTRIES,
-            missed: Default::default(),
         }
     }
 
-    async fn resolve(
-        &self,
-        stream: &str,
-        group: &str,
-        start: Start,
-    ) -> anyhow::Result<(Cursor, cursor::Missed)> {
+    async fn resolve(&self, stream: &str, group: &str, start: Start) -> anyhow::Result<Cursor> {
         // (from nodes settled or not: a start before an acknowledged event delivers it)
-        let c = match start {
+        Ok(match start {
             Start::Beginning => Cursor::new(),
             Start::End => self.cursor_at_(stream, u64::MAX, false).await?,
             Start::Time(t) => self.cursor_at_(stream, t, false).await?,
             Start::Committed { or } => match self.position_(group, stream).await? {
-                (Some(w), .., missed) => return Ok((cursor_from_wire(w, stream), missed)),
+                (Some(w), ..) => cursor_from_wire(w, stream),
                 _ => return Box::pin(self.resolve(stream, group, *or)).await,
             },
-        };
-        Ok((c, Default::default()))
+        })
     }
 
     /// `group`'s committed position on `stream` (`Start::Committed`), with its record's order
     /// (`ControlResp::Cursor`'s): what a door that is one node to its clients answers them (the
-    /// gateway's frames door). Read from as many of the nodes this client was given as meet
-    /// every two copies of a commit (`n - 1` of `n`), the newest by `newest_position` (the
-    /// Resume model in crates/models/src/consumers.rs, `quorum_read`): one node, down while a
-    /// commit was acknowledged and not yet repaired, answers an older one, or none. That holds
-    /// when a commit is acknowledged on two nodes (`target_copies` 2 or more, in two failure
-    /// domains; else on its node alone), and when that many answer: with fewer up, the newest
-    /// of those that answer, no worse than one node's (a warning says so).
+    /// gateway's frames door). One node's answer: a node of a cell answers it once it has applied
+    /// all that the leader had committed when it was asked (a barrier), so it holds every commit
+    /// acknowledged before the request, whichever node took that commit.
     pub async fn position(&self, group: &str, stream: &str) -> Result<PositionAnswer> {
         self.position_(group, stream).await.map_err(Error)
     }
 
     async fn position_(&self, group: &str, stream: &str) -> anyhow::Result<PositionAnswer> {
-        // Limitation: the nodes this client was given, not the cluster's list (nor every node it
-        // learned since: a removed one's address stays a link); given fewer, it reads `n - 1`
-        // of those (a list of the nodes `__positions` is on, if that matters)
-        let (n, start) = (self.given, self.preferred(stream));
-        let nodes = (0..n).map(|i| (start + i) % n).collect();
-        // (meets every two nodes a commit is acknowledged on: `Node::majority`)
-        let need = n - n.min(2) + 1;
         let c = Control::Position {
             group: group.into(),
             stream: stream.into(),
         };
-        let answers = (self.ask_quorum(nodes, (need, 1), &c, |r| match r {
+        let n = self.mc.node_count();
+        let nodes = (0..n).map(|i| (self.first() + i) % n).collect();
+        let take = |r| match r {
             ControlResp::Cursor {
                 cursor,
                 order,
@@ -677,20 +601,10 @@ impl Client {
                 ..
             } => Some((cursor, order, generation, cursor::Missed::from_wire(missed))),
             _ => None,
-        }))
-        .await?;
-        if answers.len() < need {
-            let answered = answers.len();
-            tracing::warn!(
-                stream,
-                group,
-                answered,
-                need,
-                "a reopen read fewer nodes than meet every two copies of a commit: it may \
-                 resume before its last acknowledged commit"
-            );
-        }
-        let newest = newest_position(answers);
+        };
+        let (_, newest) = (self.ask_quorum(nodes, (1, 1), &c, take).await?)
+            .pop()
+            .context("a position")?;
         // (the generation its next commits go under)
         (self
             .generations
@@ -728,10 +642,9 @@ impl Client {
     }
 
     async fn rewind_(&self, group: &str, stream: &str, cursor: &Cursor) -> anyhow::Result<()> {
-        // (what the group missed before `cursor` stays said)
-        let (.., g, missed) = self.position_(group, stream).await?;
+        let (.., g, _) = self.position_(group, stream).await?;
         let g = g + 1;
-        self.send_commit(group, stream, cursor, &missed, g).await?;
+        self.send_commit(group, stream, cursor, g).await?;
         (self
             .generations
             .lock()
@@ -742,33 +655,14 @@ impl Client {
 
     /// Stores `cursor` as `group`'s position on `stream`: a reader that reads ahead of what it
     /// has made durable (the archiver, until its upload is acknowledged) commits the cursor it
-    /// kept for the durable part instead of its consumer's. It goes with the
-    /// `Consumer::missed` kept beside it (`commit_missed`).
+    /// kept for the durable part instead of its consumer's.
     pub async fn commit(&self, group: &str, stream: &str, cursor: &Cursor) -> Result<()> {
-        self.commit_missed(group, stream, cursor, &Default::default())
-            .await
+        (self.commit_(group, stream, cursor).await).map_err(Error)
     }
 
-    /// `commit`, of a cursor whose consumer did not have what `missed` says (`Consumer::missed`).
-    pub async fn commit_missed(
-        &self,
-        group: &str,
-        stream: &str,
-        cursor: &Cursor,
-        missed: &cursor::Missed,
-    ) -> Result<()> {
-        (self.commit_(group, stream, cursor, missed).await).map_err(Error)
-    }
-
-    async fn commit_(
-        &self,
-        group: &str,
-        stream: &str,
-        cursor: &Cursor,
-        missed: &cursor::Missed,
-    ) -> anyhow::Result<()> {
+    async fn commit_(&self, group: &str, stream: &str, cursor: &Cursor) -> anyhow::Result<()> {
         let g = self.generation(group, stream).await?;
-        self.send_commit(group, stream, cursor, missed, g).await
+        self.send_commit(group, stream, cursor, g).await
     }
 
     async fn send_commit(
@@ -776,18 +670,17 @@ impl Client {
         group: &str,
         stream: &str,
         cursor: &Cursor,
-        missed: &cursor::Missed,
         generation: u64,
     ) -> anyhow::Result<()> {
-        let wire = cursor_to_wire(cursor, stream);
         let c = Control::Commit {
             group: group.into(),
             stream: stream.into(),
-            missed: missed.clone().of(&wire).to_wire(),
-            cursor: wire,
+            // (the wire's record of what a reader missed: a cell keeps none)
+            missed: vec![],
+            cursor: cursor_to_wire(cursor, stream),
             generation,
         };
-        match self.control(self.preferred(stream), &c).await?.1 {
+        match self.control(&c).await? {
             ControlResp::Committed => Ok(()),
             r => bail!("unexpected {r:?}"),
         }
@@ -829,7 +722,7 @@ impl Client {
         // the stream's nodes are asked themselves: a node that does not hold the stream passes
         // the question on, and two such answers can be one node's end (the End model in crates/models/src/mesh_b.rs).
         // Nodes of a version that does not say where a stream is: an error, not a guess
-        let its = self.mc.nodes_of(stream, self.preferred(stream)).await?;
+        let its = self.mc.nodes_of(stream, self.first()).await?;
         let its: Vec<usize> = its.into_iter().map(|n| n.0).collect();
         let n = its.len();
         let need = n - n.min(2) + 1; // the producers' copies: n.min(2)
@@ -860,7 +753,7 @@ impl Client {
     /// What a fold of a cursor of `stream` goes by (`Control::Ends`): the answer of each of the
     /// stream's nodes. An error if one does not answer, or is of a version before it.
     async fn ends(&self, stream: &str) -> anyhow::Result<Vec<Ends>> {
-        let its = self.mc.nodes_of(stream, self.preferred(stream)).await?;
+        let its = self.mc.nodes_of(stream, self.first()).await?;
         let q = Control::Ends {
             stream: stream.into(),
         };
@@ -889,11 +782,7 @@ impl Client {
     pub async fn trimmed(&self, stream: &str) -> Result<bool> {
         // (a compacted stream keeps its newest value of every key, and has no dedup window to say:
         // what it lacks was never put. A node that does not say either is asked, as before)
-        if let Ok((_, None)) = self
-            .mc
-            .nodes_and_dedup(stream, self.preferred(stream))
-            .await
-        {
+        if let Ok((_, None)) = self.mc.nodes_and_dedup(stream, self.first()).await {
             return Ok(false);
         }
         let c = Control::Ends {
@@ -907,7 +796,7 @@ impl Client {
     /// The newest epoch of `writer` the nodes of `stream` that answer name
     /// (`Control::Ends`): the epoch below which they take no batch of it. 0 if none answers.
     async fn newest(&self, stream: &str, writer: &str) -> u64 {
-        let Ok(its) = self.mc.nodes_of(stream, self.preferred(stream)).await else {
+        let Ok(its) = self.mc.nodes_of(stream, self.first()).await else {
             return 0;
         };
         let q = Control::Ends {
@@ -972,7 +861,7 @@ impl Client {
 
     /// `delete`'s request `c`, sent to one node and no more.
     async fn delete_with(&self, stream: &str, c: Control) -> anyhow::Result<u64> {
-        let node = self.preferred(stream);
+        let node = self.first();
         // (asked of the next node: the delete's own may be the one that fails it)
         let before = self.floor_at(node + 1, stream).await.ok();
         let body = Bytes::from(serde_json::to_vec(&c)?);
@@ -1005,9 +894,7 @@ impl Client {
     /// The epoch `stream` is deleted below, as its nodes have it (0: never deleted): above
     /// what it was before a delete whose outcome was unknown, that delete took effect.
     pub async fn deleted_below(&self, stream: &str) -> Result<u64> {
-        self.floor_at(self.preferred(stream), stream)
-            .await
-            .map_err(Error)
+        self.floor_at(self.first(), stream).await.map_err(Error)
     }
 
     /// `deleted_below`, asked of node `start` first.
@@ -1015,14 +902,28 @@ impl Client {
         let c = Control::Floor {
             stream: stream.into(),
         };
-        let (_, r) = self.control(start, &c).await?;
+        let n = self.mc.node_count();
+        let mut last = None;
+        let mut r = None;
+        for i in 0..n {
+            match self.mc.control((start + i) % n, &c).await {
+                Ok(a) => {
+                    r = Some(a);
+                    break;
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        let r = r
+            .ok_or_else(|| last.expect("a node"))
+            .context("no node answered")?;
         r.deleted().with_context(|| format!("unexpected {r:?}"))
     }
 
     /// Takes the stream over as its owner (Enterprise; `owned`), at the clock's epoch in
     /// nanoseconds: above every owner before it, as a producer's epoch is.
     pub async fn own(&self, stream: &str) -> Result<owned::Owner> {
-        owned::own(self.mc.clone(), self.preferred(stream), stream)
+        owned::own(self.mc.clone(), self.first(), stream)
             .await
             .map_err(Error)
     }
@@ -1030,7 +931,7 @@ impl Client {
     /// The names of the streams with `prefix` that hold something, in order. Not a snapshot:
     /// a stream created or deleted meanwhile may or may not be named.
     pub async fn streams(&self, prefix: &str) -> Result<Vec<String>> {
-        self.mc.streams(prefix, 0).await.map_err(Error)
+        self.mc.streams(prefix, self.first()).await.map_err(Error)
     }
 
     /// What the streams with `prefix` hold on each node (`MeshClient::stored`): the usage
@@ -1065,7 +966,7 @@ impl Client {
             local: false,
             have: None,
         };
-        match self.control(0, &q).await?.1 {
+        match self.control(&q).await? {
             ControlResp::Streams { names, more, .. } => Ok((names, more)),
             r => bail!("unexpected {r:?}"),
         }
@@ -1091,12 +992,15 @@ impl Client {
             forget(cursor.to_mut(), &rounds.unwrap_or_default());
         }
         let n = self.mc.node_count();
-        let first = self.preferred(stream);
+        let first = self.first();
         let mut last = None;
         for i in 0..n {
             let wire = cursor_to_wire(&cursor, stream);
             match self.mc.tail((first + i) % n, stream, wire).await {
-                Ok(t) => return Ok(t),
+                Ok(t) => {
+                    self.answered((first + i) % n);
+                    return Ok(t);
+                }
                 Err(e) => last = Some(e),
             }
         }
@@ -1115,11 +1019,14 @@ impl Client {
     #[cfg(any(test, feature = "wire"))]
     pub async fn subscribe_many(&self, streams: &[String]) -> anyhow::Result<crate::mesh::Many> {
         let n = self.mc.node_count();
-        let first = streams.first().map_or(0, |s| self.preferred(s));
+        let first = self.first();
         let mut last = None;
         for i in 0..n {
             match self.mc.subscribe_many((first + i) % n, streams).await {
-                Ok(m) => return Ok(m),
+                Ok(m) => {
+                    self.answered((first + i) % n);
+                    return Ok(m);
+                }
                 Err(e) => last = Some(e),
             }
         }
@@ -1170,7 +1077,7 @@ impl Client {
         c: &Control,
         take: impl Fn(ControlResp) -> Option<T>,
     ) -> anyhow::Result<Vec<T>> {
-        let start = self.preferred(stream);
+        let start = self.first();
         let nodes = readers(
             self.mc.nodes_of(stream, start).await,
             self.mc.node_count(),
@@ -1186,7 +1093,8 @@ impl Client {
     /// answers what `take` does not take: the answers `take` took, each with its node's place
     /// in `nodes`, once `need` have, or once every node was asked, if `least` have. A read: the
     /// next is asked too once a third of `rpc_timeout` passes with no answer (a frozen node, for
-    /// a caller that waits an `rpc_timeout` for this client: `MeshClient::ask_in_turn`).
+    /// a caller that waits an `rpc_timeout` for this client: the gateway's frames door answers
+    /// its tenant within one, `MeshClient::ask_in_turn`).
     async fn ask_quorum<T>(
         &self,
         nodes: Vec<usize>,
@@ -1475,15 +1383,12 @@ pub struct Producer<T: Transform = Plain> {
     events: Vec<(u64, Vec<u8>, Vec<u8>)>,
     bytes: usize,
     copies: u8,
-    /// The node it sends to (`home`), once asked for, and the nodes it tries in turn
-    /// (`tries`); `moved`: ask again (`TAKEN_ELSEWHERE`, `HOME_PASSED_ON`).
-    home: Option<(usize, u32)>,
+    /// The node it first sent to, once it asked the nodes whom they follow, and the nodes it
+    /// tries in turn from there.
+    home: Option<usize>,
     tries: Arc<[usize]>,
-    /// Where its appends go: that node, or the leader they moved to (`mesh::Home`).
+    /// Where its appends go: that node, or the leader they moved to (`mesh::Home`, R21).
     route: Arc<mesh::Home>,
-    moved: Arc<std::sync::atomic::AtomicU8>,
-    /// When it last asked where its stream is.
-    asked: std::time::Instant,
     /// Each batch in flight answers with the dedup ids it carried: `flying`, the ids of all of
     /// them, and `dedups`, whether this producer has sent any (`send` with an id).
     in_flight: std::collections::VecDeque<Flight>,
@@ -1580,8 +1485,6 @@ impl<T: Transform> Producer<T> {
             home: None,
             tries: Arc::new([]),
             route: self.client.mc.new_home(0),
-            moved: Default::default(),
-            asked: crate::clock::now(),
             in_flight: Default::default(),
             flying_bytes: 0,
             unsure: false,
@@ -1990,18 +1893,17 @@ impl<T: Transform> Producer<T> {
     /// that one: acked with it, or past its refusal as the younger of its epoch are
     /// (`take_oldest`).
     fn hold(&mut self, ids: &[u64], n: usize, raw: usize) -> bool {
-        let Some(to) = self.home else { return false };
+        if self.home.is_none() {
+            return false;
+        }
         let mut g = self.gate.lock().expect("the gate");
         if g.busy < COALESCE_AT {
             return false; // (none is held below COALESCE_AT: the answer that drops below sends it)
         }
         // (one the encoder may refuse goes as a batch alone, after the one held: its error its
-        // own, and the batch held within the limits, its launch never refused; and so one before
-        // which the producer asks again where its stream is, no node having said, however
-        // steadily it flushes)
+        // own, and the batch held within the limits, its launch never refused)
         let events = &self.events[..n];
-        if (to.1 == u32::MAX && self.moved.load(std::sync::atomic::Ordering::Acquire) != 0)
-            || n > MAX_BATCH_EVENTS
+        if n > MAX_BATCH_EVENTS
             || raw > MAX_BATCH_BYTES
             || events.iter().any(|e| e.1.len() > proto::MAX_KEY)
         {
@@ -2046,10 +1948,7 @@ impl<T: Transform> Producer<T> {
             // (not sent: a task that panicked, its outcome unknown; not reached, `launch` encodes
             // what `hold` kept within the batch limits)
             f.task =
-                Some(self.attempt(
-                    to,
-                    async move { Ok(bytes.await.expect("a batch held is sent")) },
-                ));
+                Some(self.attempt(async move { Ok(bytes.await.expect("a batch held is sent")) }));
             f.sealed = Some(sealed);
         }
         self.in_flight.push_back(f);
@@ -2078,54 +1977,30 @@ impl<T: Transform> Producer<T> {
         self.in_flight.push_back(f);
     }
 
-    /// An append of `b` to its stream's nodes, as a task: `append_to`'s attempts until a node
-    /// settles it or its deadline passes with its outcome unknown.
+    /// An append of `b`, as a task: `append_started`'s attempts until a node settles it or its
+    /// deadline passes with its outcome unknown. The first asks the nodes whom they follow
+    /// (`Control::Nodes`): its appends go to the node listed first, the leader, and move as R21
+    /// says from there; to the node that answered, where none names a leader.
     async fn spawn_append(&mut self, b: Bytes) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let mc = self.client.mc.clone();
-        // (again at once when the home itself passed a batch on, or no node has said where the
-        // stream is. When another node took one in its place, at most every `NODES_AGE`: a
-        // home that is down is still the stream's, and asking would name it again with every
-        // batch)
-        let moved = self.moved.load(std::sync::atomic::Ordering::Acquire);
-        let due = |to: &(usize, u32)| {
-            moved == HOME_PASSED_ON
-                || to.1 == u32::MAX
-                || crate::clock::now().duration_since(self.asked) >= NODES_AGE
-        };
-        let to = match self.home.filter(|to| !(moved != 0 && due(to))) {
+        let to = match self.home {
             Some(to) => to,
             None => {
-                let hashed = self.client.preferred(&self.log.stream);
-                self.moved.store(0, std::sync::atomic::Ordering::Release);
-                let asked = mc.nodes_and_dedup(&self.log.stream, hashed).await;
-                self.asked = crate::clock::now(); // (one dropped unanswered does not count)
-                let spread = matches!(asked, Ok((_, None)));
-                let its = asked.map(|(its, _)| its);
-                let its_nodes = its.as_deref().unwrap_or_default().to_vec();
-                // (two of the stream's nodes, as `end` reads them: not the one of a
-                // cluster of one, for a client given one node of many)
-                if !its_nodes.is_empty() {
-                    self.copies = its_nodes.len().min(2) as u8;
+                let asked = mc.nodes_of(&self.log.stream, self.client.first()).await;
+                let its = asked.unwrap_or_default();
+                // (as many copies as a cell of the nodes it names makes: one of one node, two of more)
+                if !its.is_empty() {
+                    self.copies = its.len().min(2) as u8;
                 }
-                let log = &self.log;
-                let to = match (mc.leads(), self.home) {
-                    // (a home that a node's answer gave is the appends' to move: R21, rule 6)
-                    (true, Some(known)) if known.1 != u32::MAX => known,
-                    // (the first the node lists, unless the home stored one of its own: rules 1
-                    // and 6, `Home::listed`)
-                    (true, _) if !its_nodes.is_empty() => {
-                        let at = self.route.listed(its_nodes[0].0);
-                        let named = its_nodes.iter().find(|m| m.0 == at);
-                        named.copied().unwrap_or((at, u32::MAX))
-                    }
-                    _ => home(its, hashed, spread.then_some((&log.stream, &log.writer))),
+                let to = match its.first() {
+                    Some(&(first, _)) if mc.leads() => self.route.listed(first),
+                    Some(&(first, _)) => first,
+                    None => self.client.first(),
                 };
-                // (the first attempt is the home: `append_to` tries in this order)
-                self.tries = tries(&its_nodes, to.0, mc.node_count());
-                // (or the nodes name no leader any more, and its appends had moved)
-                let moves = self.home.map(|h| h.0) != Some(to.0);
-                if moves || (!mc.leads() && self.route.node() != to.0) {
-                    self.route = mc.new_home(to.0);
+                let n = mc.node_count();
+                self.tries = (0..n).map(|i| (to + i) % n).collect();
+                if self.route.node() != to {
+                    self.route = mc.new_home(to);
                 }
                 to
             }
@@ -2138,23 +2013,22 @@ impl<T: Transform> Producer<T> {
         #[cfg(test)]
         if self.gate.lock().expect("the gate").answer.is_some() {
             self.gate.lock().expect("the gate").busy += 1;
-            return self.attempt(to, async move { Ok((b, None)) });
+            return self.attempt(async move { Ok((b, None)) });
         }
         let first = mc.start_append(&self.route, &b, self.copies).await;
         self.gate.lock().expect("the gate").busy += 1;
-        self.attempt(to, async move { Ok((b, first)) })
+        self.attempt(async move { Ok((b, first)) })
     }
 
-    /// An append task: `append_to`'s attempts of the bytes `b` gives, until a node settles it
-    /// or its deadline passes with its outcome unknown. Its answer leaves one fewer unanswered
+    /// An append task: `append_started`'s attempts of the bytes `b` gives, until a node settles
+    /// it or its deadline passes with its outcome unknown. Its answer leaves one fewer unanswered
     /// (counted when it was sent), and sends the batch held once fewer than `COALESCE_AT` are.
     fn attempt(
         &self,
-        to: (usize, u32),
         b: impl Future<Output = anyhow::Result<(Bytes, Option<mesh::Started>)>> + Send + 'static,
     ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let (mc, copies, gate) = (self.client.mc.clone(), self.copies, self.gate.clone());
-        let (gone, order, stored) = (self.moved.clone(), self.tries.clone(), self.stored.clone());
+        let (order, stored) = (self.tries.clone(), self.stored.clone());
         let route = self.route.clone();
         #[cfg(test)]
         let answer = gate.lock().expect("the gate").answer.clone();
@@ -2179,17 +2053,7 @@ impl<T: Transform> Producer<T> {
                         });
                     }
                 }
-                r.map(|r| {
-                    // (where the nodes name their leader, only its appends' own ends move a home:
-                    // R21, rule 6)
-                    if !mc.leads() && moved(to, r.node, &r.ack.nodes) {
-                        let why = match r.node == to.0 {
-                            true => HOME_PASSED_ON,
-                            false => TAKEN_ELSEWHERE,
-                        };
-                        gone.fetch_max(why, std::sync::atomic::Ordering::AcqRel);
-                    }
-                })
+                r.map(|_| ())
             }
             .await;
             let mut g = gate.lock().expect("the gate");
@@ -2370,8 +2234,6 @@ pub struct Consumer<R: Rebuild = Plain> {
     gapped: Vec<usize>,
     /// The most ids its window holds (`set_dedup_max_entries`), below its nodes' cap.
     dedup_cap: u64,
-    /// What it is past and did not have (`missed`).
-    missed: cursor::Missed,
 }
 
 /// The most ids a consumer's dedup window holds by default (about 45 B each, about 45 MB), or
@@ -2465,19 +2327,13 @@ impl Seen {
         new
     }
 
-    /// Indexes the ids of `b`'s events before `to`, a batch a rebuild reads back, but for those
-    /// the consumer's position says it missed (rule `missed`, crates/models/src/chunked_read.rs):
-    /// a copy of one is one it has yet to deliver. One this node had dropped is indexed too (rule
-    /// `indexed`): the consumer is past it, and was delivered it elsewhere if its position says
-    /// nothing.
-    fn index_back(&mut self, b: &Batch, to: u64, now: u64, missed: &cursor::Missed) {
-        let log = &b.id.log;
+    /// Indexes the ids of `b`'s events before `to`, a batch a rebuild reads back. One this node
+    /// had dropped is indexed too (rule `indexed`): the consumer is past it.
+    fn index_back(&mut self, b: &Batch, to: u64, now: u64) {
         let kept = (b.id.first_seq..).zip(b.keys());
         let kept = kept.filter_map(|(seq, key)| Some((seq, key?)));
-        for (seq, key) in kept.chain(b.dropped()).filter(|e| e.0 < to) {
-            if !missed.says(&log.writer, log.epoch, seq) {
-                self.index(key, now);
-            }
+        for (_, key) in kept.chain(b.dropped()).filter(|e| e.0 < to) {
+            self.index(key, now);
         }
     }
 
@@ -2485,18 +2341,6 @@ impl Seen {
     fn holds(&self, id: u64, now: u64) -> bool {
         let w = self.window.as_millis() as u64;
         self.ids.get(&id).is_some_and(|&at| now.abs_diff(at) < w)
-    }
-
-    /// Says in `missed` which events of `b` from `from` on the node held as duplicates dropped,
-    /// and the consumer has not delivered from another copy (rule `dropped`,
-    /// crates/models/src/chunked_read.rs): another node may hold this batch whole.
-    fn dropped(&self, b: &Batch, from: u64, now: u64, missed: &mut cursor::Missed) {
-        let log = &b.id.log;
-        for (seq, key) in b.dropped().filter(|e| e.0 >= from) {
-            if !self.holds(proto::id_digest(key), now) {
-                missed.add(&log.writer, log.epoch, seq);
-            }
-        }
     }
 
     /// `admit` that counts no copy: a rebuild's, which indexes what it reads back.
@@ -2749,7 +2593,7 @@ impl<R: Rebuild> Consumer<R> {
                     None => past += b.count as usize,
                     Some(&to) => {
                         let now = seen.at(times.as_deref(), nth);
-                        seen.index_back(&b, to, now, &self.missed);
+                        seen.index_back(&b, to, now);
                         if b.end_seq() >= to {
                             back_to.remove(&b.id.log);
                         }
@@ -2810,7 +2654,6 @@ impl<R: Rebuild> Consumer<R> {
             rebuilt: self.rebuilt,
             gapped: self.gapped,
             dedup_cap: self.dedup_cap,
-            missed: self.missed,
         }
     }
 
@@ -3040,11 +2883,6 @@ impl<R: Rebuild> Consumer<R> {
                 }
                 continue;
             }
-            // (retention took what is between: rule `jumped`, crates/models/src/chunked_read.rs)
-            if b.id.first_seq > from {
-                let log = &b.id.log;
-                self.missed.jump(&log.writer, log.epoch, b.id.first_seq);
-            }
             let Some(logs) = self.chunked.as_mut().filter(|_| !owned) else {
                 // (a hook's position is `resume`)
                 self.resume.insert(b.id.log.clone(), b.end_seq());
@@ -3055,7 +2893,6 @@ impl<R: Rebuild> Consumer<R> {
                         let now = seen.at(times, nth);
                         let key = |e: &Event| keys[(e.seq - b.id.first_seq) as usize];
                         out.extend(events.filter(|e| key(e).is_none_or(|k| seen.admit(k, now))));
-                        seen.dropped(&b, from, now, &mut self.missed);
                     }
                     None => out.extend(events),
                 }
@@ -3077,16 +2914,7 @@ impl<R: Rebuild> Consumer<R> {
                 // (a chunk before this one was a duplicate: the parts reader is told of the end)
                 out.extend(a.read_to(e.seq));
                 let i = (e.seq - b.id.first_seq) as usize;
-                let last = (e.payload.first() == Some(&LAST)).then_some(e.seq);
                 let mut whole = match a.push(e) {
-                    // (rule `missed`: its position says so, or a start would take it for one
-                    // delivered)
-                    Ok(None) => {
-                        if let Some(seq) = last {
-                            self.missed.add(&b.id.log.writer, b.id.log.epoch, seq);
-                        }
-                        None
-                    }
                     Ok(whole) => whole,
                     Err(e) => {
                         self.refused = self.refused.take().or(Some(e));
@@ -3109,9 +2937,6 @@ impl<R: Rebuild> Consumer<R> {
                 }
                 out.extend(whole);
             }
-            if let Some((seen, _, now)) = &seen {
-                seen.dropped(&b, from, *now, &mut self.missed);
-            }
             out.extend(a.read_to(b.end_seq()));
             let at = a.boundary().unwrap_or(b.end_seq());
             self.resume.insert(b.id.log.clone(), at);
@@ -3125,20 +2950,6 @@ impl<R: Rebuild> Consumer<R> {
             true => &self.resume,
             false => &self.cursor,
         }
-    }
-
-    /// What is before `cursor` and the consumer did not have: events of several chunks it began
-    /// inside or read from a node that had lost their start, what retention took before it read
-    /// it, and what a node held as a duplicate dropped, of an event it had from no other copy. `commit` stores it with the position; a caller that keeps `cursor` itself keeps
-    /// it beside that, both as of one moment.
-    pub fn missed(&self) -> &cursor::Missed {
-        &self.missed
-    }
-
-    /// The `missed` kept beside the cursor this consumer starts from: set it before the first
-    /// `poll`. Without it, a copy of an event it says is taken for one delivered, and skipped.
-    pub fn set_missed(&mut self, missed: cursor::Missed) {
-        self.missed = missed;
     }
 
     /// Where the consumer's reads stand: past the chunks it holds of an event not yet whole,
@@ -3159,7 +2970,7 @@ impl<R: Rebuild> Consumer<R> {
             .as_deref()
             .context("a consumer_at has no group to commit to")?;
         self.client
-            .commit_(group, &self.stream, self.cursor(), &self.missed)
+            .commit_(group, &self.stream, self.cursor())
             .await
     }
 }
@@ -3346,31 +3157,14 @@ mod props {
         let back = Client::connect(&[&node], "t").unwrap();
         let p = back.position("g", "s").await.unwrap();
         assert_eq!((p.0, p.2), (Some(vec![("w".into(), 1, 2)]), 1));
-        // (what the group missed before where it is taken back to, it has still to have)
-        let mut missed = Missed::default();
-        missed.add("w", 1, 0);
-        missed.add("w", 1, 1);
-        reader
-            .commit_missed("g", "s", &at(2), &missed)
-            .await
-            .unwrap();
-        reader.rewind("g", "s", &at(1)).await.unwrap();
-        let (_, _, g, missed) = back.position("g", "s").await.unwrap();
-        assert_eq!(
-            (g, missed.to_wire()),
-            (2, vec![("w".into(), 1, 0, vec![0])])
-        );
-        // (and a consumer of the group commits where it is, and what it missed)
+        // (and a consumer of the group resumes there, and commits where it is)
         let or = Box::new(Start::End);
         let mut c = (back.consumer("s", "g", Start::Committed { or }).await).unwrap();
-        assert_eq!(c.missed(), &missed);
-        (c.cursor, c.missed) = (at(6), Missed::default());
-        c.missed.jump("w", 1, 4);
+        assert_eq!(c.cursor(), &at(2));
+        c.cursor = at(6);
         c.commit().await.unwrap();
-        let (cursor, _, g, missed) = back.position("g", "s").await.unwrap();
-        assert_eq!((cursor, g), (Some(vec![("w".into(), 1, 6)]), 2));
-        // (joined with the event at 0, now below the floor)
-        assert_eq!(missed.to_wire(), vec![("w".into(), 1, 4, vec![])]);
+        let (cursor, _, g, _) = back.position("g", "s").await.unwrap();
+        assert_eq!((cursor, g), (Some(vec![("w".into(), 1, 6)]), 1));
         let e = back.consumer_at("s", at(6)).commit().await.unwrap_err();
         assert!(format!("{e:#}").contains("no group"), "{e:#}");
     }
@@ -3520,8 +3314,8 @@ mod props {
     }
 
     /// Why: a feed of several streams opens as a tail does (`Client::subscribe_many`): on the
-    /// first stream's preferred node, and on the next when that one is not up; with none up,
-    /// it says so.
+    /// first node the client asks, and on the next when that one is not up; with none up, it
+    /// says so.
     #[tokio::test]
     async fn a_feed_of_several_streams_opens_on_the_next_node_when_its_own_is_down() {
         use crate::proto::{FeedChanged, Frame, SubscribeMany};
@@ -3559,14 +3353,11 @@ mod props {
                 }
             }
         });
-        let nodes = [dead(), up, dead()];
-        let client = Client::connect(&nodes, "t").unwrap();
-        // a stream whose preferred node is each of the dead ones: the next is up, or the one after
-        for want in [0, 2] {
-            let s = (0..64)
-                .map(|i| format!("s{i}"))
-                .find(|s| client.preferred(s) == want)
-                .unwrap();
+        // the first node dead: the next is up; that one dead too, the one after
+        let one = Client::connect(&[dead(), up.clone(), dead()], "t").unwrap();
+        let two = Client::connect(&[dead(), dead(), up], "t").unwrap();
+        for (want, client) in [(1, one), (2, two)] {
+            let s = format!("s{want}");
             let mut many = client
                 .subscribe_many(std::slice::from_ref(&s))
                 .await
@@ -3657,11 +3448,8 @@ mod props {
                 Client::connect_with_timeout(&nodes, "t", std::time::Duration::from_millis(300));
             c.unwrap()
         };
-        let nodes = delete_nodes(None, 2, 3, 3).await;
-        let s = (0..64)
-            .map(|i| format!("s{i}"))
-            .find(|s| sdk(nodes.clone()).preferred(s) == 0)
-            .unwrap();
+        // (a delete goes to the first node a client asks, the one that answered it last)
+        let s = "s".to_string();
         // answered: its answer
         let c = sdk(delete_nodes(Some(5), 2, 3, 3).await);
         assert_eq!(c.delete(&s).await.unwrap(), 5);
@@ -4097,110 +3885,10 @@ mod props {
         );
     }
 
-    /// Why: a producer sends to its stream's first node until an ack says another node took
-    /// the batch (it is down, or the stream moved off it): it keeps that node while the acks
-    /// name it, and asks again where the stream is once one does not.
-    #[tokio::test]
-    async fn a_producer_keeps_its_node_until_an_ack_says_the_stream_is_elsewhere() {
-        use crate::proto::{Ack, AckStatus, Frame, Member};
-        use std::sync::atomic::{AtomicU32, Ordering};
-        use tokio::io::AsyncWriteExt;
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = format!("tcp://{}", l.local_addr().unwrap());
-        // (the nodes each ack says hold the batch: node 40, this one, at first)
-        let (holders, asked) = (Arc::new(AtomicU32::new(40)), Arc::new(AtomicU32::new(0)));
-        let (h, a) = (holders.clone(), asked.clone());
-        tokio::spawn(async move {
-            while let Ok((mut c, _)) = l.accept().await {
-                let (h, a) = (h.clone(), a.clone());
-                tokio::spawn(async move {
-                    let mut buf = bytes::BytesMut::new();
-                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
-                        let out = match f.kind {
-                            Kind::Hello => Frame::new(
-                                Kind::Hello,
-                                f.req_id,
-                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
-                            ),
-                            Kind::Control => {
-                                a.fetch_add(1, Ordering::SeqCst);
-                                let m = Member {
-                                    id: 40,
-                                    domain: String::new(),
-                                    addr: String::new(),
-                                    group: None,
-                                };
-                                let r = ControlResp::Nodes {
-                                    nodes: vec![m],
-                                    dedup: None,
-                                    earlier: 0,
-                                    follows: None,
-                                };
-                                let body = serde_json::to_vec(&r).unwrap();
-                                Frame::new(Kind::ControlResp, f.req_id, body.into())
-                            }
-                            _ => {
-                                let (_, batch) = proto::decode_append(f.body).unwrap();
-                                let ack = Ack {
-                                    status: AckStatus::Ok,
-                                    copies: 1,
-                                    nodes: vec![h.load(Ordering::SeqCst)],
-                                    crc: proto::ack_crc(proto::batch_ident(&batch)),
-                                };
-                                Frame::new(Kind::Ack, f.req_id, ack.encode())
-                            }
-                        };
-                        let mut b = bytes::BytesMut::new();
-                        out.encode_into(&mut b);
-                        if c.write_all(&b).await.is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-        let mut c = Client::connect(&[addr.as_str()], "tok").unwrap();
-        c.set_append_window(0).unwrap();
-        let mut p = c.producer("s", "w");
-        for i in 0..3 {
-            p.send(i, b"", b"x");
-            p.sync().await.unwrap();
-        }
-        assert_eq!(
-            asked.load(Ordering::SeqCst),
-            1,
-            "asked once while the acks name it"
-        );
-        holders.store(41, Ordering::SeqCst);
-        for i in 3..5 {
-            p.send(i, b"", b"x");
-            p.sync().await.unwrap();
-        }
-        assert_eq!(
-            asked.load(Ordering::SeqCst),
-            2,
-            "asked again once one did not"
-        );
-        // another node took a batch in its place: asked again only once `NODES_AGE` has passed
-        holders.store(40, Ordering::SeqCst);
-        for (i, ago, asks) in [(5, false, 3), (6, false, 3), (7, true, 4)] {
-            if i > 5 {
-                p.moved.store(TAKEN_ELSEWHERE, Ordering::SeqCst);
-            }
-            if ago {
-                p.asked = p.asked.checked_sub(NODES_AGE).expect("a clock that old");
-            }
-            p.send(i, b"", b"x");
-            p.sync().await.unwrap();
-            assert_eq!(asked.load(Ordering::SeqCst), asks, "batch {i}");
-        }
-    }
-
-    /// Why: an acked batch is on two of its stream's nodes (`Client::end` reads n - 2 + 1 of
+    /// Why: an acked batch is on two of the cell's nodes (`Client::end` reads n - 2 + 1 of
     /// them). A producer of a client given one node of many asked for one copy, as for a
-    /// cluster of one: it asks for as many as the stream's nodes say, two at most. A node that
-    /// says nothing yet (it just restarted) is asked again once it took a batch, not taken at
-    /// one copy for good.
+    /// cell of one: it asks for as many as the nodes say there are, two at most, and for one
+    /// where no node says.
     #[tokio::test]
     async fn a_producer_given_one_node_asks_two_copies_of_a_stream_on_two() {
         use crate::proto::{Ack, AckStatus, Frame, Member};
@@ -4269,22 +3957,10 @@ mod props {
         p.send(0, b"id", b"x");
         p.sync().await.unwrap();
         says.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut p = client.producer("s", "w2");
         p.send(0, b"id2", b"y");
         p.sync().await.unwrap();
         assert_eq!(*asked.lock(), [1, 2]);
-        // (one that flushes on, a batch always unanswered, asks again too)
-        says.store(false, std::sync::atomic::Ordering::SeqCst);
-        let client = Client::connect(&[addr.as_str()], "tok").unwrap();
-        let mut p = client.producer("s", "w2");
-        for i in 0..40u8 {
-            p.send(0, &[i], b"z");
-            p.flush().await.unwrap();
-            says.store(true, std::sync::atomic::Ordering::SeqCst);
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        p.sync().await.unwrap();
-        let asked = asked.lock().clone();
-        assert!(asked[2] == 1 && asked.ends_with(&[2]), "{asked:?}");
     }
 
     /// A test's `Transform`: each event stored behind a `T`, and an event "bad" refused.
@@ -4914,63 +4590,6 @@ mod props {
                 let (answered, _) = next_fold(len, true, now);
                 prop_assert!(held < answered, "a node down: {}, every node: {}", held, answered);
             }
-        }
-
-        /// Why: with a dedup window a producer sends to the stream's first node, so a stream's
-        /// producers meet one dedup index; without one, writer logs spread over the stream's
-        /// nodes by a hash of (stream, writer), the Go SDK's, so one node does not take every
-        /// append (market-data benchmark #4: one node took them all). Either way the append
-        /// costs no hop, it must notice when its home no longer takes its appends (the node
-        /// is down, or the stream moved off it), and while no node says where a stream is, one is
-        /// written to all the same, and its ack has the producer ask again.
-        #[test]
-        fn a_producer_s_home_is_its_writer_s_node_of_the_stream_until_another_takes_its_appends(
-            its in prop::collection::vec((0usize..8, 0u32..64), 0..4), hashed in 0usize..8,
-            answered in 0usize..8, holders in prop::collection::btree_set(0u32..64, 0..64), says: bool, dedup: bool, writer in "[a-z0-9-]{1,8}",
-        ) {
-            let says_its = if says { Ok(its.clone()) } else { Err(anyhow::anyhow!("old")) };
-            let to = home(says_its, hashed, (!dedup).then_some(("md.quotes", writer.as_str())));
-            match its.first().filter(|_| says) {
-                Some(first) if dedup || its.len() == 1 => prop_assert_eq!(to, *first),
-                Some(_) => {
-                    let key = format!("md.quotes\0{writer}");
-                    let i = xxhash_rust::xxh3::xxh3_64(key.as_bytes()) % its.len() as u64;
-                    prop_assert_eq!(to, its[i as usize]);
-                }
-                None => prop_assert_eq!(to, (hashed, u32::MAX)),
-            }
-            let elsewhere = answered != to.0;
-            let not_a_holder = !holders.contains(&to.1);
-            let holders: Vec<u32> = holders.into_iter().collect();
-            prop_assert_eq!(moved(to, answered, &holders), elsewhere || not_a_holder);
-        }
-
-        /// Why: the Go and Rust SDKs spread a stream's writers over its nodes by one hash, so
-        /// a writer lands on the same node whichever SDK it uses: xxh3 of "stream\0writer",
-        /// as `github.com/zeebo/xxh3`'s `HashString` gives it (8960444985744236579 there).
-        #[test]
-        fn writers_spread_by_the_go_sdk_s_hash(_x in 0..1u8) {
-            prop_assert_eq!(xxhash_rust::xxh3::xxh3_64(b"md.quotes\0shard-3"), 8960444985744236579);
-        }
-
-        /// Why: an append and its twins go to the stream's nodes, from the producer's home
-        /// (`home`: its writer's node of the stream without dedup), then in the stream's
-        /// order: the first attempt is the home, or a spread writer's appends all land on the
-        /// first node, and every ack from there says its home moved. A twin at a node that does
-        /// not hold the stream is passed on. Nodes that do not say where a stream is are all
-        /// tried, from the hashed one, as before.
-        #[test]
-        fn an_append_is_hedged_among_the_stream_s_nodes_from_its_home_or_all_if_none_say(
-            its in prop::collection::btree_set(0usize..8, 0..4), n in 1usize..8, start in 0usize..8,
-        ) {
-            let its: Vec<(usize, u32)> = its.into_iter().filter(|&i| i < n).map(|i| (i, i as u32)).collect();
-            let order = tries(&its, start % n, n);
-            let want: Vec<usize> = match its.iter().position(|m| m.0 == start % n) {
-                _ if its.is_empty() => (0..n).map(|i| (start % n + i) % n).collect(),
-                Some(at) => its[at..].iter().chain(&its[..at]).map(|m| m.0).collect(),
-                None => its.iter().map(|m| m.0).collect(),
-            };
-            prop_assert_eq!(order.to_vec(), want);
         }
 
         /// Why: a reader is caught up only when none of the stream's nodes has more, so it
@@ -5735,22 +5354,14 @@ mod model_rebuild {
         assert_eq!(r.duplicates_skipped(), 0);
     }
 
-    /// Why (rule `missed`, crates/models/src/chunked_read.rs): a chunked consumer resumed past
-    /// the last chunk of an event had it, though retention took its first since: "b"'s copy is
-    /// skipped. Not if its position says it missed the event: "b"'s copy is delivered.
+    /// Why: a chunked consumer resumed past the last chunk of an event had it, though retention
+    /// took its first since: "b"'s copy is skipped.
     #[tokio::test]
-    async fn a_chunked_rebuild_indexes_every_event_but_those_its_position_says_it_missed() {
+    async fn a_chunked_rebuild_indexes_every_event_it_is_past() {
         use crate::chunks::{LAST, WHOLE};
-        let mut a = Missed::default();
-        a.add("a", 1, 0);
-        for (tag, missed, want) in [
-            (WHOLE, Missed::default(), &["c"][..]),
-            (LAST, Missed::default(), &["c"]),
-            (LAST, a, &["b", "c"]),
-        ] {
+        for (tag, want) in [(WHOLE, &["c"][..]), (LAST, &["c"])] {
             let mut r = opened_at(&node(100, Read::Chunk(tag), true).await, 1);
             r.set_chunked(true);
-            r.set_missed(missed);
             let evs = r.poll(1 << 20).await.unwrap();
             let from: Vec<_> = evs.iter().map(|e| e.writer.as_str()).collect();
             assert_eq!(from, want, "past a chunk of tag {tag}");
@@ -5974,9 +5585,10 @@ mod props_latest {
         assert_eq!(ask([&kept, &old, &down]).await, None);
     }
 
-    /// Why: one node's answer, the stream's preferred node's, missed a put the other two
-    /// acknowledged (CI run 47244843651): the client asks as many as meet every two, wherever
-    /// the node behind is among them.
+    /// Why: one node's answer, the first the client asks, missed a put the other two
+    /// acknowledged (CI run 47244843651; on a cell, a follower behind its leader answers from
+    /// what it applied): the client asks as many as meet every two, wherever the node behind is
+    /// among them.
     #[tokio::test]
     async fn the_newest_values_hold_a_put_the_preferred_node_missed() {
         let behind = latest_node(ControlResp::Latest {
@@ -6064,17 +5676,16 @@ mod props_latest {
             order: vec![(2, "w".into(), 1, 1)],
             floor: 0,
         };
-        // (the stream's preferred node, asked first, answers at once, the others in 100 ms: an
-        // ask beyond the two needed would reach one before the read ends)
+        // (the first node, asked first, answers at once, the others in 100 ms: an ask beyond
+        // the two needed would reach one before the read ends)
         use std::sync::atomic::Ordering::Relaxed;
         let asked: Arc<std::sync::atomic::AtomicUsize> = Default::default();
         let mut nodes = vec![];
         for i in 0..3 {
-            let wait = Duration::from_millis(if i == 2 { 0 } else { 100 });
+            let wait = Duration::from_millis(if i == 0 { 0 } else { 100 });
             nodes.push(latest_node_after(answer(), wait, asked.clone()).await);
         }
         let client = Client::connect(&nodes, "tok").unwrap();
-        assert_eq!(client.preferred("state"), 2);
         let want = vec![(vec![1], Bytes::from_static(&[2]))];
         client.latest("state").await.unwrap(); // (the connections, dialled)
         asked.store(0, Relaxed);
@@ -6111,53 +5722,6 @@ mod props_latest {
         assert_eq!(got, vec![(vec![1], Bytes::from_static(&[2]))]);
     }
 
-    /// Why: a node from before the order was answered gives keys and values only: its answer
-    /// is taken alone, as before, never mixed with others by a guess.
-    #[test]
-    fn an_answer_without_its_order_is_taken_alone() {
-        let old = (vec![(b"k".to_vec(), b"old".to_vec())], vec![], 0);
-        let new = (
-            vec![(b"k".to_vec(), b"new".to_vec())],
-            vec![(9, "w".into(), 1, 0)],
-            0,
-        );
-        assert_eq!(merge_latest(vec![old.clone(), new.clone()]), old);
-        assert_eq!(merge_latest(vec![new.clone(), old]), new);
-    }
-
-    proptest! {
-        /// Why (the Resume model's rule A, `ResumeLogs`' `LogFloor`): a reopen keeps the join
-        /// of its nodes' positions of the highest generation, whatever their orders say (a late
-        /// commit stamped after an acknowledged one is behind it on some log, and the join
-        /// keeps the acknowledged), and whichever node is asked first; a node before protocol 9
-        /// answers generation 0. An answer of no position says nothing of the others. Here
-        /// against a reference: per writer log the highest seq of the top generation's answers.
-        #[test]
-        fn a_reopen_keeps_the_join_of_its_nodes_positions_of_the_highest_generation(
-            answers in prop::collection::vec(
-                (prop::option::of(prop::collection::btree_map(0u64..2, 0u64..9, 1..3)), 0u64..3), 1..4),
-        ) {
-            let asked: Vec<_> = answers.iter().enumerate().map(|(i, (c, g))| {
-                let cursor = c.as_ref().map(|c| c.iter().map(|(&e, &s)| ("w".to_string(), e, s)).collect());
-                (i, (cursor, vec![(i as u64, "w".to_string(), 1, 0)], *g, Missed::default()))
-            }).collect();
-            let top = answers.iter().filter(|a| a.0.is_some()).map(|a| a.1).max();
-            let mut want: BTreeMap<u64, u64> = BTreeMap::new();
-            for (c, g) in &answers {
-                if let (Some(c), true) = (c, Some(*g) == top) {
-                    c.iter().for_each(|(&e, &s)| { let x = want.entry(e).or_default(); *x = (*x).max(s); });
-                }
-            }
-            // (an entry at its start reads as one not named: either way)
-            let read = |c: Option<proto::WireCursor>| c.map(|c| c.into_iter().filter(|x| x.2 > 0).collect::<Vec<_>>());
-            let want = read(top.map(|_| want.into_iter().map(|(e, s)| ("w".to_string(), e, s)).collect()));
-            let mut back = asked.clone();
-            back.reverse();
-            prop_assert_eq!(read(newest_position(asked).0), want.clone());
-            prop_assert_eq!(read(newest_position(back).0), want);
-        }
-    }
-
     /// The answer of a node to `Position`: `seq` of writer "w", the order (`time`, "w", 1, 0)
     /// when `time` is some.
     fn at(seq: u64, time: Option<u64>) -> ControlResp {
@@ -6171,83 +5735,15 @@ mod props_latest {
         }
     }
 
-    /// Why: a commit is acknowledged on two of three nodes, and the third, just restarted and
-    /// not repaired, answers the position before it (the one-node read Jepsen's cursor
-    /// workload caught, a group resumed at 15 after 18; a late commit stamped after an
-    /// acknowledged one is the ordering rule's, `MC_resume_node_time`, not this read's). A
-    /// group reopens from as many nodes as meet every two (the Resume model,
-    /// `MC_resume_max_merge_one_node`'s fault), wherever the node behind is among them, the
-    /// stream's preferred node too.
+    /// Why: a node of a cell answers a position once it has applied all that the leader had
+    /// committed when it was asked (a barrier: the cell's `Position` is always asked of the
+    /// leader), so one answer holds every commit acknowledged before it, whichever node took it.
+    /// A reopen reads one node, the first that answers, where the mesh's read n - 1 of n and
+    /// joined them (and on a cell asked a leader twice for one answer). A node down is passed
+    /// over; with none answering a position, the reopen fails.
     #[tokio::test]
-    async fn a_group_reopens_at_a_commit_its_preferred_node_missed() {
-        let start = || Start::Committed {
-            or: Box::new(Start::Beginning),
-        };
-        let behind = latest_node(at(15, Some(1))).await;
-        let (a, b) = (
-            latest_node(at(18, Some(2))).await,
-            latest_node(at(18, Some(2))).await,
-        );
-        let nothing = latest_node(ControlResp::Cursor {
-            taken: vec![],
-            cursor: None,
-            order: vec![],
-            generation: 0,
-            gaps: vec![],
-            missed: vec![],
-        })
-        .await;
-        for stale in [&behind, &nothing] {
-            for nodes in [[stale, &a, &b], [&a, stale, &b], [&a, &b, stale]] {
-                let client = Client::connect(&nodes, "tok").unwrap();
-                let c = client.consumer("s", "g", start()).await.unwrap();
-                let at = nodes.iter().position(|n| n == &stale);
-                assert_eq!(
-                    c.cursor(),
-                    &cursor_from_wire(vec![("w".into(), 1, 18)], "s"),
-                    "{at:?}"
-                );
-                // (and as a door answers it, with its order: `Client::position`)
-                let want = (
-                    Some(vec![("w".into(), 1, 18)]),
-                    vec![(2, "w".into(), 1, 0)],
-                    0,
-                    Missed::default(),
-                );
-                assert_eq!(client.position("g", "s").await.unwrap(), want, "{at:?}");
-            }
-        }
-    }
-
-    /// Why: during an upgrade nodes of protocol 7 and 8 answer a position as their newest
-    /// record by their own clock, and a node just restarted (the one behind, not yet repaired)
-    /// its older one. A reopen joins them, whichever is preferred, so it resumes at what the
-    /// commit's two copies say, never behind: here node A behind at 15, B and C at 18.
-    #[tokio::test]
-    async fn a_reopen_joins_the_answers_of_nodes_before_rule_a_whichever_is_preferred() {
-        let resumed = |nodes: Vec<String>| async move {
-            let client = Client::connect(&nodes, "tok").unwrap();
-            let start = Start::Committed {
-                or: Box::new(Start::Beginning),
-            };
-            let c = client.consumer("s", "g", start).await.unwrap();
-            c.cursor().values().copied().collect::<Vec<_>>()
-        };
-        let old = |seq| latest_node(at(seq, None));
-        let behind = latest_node(at(15, Some(9))).await;
-        let mut nodes = vec![behind, old(18).await, old(18).await];
-        for _ in 0..3 {
-            assert_eq!(resumed(nodes.clone()).await, vec![18]);
-            nodes.rotate_left(1);
-        }
-    }
-
-    /// Why: a reopen reads as many nodes as meet every two copies of a commit, and with fewer
-    /// up (5 nodes, 2 down: 3 of the 4 it needs) it reads on from those that answer, the
-    /// newest of them, no worse than the one node it read before, rather than fail every
-    /// reopen; with none answering it fails, saying so.
-    #[tokio::test]
-    async fn a_reopen_reads_on_from_the_nodes_that_answer_with_two_of_five_down() {
+    async fn a_reopen_reads_the_position_of_one_node_the_first_that_answers() {
+        use std::sync::atomic::Ordering::Relaxed;
         let down = || {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("tcp://{}", l.local_addr().unwrap())
@@ -6255,35 +5751,34 @@ mod props_latest {
         let start = || Start::Committed {
             or: Box::new(Start::Beginning),
         };
-        let mut nodes = vec![
-            down(),
-            down(),
-            latest_node(at(18, Some(2))).await,
-            latest_node(at(18, Some(2))).await,
-            latest_node(at(15, Some(1))).await,
-        ];
-        for _ in 0..5 {
+        let asked: Arc<std::sync::atomic::AtomicUsize> = Default::default();
+        let mut nodes = vec![down()];
+        for _ in 0..2 {
+            let node = latest_node_after(at(18, Some(2)), Duration::ZERO, asked.clone());
+            nodes.push(node.await);
+        }
+        for _ in 0..3 {
+            asked.store(0, Relaxed);
             let client = Client::connect(&nodes, "tok").unwrap();
             let c = client.consumer("s", "g", start()).await.unwrap();
-            let got: Vec<u64> = c.cursor().values().copied().collect();
-            assert_eq!(got, [18], "{nodes:?}");
+            let want = cursor_from_wire(vec![("w".into(), 1, 18)], "s");
+            assert_eq!(c.cursor(), &want, "{nodes:?}");
+            // (and as a door answers it, with its order: `Client::position`)
+            let want = (
+                Some(vec![("w".into(), 1, 18)]),
+                vec![(2, "w".into(), 1, 0)],
+                0,
+                Missed::default(),
+            );
+            assert_eq!(client.position("g", "s").await.unwrap(), want);
+            assert_eq!(asked.load(Relaxed), 2, "one node, twice: {nodes:?}");
             nodes.rotate_left(1);
         }
-        // every one up, the commit on the two asked last of the 4 needed (3 would miss it)
-        let mut nodes = vec![];
-        for seq in [15, 15, 15, 18, 18] {
-            nodes.push(latest_node(at(seq, Some(seq))).await);
-        }
-        let first = Client::connect(&nodes, "tok").unwrap().preferred("s");
-        nodes.rotate_right(first);
-        let client = Client::connect(&nodes, "tok").unwrap();
-        let c = client.consumer("s", "g", start()).await.unwrap();
-        assert_eq!(c.cursor().values().copied().collect::<Vec<_>>(), [18]);
         let other = latest_node(ControlResp::Committed).await;
-        let client = Client::connect(&[other.clone(), other, down()], "tok").unwrap();
+        let client = Client::connect(&[other, down()], "tok").unwrap();
         let e = client.consumer("s", "g", start()).await.err().unwrap();
         assert!(
-            format!("{e:#}").contains("0 of the 2 nodes needed answered"),
+            format!("{e:#}").contains("0 of the 1 nodes needed answered"),
             "{e:#}"
         );
     }
@@ -6451,7 +5946,7 @@ mod model_coalesce {
     ) -> (Producer, Arc<Mutex<Vec<Bytes>>>) {
         let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
         let mut p = client.producer("s", "w");
-        (p.home, p.tries) = (Some((0, 0)), Arc::new([0]));
+        (p.home, p.tries) = (Some(0), Arc::new([0]));
         let sent = Arc::new(Mutex::new(vec![]));
         let (seen, answer) = (sent.clone(), Arc::new(answer));
         p.gate.lock().unwrap().answer = Some(Arc::new(move |b: Bytes| {
@@ -7114,8 +6609,6 @@ mod model_cancel {
             false,
             Err(anyhow::anyhow!("outcome unknown")),
         );
-        p.moved
-            .store(TAKEN_ELSEWHERE, std::sync::atomic::Ordering::Release);
         let short = std::time::Duration::from_millis(20);
         assert!(
             tokio::time::timeout(short, p.take_oldest()).await.is_err(),
@@ -7343,7 +6836,7 @@ mod model_send_order {
     }
 
     /// Why (R21, rules 1 and 6): where nodes name their leader, a producer starts at the node they
-    /// list first, whatever its writer, and asked again for another reason they do not move it.
+    /// list first, whatever its writer, and a later list does not move it.
     #[tokio::test]
     async fn a_producers_home_is_the_node_listed_first_and_no_later_list_moves_it() {
         let new = || Arc::new(parking_lot::Mutex::new(vec![]));
@@ -7374,74 +6867,12 @@ mod model_send_order {
             p.send(7, b"", b"x");
             p.sync().await.unwrap();
             lists(1);
-            p.moved
-                .store(HOME_PASSED_ON, std::sync::atomic::Ordering::Release);
             p.send(8, b"", b"y");
             p.sync().await.unwrap();
             assert_eq!(
                 (at_a.lock().len(), at_b.lock().len()),
                 (0, 2 * (w as usize + 1))
             );
-        }
-    }
-
-    /// Why (R21): a producer opened while no node can say where its stream is begins at a node all
-    /// the same, and stays there once they can, if that node stored one of its own appends: it
-    /// works (rule 6). Its appends may have moved since: asked again, it leaves them there while
-    /// the nodes name a leader, and once they name none goes back to its own node, which nothing
-    /// else would then.
-    #[tokio::test]
-    async fn a_producer_asks_again_and_keeps_its_appends_where_they_moved() {
-        let got = Arc::new(parking_lot::Mutex::new(vec![]));
-        let (say_a, say_b) = (says(&[], None), says(&[], None));
-        let zero = std::time::Duration::ZERO;
-        let a = one_of(zero, got.clone(), say_a.clone()).await;
-        let b = one_of(zero, got.clone(), say_b.clone()).await;
-        let lists = |follows: Option<proto::Follows>| {
-            *say_a.lock() = says(&[(2, &b), (1, "")], follows).lock().clone();
-            *say_b.lock() = says(&[(2, ""), (1, &a)], follows).lock().clone();
-        };
-        let leader = Some(2);
-        let named = Some(proto::Follows { leader, term: 1 });
-        lists(named);
-        let client = Client::connect(&[a.as_str(), b.as_str()], "tok").unwrap();
-        let mc = client.mc.clone();
-        mc.nodes_of("s", 0).await.unwrap();
-        async fn send(p: &mut Producer) {
-            p.moved
-                .store(HOME_PASSED_ON, std::sync::atomic::Ordering::Release);
-            p.send(7, b"", b"x");
-            p.sync().await.unwrap();
-        }
-        let mut all = vec![];
-        for s in 0..8 {
-            for say in [&say_a, &say_b] {
-                *say.lock() = "null".into();
-            }
-            let mut p = client.producer_at(&format!("s{s}"), "w", 1, 0);
-            send(&mut p).await;
-            assert_eq!(p.home.unwrap().1, u32::MAX);
-            let guess = p.home.unwrap().0;
-            lists(named);
-            send(&mut p).await;
-            let id = [1, 2][guess];
-            assert_eq!((p.home, p.route.node()), (Some((guess, id)), guess));
-            p.route = mc.new_home(1 - guess); // (its appends moved)
-            send(&mut p).await;
-            assert_eq!((p.home, p.route.node()), (Some((guess, id)), 1 - guess));
-            all.push(p);
-        }
-        lists(None);
-        tokio::time::pause();
-        tokio::time::advance(std::time::Duration::from_secs(11)).await;
-        tokio::time::resume();
-        for p in &mut all {
-            send(p).await;
-            assert!(!mc.leads());
-            let home = p.home.unwrap().0;
-            p.route = mc.new_home(1 - home);
-            send(p).await;
-            assert_eq!((p.home.unwrap().0, p.route.node()), (home, home));
         }
     }
 
@@ -7455,9 +6886,7 @@ mod model_send_order {
         let slow = one_of(late, got.clone(), none()).await;
         let quick = one_of(std::time::Duration::ZERO, got.clone(), none()).await;
         let client = Client::connect(&[slow.as_str(), quick.as_str()], "tok").unwrap();
-        let mut streams = (0..).map(|i| i.to_string());
-        let s = streams.find(|s| client.preferred(s) == 0).unwrap();
-        let mut p = client.producer_at(&s, "w", 1, 0);
+        let mut p = client.producer_at("s", "w", 1, 0);
         p.send(7, b"", b"x");
         let begun = crate::clock::now();
         p.sync().await.unwrap();
@@ -7562,7 +6991,7 @@ mod model_chunked_dedup {
     fn producer(node: &Arc<Mutex<Node>>, writer: &str, delays: Vec<u64>) -> Producer {
         let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
         let mut p = client.producer("s", writer);
-        (p.home, p.tries) = (Some((0, 0)), Arc::new([0]));
+        (p.home, p.tries) = (Some(0), Arc::new([0]));
         // (its bytes as sent: these tests are about which chunks are stored)
         p.set_compression(false);
         p.set_chunked(true);
@@ -7862,37 +7291,6 @@ mod model_chunked_read {
         assert_eq!(got.len(), 1);
     }
 
-    /// Why (rule `dropped`, crates/models/src/chunked_read.rs): a mirrored feed drops most of one
-    /// producer's events, and a position names few it missed before it falls to a floor. An
-    /// event dropped whose other copy the reader delivered within the window is not missed; one
-    /// it has not, or had longer ago, or before where it reads from, is told apart.
-    #[test]
-    fn a_dropped_event_is_missed_only_if_no_other_copy_was_delivered() {
-        let plain = |w: &str, ids: &[&str]| {
-            let evs: Vec<_> = (ids.iter())
-                .map(|i| (i.as_bytes().to_vec(), b"p".to_vec()))
-                .collect();
-            batch(w, 0, &evs)
-        };
-        let b = Batch::parse(plain("b", &["x", "y", "z"])).unwrap();
-        let b = b.without(&[true, true, false]).unwrap();
-        for (from, apart, want) in [
-            (0, 0, vec![1]),
-            (0, 60_000, vec![0, 1]),
-            (2, 60_000, vec![]),
-        ] {
-            let mut c = reader(false);
-            c.set_chunked(false);
-            c.cursor
-                .insert(Batch::parse(b.clone()).unwrap().id.log, from);
-            let bs = [plain("a", &["x"]), b.clone()];
-            let evs = c.take(answer(&bs), Some(&[1, 1 + apart])).unwrap().unwrap();
-            assert_eq!(evs.len(), 2, "x of a, z of b");
-            let missed: Vec<u64> = (0..3).filter(|&s| c.missed().says("b", 1, s)).collect();
-            assert_eq!(missed, want, "from {from}, {apart} ms apart");
-        }
-    }
-
     /// Why: a position may be inside a batch. The events from it on are not delivered yet: one
     /// that claimed its id at the start would be skipped when it is read, and lost.
     #[test]
@@ -7900,7 +7298,7 @@ mod model_chunked_read {
         let two = [cut("x", b"1"), cut("y", b"2")].concat();
         let b = Batch::parse(batch("a", 0, &two)).unwrap();
         let mut seen = Seen::new(60_000, 10);
-        seen.index_back(&b, 1, 1, &Default::default());
+        seen.index_back(&b, 1, 1);
         assert!(!seen.admit(&dedup_key(b"x"), 1));
         assert!(seen.admit(&dedup_key(b"y"), 1));
     }
@@ -7927,7 +7325,7 @@ mod model_chunked_read {
         let raw = [(b"id".to_vec(), b"raw".to_vec())];
         let b = Batch::parse(batch(crate::proto::OWNER, 0, &raw)).unwrap();
         let mut seen = Seen::new(60_000, 10);
-        seen.index_back(&b, 1, 1, &Default::default());
+        seen.index_back(&b, 1, 1);
         assert!(!seen.admit(b"id", 1));
     }
 
@@ -7936,7 +7334,8 @@ mod model_chunked_read {
         /// an event too) and however the logs are read beside each other, a reader delivers every
         /// event it can read whole from some copy, once, one that goes on from another's position
         /// too. A copy it cannot read whole claims nothing, or the event would be lost with a
-        /// whole copy there to read.
+        /// whole copy there to read. (One reader: a reader that resumes past the last chunk of an
+        /// event whose start retention took has no record that it missed it, spec/README.md.)
         #[test]
         fn an_event_whole_in_some_copy_is_delivered_once(
             sizes in prop::collection::vec(0usize..14, 1..5),
@@ -7945,12 +7344,10 @@ mod model_chunked_read {
             per_batch in 1usize..4,
             turns in prop::collection::vec(any::<prop::sample::Index>(), 60),
             polls in 1usize..5,
-            restarts in prop::option::of(0usize..12),
-            late in any::<bool>(),
         ) {
             let payload = |i: usize| vec![i as u8; sizes[i]];
             let mut whole = vec![false; sizes.len()];
-            let (mut logs, mut uncut) = (vec![], vec![]);
+            let mut logs = vec![];
             for (w, events) in sent.iter().enumerate() {
                 let events: Vec<usize> = events.iter().map(|e| e.index(sizes.len())).collect();
                 let mut log = vec![];
@@ -7967,7 +7364,6 @@ mod model_chunked_read {
                 let batches: std::collections::VecDeque<Bytes> = (log.chunks(per_batch).enumerate())
                     .map(|(n, c)| batch(&format!("w{w}"), n * per_batch, c))
                     .collect();
-                uncut.extend(batches.iter().cloned());
                 logs.push(batches.into_iter().skip(cut_at / per_batch).collect::<std::collections::VecDeque<_>>());
             }
             let mut read = vec![];
@@ -7977,33 +7373,9 @@ mod model_chunked_read {
                 }
             }
             read.extend(logs.into_iter().flatten());
-            let stored = read.clone();
             let mut c = reader(false);
             let mut got = vec![0; sizes.len()];
-            let mut nth = 0..;
             while !read.is_empty() {
-                // another process goes on from its position, what that is past read back
-                if nth.next() == restarts {
-                    let (at, missed) = (c.cursor().clone(), c.missed().clone());
-                    c = reader(false);
-                    c.set_missed(missed.clone());
-                    // (from a node that has yet to cut a log, or one that cut it as this one did)
-                    let to = |b: &Batch| at.get(&b.id.log).copied().unwrap_or(0);
-                    for b in if late { &uncut } else { &stored } {
-                        let b = Batch::parse(b.clone()).unwrap();
-                        if b.id.first_seq < to(&b) {
-                            let seen = c.seen.as_mut().unwrap();
-                            seen.index_back(&b, to(&b), wall_ms(), &missed);
-                        }
-                    }
-                    read = stored.clone();
-                    read.retain(|b| {
-                        let b = Batch::parse(b.clone()).unwrap();
-                        b.end_seq() > to(&b)
-                    });
-                    (c.cursor, c.resume) = (at.clone(), at);
-                    continue;
-                }
                 let bs: Vec<Bytes> = read.drain(..polls.min(read.len())).collect();
                 for e in c.take(answer(&bs), None).unwrap().unwrap() {
                     let i = (0..sizes.len()).find(|&i| e.payload[..] == payload(i)[..]);
@@ -8017,100 +7389,6 @@ mod model_chunked_read {
             prop_assert!(c.refused().is_none());
             for (i, &n) in got.iter().enumerate().filter(|(i, _)| sizes[*i] > 0) {
                 prop_assert_eq!(n, whole[i] as usize, "event {}", i);
-            }
-        }
-
-        /// Why (rule `dropped`, crates/models/src/chunked_read.rs): nodes may hold one batch with
-        /// different events dropped, and one may drop a duplicate before it has the copy that
-        /// was kept. A reader of such a node that goes on at another, where the batch is whole,
-        /// delivers every event once, one it was served dropped too; and its position says it
-        /// missed none it had already delivered. The node its window is rebuilt from may have
-        /// dropped any of the events it is past.
-        #[test]
-        fn an_event_dropped_at_one_node_is_delivered_once_from_another(
-            sizes in prop::collection::vec(1usize..14, 1..5),
-            sent in prop::collection::vec(prop::collection::vec(any::<prop::sample::Index>(), 0..6), 2..4),
-            drops in prop::collection::vec(any::<bool>(), 18),
-            back in prop::collection::vec(any::<bool>(), 8),
-            read in prop::collection::vec(any::<prop::sample::Index>(), 3),
-            per_batch in 1usize..4,
-            chunked in any::<bool>(),
-        ) {
-            let payload = |i: usize| vec![i as u8; sizes[i]];
-            let sent: Vec<Vec<usize>> = (sent.iter())
-                .map(|l| l.iter().map(|e| e.index(sizes.len())).collect()).collect();
-            let reader = || {
-                let mut c = reader(false);
-                c.set_chunked(chunked);
-                c
-            };
-            // one copy of each event at least is dropped nowhere
-            let mut dropped: Vec<Vec<bool>> = (sent.iter().enumerate())
-                .map(|(w, l)| (0..l.len()).map(|n| drops[w * 6 + n]).collect()).collect();
-            for i in 0..sizes.len() {
-                let at: Vec<_> = (0..sent.len()).flat_map(|w| (0..sent[w].len()).map(move |n| (w, n)))
-                    .filter(|&(w, n)| sent[w][n] == i).collect();
-                if let Some(&(w, n)) = at.first().filter(|_| at.iter().all(|&(w, n)| dropped[w][n])) {
-                    dropped[w][n] = false;
-                }
-            }
-            let (mut whole, mut first) = (vec![], vec![]);
-            for (w, l) in sent.iter().enumerate() {
-                let (mut log, mut drop) = (vec![], vec![]);
-                for (n, &i) in l.iter().enumerate() {
-                    let id = format!("id{i}");
-                    match chunked {
-                        true => log.extend(cut(&id, &payload(i))),
-                        false => log.push((id.into_bytes(), payload(i))),
-                    }
-                    drop.resize(log.len(), false);
-                    drop[log.len() - 1] = dropped[w][n]; // (the event's last chunk)
-                }
-                let mut here = vec![];
-                for (n, (c, d)) in log.chunks(per_batch).zip(drop.chunks(per_batch)).enumerate() {
-                    let b = batch(&format!("w{w}"), n * per_batch, c);
-                    here.push(Batch::parse(b.clone()).unwrap().without(d).unwrap());
-                    whole.push(b);
-                }
-                here.truncate(read[w].index(here.len() + 1));
-                first.extend(here);
-            }
-            let mut got = vec![0; sizes.len()];
-            let count = |evs: Vec<Event>, got: &mut Vec<usize>| evs.iter().for_each(|e| {
-                let i = (0..sizes.len()).find(|&i| e.payload[..] == payload(i)[..]);
-                got[i.expect("never sent")] += 1;
-            });
-            let mut c = reader();
-            count(c.take(answer(&first), None).unwrap().unwrap_or_default(), &mut got);
-            // (sent once here and delivered: nothing of it is missed)
-            if first.iter().all(|b| Batch::parse(b.clone()).unwrap().dropped().next().is_none())
-                && !chunked
-            {
-                prop_assert_eq!(c.missed(), &cursor::Missed::default());
-            }
-            let (at, missed) = (c.cursor().clone(), c.missed().clone());
-            let mut c = reader();
-            c.set_missed(missed.clone());
-            let to = |b: &Batch| at.get(&b.id.log).copied().unwrap_or(0);
-            for b in &whole {
-                let b = Batch::parse(b.clone()).unwrap();
-                if b.id.first_seq < to(&b) {
-                    let n = b.count as usize;
-                    let gone: Vec<bool> = (0..n).map(|i| back[i % back.len()]).collect();
-                    let b = Batch::parse(b.without(&gone).unwrap()).unwrap();
-                    let seen = c.seen.as_mut().unwrap();
-                    seen.index_back(&b, to(&b).min(b.end_seq()), wall_ms(), &missed);
-                }
-            }
-            whole.retain(|b| {
-                let b = Batch::parse(b.clone()).unwrap();
-                b.end_seq() > to(&b)
-            });
-            (c.cursor, c.resume) = (at.clone(), at);
-            count(c.take(answer(&whole), None).unwrap().unwrap_or_default(), &mut got);
-            for (i, &n) in got.iter().enumerate() {
-                let any = sent.iter().flatten().any(|&x| x == i);
-                prop_assert_eq!(n, any as usize, "event {}", i);
             }
         }
     }
