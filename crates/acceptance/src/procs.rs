@@ -176,10 +176,17 @@ mod tests {
     /// panicking, so no zombie is left holding a PID slot.
     #[test]
     fn terminate_reaps_the_process_it_kills_on_timeout() {
-        let child = Command::new("sh")
-            .args(["-c", "trap '' TERM; sleep 60"])
+        // (it says so once it ignores SIGTERM: one sent before, as the trap is still to be set,
+        // would end it at once, and `terminate` would have no timeout to panic on)
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; sleep 60"])
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        let mut ready = String::new();
+        let out = child.stdout.take().unwrap();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut ready).unwrap();
+        assert_eq!(ready, "ready\n");
         let pid = child.id();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::terminate(child, 1);
