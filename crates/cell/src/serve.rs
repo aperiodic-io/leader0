@@ -1732,13 +1732,12 @@ impl Node {
                     let cold = v.as_ref().is_none_or(View::on_disk) || archived.is_some();
                     let again = c.clone();
                     let run: Run = Box::new(move |segs, store| {
-                        let got = match &v {
-                            Some(v) => {
-                                let (recs, _) = v.clone().records(segs)?;
-                                batches(place(v, segs, store), &recs, most)?
-                            }
-                            None => vec![],
+                        // (none of the disk's: a tiered stream whose logs all went, its index left)
+                        let hot = |v: &View| {
+                            let (recs, _) = v.clone().records(segs)?;
+                            batches(place(v, segs, store), &recs, most)
                         };
+                        let got = v.as_ref().map(hot).transpose()?.unwrap_or_default();
                         let had = archived.as_ref().map(|a| a.read(&got, most)).transpose()?;
                         let got = had.flatten().unwrap_or(got);
                         if got.is_empty() && !waited {
