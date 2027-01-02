@@ -1431,6 +1431,7 @@ fn a_merge_stops_at_the_target_size() {
     // (deleted, then compacted before a commit removes the files: the merge drops every
     // row, its removes a change of the data)
     assert_eq!(n.delete("s"), 2);
+    let before = seqs(&n).len();
     n.serve(|rt, x, host| {
         rt.block_on(async {
             let mut states = x.state.lock().await;
@@ -1444,7 +1445,7 @@ fn a_merge_stops_at_the_target_size() {
             x.merge(host, st, &dir, picked, now).await.unwrap();
         })
     });
-    assert!(seqs(&n).len() < 8, "a merge dropped deleted rows");
+    assert!(seqs(&n).len() < before, "a merge dropped deleted rows");
 }
 
 /// Why (mutant): what waits is committed at exactly `target_file_bytes`, not one byte past
@@ -1467,4 +1468,61 @@ fn what_waits_is_committed_at_exactly_the_target() {
     };
     assert_eq!(held(164), 1);
     assert_eq!(held(165), 0);
+}
+
+/// Why: with `remote_retention_ms`, a file goes from the table once its newest row is past
+/// it (the model's `expire`, `file_level`), and no row already past it is written.
+#[test]
+fn a_file_past_remote_retention_leaves_the_table_whole() {
+    // (half the minute the next pass is on by: the appends are neither past it at the first
+    // pass nor within it at the next, on a machine that takes seconds over them)
+    const KEPT: u64 = 30_000;
+    let class = StreamConfig {
+        retention_ms: Some(60_000),
+        remote_retention_ms: Some(KEPT),
+        export: true,
+        ..Default::default()
+    };
+    let more = config(serde_json::json!({ "compact_grace_ms": 60_000 }));
+    let mut n = Rig::open_as("delta", more, class, &["s"], None);
+    let l = w_log("s", "w");
+    for seq in 0..2u64 {
+        n.put_on(
+            &l,
+            &Batch::encode(&l, seq, &[(seq + 1, b"x")]).unwrap(),
+            seq,
+            1,
+        );
+    }
+    let now = leader0_wire::cursor::now_ms();
+    n.pass_at(now);
+    assert_eq!(seqs(&n).len(), 2);
+    n.serve(|rt, x, host| {
+        rt.block_on(async {
+            let st = x.root().await;
+            let t = st.table.as_ref().unwrap();
+            let edge = t.files.values().map(|f| f.max_accept_ms).max().unwrap() + KEPT;
+            assert!(x.follow(host, t, edge).is_empty(), "at its retention, kept");
+            assert_eq!(x.follow(host, t, edge + 1).len(), 1);
+        })
+    });
+    n.put_on(&l, &Batch::encode(&l, 2, &[(3, b"x")]).unwrap(), 2, 1);
+    // (a minute on: the file's newest row is past retention, and so is the new row)
+    n.pass_at(now + 60_000);
+    assert!(seqs(&n).is_empty());
+    let files = |n: &Rig<Cell>| {
+        (walk(&n.table).into_iter())
+            .filter(|f| f.to_string_lossy().ends_with(".parquet"))
+            .filter(|f| !f.to_string_lossy().contains("_delta_log"))
+            .count()
+    };
+    assert_eq!(files(&n), 1, "removed, kept for compact_grace_ms");
+    n.pass_at(now + 120_000);
+    assert_eq!(files(&n), 0, "then deleted");
+    assert_eq!(n.x.stats.removed.load(Relaxed), 1);
+    let wm = n.rt.block_on(async {
+        let st = n.x.root().await;
+        st.table.as_ref().unwrap().txns.get(&app_id(&l)).copied()
+    });
+    assert_eq!(wm, Some(3), "the watermark past it");
 }
