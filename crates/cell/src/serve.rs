@@ -2789,20 +2789,19 @@ impl Node {
                         .iter()
                         .map(|l| (l.writer.to_string(), l.epoch, l.to))
                         .collect();
+                } else if let Some(a) = &archived {
+                    // (with none of the disk's, where the archive's end: all that is past the feed, if what is
+                    // there is past the floor, so that it goes past it and does not look again)
+                    let ends = a
+                        .chunks
+                        .iter()
+                        .map(|c| (c.0.writer.to_string(), c.0.epoch, c.0.to));
+                    to = ends.collect();
                 }
                 // (the archive's come first, and the feed is behind still)
                 let cold = archived.as_ref().map(|a| a.read(&got, FEED_READ));
-                match (cold.transpose()?.flatten(), &archived) {
-                    (Some(cold), _) => (got, all) = (cold, false),
-                    // (what the archive has past it is past its floor: the feed goes past it, or looks again)
-                    (None, Some(a)) if v.is_none() => {
-                        let ends = a
-                            .chunks
-                            .iter()
-                            .map(|c| (c.0.writer.to_string(), c.0.epoch, c.0.to));
-                        to = ends.collect();
-                    }
-                    _ => {}
+                if let Some(cold) = cold.transpose()?.flatten() {
+                    (got, all) = (cold, false);
                 }
                 Ok(Got::Feed(got.into_iter().map(|b| b.0).collect(), all, to))
             };
