@@ -2354,3 +2354,143 @@ fn a_tiered_stream_the_archive_holds_is_listed_and_its_positions_last_as_long() 
         }
     }
 }
+
+/// Why: a writer log of a tiered stream that its batches left the disk of is the archive's still. Its row is
+/// what a restore keeps the archive's batches by, a group's position on it counts, and a delete takes its
+/// epoch: so no new epoch of the writer, and no crowded stream, lets it go while the index names it. One not
+/// named goes as before.
+#[test]
+fn a_tiered_writer_s_log_stays_while_the_archive_has_it() {
+    for indexed in [true, false] {
+        let mut t = Table::new(1);
+        let idx = std::cell::Cell::new(0);
+        let put = |t: &mut Table, ms: u64, kind: Kind, body: &[&[u8]], opens: bool| {
+            idx.set(idx.get() + 1);
+            let mut b = ms.to_le_bytes().to_vec();
+            op::put_opening(&mut b, kind, (false, opens), 0, idx.get(), body);
+            crate::seg::apply(t, idx.get(), &b.into(), &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+        };
+        put(
+            &mut t,
+            1000,
+            Kind::Append,
+            &[&batch("x/s", "w", 1, 0, 1, 0)],
+            true,
+        );
+        if indexed {
+            let c = Chunk {
+                writer: "w".into(),
+                epoch: 1,
+                from: 0,
+                to: 1,
+                ms: 1000,
+                pack: "p".into(),
+                off: 0,
+                len: 1,
+            };
+            let json = serde_json::to_vec(&vec![(Box::<str>::from("x/s"), c)]).unwrap();
+            let body = [&1u64.to_le_bytes()[..], &idx.get().to_le_bytes(), &json];
+            put(&mut t, 1100, Kind::Indexed, &body, false);
+        }
+        // (the disk's age takes it)
+        let limits = Limits {
+            most: [(
+                "x/*".to_string(),
+                Some(Keep {
+                    most: 1 << 20,
+                    from_ms: 5000,
+                }),
+            )]
+            .into(),
+            ..Limits::default()
+        };
+        let body = serde_json::to_vec(&(idx.get() + 1, limits)).unwrap();
+        put(&mut t, 9000, Kind::Drop, &[&body], false);
+        put(
+            &mut t,
+            9100,
+            Kind::Append,
+            &[&batch("x/s", "w", 2, 0, 1, 0)],
+            false,
+        );
+        let s = t.get("x/s").unwrap();
+        assert_eq!(s.log_of("w", 1).is_some(), indexed, "indexed {indexed}");
+        assert!(s.log_of("w", 2).is_some());
+    }
+}
+
+/// Why: a crowded stream lets its emptied logs go, but not those the archive has of a tiered one: else its
+/// delete would find no log to take the epoch of, and leave the index, and the stream readable.
+#[test]
+fn a_crowded_tiered_stream_keeps_what_the_archive_has_and_a_delete_takes_it() {
+    let mut t = Table::new(1);
+    let idx = std::cell::Cell::new(0);
+    let put = |t: &mut Table, ms: u64, kind: Kind, body: &[&[u8]], opens: bool| {
+        idx.set(idx.get() + 1);
+        let mut b = ms.to_le_bytes().to_vec();
+        op::put_opening(&mut b, kind, (false, opens), 0, idx.get(), body);
+        crate::seg::apply(t, idx.get(), &b.into(), &mut |_, _| {}, |_, _, _, _| {}).unwrap()
+    };
+    for (i, w) in ["a", "b", "c"].into_iter().enumerate() {
+        put(
+            &mut t,
+            1000,
+            Kind::Append,
+            &[&batch("x/s", w, 1, 0, 1, 0)],
+            i == 0,
+        );
+    }
+    let c = Chunk {
+        writer: "a".into(),
+        epoch: 1,
+        from: 0,
+        to: 1,
+        ms: 1000,
+        pack: "p".into(),
+        off: 0,
+        len: 1,
+    };
+    let json = serde_json::to_vec(&vec![(Box::<str>::from("x/s"), c)]).unwrap();
+    put(
+        &mut t,
+        1100,
+        Kind::Indexed,
+        &[&1u64.to_le_bytes(), &idx.get().to_le_bytes(), &json],
+        false,
+    );
+    // (the disk's age takes them all, and a stream has room for 20 logs: past 2 it is crowded)
+    let limits = Limits {
+        most: [(
+            "x/*".to_string(),
+            Some(Keep {
+                most: 1 << 20,
+                from_ms: 5000,
+            }),
+        )]
+        .into(),
+        logs: Some(20),
+        ..Limits::default()
+    };
+    let body = serde_json::to_vec(&(idx.get() + 1, limits)).unwrap();
+    put(&mut t, 9000, Kind::Drop, &[&body], false);
+    put(
+        &mut t,
+        9100,
+        Kind::Append,
+        &[&batch("x/s", "d", 1, 0, 1, 0)],
+        false,
+    );
+    let s = t.get("x/s").unwrap();
+    let has = |w| s.log_of(w, 1).is_some();
+    assert_eq!(["a", "b", "c", "d"].map(has), [true, false, false, true]);
+    // (the delete takes the stream's epochs, and the archive's with it)
+    put(
+        &mut t,
+        9200,
+        Kind::Delete,
+        &[&u64::MAX.to_le_bytes(), b"x/s"],
+        false,
+    );
+    assert!(!t.index.contains_key("x/s"));
+    assert!(t.get("x/s").is_none_or(|s| !t.holds(s)));
+}

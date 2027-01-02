@@ -186,18 +186,19 @@ impl Stream {
     }
     fn takes(
         &mut self,
-        writer: &str,
-        epoch: u64,
-        start: u64,
+        (writer, epoch, start): (&str, u64, u64),
         sees: impl Fn(&Stream) -> Sees,
+        archived: impl Fn(&Log) -> bool,
     ) -> usize {
         if let Some(i) = self.logs.at(writer, epoch) {
             return i;
         }
-        // (a writer that starts again opens a log a time: those of its that retention emptied go)
+        // (a writer that starts again opens a log a time: those of its that retention emptied go, but for
+        // what the archive has of a tiered one: `CellTier`)
         let sees = sees(self);
-        self.logs
-            .retain_of(writer, |l| sees.has(l.newest) || !l.held.is_empty());
+        self.logs.retain_of(writer, |l| {
+            sees.has(l.newest) || !l.held.is_empty() || archived(l)
+        });
         let l = self.fresh(writer, epoch, start);
         self.logs.push(l)
     }
@@ -209,7 +210,12 @@ impl Stream {
     /// is a new log's. `crowded` is a tenth of the cap: past it the emptied logs are looked for.
     ///
     /// (Here, and not at a drop: a snapshot is made of the rows that entries name, `seg::seal`.)
-    fn crowded(&mut self, ms: u64, cap: usize, sees: impl Fn(&Stream) -> Sees) {
+    fn crowded(
+        &mut self,
+        (ms, cap): (u64, usize),
+        sees: impl Fn(&Stream) -> Sees,
+        archived: impl Fn(&Log) -> bool,
+    ) {
         if self.logs.len() <= cap / 10 || ms.abs_diff(self.looked) < LOOK_MS {
             return;
         }
@@ -218,8 +224,9 @@ impl Stream {
         // (not one that waits at a gap: what it holds is forgotten once it is due, `Table::forget`, and then it goes
         // as others do. A stream full of such has room again by then)
         let quiet = |m: Born| ms.saturating_sub(sees.counted(m.idx, m.accept_ms)) >= QUIET_MS;
-        self.logs
-            .retain(|l| sees.has(l.newest) || !l.held.is_empty() || !quiet(l.newest));
+        self.logs.retain(|l| {
+            sees.has(l.newest) || !l.held.is_empty() || !quiet(l.newest) || archived(l)
+        });
         self.forgot |= self.logs.len() < had;
     }
 
@@ -519,6 +526,12 @@ impl Left {
         let all = self.limits.iter().filter_map(|l| l.1.of(name));
         all.map(|k| k.from_ms).max().unwrap_or(0)
     }
+}
+
+/// Whether the index names a chunk of the log: its batches are the archive's, and its row stays (`CellTier`).
+fn archived(index: &BTreeMap<Box<str>, Vec<Chunk>>, stream: &str, l: &Log) -> bool {
+    let of = |c: &Chunk| *c.writer == *l.writer && c.epoch == l.epoch;
+    index.get(stream).is_some_and(|c| c.iter().any(of))
 }
 
 /// What a stream keeps of the batches from an entry on.
@@ -1279,9 +1292,11 @@ impl Table {
         match s.logs.newest(h.writer) {
             Some(e) if h.epoch < e => return refused(Refusal::Fenced(e)),
             Some(e) if h.epoch == e => {}
-            _ => s.crowded(self.left.ms, most, |s| {
-                self.left.sees(s, self.edition.floor(&s.name))
-            }),
+            _ => s.crowded(
+                (self.left.ms, most),
+                |s| self.left.sees(s, self.edition.floor(&s.name)),
+                |l| archived(&self.index, h.stream, l),
+            ),
         }
         let next = s.log_of(h.writer, h.epoch).map_or(0, |l| l.next);
         if h.epoch <= self.left.again && h.first > next {
@@ -1307,7 +1322,9 @@ impl Table {
             return refused(Refusal::Edition(no));
         }
         let sees = |s: &Stream| self.left.sees(s, self.edition.floor(&s.name));
-        let l = s.takes(h.writer, h.epoch, 0, sees);
+        let l = s.takes((h.writer, h.epoch, 0), sees, |l| {
+            archived(&self.index, h.stream, l)
+        });
         self.take(at, l, rec, show);
         match h.first < self.streams[at as usize].logs[l].next {
             true => Done::Stored(h.first),
@@ -1370,7 +1387,8 @@ impl Table {
             own.ckpt = Some(h.first);
         }
         let sees = |s: &Stream| self.left.sees(s, self.edition.floor(&s.name));
-        let l = s.takes(OWNER, h.epoch, h.first, sees);
+        // (an owned stream is never tiered: `streams.{k}.owned`)
+        let l = s.takes((OWNER, h.epoch, h.first), sees, |_| false);
         self.take(at, l, rec, show);
         Done::Stored(h.first)
     }
