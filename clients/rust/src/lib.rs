@@ -981,7 +981,7 @@ impl Client {
     /// the stream's nodes say), so a feed opened again from where one ended goes on past any
     /// number of starts. A fold the nodes cannot answer leaves the cursor as it is.
     /// (feature `wire`: leader0-wire's feed, and its errors)
-    #[cfg(feature = "wire")]
+    #[cfg(any(test, feature = "wire"))]
     pub async fn tail(&self, stream: &str, cursor: &Cursor) -> anyhow::Result<crate::mesh::Tail> {
         let mut cursor = std::borrow::Cow::Borrowed(cursor);
         if cursor.len() >= FOLD_AT
@@ -1008,7 +1008,7 @@ impl Client {
     }
 
     /// A live feed of a set of streams (`MeshClient::subscribe_many`), through the first
-    /// node that takes it from the first stream's preferred one: one feed for any number of
+    /// node that takes it, from the one that answered this client last: one feed for any number of
     /// streams, where `tail`s are one feed each. The node carries the members it does not
     /// hold. When it ends, open it again with `Many::members`. A feed is live and has no
     /// position: one opened again starts from its new node's now, so it can miss what was
@@ -1993,7 +1993,8 @@ impl<T: Transform> Producer<T> {
                     self.copies = its.len().min(2) as u8;
                 }
                 let to = match its.first() {
-                    Some(&(first, _)) if mc.leads() => self.route.listed(first),
+                    // (a producer's route is new while it has no home: it stored nothing of its
+                    // own, so it goes where the answer lists first: `Home::listed`)
                     Some(&(first, _)) => first,
                     None => self.client.first(),
                 };
@@ -3376,6 +3377,97 @@ mod props {
             .err()
             .expect("none up");
         assert!(e.to_string().contains("no node took the feed"), "{e}");
+    }
+
+    /// Why: any node of a cell takes any request, so a client asks the nodes in turn from the one
+    /// that answered it last (`Client::first`, `answered`), and a node down costs it one refused
+    /// dial, not one each request. Each request that finds a node up (a list of streams, a feed
+    /// of one stream or of several) makes that node the next one's first, and gives what it said.
+    #[tokio::test]
+    async fn a_client_asks_first_the_node_that_answered_it_last() {
+        use crate::proto::{FeedChanged, Frame, SubscribeMany};
+        use tokio::io::AsyncWriteExt;
+        // (a port nothing listens on: refused at once)
+        let dead = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("tcp://{}", l.local_addr().unwrap())
+        };
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = format!("tcp://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let json =
+                            |body: Vec<u8>| Frame::new(Kind::ControlResp, f.req_id, body.into());
+                        let out = match f.kind {
+                            Kind::Hello => Frame::new(
+                                Kind::Ack,
+                                f.req_id,
+                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
+                            ),
+                            // (a feed of one stream, confirmed by an empty frame)
+                            Kind::Subscribe => Frame::new(Kind::Push, f.req_id, Bytes::new()),
+                            Kind::SubscribeMany => {
+                                let ch: SubscribeMany = serde_json::from_slice(&f.body).unwrap();
+                                let done = FeedChanged {
+                                    added: ch.add,
+                                    ..Default::default()
+                                };
+                                json(serde_json::to_vec(&done).unwrap())
+                            }
+                            // (two pages of streams: "a", then "b")
+                            _ => match serde_json::from_slice::<Control>(&f.body).unwrap() {
+                                Control::Streams { after, .. } => {
+                                    let (names, more) = match after.is_empty() {
+                                        true => (vec!["a".to_string()], true),
+                                        false => (vec!["b".to_string()], false),
+                                    };
+                                    let r = ControlResp::Streams {
+                                        names,
+                                        more,
+                                        of: None,
+                                    };
+                                    json(serde_json::to_vec(&r).unwrap())
+                                }
+                                q => panic!("unexpected {q:?}"),
+                            },
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        c.write_all(&b).await.unwrap();
+                    }
+                });
+            }
+        });
+        // the node up second of three, then third
+        let nodes = |want: usize| -> Vec<String> {
+            (0..3)
+                .map(|i| if i == want { up.clone() } else { dead() })
+                .collect()
+        };
+        for want in [1, 2] {
+            let client = Client::connect(&nodes(want), "t").unwrap();
+            assert_eq!(client.first_node(), 0, "none answered yet");
+            let page = client.streams_page("", "", 10).await.unwrap();
+            assert_eq!(page, (vec!["a".to_string()], true), "node {want}");
+            assert_eq!(client.first_node(), want, "a page from node {want}");
+            let all = client.streams("").await.unwrap();
+            assert_eq!(all, ["a", "b"], "node {want}");
+
+            let client = Client::connect(&nodes(want), "t").unwrap();
+            client.tail("s", &Cursor::default()).await.unwrap();
+            assert_eq!(client.first_node(), want, "a feed from node {want}");
+
+            let client = Client::connect(&nodes(want), "t").unwrap();
+            client.subscribe_many(&["s".into()]).await.unwrap();
+            assert_eq!(
+                client.first_node(),
+                want,
+                "a feed of several from node {want}"
+            );
+        }
     }
 
     /// Three stand-in nodes for a delete: node 0, the stream's, answers a delete with
