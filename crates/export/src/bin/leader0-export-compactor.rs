@@ -3,7 +3,7 @@
 
 use anyhow::Context;
 use clap::Parser;
-use leader0_export::export::{ExportConfig, compactor::Compactor};
+use leader0_export::export::{ExportConfig, compactor::Compactors};
 
 /// Merges the small files of a Delta table that Leader0 nodes export.
 #[derive(Parser)]
@@ -45,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
          use a table in an object store",
         cfg.url
     );
-    let mut c = Compactor::open(&cfg)?;
+    let mut c = Compactors::open(&cfg)?;
     loop {
         let r = c.pass(leader0_wire::cursor::now_ms()).await;
         match r {
