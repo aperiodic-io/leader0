@@ -16,6 +16,11 @@ const RENEW: i64 = 5 * 60 * 1000;
 const MARGIN: i64 = 60 * 1000;
 /// The most of an answer with keys that is read.
 const MOST: u64 = 64 << 10;
+/// After a source failed, it is not asked again for this long, doubled at each failure after
+/// it up to `MOST_PAUSE`: keys still good are used meanwhile, and a request with none is
+/// refused without asking.
+const PAUSE: i64 = 1000;
+const MOST_PAUSE: i64 = 60 * 1000;
 const CONNECT: Duration = Duration::from_secs(2);
 const ATTEMPT: Duration = Duration::from_secs(10);
 
@@ -62,8 +67,78 @@ pub(crate) enum Credentials {
     Static(Keys),
     Lapsing {
         source: Box<Source>,
-        held: tokio::sync::Mutex<Option<Keys>>,
+        /// (held only to read or change it, never across a request to the source)
+        held: std::sync::Mutex<Held>,
+        /// Held by the one request that asks the source.
+        renewing: tokio::sync::Mutex<()>,
     },
+}
+
+/// The keys held, and the source's last failure.
+#[derive(Default)]
+pub(crate) struct Held {
+    keys: Option<Keys>,
+    /// When it failed, for how long it is not asked, and why.
+    failed: Option<(i64, i64, String)>,
+}
+
+/// What a request does at a moment, by what is held.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Use(Keys),
+    Ask,
+    Refuse(String),
+}
+
+fn good_for(k: &Keys, now: i64, left: i64) -> bool {
+    k.expires.is_none_or(|e| now + left < e)
+}
+
+impl Held {
+    /// Keys not to be renewed yet; else, while the source is paused, keys still good or its
+    /// failure; else ask it.
+    fn next(&self, now: i64) -> Next {
+        let keys = |left| self.keys.as_ref().filter(|k| good_for(k, now, left));
+        if let Some(k) = keys(RENEW) {
+            return Next::Use(k.clone());
+        }
+        match &self.failed {
+            Some((at, pause, why)) if now < at + pause => match keys(MARGIN) {
+                Some(k) => Next::Use(k.clone()),
+                None => Next::Refuse(why.clone()),
+            },
+            _ => Next::Ask,
+        }
+    }
+
+    /// Keys still good at `now`, for a request that does not wait for a renewal.
+    fn good(&self, now: i64) -> Option<Keys> {
+        self.keys.clone().filter(|k| good_for(k, now, MARGIN))
+    }
+
+    /// What the source answered at `now` kept: new keys, or its failure (and keys still good).
+    fn took(&mut self, now: i64, got: Result<Keys, String>) -> Result<Keys, String> {
+        let why = match got {
+            Ok(k) if good_for(&k, now, MARGIN) => {
+                (self.keys, self.failed) = (Some(k.clone()), None);
+                return Ok(k);
+            }
+            // (keys of the source's that lapse too soon are no better than none)
+            Ok(k) => format!("keys that lapse at {:?}", k.expires.map(Time)),
+            Err(e) => e,
+        };
+        let pause = match &self.failed {
+            Some((_, pause, _)) => (pause * 2).min(MOST_PAUSE),
+            None => PAUSE,
+        };
+        self.failed = Some((now, pause, why.clone()));
+        self.good(now).ok_or(why)
+    }
+}
+
+#[allow(clippy::disallowed_methods)] // the keys lapse by the machine's clock
+fn now() -> i64 {
+    Time::of(SystemTime::now()).0
 }
 
 /// What the settings of `open` say of where keys come from: each by the name `s3::setting`
@@ -77,9 +152,8 @@ pub(crate) struct Settings<'a> {
 fn at(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<(At, String), String> {
     let (https, host, port, path) =
         crate::s3::endpoint(url).ok_or_else(|| format!("not an endpoint: {url}"))?;
-    // (a link-local endpoint is the machine's own, reached through no proxy)
-    let local = host.starts_with("169.254.") || host.starts_with("fd00:ec2::");
-    let proxy = match local {
+    // (a link-local or loopback endpoint is the machine's own, reached through no proxy)
+    let proxy = match local(host) || loopback(host) {
         true => None,
         false => proxy_for(host, https, env)?,
     };
@@ -94,6 +168,24 @@ fn at(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<(At, String), S
     let scheme = if https { "https" } else { "http" };
     let shown = format!("{scheme}://{}", client.authority());
     Ok((At { client, shown }, path.to_string()))
+}
+
+fn local(host: &str) -> bool {
+    host.starts_with("169.254.") || host.starts_with("fd00:ec2::")
+}
+
+fn loopback(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// A container's endpoint, where its token may go in plain HTTP: the machine itself, or the
+/// addresses ECS (169.254.170.2) and EKS Pod Identity (169.254.170.23, fd00:ec2::23) give
+/// their agents, as the AWS SDKs allow.
+fn container_host(host: &str) -> bool {
+    loopback(host) || ["169.254.170.2", "169.254.170.23", "fd00:ec2::23"].contains(&host)
 }
 
 impl Credentials {
@@ -113,21 +205,48 @@ impl Credentials {
             (None, None) => Credentials::Lapsing {
                 source: Box::new(Source::of(s)?),
                 held: Default::default(),
+                renewing: Default::default(),
             },
         })
     }
 
     /// Keys good for a request now.
     pub(crate) async fn keys(&self) -> Result<Keys, String> {
-        let (source, held) = match self {
+        let (source, held, renewing) = match self {
             Credentials::Static(k) => return Ok(k.clone()),
-            Credentials::Lapsing { source, held } => (source, held),
+            Credentials::Lapsing {
+                source,
+                held,
+                renewing,
+            } => (source, held, renewing),
         };
-        let mut held = held.lock().await;
-        #[allow(clippy::disallowed_methods)] // the keys lapse by the machine's clock
-        let now = Time::of(SystemTime::now()).0;
-        let got = renewed(&mut held, now, source.fetch()).await;
-        got.map_err(|e| format!("{}: {e}", source.name()))
+        let held = || held.lock().unwrap_or_else(|e| e.into_inner());
+        let settled = |next| match next {
+            Next::Use(k) => Some(Ok(k)),
+            Next::Refuse(why) => Some(Err(format!("{}: {why}", source.name()))),
+            Next::Ask => None,
+        };
+        if let Some(done) = settled(held().next(now())) {
+            return done;
+        }
+        // one request asks the source; one whose keys are still good does not wait for it
+        let _renewing = match renewing.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                let good = held().good(now());
+                match good {
+                    Some(k) => return Ok(k),
+                    None => renewing.lock().await,
+                }
+            }
+        };
+        // (another may have renewed them meanwhile)
+        if let Some(done) = settled(held().next(now())) {
+            return done;
+        }
+        let got = source.fetch().await;
+        let got = held().took(now(), got);
+        got.map_err(|why| format!("{}: {why}", source.name()))
     }
 }
 
@@ -145,12 +264,19 @@ impl Source {
                 session: get("role_session_name").unwrap_or_else(|| "WebIdentitySession".into()),
             });
         }
-        let container = match (get("container_full_uri"), get("container_relative_uri")) {
-            (Some(full), _) => Some(full),
-            (None, Some(relative)) => Some(format!("http://169.254.170.2{relative}")),
+        let container = match (get("container_relative_uri"), get("container_full_uri")) {
+            (Some(relative), _) => Some(format!("http://169.254.170.2{relative}")),
+            (None, Some(full)) => Some(full),
             (None, None) => None,
         };
         if let Some(url) = container {
+            let (https, host, ..) =
+                crate::s3::endpoint(&url).ok_or_else(|| format!("not an endpoint: {url}"))?;
+            if !https && !container_host(host) {
+                return Err(format!(
+                    "aws_container_credentials_full_uri: {url}: plain http only to this machine or its agent's address; https for any other host"
+                ));
+            }
             let (at, path) = at(&url, s.env)?;
             return Ok(Source::Container {
                 at,
@@ -244,32 +370,6 @@ impl Source {
                 from_json(&body).ok_or_else(|| "an answer with no keys".into())
             }
         }
-    }
-}
-
-/// `held` if it is not to be renewed at `now`; else what `fetch` gives, kept; else `held` while
-/// it is still good.
-async fn renewed(
-    held: &mut Option<Keys>,
-    now: i64,
-    fetch: impl Future<Output = Result<Keys, String>>,
-) -> Result<Keys, String> {
-    let good_for = |k: &Keys, left: i64| k.expires.is_none_or(|e| now + left < e);
-    if let Some(k) = held.as_ref().filter(|k| good_for(k, RENEW)) {
-        return Ok(k.clone());
-    }
-    let e = match fetch.await {
-        Ok(k) if good_for(&k, MARGIN) => {
-            *held = Some(k.clone());
-            return Ok(k);
-        }
-        // (keys of the source's that lapse too soon are no better than none)
-        Ok(k) => format!("keys that lapse at {:?}", k.expires.map(Time)),
-        Err(e) => e,
-    };
-    match held.as_ref().filter(|k| good_for(k, MARGIN)) {
-        Some(k) => Ok(k.clone()),
-        None => Err(e),
     }
 }
 
@@ -367,40 +467,51 @@ mod props {
 
     proptest! {
         /// Why: a request is signed only with keys that are good while it is under way; keys are
-        /// asked for again only within `RENEW` of their end, and a source that fails costs
-        /// nothing while the keys held are still good.
+        /// asked for again only within `RENEW` of their end, a source that fails costs nothing
+        /// while the keys held are still good, and one that failed is not asked again until its
+        /// pause is over (doubled at each failure, up to `MOST_PAUSE`).
         #[test]
         fn keys_are_good_renewed_late_and_kept_through_a_failure(
             steps in prop::collection::vec((0i64..600_000, prop::option::of(0i64..7_200_000)), 1..40),
         ) {
-            let run = tokio::runtime::Builder::new_current_thread().build().unwrap();
-            let (mut held, mut now, mut reference): (Option<Keys>, i64, Option<i64>) =
-                (None, 1_000_000_000, None);
+            let mut held = Held::default();
+            let mut now = 1_000_000_000;
+            // the reference: when the keys held lapse, and the last failure's time and pause
+            let (mut lapses, mut failed): (Option<i64>, Option<(i64, i64)>) = (None, None);
             for (n, (wait, lasts)) in steps.into_iter().enumerate() {
-                now += wait;
-                let asked = std::cell::Cell::new(false);
-                let fetch = async {
-                    asked.set(true);
-                    match lasts {
-                        Some(l) => Ok(at("id", "secret", &n.to_string(), now + l)),
-                        None => Err("down".to_string()),
+                now += wait % 3 * [1, 700, 200_000][n % 3];
+                let due = lapses.is_none_or(|e| e <= now + RENEW);
+                let paused = failed.is_some_and(|(at, pause)| now < at + pause);
+                let got = match held.next(now) {
+                    Next::Ask => {
+                        prop_assert!(due && !paused, "asked at {}", now);
+                        let answer = match lasts {
+                            Some(l) => Ok(at("id", "secret", &n.to_string(), now + l)),
+                            None => Err("down".to_string()),
+                        };
+                        match lasts.filter(|l| MARGIN < *l) {
+                            Some(l) => (lapses, failed) = (Some(now + l), None),
+                            None => {
+                                let pause = failed.map_or(PAUSE, |(_, p)| (p * 2).min(MOST_PAUSE));
+                                failed = Some((now, pause));
+                            }
+                        }
+                        held.took(now, answer)
+                    }
+                    Next::Use(k) => {
+                        prop_assert!(!due || paused, "not asked at {}", now);
+                        Ok(k)
+                    }
+                    Next::Refuse(why) => {
+                        prop_assert!(!due || paused, "not asked at {}", now);
+                        Err(why)
                     }
                 };
-                let got = run.block_on(renewed(&mut held, now, fetch));
-                let due = reference.is_none_or(|e| e <= now + RENEW);
-                prop_assert_eq!(asked.get(), due);
-                let fresh = lasts.filter(|l| due && now + MARGIN < now + l);
-                if fresh.is_some() {
-                    reference = Some(now + fresh.unwrap());
-                }
-                let good = reference.filter(|e| now + MARGIN < *e);
+                let good = lapses.filter(|e| now + MARGIN < *e);
                 match (&got, good) {
                     (Ok(k), Some(e)) => prop_assert_eq!(k.expires, Some(e)),
                     (Err(_), None) => {}
                     _ => prop_assert!(false, "{:?} against {:?}", got, good),
-                }
-                if let Ok(k) = &got {
-                    prop_assert!(k.expires.is_some_and(|e| now + MARGIN < e));
                 }
             }
         }
@@ -485,14 +596,60 @@ mod props {
         assert!(bad.is_some_and(|e| e.contains("a..b")));
     }
 
-    /// Why: the machine's own endpoints (the instance's, a task's) are reached through no
-    /// proxy; any other through the environment's.
+    /// Why: a container's token goes in plain HTTP only to the machine itself (loopback, or the
+    /// addresses ECS and EKS give their agents), and over TLS anywhere else: a full URI of
+    /// another host in plain HTTP stops the node at its start. ECS's relative URI, where both
+    /// are set, is the one taken, as the AWS SDKs take it.
+    #[test]
+    fn a_container_s_token_goes_in_plain_http_only_to_the_machine() {
+        let name = |c: Result<Credentials, String>| match c {
+            Ok(Credentials::Lapsing { source, .. }) => Ok(source.name()),
+            Ok(Credentials::Static(_)) => Ok("static".into()),
+            Err(e) => Err(e),
+        };
+        let both = of(&[
+            ("container_relative_uri", "/v2/credentials/x"),
+            ("container_full_uri", "https://agent.example/c"),
+        ]);
+        assert_eq!(
+            name(both).unwrap(),
+            "the container's keys at http://169.254.170.2"
+        );
+        for url in [
+            "http://127.0.0.1:9/c",
+            "http://127.1.2.3/c",
+            "http://localhost:9/c",
+            "http://[::1]:9/c",
+            "http://169.254.170.2/v1",
+            "http://169.254.170.23/v1/credentials",
+            "http://[fd00:ec2::23]/v1/credentials",
+            "https://10.0.0.1/c",
+            "https://agent.example/c",
+        ] {
+            assert!(of(&[("container_full_uri", url)]).is_ok(), "{url}");
+        }
+        for url in [
+            "http://10.0.0.1/c",
+            "http://agent.example/c",
+            "http://169.254.169.254/c",
+            "http://127.0.0.1.example/c",
+        ] {
+            let e = name(of(&[("container_full_uri", url)])).unwrap_err();
+            assert!(e.contains(url) && e.contains("https"), "{url}: {e}");
+        }
+    }
+
+    /// Why: the machine's own endpoints (the instance's, a task's, loopback) are reached through
+    /// no proxy; any other through the environment's.
     #[test]
     fn a_link_local_endpoint_is_reached_through_no_proxy() {
         let env = |name: &str| (name == "HTTP_PROXY").then(|| "http://proxy:3128".to_string());
         for (url, through) in [
             ("http://169.254.169.254", false),
             ("http://[fd00:ec2::254]", false),
+            ("http://127.0.0.1:8080", false),
+            ("http://[::1]:8080", false),
+            ("http://localhost:8080", false),
             ("http://10.0.0.1:8080", true),
         ] {
             let shown = format!("{:?}", super::at(url, &env).unwrap().0.client);
@@ -501,19 +658,39 @@ mod props {
     }
 
     /// Why: keys are renewed once no more than `RENEW` of them is left, the last instant
-    /// included; what prints of them is when they lapse, and no key; an answer with an empty
-    /// key or secret is no keys.
+    /// included; a failed source is paused `PAUSE`, doubled up to `MOST_PAUSE`; what prints of
+    /// keys is when they lapse, and no key; an answer with an empty key or secret is no keys.
     #[test]
     fn keys_at_their_edges() {
-        let run = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
         let now = 1_000_000_000;
-        let mut held = Some(at("old", "s", "t", now + RENEW));
-        let got = run.block_on(renewed(&mut held, now, async {
-            Ok(at("new", "s", "t", now + 3_600_000))
-        }));
+        let mut held = Held {
+            keys: Some(at("old", "s", "t", now + RENEW)),
+            failed: None,
+        };
+        assert_eq!(held.next(now), Next::Ask);
+        assert_eq!(
+            held.next(now - 1),
+            Next::Use(at("old", "s", "t", now + RENEW))
+        );
+        let got = held.took(now, Ok(at("new", "s", "t", now + 3_600_000)));
         assert_eq!(got.unwrap().key_id, "new");
+        // failures: paused, the pause doubled up to its most, and kept keys used meanwhile
+        let mut held = Held::default();
+        let mut t = now;
+        for secs in [1, 2, 4, 8, 16, 32, 60, 60, 60] {
+            let pause = secs * 1000;
+            assert_eq!(held.next(t), Next::Ask);
+            assert!(held.took(t, Err("down".into())).is_err());
+            assert_eq!(held.next(t + pause - 1), Next::Refuse("down".into()));
+            t += pause;
+        }
+        let lasting = at("k", "s", "t", t + MARGIN + 10);
+        assert!(held.took(t, Ok(lasting.clone())).is_ok());
+        assert_eq!(held.failed, None, "a success ends the pause");
+        assert_eq!(held.next(t), Next::Ask, "within RENEW: asked");
+        let _ = held.took(t, Err("down".into()));
+        assert_eq!(held.next(t + 1), Next::Use(lasting.clone()));
+        assert_eq!(held.good(t + 10), None, "within MARGIN: none");
         assert_eq!(
             format!("{:?}", at("id", "s", "t", 7)),
             "Keys { expires: Some(7) }"
@@ -526,19 +703,17 @@ mod props {
         }
     }
 
-    /// Why: keys that never lapse are not asked for again, and a source's error names it.
+    /// Why: keys that never lapse are not asked for again.
     #[test]
     fn static_keys_are_never_renewed() {
-        let run = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let mut held = Some(Keys {
+        let keys = Keys {
             expires: None,
             ..at("id", "s", "t", 0)
-        });
-        let got = run.block_on(renewed(&mut held, i64::MAX / 2, async {
-            Err("asked".to_string())
-        }));
-        assert_eq!(got.unwrap().expires, None);
+        };
+        let held = Held {
+            keys: Some(keys.clone()),
+            failed: None,
+        };
+        assert_eq!(held.next(i64::MAX / 2), Next::Use(keys));
     }
 }

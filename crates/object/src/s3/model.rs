@@ -1511,7 +1511,9 @@ async fn a_read_back_that_fails_says_the_outcome_is_not_known() {
         Fault::Refuse(412, "PreconditionFailed"),
         Fault::Refuse(404, "NoSuchKey"),
     ]);
-    let e = put(&store, "b", b"mine", PutMode::Create).await.unwrap_err();
+    let e = put(&store, "b", b"mine", PutMode::Create)
+        .await
+        .unwrap_err();
     assert!(e.to_string().contains("not known"), "{e}");
 }
 
@@ -1575,6 +1577,17 @@ impl Keeper {
                         k.seen.lock().unwrap().push((asked.method, target, proof));
                         let next = k.answers.lock().unwrap().pop_front();
                         let (status, body) = next.unwrap_or((500, String::new()));
+                        // (0: never answered; past 1000: answered late)
+                        if status == 0 {
+                            std::future::pending::<()>().await;
+                        }
+                        let status = match status {
+                            1000.. => {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                status - 1000
+                            }
+                            s => s,
+                        };
                         let out = format!(
                             "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
                             body.len()
@@ -1816,6 +1829,75 @@ async fn keys_come_from_a_web_identity_at_sts() {
     );
 }
 
+/// Why: a renewal under way holds up no request whose keys are still good: the source is
+/// asked by one request at a time, and the others sign with the keys held.
+#[tokio::test]
+async fn a_renewal_under_way_holds_up_no_request_with_good_keys() {
+    let server = Server::start().await;
+    // within the renewal's five minutes, and then a source that never answers
+    let agent = Keeper::start([(200, keys_json("soon", 120)), (0, String::new())]).await;
+    let more = [(
+        "aws_container_credentials_full_uri",
+        format!("{}/c", agent.url()),
+    )];
+    let store = Arc::new(keyless(&server, &more).unwrap());
+    put(&*store, "a", b"x", PutMode::Overwrite).await.unwrap();
+    let renewing = {
+        let store = store.clone();
+        tokio::spawn(async move { put(&*store, "b", b"x", PutMode::Overwrite).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let other = put(&*store, "c", b"x", PutMode::Overwrite);
+    let other = tokio::time::timeout(Duration::from_secs(2), other).await;
+    other.expect("held up by the renewal").unwrap();
+    renewing.abort();
+    assert_eq!(agent.seen().len(), 2, "one renewal under way");
+}
+
+/// Why: requests with no keys wait for the one renewal under way, and none asks again.
+#[tokio::test]
+async fn requests_with_no_keys_wait_for_the_one_renewal() {
+    let server = Server::start().await;
+    let agent = Keeper::start([(1200, keys_json("t", 3600))]).await;
+    let more = [(
+        "aws_container_credentials_full_uri",
+        format!("{}/c", agent.url()),
+    )];
+    let store = keyless(&server, &more).unwrap();
+    let (a, b) = tokio::join!(
+        put(&store, "a", b"x", PutMode::Overwrite),
+        put(&store, "b", b"x", PutMode::Overwrite)
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(agent.seen().len(), 1);
+    assert_eq!(server.fake.lock().unwrap().tokens, ["t", "t"]);
+}
+
+/// Why: a source that failed is not asked again at once: while it is paused, keys still good
+/// are used, and a request with none is refused without a request to it.
+#[tokio::test]
+async fn a_source_that_failed_is_paused() {
+    let server = Server::start().await;
+    let agent = Keeper::start([(500, String::new()), (200, keys_json("t", 3600))]).await;
+    let more = [(
+        "aws_container_credentials_full_uri",
+        format!("{}/c", agent.url()),
+    )];
+    let store = keyless(&server, &more).unwrap().retrying(Retry {
+        attempts: 3,
+        budget: Duration::from_secs(20),
+        first: Duration::from_millis(1),
+        most: Duration::from_millis(2),
+    });
+    let e = put(&store, "a", b"x", PutMode::Overwrite)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("the container's keys"), "{e}");
+    assert_eq!(agent.seen().len(), 1, "paused after its failure");
+    assert_eq!(server.requests(), 0);
+}
+
 /// Why: keys that lapse soon are renewed before they do; if the source cannot answer, they are
 /// used while still good, and after that nothing is sent; no key is in the error.
 #[tokio::test]
@@ -1838,14 +1920,18 @@ async fn keys_are_renewed_before_they_lapse_and_kept_while_good() {
         first: Duration::from_millis(1),
         most: Duration::from_millis(2),
     });
-    for n in ["a", "b", "c", "d"] {
+    for n in ["a", "b", "c"] {
         put(&store, n, b"x", PutMode::Overwrite).await.unwrap();
     }
+    // (the source paused after its failure: not asked again until its pause is over)
+    assert_eq!(agent.seen().len(), 2);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    put(&store, "d", b"x", PutMode::Overwrite).await.unwrap();
     assert_eq!(
         server.fake.lock().unwrap().tokens,
-        ["soon", "soon", "later", "later"]
+        ["soon", "soon", "soon", "later"]
     );
-    assert_eq!(agent.seen().len(), 3);
+    assert_eq!(agent.seen().len(), 1);
     // keys in their last minute, and the source gone: refused, and nothing sent
     let agent = Keeper::start([(200, keys_json("last", 30))]).await;
     let more = [(

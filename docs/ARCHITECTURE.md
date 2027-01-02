@@ -2470,8 +2470,9 @@ the store is (`aws_region`, default `us-east-1`; `aws_endpoint` or `aws_endpoint
 `aws_allow_http` for a plain `http://` endpoint; `aws_virtual_hosted_style_request`); and, with no
 static keys, where keys come from, in this order: a web identity (`aws_web_identity_token_file`
 and `aws_role_arn`, with `aws_role_session_name` and `aws_endpoint_url_sts`), a container
-(`aws_container_credentials_full_uri` or `aws_container_credentials_relative_uri`, with
-`aws_container_authorization_token_file`), else the instance's metadata (IMDSv2;
+(`aws_container_credentials_relative_uri`, else `aws_container_credentials_full_uri`: in plain
+`http://` only to loopback or the agent's address, 169.254.170.2, 169.254.170.23 or
+`fd00:ec2::23`, reached through no proxy; with `aws_container_authorization_token_file`), else the instance's metadata (IMDSv2;
 `aws_metadata_endpoint`, `aws_imdsv1_fallback`). `aws_conditional_put` (`etag` alone),
 `aws_http1_only`, `aws_disable_bulk_delete`, `aws_disable_tagging` and `aws_copy_if_not_exists`
 are taken and change nothing. Any other option is refused at the start by name, as is an `AWS_*`
