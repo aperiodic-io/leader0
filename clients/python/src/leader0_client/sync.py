@@ -79,9 +79,6 @@ class Client:
             self._l.run(self._c.close())
             self._l.close()
 
-    def preferred(self, stream: str) -> int:
-        return self._c.preferred(stream)
-
     def append(
         self,
         stream: str,

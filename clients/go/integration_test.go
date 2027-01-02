@@ -242,7 +242,7 @@ func TestAProducerGivenOneNodeIsAckedOnlyOnTwoCopies(t *testing.T) {
 		c.start(t, i, nil)
 	}
 	all := connect(t, c)
-	its, _, err := all.nodesOf(context.Background(), "raw.one", all.preferred("raw.one"))
+	its, _, err := all.nodesOf(context.Background(), "raw.one")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -484,18 +484,6 @@ func TestANewGroupStartsAtATime(t *testing.T) {
 	}
 }
 
-// A stream whose producers and readers try node `i` first.
-func streamOn(t *testing.T, cl *Client, i int) string {
-	for n := range 1000 {
-		s := fmt.Sprintf("s%d", n)
-		if cl.preferred(s) == i {
-			return s
-		}
-	}
-	t.Fatal("no stream prefers node", i)
-	return ""
-}
-
 // Why: a node just back, behind the others, answered a read with nothing (the codebase audit of
 // 2026-11-27, finding 3). The reader took that for the end, and a drain stopped short of an event
 // the other nodes held, acknowledged. An empty page is the end only when no node has more: as
@@ -505,7 +493,7 @@ func TestAnEmptyPageFromANodeThatIsBehindIsNotTheEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cl := connect(t, c)
-	stream := streamOn(t, cl, 0)
+	stream := "behind.empty"
 	formed(t, cl)
 	c.kill(0)
 	p := cl.Producer(stream, "w")
@@ -514,7 +502,8 @@ func TestAnEmptyPageFromANodeThatIsBehindIsNotTheEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.start(t, 0, nil) // back, without the event yet
-	r, err := cl.Consumer(ctx, stream, "", Beginning())
+	// (a new client, whose requests go to node 0 first)
+	r, err := connect(t, c).Consumer(ctx, stream, "", Beginning())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +521,7 @@ func TestAPollIsNotCaughtUpWhenTheNodesThatHoldTheEventAreGone(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cl := connect(t, c)
-	stream := streamOn(t, cl, 0)
+	stream := "behind.gone"
 	formed(t, cl)
 	c.kill(0)
 	p := cl.Producer(stream, "w")
@@ -568,7 +557,7 @@ func TestAReaderFoldsTheEpochsOfAWriterThatStartedAgain(t *testing.T) {
 	// it behind the fold: CI's "a cursor of 3 logs after a poll", an earlier change's run 48594080145)
 	start := func() *Producer {
 		p := cl.Producer(stream, "w")
-		p.home, p.copies, p.asked = cl.preferred(stream), 3, true
+		p.home, p.copies, p.asked = cl.first(), 3, true
 		return p
 	}
 	for i := range 20 {
@@ -649,6 +638,7 @@ func TestAFollowOfSeveralStreamsGoesOnWhenItsNodeIsKilled(t *testing.T) {
 		return f
 	}
 	f := open(streams)
+	on := cl.first() // (the node the feed opened on)
 	send := func(stream, payload string) {
 		p := cl.Producer(stream, "w")
 		p.Send(1, nil, []byte(payload))
@@ -678,7 +668,7 @@ func TestAFollowOfSeveralStreamsGoesOnWhenItsNodeIsKilled(t *testing.T) {
 		next(f)
 	}
 	// its node killed: the feed ends; opened again with its set, it goes on
-	c.kill(cl.preferred("follow.a"))
+	c.kill(on)
 	if _, _, err := f.Next(ctx); err == nil {
 		t.Fatal("the feed went on past its node")
 	}
@@ -835,8 +825,9 @@ func TestATailResumesFromItsPositionThroughAnotherNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	on := cl.first() // (the node the tail opened on)
 	take(tl, 3)
-	c.kill(cl.preferred("tail.resume"))
+	c.kill(on)
 	if _, err := tl.Next(ctx); err == nil {
 		t.Fatal("the tail went on past its node")
 	}
@@ -1098,5 +1089,82 @@ func TestAnOwnersAppendWithEveryNodeDownIsNotSentAndTheOwnerGoesOn(t *testing.T)
 	}
 	if err != nil || seq != 1 || o.Len() != 2 {
 		t.Fatalf("the nodes started again: stored at %d, %v; want 1", seq, err)
+	}
+}
+
+// Why: any node of a cell takes any request and holds every stream, so a client that writes
+// through one node (events, a commit, a delete) and one that reads through another agree: the
+// reader, its requests going to node r first, reads every event (polled until empty), the end, the
+// committed position and the delete's floor of what a client given node w alone wrote.
+func TestAWriteThroughEachNodeIsReadThroughEveryNode(t *testing.T) {
+	c := startCluster(t, 0, 1, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	formed(t, connect(t, c))
+	only := func(addrs ...string) *Client {
+		cl, err := Connect(addrs, c.token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { cl.Close() })
+		return cl
+	}
+	for w := range 3 {
+		wc := only(c.addrs[w])
+		stream, gone := fmt.Sprintf("cell.rw.%d", w), fmt.Sprintf("cell.gone.%d", w)
+		p := wc.Producer(stream, "w")
+		want := []string{}
+		for i := range 3 {
+			want = append(want, fmt.Sprintf("w%d-%d", w, i))
+			p.Send(uint64(i), []byte(want[i]), []byte(want[i]))
+		}
+		if err := p.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		l := Log{"w", p.log.Epoch}
+		if err := wc.Rewind(ctx, stream, "g", Cursor{l: 1}); err != nil {
+			t.Fatal(err)
+		}
+		d := wc.Producer(gone, "w")
+		d.Send(0, nil, []byte("x"))
+		if err := d.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		below, err := wc.Delete(ctx, gone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for r := range 3 {
+			rc := only(c.addrs[r], c.addrs[(r+1)%3], c.addrs[(r+2)%3])
+			at := fmt.Sprintf("written through %d, read through %d", w, r)
+			all, err := rc.Consumer(ctx, stream, "", Beginning())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := payloads(drain(t, ctx, all, 1<<20)); fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("%s: read %v", at, got)
+			}
+			end, err := rc.Consumer(ctx, stream, "", End())
+			if err != nil || fmt.Sprint(end.Cursor()) != fmt.Sprint(Cursor{l: 3}) {
+				t.Fatalf("%s: the end %v %v", at, end, err)
+			}
+			g, err := rc.Consumer(ctx, stream, "g", Committed(End()))
+			if err != nil || fmt.Sprint(g.Cursor()) != fmt.Sprint(Cursor{l: 1}) {
+				t.Fatalf("%s: the committed position %v %v", at, g, err)
+			}
+			if got := payloads(drain(t, ctx, g, 1<<20)); fmt.Sprint(got) != fmt.Sprint(want[1:]) {
+				t.Fatalf("%s: read from the position %v", at, got)
+			}
+			if f, err := rc.DeletedBelow(ctx, gone); err != nil || f != below {
+				t.Fatalf("%s: the floor %d %v, want %d", at, f, err, below)
+			}
+			left, err := rc.Consumer(ctx, gone, "", Beginning())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := drain(t, ctx, left, 1<<20); len(got) != 0 {
+				t.Fatalf("%s: read %d events of a deleted stream", at, len(got))
+			}
+		}
 	}
 }

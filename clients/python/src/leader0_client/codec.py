@@ -635,54 +635,6 @@ def ctl_cursor_at(stream: str, time_ms: int) -> bytes:
     return dumps({"op": "cursor_at", "stream": stream, "time_ms": time_ms})
 
 
-FOLDED = U64  # a cursor's fold mark: this epoch of the writer, and every lower one it does not name, is read to its end
-
-
-def _reads_from(c: Cursor, writer: str, epoch: int) -> int:
-    """Where ``c`` reads log (writer, epoch) from: its entry; for one it does not name, for good
-    (``FOLDED``) if a later epoch of the writer is a mark, else its start (0)."""
-    if (writer, epoch) in c:
-        return c.get(writer, epoch)
-    return FOLDED if any(w == writer and e > epoch and s == FOLDED for w, e, s in c) else 0
-
-
-def normal_position(c: Cursor) -> Cursor:
-    """``c`` in the fewest entries that read as it does (Rust's ``normal``, Go's ``normalPosition``):
-    per writer with a mark (its highest folded epoch), none below its floor (the lowest epoch below
-    the mark it names short of its end, or else the mark), no other folded one below the mark, and
-    none at its start above the mark."""
-    marks: dict[str, int] = {}
-    for w, e, s in c:
-        if s == FOLDED and e > marks.get(w, -1):
-            marks[w] = e
-    floors = dict(marks)
-    for w, e, s in c:
-        if w in marks and s != FOLDED and e < marks[w] and e < floors[w]:
-            floors[w] = e
-    out = Cursor()
-    for w, e, s in c:
-        below = w in floors and e < floors[w]
-        unread = s == 0 and (w not in marks or e > marks[w])
-        marked = s == FOLDED and w in marks and e < marks[w]
-        if not (below or unread or marked):
-            out.set(w, e, s)
-    return out
-
-
-def join_positions(ga: int, a: Cursor, gb: int, b: Cursor) -> tuple[int, Cursor]:
-    """Two commits of a group's position as one (Rust's ``join_positions``, Go's ``joinPositions``;
-    the Resume model's rule A): the higher generation's whole; of one generation, per writer log the
-    further of where each reads it from, in its normal form. A pointwise max: the same whatever the
-    order."""
-    if ga != gb:
-        return (ga, normal_position(a)) if ga > gb else (gb, normal_position(b))
-    out = Cursor()
-    for c in (a, b):
-        for w, e, _ in c:
-            out.set(w, e, max(_reads_from(a, w, e), _reads_from(b, w, e)))
-    return ga, normal_position(out)
-
-
 def ctl_position(group: str, stream: str) -> bytes:
     return dumps({"op": "position", "group": group, "stream": stream})
 
@@ -774,13 +726,9 @@ def start_at(answers: Iterable[tuple[Cursor, Cursor, Cursor]]) -> Cursor:
 def merge_latest(answers: Sequence[Mapping[str, Any]]) -> list[tuple[bytes, bytes]]:
     """Nodes' answers to latest merged (Go's mergeLatest, crates/models/src/latest.rs): each key's
     newest by the order its node answers with it, the smaller value of two of one order, none
-    below the highest floor among them; an answer without its order (a node before it) is taken
-    alone. Sorted by key."""
+    below the highest floor among them. Every node of the peer protocols this client takes says
+    each value's order: an answer without it does not read. Sorted by key."""
     use = list(answers)
-    for a in answers:
-        e, o = a.get("entries"), a.get("order")
-        if not isinstance(e, list) or not isinstance(o, list) or len(o) != len(e):
-            use = use[:1]
     floor = 0
     for a in use:
         if "floor" in a and a["floor"] is not None:
@@ -788,22 +736,18 @@ def merge_latest(answers: Sequence[Mapping[str, Any]]) -> list[tuple[bytes, byte
     best: dict[bytes, tuple[tuple[int, str, int, int], bytes]] = {}
     for a in use:
         e, o = a.get("entries"), a.get("order")
-        if not isinstance(e, list):
+        if not isinstance(e, list) or not isinstance(o, list) or len(o) != len(e):
             raise ProtocolError("leader0: an answer to latest that does not read")
-        ordered = isinstance(o, list) and len(o) == len(e)
         for i, kv in enumerate(e):
             if not isinstance(kv, list) or len(kv) != 2:
                 raise ProtocolError("leader0: an answer to latest that does not read")
             k, v = _bytes_of(kv[0]), _bytes_of(kv[1])
-            order: tuple[int, str, int, int] = (0, "", 0, 0)
-            if ordered:
-                assert isinstance(o, list)
-                ov = o[i]
-                if not (isinstance(ov, list) and len(ov) == 4 and isinstance(ov[1], str)):
-                    raise ProtocolError("leader0: an answer to latest that does not read")
-                order = (_u64_of(ov[0]), ov[1], _u64_of(ov[2]), _u64_of(ov[3]))
-                if order[2] < floor:
-                    continue  # (a deleted value, from a node behind the delete)
+            ov = o[i]
+            if not (isinstance(ov, list) and len(ov) == 4 and isinstance(ov[1], str)):
+                raise ProtocolError("leader0: an answer to latest that does not read")
+            order = (_u64_of(ov[0]), ov[1], _u64_of(ov[2]), _u64_of(ov[3]))
+            if order[2] < floor:
+                continue  # (a deleted value, from a node behind the delete)
             have = best.get(k)
             if have is None or have[0] < order or (have[0] == order and v < have[1]):
                 best[k] = (order, v)

@@ -103,8 +103,8 @@ const ACK: Partial<Record<Way, number>> = { ok: 0, dup: 1, conflict: 2, unknown:
 
 interface MeshModel {
   ways: Way[];
-  /** preferred node -> the node that took an append in its place */
-  detours: Map<number, number>;
+  /** the node the client's requests go to first: the one that stored its last append */
+  first: number;
 }
 interface MeshReal {
   c: Client;
@@ -113,20 +113,16 @@ interface MeshReal {
 }
 
 /**
- * The reference: the nodes from the preferred one (`home`), or from the one that took an append in
- * its place (`detours`, which this keeps), round-robin; the first that settles decides.
+ * The reference: the nodes from the one that stored the client's last append (`first`, which this
+ * keeps), whatever the stream, round-robin; the first that settles decides.
  */
-function meshOutcome(ways: Way[], home: number, detours: Map<number, number>): "stored" | "conflict" | "rejected" | "unknown" | "notsent" {
-  const pref = detours.get(home) ?? home;
+function meshOutcome(m: MeshModel): "stored" | "conflict" | "rejected" | "unknown" | "notsent" {
+  const { ways } = m;
   let unsure = false;
   for (let k = 0; k < ways.length; k++) {
-    const w = ways[(pref + k) % ways.length];
+    const w = ways[(m.first + k) % ways.length];
     if (w === "ok" || w === "dup") {
-      if (k) {
-        const took = (pref + k) % ways.length;
-        if (took === home) detours.delete(home);
-        else detours.set(home, took);
-      }
+      m.first = (m.first + k) % ways.length;
       return "stored";
     }
     if (w === "conflict" || w === "rejected") return unsure ? "unknown" : w;
@@ -167,13 +163,15 @@ class MeshAppend implements fc.AsyncCommand<MeshModel, MeshReal> {
   async run(m: MeshModel, r: MeshReal): Promise<void> {
     const seq = r.seq++;
     const before = r.ns.map((n) => n.of(K.Append).length);
-    const want = meshOutcome(m.ways, r.c.preferred(this.stream), m.detours);
+    const from = m.first;
+    const want = meshOutcome(m);
     const got = await r.c.append(this.stream, "w", 1n, seq, [{ timeUs: seq, payload: `e${seq}` }]).then(
       () => "stored",
       (e: unknown) =>
         e instanceof RefusedError ? e.reason : e instanceof OutcomeUnknownError ? "unknown" : e instanceof NotSentError ? "notsent" : String(e),
     );
-    assert.equal(got, want, `ways ${m.ways.join(",")} from node ${r.c.preferred(this.stream)}`);
+    assert.equal(got, want, `ways ${m.ways.join(",")} from node ${from}`);
+    assert.equal(r.c.first(), m.first, "the node the next request goes to first");
     // R1: every attempt carried the very same bytes
     const sent = r.ns.flatMap((n, i) => n.of(K.Append).slice(before[i]).map((x) => x.body.join()));
     assert.ok(sent.every((b) => b === sent[0]), "an attempt of other bytes");
@@ -201,7 +199,7 @@ test("model: the mesh's retry and failover against a reference, nodes answering,
         }
         const c = Client.connect(ns.map((x) => x.addr), "tok", { rpcTimeoutMs: 40, appendDeadlineMs: 150 });
         clients.push(c);
-        const m: MeshModel = { ways, detours: new Map() };
+        const m: MeshModel = { ways, first: 0 };
         await fc.asyncModelRun(() => ({ model: m, real: { c, ns, seq: 0n } }), cmds);
         c.close();
       },
@@ -279,6 +277,10 @@ class Flush implements fc.AsyncCommand<WinModel, WinReal> {
     for (let i = 0; i < this.events; i++) r.p.send(BigInt(i), "", `e${m.next + BigInt(i)}`);
     r.fates.set(idOf(m.epoch, m.next), this.fate);
     await r.p.flush();
+    // (the client sees the close before its next flush: a batch written on a connection the node
+    // closed meanwhile was sent, as far as anyone can tell, and the reference would have to say so;
+    // a producer asks where its stream is once, so no question of its own waits for it)
+    if (this.fate === "close-then-ok") await new Promise((ok) => setTimeout(ok, 20));
     assert.equal(r.p.epoch, m.epoch);
     m.out.push({ id: idOf(m.epoch, m.next), fate: this.fate });
     m.next += BigInt(this.events);
@@ -389,7 +391,7 @@ interface ReadModel {
   got: string[];
   /** the nodes that fail, and how */
   faults: Map<number, Fault>;
-  /** the lagging node: the stream's preferred, read first */
+  /** the lagging node: the first the client asks, read first */
   lagging: number;
 }
 interface ReadReal {
@@ -414,7 +416,7 @@ class Put implements fc.AsyncCommand<ReadModel, ReadReal> {
     m.log.push({ w: this.w, first, n: this.n });
     if (!this.lagging) m.lag = m.log.length;
   }
-  toString = () => `put ${this.w} ${this.n}${this.lagging ? " (the preferred node behind)" : ""}`;
+  toString = () => `put ${this.w} ${this.n}${this.lagging ? " (the node read first behind)" : ""}`;
 }
 
 class Fail implements fc.AsyncCommand<ReadModel, ReadReal> {
@@ -482,7 +484,7 @@ test("model: the reader's cursor against a reference, the node read first behind
         const ns = await fakeNodes(3);
         const c = Client.connect(ns.map((x) => x.addr), "tok", { rpcTimeoutMs: 50 });
         clients.push(c);
-        const m: ReadModel = { log: [], lag: 0, got: [], faults: new Map(), lagging: c.preferred("s") };
+        const m: ReadModel = { log: [], lag: 0, got: [], faults: new Map(), lagging: c.first() };
         for (const [i, node] of ns.entries()) {
           node.handler = (q: Req) => {
             if (q.json?.op === "nodes") return json({ op: "nodes", nodes: ns.map((x, k) => ({ id: k, domain: "", addr: x.addr })) });

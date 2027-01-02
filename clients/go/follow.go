@@ -641,7 +641,7 @@ func (o *outgoing) alone(first *answer) {
 		// (its failures noted as they come: the gate's watch may tell o past its deadline before
 		// this one ends)
 		t := tries{sends: o.sends, failed: o.failed}
-		err := o.cl.appendQueued(o.ctx, o.start, o.node, at, o.body[1:], o.body[0], first, func(node int) (bool, error) {
+		err := o.cl.appendQueued(o.ctx, o.start, at, o.body[1:], o.body[0], first, func(node int) (bool, error) {
 			return o.free(me, node)
 		}, &t)
 		o.g.mu.Lock()
@@ -715,10 +715,10 @@ func (g *gate) finish(o *outgoing, err error, byHome bool) {
 	}
 	if err == nil {
 		g.took(byHome, o.start, time.Now())
-	} else if home := o.node % len(o.cl.addrs); o.refused == nil && !o.cl.leads() && o.cl.from(home) == o.at {
-		// (unsettled at its deadline: sent again, it goes to the next node)
+	} else if o.refused == nil && !o.cl.leads() && o.cl.first() == o.at {
+		// (unsettled at its deadline: sent again, it goes to the next node, the next request's first)
 		g.at = (o.at + 1) % len(o.cl.addrs)
-		o.cl.detours.Store(home, detour{g.at, time.Now().Add(awayFor)})
+		o.cl.answeredBy(g.at)
 	}
 	o.ch <- err // (it has room for the one outcome)
 	g.over(o.cl, o.epoch, err)

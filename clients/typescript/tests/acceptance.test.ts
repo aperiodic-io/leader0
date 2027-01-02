@@ -286,7 +286,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     const p = cl.producer("ts.kill", "w");
     sendNumbered(p, 0, 10);
     await flushSync(p);
-    const pref = cl.preferred("ts.kill");
+    const pref = cl.first();
     await c.kill(pref);
     sendNumbered(p, 10, 20);
     await flushSync(p);
@@ -298,7 +298,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
   scenario("C12", { skip: !three }, async () => {
     const cl = client();
     const p = cl.producer("ts.window", "w", { codec: Codec.None });
-    const pref = cl.preferred("ts.window");
+    const pref = cl.first();
     for (let i = 0; i < 200; i++) {
       sendNumbered(p, i, i + 1);
       await p.flush();
@@ -311,7 +311,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
   });
 
   scenario("C13", { skip: !three }, async () => {
-    const pref = client().preferred("ts.stall");
+    const pref = 0;
     // (a client of that node alone: no other to fail over to)
     const cl = client({ rpcTimeoutMs: 300, appendDeadlineMs: 1200 }, c.token, [c.dialAddrs[pref]]);
     const p = cl.producer("ts.stall", "w", { codec: Codec.None });
@@ -336,11 +336,11 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
   scenario("C14", { skip: !three }, async () => {
     const all = client();
     await all.append("ts.del", "w", 1n, 0n, [{ timeUs: 1n, payload: "x" }]);
-    const pref = all.preferred("ts.del");
-    // (its connection to the stream's node open, so the delete is sent; the floor before it is
-    // asked of the next node, which runs)
+    // (its connection to the node its requests go to first open, so the delete is sent; the floor
+    // before it is asked of the next node, which runs)
     const cl = client({ rpcTimeoutMs: 400 });
     assert.equal(await cl.deletedBelow("ts.del"), 0n);
+    const pref = cl.first();
     await c.stop(pref);
     try {
       await assert.rejects(cl.delete("ts.del"), OutcomeUnknownError);
@@ -358,7 +358,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
   scenario("C15", { skip: !three }, async () => {
     const cl = client();
     await cl.append("ts.del2", "w", 1n, 0n, [{ timeUs: 1n, payload: "x" }]);
-    const pref = cl.preferred("ts.del2");
+    const pref = cl.first();
     await c.kill(pref);
     try {
       const below = await cl.delete("ts.del2");
@@ -371,7 +371,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
 
   scenario("C16", { skip: !three }, async () => {
     const all = client();
-    const pref = all.preferred("ts.own.stall");
+    const pref = all.first();
     // (above the node's own timeout: an owner's append waits for every node's answer)
     const cl = client({ rpcTimeoutMs: 2000 }, c.token, [c.dialAddrs[pref]]);
     const o = await cl.own("ts.own.stall");
@@ -395,7 +395,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
   // a new stream's claim (every node) with one stopped, then a later one (a majority) with both
   test("a claim waits out peers that stall for a moment", { skip: !three }, async () => {
     const cl = client();
-    const pref = cl.preferred("ts.claim.stall");
+    const pref = cl.first();
     for (const after of [[1], [1, 2]]) {
       const peers = after.map((k) => (pref + k) % 3);
       for (const p of peers) await c.stop(p);
@@ -410,11 +410,55 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     }
   });
 
+  // Why: a client sends every request to one node, and to another only in place of one that
+  // failed (no stream is routed by a hash of its name any more): a write acknowledged through any
+  // node of a cell is what a read through any other sees. Events, a commit and a delete, each
+  // through node w alone; read through a client whose requests go to node r first: every event,
+  // and a poll empty only past them; the end past them; the position last committed; the floor the
+  // delete's.
+  test("a write through any node is read through every node", { skip: !three }, async () => {
+    const through = (i: number) => client({}, c.token, [c.dialAddrs[i]]);
+    // (a read is caught up only where two of the three nodes say so: R11)
+    const from = (i: number) => client({}, c.token, [...c.dialAddrs.slice(i), ...c.dialAddrs.slice(0, i)]);
+    const written: string[] = [];
+    for (let w = 0; w < c.n; w++) {
+      const writer = through(w);
+      const p = writer.producer("ts.any", `w${w}`);
+      for (let i = 0; i < 3; i++) {
+        p.send(BigInt(i), `e${w}-${i}`, `e${w}-${i}`);
+        written.push(`e${w}-${i}`);
+      }
+      await flushSync(p);
+      const at = await from(w).consumer("ts.any", "g", Start.beginning());
+      while ((await at.poll()).length) {}
+      await at.commit();
+      for (let r = 0; r < c.n; r++) {
+        const reader = from(r);
+        const got = [];
+        const cr = await reader.consumer("ts.any", null, Start.beginning());
+        for (let ev = await cr.poll(); ev.length; ev = await cr.poll()) got.push(...ev.map((e) => dec.decode(e.payload)));
+        assert.deepEqual(got.sort(), [...written].sort(), `written through ${w}, read through ${r}`);
+        const end = await reader.consumer("ts.any", null, Start.end());
+        assert.deepEqual(end.cursor.toJSON().sort(), cr.cursor.toJSON().sort(), `the end, through ${r}`);
+        assert.deepEqual((await reader.position("ts.any", "g"))?.toJSON().sort(), at.cursor.toJSON().sort(), `the position, through ${r}`);
+        assert.equal(reader.first(), 0, `read through ${r}`);
+      }
+    }
+    for (let w = 0; w < c.n; w++) {
+      const s = `ts.gone.${w}`;
+      const writer = through(w);
+      await writer.append(s, "w", 1n, 0n, [{ timeUs: 1n, payload: "x" }]);
+      const below = await writer.delete(s);
+      assert.ok(below > 0n);
+      for (let r = 0; r < c.n; r++) assert.equal(await through(r).deletedBelow(s), below, `deleted through ${w}, asked through ${r}`);
+    }
+  });
+
   scenario("C17", { skip: !three }, async () => {
     const cl = client();
     const o = await cl.own("ts.own.kill");
     await o.append([{ timeUs: 1n, payload: "a" }]);
-    const pref = cl.preferred("ts.own.kill");
+    const pref = cl.first();
     await c.kill(pref);
     await sleep(200); // (the close seen: an append written in the instant of the kill may have reached it)
     try {
@@ -444,7 +488,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     await flushSync(p);
     let seen = 0;
     while (seen < 5) seen += (await t.next(5000)).length;
-    const pref = cl.preferred("ts.tail");
+    const pref = cl.first();
     await c.kill(pref);
     let ended: unknown;
     for (;;) {
@@ -476,13 +520,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
   scenario("C19", { skip: !three }, async () => {
     const cl = client();
     const pc = client();
-    let a = "";
-    let b = "";
-    for (let i = 0; !b; i++) {
-      const s = `ts.set.${i}`;
-      if (!a) a = s;
-      else if (cl.preferred(s) !== cl.preferred(a)) b = s;
-    }
+    const [a, b] = ["ts.set.0", "ts.set.1"];
     const waitAdded = async (f: Awaited<ReturnType<Client["follow"]>>, n: number) => {
       let added = 0;
       while (added < n) {
@@ -500,7 +538,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     }
     const members = f.members();
     assert.deepEqual(members, [a, b].sort());
-    const node = cl.preferred(a);
+    const node = cl.first(); // (the follow's node: the one that answered the client last)
     await c.kill(node);
     let ended: unknown;
     for (;;) {

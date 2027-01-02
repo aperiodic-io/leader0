@@ -752,6 +752,45 @@ The code's checks: `core::model_cell::a_deposed_leader_s_word_is_nobody_s` and
 `what_a_pre_vote_says_counts_in_no_term` (each failed first, `Unseen`). Not in it: more than one change
 of leader at a time, and leases themselves across terms (`CellLease`).
 
+## The SDKs on a cell: a request to one node, a read of two
+
+What the SDKs (Rust, Go, Python, TypeScript) do since the engine before the cell went, and what
+holds each part. The wire is unchanged.
+
+- **One node for a request.** A client sends every request to the node that answered it last,
+  of every stream alike, and to the next of the nodes it was given only when that one fails:
+  any node of a cell takes any request. No stream is routed by a hash of its name, no writer is
+  spread by one, and a producer asks the nodes whom they follow once, at its first append, then
+  goes by R21 (`conformance/follow.json`). Tests: Rust `props::a_feed_of_several_streams_opens_on_the_next_node_when_its_own_is_down`,
+  `props::a_delete_whose_node_does_not_answer_is_told_by_the_floor_of_another`, and each SDK's
+  test of a reopen below.
+- **A reopen reads one node.** A cell answers `Control::Position` after a barrier (it is asked of
+  the leader, `serve.rs`: `Position` and `Floor` are never answered from a node's own log alone),
+  so one answer holds every acknowledged commit: `Client::position` takes the first answer, where
+  it joined `n - 1` of `n` (the Positions model's `quorum_read`, of the engine before). Test, which
+  failed on the code before (it asked two nodes): Rust `props_latest::a_reopen_reads_the_position_of_one_node_the_first_that_answers`.
+- **A read that may trail asks two.** A cell's node answers `ReadCursor`, `Latest`, `CursorAt` and
+  `Ends` of a stream it holds from what it has applied, with no barrier, and a follower can trail
+  the leader's acknowledgement (`CellLog`'s `whole_tail`: a reader is at the end when two nodes
+  said so). So a poll is caught up, and `latest`, `end` and a start at a time are answered, only
+  from `n - min(n, 2) + 1` nodes (R11, R15, R20), as before. Such a read, and a reopen's, still
+  asks the next node beside one silent for a third of the RPC timeout: the gateway's frames door
+  answers its tenant within one with a node frozen (`frames::model_latest::what_several_nodes_answer_comes_within_the_tenant_s_timeout_with_one_frozen`).
+- **Through any node.** Against a cell of three: events, a commit and a delete written through each
+  node are read through every node (the events, the end, the position, the floor). Rust
+  `tests/sdk.rs` `a_write_through_any_node_is_read_through_every_node`, and each SDK's alike.
+
+Not verified, and why:
+- **What a resumed reader missed.** The SDKs kept a record of the events a position is past and its
+  reader did not have (`Missed`), for the engine before; a cell stores none. A reader that resumes
+  past the last chunk of an event whose first chunks retention took takes another copy of it, in
+  the dedup window, for one delivered. The property `model_chunked_read::an_event_whole_in_some_copy_is_delivered_once`
+  now reads with one reader only. Wire v2 decides dedup as an entry is applied, which leaves no
+  such copy.
+- **The `CursorBound` model's `Rounds`** (forgetting a log retention took) is of the engine before;
+  the SDKs still ask one more round than nodes, which a cell does not need and which costs only
+  requests.
+
 ## What an edition hears of the cell's log: `edition::State`
 
 An edition may keep a count of what the log takes, and write batches of its own under the cell's
@@ -3024,7 +3063,8 @@ the read: commits 1 and 2 (counters 1, 2) land unacked on A and B, the reader re
 reads A and C (counter 1), and its rewind takes counter 2 again: the stale commit 2 ties with
 it and wins by writer.
 
-**The code.** The reopen reads 2 of 3 (`quorum_read`): the Rust SDK's `Client::position`
+**The code** (of the engine before; on a cell an SDK reads one node, "The SDKs on a cell" above).
+The reopen reads 2 of 3 (`quorum_read`): the Rust SDK's `Client::position`
 asks as many of the nodes the client was given as meet every two copies (`n - min(n, 2) + 1`,
 as `Client::end`: `n - 1` of `n`, what meeting two copies takes, not a majority) and keeps the
 newest by `newest_position`; the Go SDK's `Client.position` alike. A node answers
@@ -3040,13 +3080,11 @@ node's could), and when `n - 1` nodes answer: with fewer up the reopen reads on 
 that answer, the newest of them, no worse than one node's read (the Rust SDK warns; the Go
 SDK logs nothing), rather than fail every reopen. The gateway's frames
 door answers a tenant's `Position` by the same read (it is one node to its tenants, as for
-`Latest`); its HTTP door reopens through the SDK. Tests: `props_latest::a_reopen_keeps_*`
-(against a reference), `props_latest::a_group_reopens_at_a_commit_its_preferred_node_missed`,
-the Go SDK's `TestAGroupReopensAtACommitItsPreferredNodeMissed`, `node::props_metrics::
+`Latest`); its HTTP door reopens through the SDK. The SDKs' tests of this join went with it
+(a reopen now reads one node: "The SDKs on a cell"); `node::props_metrics::
 a_position_is_answered_with_the_order_its_node_keeps_it_by`, the wire's
-`a_position_says_its_order_*`, `props_latest::a_reopen_joins_the_answers_of_nodes_before_rule_a_*`
-(was `a_reopen_takes_the_preferred_node_s_answer_*` before an earlier change), `props_latest::a_reopen_reads_on_*` (5 nodes, 2 down),
-and `features/cursor.feature`'s reopen through a node that missed the commit.
+`a_position_says_its_order_*` and `features/cursor.feature`'s reopen through a node that missed
+the commit stay.
 
 What `MC_resume_node_time` shows: with the node-time rule the quorum read removes the one-node
 failure (a node behind answering alone) but not `NoRewind`: a late or retried commit stamped
@@ -3082,10 +3120,9 @@ is ignored until it reopens (`RewindKept`). Tests: `cursor::props::the_join_is_c
 (a reader's commits under the SDK's fold, NameUnread among them, joined in any order and any
 subset with the newest: NoRewind, NoSkip, NoResurrect); `node::model_positions::a_node_keeps_the_join_*`
 (any arrival order, against the join; fails with the node-time rule) and
-`a_position_of_format_2_reads_and_another_is_refused_naming_it`; the Rust SDK's `props_latest::a_reopen_keeps_the_join_*`,
-`a_reopen_joins_the_answers_of_nodes_before_rule_a_*` and `props::a_rewind_is_the_next_generation_*`;
-the Go SDK's `TestARewindIsTheNextGenerationAndALateCommitDoesNotUndoIt` and
-`TestAJoinKeepsAFoldedLogReadAndAnUnreadOneNamed`; the door's
+`a_position_of_format_2_reads_and_another_is_refused_naming_it`; the Rust SDK's
+`props::a_rewind_is_the_next_generation_*`; the Go SDK's
+`TestARewindIsTheNextGenerationAndALateCommitDoesNotUndoIt`; the door's
 `http::model::a_late_commit_through_the_door_*`; `features/cursor.feature`'s late commit and
 rewind with a reader from before it, each across a node restarted, on one node (a late commit
 through another node has no scenario here: Rule A across nodes is the model's alone).
@@ -5644,9 +5681,8 @@ read in any order, by a reader started again anywhere, against what is whole in 
 and two acceptance scenarios (`dedup.feature`). What a position says is missed (`Missed`,
 `crates/wire/src/cursor.rs`) goes through the nodes' and the clients' joins:
 `cursor::props_missed` (against the set of all of them, joined in any order) and
-`cursor::props::the_join_is_commutative_*`. The Go SDK's (`clients/go/missed.go`):
-`TestAnEventRetentionTookUnreadIsDeliveredFromItsOtherCopyAfterARestart`,
-`TestAJoinOfMissedKeepsWhatWasMissedInAnyOrder` (the same reference),
+`cursor::props::the_join_is_commutative_*`. The SDKs keep no such record now ("The SDKs on a
+cell", Not verified): `model_chunked_read` reads with one reader, and the Go SDK's
 `TestADroppedEventIsDeliveredFromTheCopyKept` (real nodes, as the cluster test
 `props_placement::an_event_dropped_where_a_group_read_it_is_delivered_from_the_copy_kept`), and a commit read back
 from real nodes (`TestACommittedPositionResumesOnAnotherNode`).

@@ -56,8 +56,8 @@ func publishThroughAFault(t *testing.T, fault func(*cluster, int)) {
 		c.start(t, i, nil)
 	}
 	cl := connect(t, c)
-	// (with a dedup window every writer of a stream is on its first node: the one to fault)
-	its, _, err := cl.nodesOf(context.Background(), "md", cl.preferred("md"))
+	// (every writer of a stream sends to the node the nodes list first, the leader: the one to fault)
+	its, _, err := cl.nodesOf(context.Background(), "md")
 	if err != nil {
 		t.Fatal(err)
 	}

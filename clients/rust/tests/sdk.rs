@@ -471,8 +471,8 @@ async fn a_tail_reopened_from_its_cursor_loses_and_repeats_nothing() {
     }
     let mut tl = client.tail(stream, &Default::default()).await.unwrap();
     assert_eq!(take(&mut tl, 3).await, ["e0", "e1", "e2"]);
-    // (the node that serves the tail: `tail` asks the stream's preferred one first)
-    tokio::task::block_in_place(|| c.kill(client.preferred(stream))).unwrap();
+    // (the node that serves the tail: `tail` asks the node that answered the client last)
+    tokio::task::block_in_place(|| c.kill(client.first_node())).unwrap();
     let end = tokio::time::timeout(std::time::Duration::from_secs(10), tl.next()).await;
     let end = end.expect("the tail did not end within 10 s of its node's kill");
     assert!(
@@ -523,4 +523,77 @@ async fn a_producer_with_a_refused_token_is_still_in_flight_naming_the_refusal()
         .await
         .unwrap();
     assert!(r.poll(1 << 20).await.unwrap().is_empty());
+}
+
+/// Why: a client sends every request to one node and no other while it answers (no stream is
+/// routed by a hash of its name any more): a write acknowledged through any node of a cell is
+/// what a read through any other sees at once. An event, a commit and a delete, each through
+/// node `w`, read through node `r` by a client given that node alone: the events are all there
+/// and a poll is empty only past them, the end is past them, the position is the last one
+/// committed, and the floor is the delete's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_through_any_node_is_read_through_every_node() {
+    let c = any_cluster().await;
+    let through = |i: usize| Client::connect(&[c.nodes[i].as_str()], "tok").unwrap();
+    let mut written = vec![];
+    for w in 0..3 {
+        let writer = through(w);
+        let mut p = writer.producer("any", &format!("w{w}"));
+        for i in 0..3u64 {
+            let name = format!("e{w}-{i}");
+            p.send(i, name.as_bytes(), name.as_bytes());
+            written.push(name);
+        }
+        p.sync().await.unwrap();
+        let mut at = writer.consumer("any", "g", Start::Beginning).await.unwrap();
+        while !at.poll(1 << 20).await.unwrap().is_empty() {}
+        at.commit().await.unwrap();
+        for r in 0..3 {
+            let reader = through(r);
+            let mut cr = reader.consumer("any", "x", Start::Beginning).await.unwrap();
+            let mut got = vec![];
+            loop {
+                let evs = cr.poll(1 << 20).await.unwrap();
+                if evs.is_empty() {
+                    break;
+                }
+                got.extend(names(&evs));
+            }
+            let (mut got, mut want) = (got, written.clone());
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "written through {w}, read through {r}");
+            let end = reader.end("any").await.unwrap();
+            assert_eq!(&end, cr.read_position(), "the end, through {r}");
+            let (committed, ..) = reader.position("g", "any").await.unwrap();
+            let committed = committed.map(|c| {
+                leader0_client::Cursor::from_iter(c.into_iter().map(|(writer, epoch, seq)| {
+                    let log = leader0_client::LogId {
+                        stream: "any".into(),
+                        writer,
+                        epoch,
+                    };
+                    (log, seq)
+                }))
+            });
+            assert_eq!(
+                committed.as_ref(),
+                Some(at.cursor()),
+                "the position, through {r}"
+            );
+        }
+    }
+    for w in 0..3 {
+        let s = format!("gone{w}");
+        let writer = through(w);
+        let mut p = writer.producer(&s, "w");
+        p.send(0, b"", b"x");
+        p.sync().await.unwrap();
+        let below = writer.delete(&s).await.unwrap();
+        assert!(below > 0);
+        for r in 0..3 {
+            let floor = through(r).deleted_below(&s).await.unwrap();
+            assert_eq!(floor, below, "deleted through {w}, asked through {r}");
+        }
+    }
 }

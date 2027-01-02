@@ -712,7 +712,7 @@ async def test_model_what_waits_for_one_dial_is_told_together_that_it_failed(k: 
     c = await k.client(rpc_timeout=0.3)
     k[2].says = 3
     ps = [c.producer("s2", f"w{w}") for w in range(6, 12)]
-    await c._control(2, codec.ctl_stream("nodes", "s2"))
+    await c._round(2, codec.ctl_stream("nodes", "s2"))
     k[0].runs.clear()
     c._drop(0, c._links[0])  # type: ignore[arg-type]
     ones = [await k.put(p) for p in ps]
@@ -862,7 +862,7 @@ async def test_model_a_producer_goes_back_as_it_was_once_no_node_names_a_leader(
     await p.sync()
     assert k.asked == asked and p._link is not None
     k.elect(0, 1, 0, 1, 2)
-    await c._control(0, codec.ctl_stream("nodes", "s0"))
+    await c._round(0, codec.ctl_stream("nodes", "s0"))
     for _ in range(3):
         await k.put(p)
     await p.sync()
@@ -1052,7 +1052,7 @@ async def test_model_a_home_that_is_heard_is_not_left_for_a_batch_that_timed_out
     assert not link.pending, "an answer nobody waits for is kept a place"
     k[1].hello, k[1].slow = 0.25, 60
     c = await k.client(0, rpc_timeout=0.3)
-    await c._control(0, codec.ctl_stream("nodes", "s0"))
+    await c._round(0, codec.ctl_stream("nodes", "s0"))
     with pytest.raises(errors.Timeout):
         await c._call(1, codec.K_APPEND, append)
     assert c._open(1) is not None, "closed though most of the time was the dial's"
@@ -1149,7 +1149,7 @@ async def test_model_what_is_in_the_socket_is_read_before_a_node_is_taken_for_si
     await k.put(p)
     await p.sync()
     k[0].stalls = {codec.K_ACK: 1}  # (of one that is no producer's)
-    at = c.preferred("s0")
+    at = c._first()
     k[at].stalls = {codec.K_ACK: 1}
     await c.append("s0", "w1", 1, 0, [EventIn(1, b"", b"x")])
     assert sum(x.sent.count((1, 0)) for x in k) == 1
@@ -1268,7 +1268,7 @@ async def test_props_what_a_batch_is_told_is_what_the_nodes_did_with_it(k: Nodes
             if what == 2:
                 c._follow._names = -1.0  # (as if it was long ago)
             with contextlib.suppress(errors.Leader0Error):
-                await c._control(x.i, codec.ctl_stream("nodes", "s0"))
+                await c._round(x.i, codec.ctl_stream("nodes", "s0"))
         else:
             x.says, x.slow = r.choice([0, 3, 4, 4, -1, -2, -3]), r.choice([0, 0, 0.06, 0.12, 0.6])
 
@@ -1340,7 +1340,7 @@ async def test_model_a_move_after_a_reconnect_sends_all_in_order_and_stays(k: No
     assert [f.fut is not None for f in p._flights] == [True, True]
     for x in k:
         x.follows = Said(at, 2)
-    await c._control(at, codec.ctl_stream("nodes", "s0"))
+    await c._round(at, codec.ctl_stream("nodes", "s0"))
     await k.put(p)
     await asyncio.sleep(0.02)
     new = home(p)
@@ -1384,7 +1384,7 @@ async def test_props_a_move_sends_a_home_all_that_waits_whatever_it_was_out_on(k
         await asyncio.sleep(r.choice([0, 0.01]))
         for x in k:
             x.follows = Said(r.randrange(3), 2)
-        await c._control(at, codec.ctl_stream("nodes", "s0"))
+        await c._round(at, codec.ctl_stream("nodes", "s0"))
         for _ in range(r.randint(1, 2)):
             await k.put(p)
         await p.sync()
@@ -1433,7 +1433,7 @@ async def test_model_an_answer_read_before_its_connection_closed_settles_its_bat
                 await k.put(p)
         for x in k:
             x.follows, x.slow = Said((at + 1) % 3, 2), 0
-        await c._control((at + 1) % 3, codec.ctl_stream("nodes", "s0"))
+        await c._round((at + 1) % 3, codec.ctl_stream("nodes", "s0"))
         await k.put(p)
         await p.sync()
         assert sum(x.sent.count(one) for x in k) == 1, (lost, flushed)
@@ -1483,7 +1483,7 @@ async def test_model_a_connection_lost_before_a_leader_is_named_has_its_node_lef
     await asyncio.sleep(0.01)
     k[at].sent.clear()
     k.elect(at, 1, 0, 1, 2, 3)
-    await c._control(at, codec.ctl_stream("nodes", "s0"))
+    await c._round(at, codec.ctl_stream("nodes", "s0"))
     await p.sync()
     assert [x.sent for x in k] == [seqs(0, 1, 2, 3) if x.i == (at + 1) % 4 else [] for x in k]
 
@@ -1590,7 +1590,7 @@ async def test_model_a_producer_closed_and_used_again_keeps_its_home(k: Nodes) -
         if leads:  # (its connection is the home's at first)
             for x in k:
                 x.follows = Said(at, 1)
-            await c._control(at, codec.ctl_stream("nodes", "s0"))
+            await c._round(at, codec.ctl_stream("nodes", "s0"))
         for wait in (True, False):  # (nothing waits, or some do)
             await k.put(p)
             if wait:
@@ -1949,7 +1949,7 @@ async def test_model_a_producer_starts_at_the_node_listed_first(k: Nodes) -> Non
         await k.put(p)
         await p.sync()
     assert len(k[2].sent) == 8
-    k[c.preferred("s2")].runs.clear()
+    k[c._first()].runs.clear()
     p = c.producer("s2", "w8")
     began = now()
     await k.put(p)
@@ -1959,12 +1959,13 @@ async def test_model_a_producer_starts_at_the_node_listed_first(k: Nodes) -> Non
 
 @test(3)
 async def test_model_where_a_stream_is_learnt_late_moves_no_home(k: Nodes) -> None:
-    """Why: a producer that no node told where its stream is asks again with its next batch: the
-    answer is where it starts, not a reason to leave the leader its appends moved to."""
+    """Why: a producer that no node told where its stream is at its first append does not ask
+    again: its next batch stays with the leader its appends moved to (begun at its first ask, moved
+    once by R21), whatever a node says later."""
     c = await k.client()
-    await c._control(0, codec.ctl_stream("nodes", "s0"))
+    await c._round(0, codec.ctl_stream("nodes", "s0"))
     p = c.producer("s2", "w0")
-    at = c.preferred("s2")
+    at = c._first()
     others = [i for i in range(3) if i != at]
     for x in k:
         x.refuses = True
@@ -1979,7 +1980,7 @@ async def test_model_where_a_stream_is_learnt_late_moves_no_home(k: Nodes) -> No
     assert home(p) == leader
     await k.put(p)
     await p.sync()
-    assert home(p) == leader and p._moves.count == 1 and k[at].sent == seqs(0, 0)
+    assert home(p) == leader and p._moves.count == 2 and k[at].sent == seqs(0, 0)
 
 
 @test(3)
@@ -2012,10 +2013,10 @@ async def test_model_a_leader_is_known_by_its_id_and_one_never_heard_of_is_learn
     await k.put(p)
     await p.sync()
     for i in range(2):  # (each says its own id)
-        await c._control(i, codec.ctl_stream("nodes", "s0"))
+        await c._round(i, codec.ctl_stream("nodes", "s0"))
     f = c._follow
     assert f.whom(0, k[0].names("s0")) == Said(0, 1)
-    assert f.count() == 3 and len(c.nodes) == 2 and c.preferred("s0") < 2
+    assert f.count() == 3 and len(c.nodes) == 2 and c._first() < 2
     await c._link(2, now() + 1)
     k[1].alias = True
     assert f.whom(1, k[1].names("s0")) == Said(0, 1), "a second address of node 0 is node 0"
@@ -2121,12 +2122,12 @@ async def test_model_a_node_that_does_not_answer_says_nothing_and_a_refusal_take
 @test(3)
 async def test_model_an_append_that_is_no_producers_goes_as_before(k: Nodes) -> None:
     """Why: only a producer's appends have a home: an append of an identity the caller chose begins at
-    the stream's preferred node, whoever leads and wherever the producers went."""
+    the node that answered the client last, whoever leads and wherever the producers went."""
     c = await k.client()
     p = c.producer("s0", "w0")
     await k.put(p)
     await p.sync()
-    at = c.preferred("s0")
+    at = c._first()
     for x in k:
         x.sent.clear()
     k[at].slow = 0.4
@@ -2146,7 +2147,7 @@ def test_props_no_append_waits_long_for_a_failed_node_and_none_leaves_one_that_w
         @test(n)
         async def body(k: Nodes, r: random.Random = r, n: int = n, seed: int = seed) -> None:
             c = await k.client()
-            await c._control(0, codec.ctl_stream("nodes", "s0"))
+            await c._round(0, codec.ctl_stream("nodes", "s0"))
             fails = r.randrange(n) if seed % 2 else 0
             slow, elected = r.randrange(40) / 1000, r.randrange(150) / 1000
             at = r.randrange(5, 200) / 1000

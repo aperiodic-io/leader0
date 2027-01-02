@@ -175,7 +175,7 @@ mod model {
         let cp = |state: &'static [u8]| Checkpoint {
             stream: inbox.clone(),
             cursor: a.cursor().clone(),
-            missed: a.missed().clone(),
+            missed: Default::default(),
             state: bytes::Bytes::from_static(state),
         };
         let mut p = client.producer("state", "agent");

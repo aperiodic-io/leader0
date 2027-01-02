@@ -268,6 +268,54 @@ def test_c01_append_and_read_back(cluster: Cluster) -> None:
     run(go)
 
 
+def test_a_write_through_any_node_is_read_through_every_node(cluster: Cluster) -> None:
+    """Why: a client sends every request to one node and no other while it answers (no stream is
+    routed by a hash of its name any more): a write acknowledged through any node of a cell is what
+    a read through any other sees at once. Events, a commit and a delete, each through node w, read
+    through node r by a client given that node alone: the events are all there and a poll is empty
+    only past them, the end is past them, the position is the last one committed, and the floor is
+    the delete's."""
+    three(cluster)
+
+    async def go() -> None:
+        written: list[bytes] = []
+        for w in range(3):
+            async with cluster.client(nodes=[w]) as writer:
+                p = writer.producer("py.any", f"w{w}")
+                for i in range(3):
+                    e = f"e{w}-{i}".encode()
+                    p.send(i, e, e)
+                    written.append(e)
+                await p.sync()
+                at = await writer.consumer("py.any", "g")
+                while await at.poll(1 << 20):
+                    pass
+                await at.commit()
+            for r in range(3):
+                async with cluster.client(nodes=[r]) as reader:
+                    cr = await reader.consumer("py.any", "x")
+                    got: list[bytes] = []
+                    while evs := await cr.poll(1 << 20):
+                        got += [e.payload for e in evs]
+                    assert sorted(got) == sorted(written), f"written through {w}, read through {r}"
+                    end = await reader.consumer("py.any", None, Start.END)
+                    assert end.cursor == cr.cursor, f"the end, through {r}"
+                    assert await reader.position("py.any", "g") == at.cursor, f"the position, through {r}"
+        for w in range(3):
+            s = f"py.gone{w}"
+            async with cluster.client(nodes=[w]) as writer:
+                p = writer.producer(s, "w")
+                p.send(0, b"", b"x")
+                await p.sync()
+                below = await writer.delete(s)
+                assert below > 0
+            for r in range(3):
+                async with cluster.client(nodes=[r]) as reader:
+                    assert await reader.deleted_below(s) == below, f"deleted through {w}, asked through {r}"
+
+    run(go)
+
+
 def test_c02_a_groups_position_resumes_through_another_client(cluster: Cluster) -> None:
     """R11: a group that read part of a stream and committed, opened from its position through
     another client, reads the rest: every event once."""
@@ -468,7 +516,7 @@ def test_c10_an_owned_stream_taken_over(cluster: Cluster) -> None:
 
 
 def test_c11_a_node_killed_between_appends(cluster: Cluster) -> None:
-    """R2: the stream's preferred node killed (SIGKILL) after a sync; more sent and synced on the
+    """R2: the producer's home killed (SIGKILL) after a sync; more sent and synced on the
     nodes left; every event read once, in order, with the node down and again with it back."""
     three(cluster)
 
@@ -477,7 +525,7 @@ def test_c11_a_node_killed_between_appends(cluster: Cluster) -> None:
             p = cl.producer("py.c11", "w")
             send_numbered(p, 0, 10)
             await flush_sync(p)
-            pref = cl.preferred("py.c11")
+            pref = p._moves.at
             cluster.kill(pref)
             try:
                 send_numbered(p, 10, 20)
@@ -517,7 +565,7 @@ def test_c13_outcome_unknown_at_a_stalled_node_a_producers_batch(cluster: Cluste
 
     async def go() -> None:
         async with cluster.client() as cl:
-            node = cl.preferred("py.c13")
+            node = cl._first()
         async with cluster.client(nodes=[node], rpc_timeout=0.5, append_deadline=1.5) as one:
             p = one.producer("py.c13", "w")
             send_numbered(p, 0, 5)
@@ -554,8 +602,8 @@ def test_c14_outcome_unknown_at_a_stalled_node_a_delete(cluster: Cluster) -> Non
             p = cl.producer("py.c14", "w")
             send_numbered(p, 0, 5)
             await flush_sync(p)
-            node = cl.preferred("py.c14")
-            assert await cl.deleted_below("py.c14") == 0  # (its connection to the stream's node open)
+            node = cl._first()
+            assert await cl.deleted_below("py.c14") == 0  # (its connection to the delete's node open)
             cluster.freeze(node)
             try:
                 with pytest.raises(errors.OutcomeUnknown, match="deleted below 0"):
@@ -571,7 +619,7 @@ def test_c14_outcome_unknown_at_a_stalled_node_a_delete(cluster: Cluster) -> Non
 
 
 def test_c15_a_delete_whose_node_is_down(cluster: Cluster) -> None:
-    """R5, R6: the stream's preferred node killed; the delete goes to the next node and takes
+    """R5, R6: the node a client asks first killed; the delete goes to the next node and takes
     effect: its floor above 0, a read empty."""
     three(cluster)
 
@@ -580,7 +628,7 @@ def test_c15_a_delete_whose_node_is_down(cluster: Cluster) -> None:
             p = cl.producer("py.c15", "w")
             send_numbered(p, 0, 5)
             await flush_sync(p)
-            node = cl.preferred("py.c15")
+            node = cl._first()
         cluster.kill(node)
         try:
             async with cluster.client() as cl:
@@ -630,7 +678,7 @@ def test_a_claim_waits_out_peers_that_stall_for_a_moment(cluster: Cluster) -> No
 
     async def go() -> None:
         async with cluster.client() as cl:
-            node = cl.preferred("py.stall")
+            node = cl._first()
 
             async def claim_past_a_stall(*after: int) -> None:
                 peers = [(node + k) % 3 for k in after]
@@ -688,7 +736,7 @@ def test_a_node_dead_when_dialled_was_sent_nothing(cluster: Cluster) -> None:
 
     async def go() -> None:
         async with cluster.client() as cl:
-            node = cl.preferred("py.dead")
+            node = cl._first()
         cluster.kill(node)
         try:
             async with cluster.client(nodes=[node], append_deadline=0.5) as one:
@@ -722,7 +770,7 @@ async def read_on(cl: Client, t: Tail, n: int) -> tuple[Tail, list[bytes]]:
 
 
 def node_of(c: Cluster, t: Tail) -> int:
-    """The node a tail is on: the stream's preferred one, or the next that took it."""
+    """The node a tail is on: the one that answered the client last, or the next that took it."""
     assert t._w is not None
     port = t._w.get_extra_info("peername")[1]
     return next(i for i, a in enumerate(c.addrs) if a.endswith(f":{port}"))
@@ -773,31 +821,33 @@ def test_c12_the_producers_window_across_its_nodes_kill(cluster: Cluster) -> Non
         async with cluster.client() as cl:
             p = cl.producer("py.window", "w")
             p.codec = Codec.NONE
-            pref = cl.preferred("py.window")
+            pref = -1
             try:
                 for i in range(200):
                     send_numbered(p, i, i + 1)
                     await p.flush()
                     if i == 100:
+                        pref = p._moves.at
                         cluster.kill(pref)
                 await p.sync()
                 assert p.in_flight == 0
                 assert await drain(cl, "py.window") == numbered(0, 200)
             finally:
-                cluster.start(pref)
+                if pref >= 0:
+                    cluster.start(pref)
 
     run(go)
 
 
 def test_c19_a_follow_of_a_set_across_a_parts_nodes_kill(cluster: Cluster) -> None:
-    """A feed of a set of streams: each stream's events as they are appended; a part's node
+    """A feed of a set of streams: each stream's events as they are appended; its node
     killed, the feed ends, and one opened again from its members goes on."""
     three(cluster)
 
     async def go() -> None:
         async with cluster.client() as cl, cluster.client() as pc:
             a = "py.set.0"
-            b = next(s for s in (f"py.set.{i}" for i in range(1, 100)) if cl.preferred(s) != cl.preferred(a))
+            b = "py.set.1"
             f = await cl.follow([a, b])
             added = 0
             while added < 2:
@@ -813,7 +863,7 @@ def test_c19_a_follow_of_a_set_across_a_parts_nodes_kill(cluster: Cluster) -> No
                     seen += len(x)
             members = f.members
             assert members == sorted([a, b])
-            node = cl.preferred(a)
+            node = f._node
             cluster.kill(node)
             try:
                 with pytest.raises(errors.Leader0Error):

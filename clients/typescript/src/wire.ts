@@ -558,17 +558,12 @@ export function startAt(answers: readonly StartAnswer[]): Cursor {
 /**
  * Nodes' answers to latest merged (Go's mergeLatest, crates/models/src/latest.rs): each key's
  * newest by the order its node answers with it, the smaller value of two of one order, none below
- * the highest floor among them; an answer without its order (a node before it) is taken alone.
+ * the highest floor among them. Every node of the peer protocols the client takes says each
+ * value's order: an answer without it is refused.
  */
 export function mergeLatest(answers: readonly JsonValue[]): Entry[] {
-  let use = answers.length;
-  for (const a of answers) {
-    const e = isObject(a) ? a.entries : undefined;
-    const o = isObject(a) ? a.order : undefined;
-    if (!Array.isArray(e) || !Array.isArray(o) || o.length !== e.length) use = Math.min(use, 1);
-  }
   let floor = 0n;
-  for (const a of answers.slice(0, use)) {
+  for (const a of answers) {
     const f = isObject(a) ? a.floor : undefined;
     if (f === undefined || f === null) continue;
     const x = asU64(f);
@@ -576,27 +571,25 @@ export function mergeLatest(answers: readonly JsonValue[]): Entry[] {
     if (x > floor) floor = x;
   }
   const all = new Map<string, { e: Entry; o: Order }>();
-  for (const a of answers.slice(0, use)) {
+  for (const a of answers) {
     const ents = isObject(a) ? a.entries : undefined;
     if (!Array.isArray(ents)) throw new ProtocolError("leader0: an answer to latest without entries");
-    const ord = isObject(a) ? a.order : undefined;
-    const ordered = Array.isArray(ord) && ord.length === ents.length;
+    // (left out when there is none)
+    const ord = (isObject(a) ? a.order : undefined) ?? [];
+    if (!Array.isArray(ord) || ord.length !== ents.length) throw new ProtocolError("leader0: an answer to latest without each value's order");
     ents.forEach((kv, i) => {
       if (!Array.isArray(kv) || kv.length !== 2) throw new ProtocolError("leader0: a bad entry");
       const e = { key: jsonBytes(kv[0]), value: jsonBytes(kv[1]) };
-      let o: Order = { time: 0n, writer: "", epoch: 0n, seq: 0n };
-      if (ordered) {
-        const ov = (ord as JsonValue[])[i];
-        const [t, w, ep, s] = Array.isArray(ov) && ov.length === 4 ? ov.map((x) => x) : [];
-        const time = asU64(t);
-        const epoch = asU64(ep);
-        const seq = asU64(s);
-        if (time === undefined || typeof w !== "string" || epoch === undefined || seq === undefined) {
-          throw new ProtocolError("leader0: a bad order");
-        }
-        o = { time, writer: w, epoch, seq };
-        if (epoch < floor) return; // a deleted value, from a node behind the delete
+      const ov = ord[i];
+      const [t, w, ep, s] = Array.isArray(ov) && ov.length === 4 ? ov.map((x) => x) : [];
+      const time = asU64(t);
+      const epoch = asU64(ep);
+      const seq = asU64(s);
+      if (time === undefined || typeof w !== "string" || epoch === undefined || seq === undefined) {
+        throw new ProtocolError("leader0: a bad order");
       }
+      const o: Order = { time, writer: w, epoch, seq };
+      if (epoch < floor) return; // a deleted value, from a node behind the delete
       const k = Array.from(e.key, (x) => x.toString(16).padStart(2, "0")).join("");
       const have = all.get(k);
       if (!have) {

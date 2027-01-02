@@ -172,15 +172,19 @@ func (cl *Client) owner(ctx context.Context, node int, req any, tail []byte) (ow
 	return r, t, err
 }
 
-// ownerOnce sends req to the first node from the stream's preferred one that takes the dial
-// (one that cannot be dialled was sent nothing), and reads its answer, with the node.
+// ownerOnce sends req to the first node from the one that answered the client last (Client.first)
+// that takes the dial (one that cannot be dialled was sent nothing), and reads its answer, with the
+// node: one that answers is the next request's first.
 func (cl *Client) ownerOnce(ctx context.Context, stream string, req any) (int, ownerResp, error) {
-	start, n := cl.preferred(stream), len(cl.addrs)
+	start, n := cl.first(), len(cl.addrs)
 	var err error
 	for i := range n {
 		node := (start + i) % n
 		var r ownerResp
 		r, _, err = cl.owner(ctx, node, req, nil)
+		if err == nil {
+			cl.answeredBy(node)
+		}
 		if !errors.As(err, new(NotSent)) {
 			return node, r, err
 		}

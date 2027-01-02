@@ -162,8 +162,9 @@ def test_latest_answers_bytes_and_ties() -> None:
     assert codec.merge_latest([a, later]) == codec.merge_latest([later, b]) == [(b"\x01", b"\x63")]
     for o in ([6, "a", 0, 0], [5, "x", 0, 0], [5, "w", 2, 0]):
         assert codec.merge_latest([b, {"entries": [[[1], [99]]], "order": [o]}]) == [(b"\x01", b"\x63")], o
-    # answers without their order: the first alone, as it is
-    assert codec.merge_latest([{"entries": [[[1], [7]], [[2], [8]]]}]) == [(b"\x01", b"\x07"), (b"\x02", b"\x08")]
+    # an answer without its order does not read: every node this client takes says it
+    with pytest.raises(errors.ProtocolError):
+        codec.merge_latest([{"entries": [[[1], [7]], [[2], [8]]]}])
 
 
 def test_owner_answers_with_no_tail_and_a_tail() -> None:
@@ -202,12 +203,16 @@ def client(ns: list[FakeNode], **kw: Any) -> Client:
 
 
 def stream_on(c: Client, node: int, prefix: str = "s") -> str:
-    return next(s for s in (f"{prefix}{i}" for i in range(1000)) if c.preferred(s) == node)
+    """A stream, and ``node`` as the client's first (as once it answered last): where every
+    request begins."""
+    c._at = node
+    return f"{prefix}{node}"
 
 
 def test_failover_goes_to_the_next_node_in_order() -> None:
-    """With three nodes the next is the preferred one's + 1, never + 2: appends, controls,
-    deletes and the floor they ask, owners' requests."""
+    """With three nodes the next is the first one's + 1, never + 2; and the node that answered in
+    its place is every later request's first: appends, deletes and the floor they ask of the node
+    after theirs, owners' requests."""
 
     def floors(n: FakeNode, k: int, b: bytes) -> Reply:
         if k == codec.K_OWNER:
@@ -232,7 +237,8 @@ def test_failover_goes_to_the_next_node_in_order() -> None:
                 assert len(nxt.of(codec.K_APPEND)) == 1 and not far.of(codec.K_APPEND)
                 assert len(nxt.of(codec.K_OWNER)) == 1 and not far.of(codec.K_OWNER)
                 ops = [json.loads(b)["op"] for b in nxt.of(codec.K_CONTROL)]
-                assert ops.count("delete") == 1 and ops.count("floor") == 1 and not far.of(codec.K_CONTROL)
+                assert ops == ["delete"]
+                assert [json.loads(b)["op"] for b in far.of(codec.K_CONTROL)] == ["floor"]
             for n in ns:
                 await n.stop()
 
@@ -315,17 +321,18 @@ def test_a_streams_nodes_as_a_node_answers_them() -> None:
         async with client(ns) as c:
             addr = [n.addr for n in ns]
             cases: list[tuple[Any, tuple[list[int], int, bool, bool]]] = [
-                # the asked node first, an unknown address and junk skipped, "" the node asked
+                # the asked node first, an unknown address learnt (the client's fourth) and junk
+                # skipped, "" the node asked
                 (
                     {"op": "nodes", "nodes": [{"addr": addr[2]}, {"addr": "tcp://x:1"}, 3, {"addr": ""}], "dedup": [1]},
-                    ([1, 2], 4, True, True),
+                    ([1, 3, 2], 4, True, True),
                 ),
                 ({"op": "nodes", "nodes": [{"addr": addr[0]}, {"addr": addr[2]}]}, ([0, 2], 2, False, True)),
                 ({"op": "nodes", "nodes": [{"addr": addr[0]}, {"addr": addr[1]}]}, ([1, 0], 2, False, True)),
-                # no node it knows (of as many as they said), another answer: every node from the one asked
-                ({"op": "nodes", "nodes": [{"addr": "tcp://x:1"}]}, ([1, 2, 0], 1, False, False)),
+                # a node it learnt, as learnt before; another answer: every node from the one asked
+                ({"op": "nodes", "nodes": [{"addr": "tcp://x:1"}]}, ([3], 1, False, True)),
                 ({"op": "other", "nodes": [{"addr": addr[0]}]}, ([1, 2, 0], 0, False, False)),
-                # more than the client has: as many as it has
+                # a node named twice: once
                 ({"op": "nodes", "nodes": [{"addr": a} for a in addr + addr]}, ([1, 0, 2], 6, False, True)),
             ]
             for answer, want in cases:
@@ -448,7 +455,7 @@ def test_a_tail_takes_only_an_empty_push_as_its_confirmation() -> None:
     async def go() -> None:
         ns = await nodes(2)
         async with client(ns) as c:
-            p = c.preferred("s")
+            p = c._first()
             ns[p].handler = lambda n, k, b: [(codec.K_PUSH, batch)]
             ns[1 - p].handler = lambda n, k, b: [(codec.K_PUSH, b""), (-1, b"x"), (codec.K_PUSH, batch)]
             t = await c.tail("s")
@@ -495,15 +502,15 @@ def test_a_producers_home_its_copies_and_its_window_bytes() -> None:
             n.handler = on
         async with client(ns) as c:
             addr = [n.addr for n in ns]
-            # without a dedup window: a node of its own, xxh3(stream NUL writer) among the stream's
+            # every writer's to the node that answered (no node names a leader), none spread by a
+            # hash of its writer: a cell's nodes all hold every stream
             answer[:] = [{"op": "nodes", "nodes": [{"addr": a} for a in addr]}]
             for w in ("w0", "w1", "w2", "w3"):
                 p = c.producer("s", w)
                 p.send(1, b"", b"x")
                 await p.flush()
                 await p.sync()
-                its = (await c._readers("s", c.preferred("s")))[0]
-                home = its[codec.xxh3_64(b"s\0" + w.encode()) % 3]
+                home = 0
                 got = [
                     i
                     for i, n in enumerate(ns)
@@ -523,7 +530,7 @@ def test_a_producers_home_its_copies_and_its_window_bytes() -> None:
             assert p._fl_bytes == sum(len(f.body) for f in p._flights)
             await p.sync()
             assert p._fl_bytes == 0
-            assert [b[0] for b in ns[1].of(codec.K_APPEND)][-2:] == [1, 1]
+            assert [b[0] for b in ns[0].of(codec.K_APPEND)][-2:] == [1, 1]
 
     run(go)
 
@@ -591,7 +598,7 @@ def test_latest_asks_as_many_nodes_as_it_needs() -> None:
 
         ns = await nodes(3, on)
         async with client(ns) as c:
-            p = c.preferred("s")
+            p = c._first()
             ns[p].handler = lambda n, k, b: (
                 [ctl({"op": "nodes", "nodes": []})] if b"nodes" in b else [(codec.K_ACK, b"")]
             )
@@ -701,7 +708,10 @@ def test_the_blocking_client_passes_every_argument() -> None:
 # ---- the second mutation run's survivors ----
 
 
-def test_a_groups_position_is_the_join_of_enough_nodes() -> None:
+def test_a_groups_position_is_one_nodes_answer_whole() -> None:
+    """A position is the first answer that reads, whole, with its generation: no other node is
+    asked, nothing joined; one that answers what is no position is passed over for the next."""
+
     async def go() -> None:
         ns = await nodes(3)
         async with client(ns) as c:
@@ -713,20 +723,14 @@ def test_a_groups_position_is_the_join_of_enough_nodes() -> None:
             ]
             for i in range(3):
                 ns[i].handler = lambda n, k, b, i=i: [ctl(ans[i])]  # type: ignore[misc]
-            # two of three needed: the first two, one generation, joined per log; the third unasked
-            assert await c.position(s, "g") == Cursor([("a", 1, 3), ("b", 1, 4), ("c", 1, 1)])
-            assert ns[2].frames == []
-            # a higher generation's whole, whatever its logs; a node answering none counts
-            ans[1] = {"op": "cursor", "cursor": [["z", 1, 1]], "generation": 3}
-            assert await c.position(s, "g") == Cursor([("z", 1, 1)])
-            # a log a fold left out stays read, whichever node answers first
-            old = {"op": "cursor", "cursor": [["w", 1, 5]], "generation": 3}
-            folded = {"op": "cursor", "cursor": [["w", 2, codec.U64]], "generation": 3}
-            for ans[0], ans[1] in ((old, folded), (folded, old)):
-                assert await c.position(s, "g") == Cursor([("w", 2, codec.U64)])
+            assert await c._position(s, "g") == (Cursor([("a", 1, 3), ("b", 1, 1)]), 2)
+            assert ns[1].frames == [] and ns[2].frames == []
             ans[0] = {"op": "cursor", "cursor": None}
-            ans[1] = {"op": "other"}
-            assert await c.position(s, "g") == Cursor([("a", 1, 99)])
+            assert await c._position(s, "g") == (None, 0)
+            ans[0] = {"op": "other"}
+            ans[1] = {"op": "cursor", "cursor": [["a", 1, 1]], "generation": "x"}
+            assert await c._position(s, "g") == (Cursor([("a", 1, 99)]), 9)
+            assert c._first() == 2, "the node that answered is the next request's first"
 
     run(go)
 
@@ -826,15 +830,17 @@ def test_nodes_known_by_other_names_are_asked() -> None:
 def test_a_node_the_client_was_not_given_counts_in_the_quorum() -> None:
     """Why (R11): copies raised onto a node this client was not given, it counted its quorum of the
     nodes it knows: one "nothing more", or one node's newest values, was enough without a batch
-    the other two hold."""
+    the other two hold. The node is learnt where the nodes name it, and asked: it is one of the
+    two that must say so; down too, the read fails."""
 
     async def go() -> None:
         ns = await nodes(3)
+        down = {0}
 
         def answer(n: FakeNode, k: int, body: bytes) -> Reply:
             if b'"nodes"' in body:
                 return [ctl({"op": "nodes", "nodes": [{"addr": m.addr} for m in ns]})]
-            if n is ns[0]:
+            if ns.index(n) in down:
                 return [(codec.K_ERROR, b"down")]
             if b'"latest"' in body:
                 return [ctl({"op": "latest", "entries": [], "order": [], "floor": 0})]
@@ -842,11 +848,15 @@ def test_a_node_the_client_was_not_given_counts_in_the_quorum() -> None:
 
         for n in ns:
             n.handler = answer
-        given = r" \(the stream has 3 nodes, and this client was given the addresses of 2\)"
         async with client(ns[:2]) as c:
-            with pytest.raises(errors.TransportError, match="needs 2 nodes, 1 answered" + given):
+            assert await c.consumer_at("s", None).poll() == []
+            assert await c.latest("s") == []
+            assert len(ns[2].of(codec.K_CONTROL)) == 2
+        down.add(2)
+        async with client(ns[:2]) as c:
+            with pytest.raises(errors.TransportError, match="needs 2 nodes, 1 answered"):
                 await c.consumer_at("s", None).poll()
-            with pytest.raises(errors.TransportError, match="1 of the 2 nodes.*" + given):
+            with pytest.raises(errors.TransportError, match="1 of the 2 nodes"):
                 await c.latest("s")
 
     run(go)
@@ -1016,21 +1026,28 @@ def test_requests_name_their_stream_and_group() -> None:
     run(go)
 
 
-def test_a_follows_parts_each_hold_their_nodes_streams() -> None:
+def test_a_follow_is_one_feed_on_the_first_node() -> None:
+    """Every stream of a follow goes to one node, the client's first, in one request: none is
+    routed by a hash of its name."""
+
     async def go() -> None:
         ns = await nodes(3, lambda n, k, b: [ctl({"added": json.loads(b).get("add", [])})])
         async with client(ns) as c:
+            c._at = 1
             streams = [f"f{i}" for i in range(12)]
             f = await c.follow(streams)
-            added: list[str] = []
-            while len(added) < len(streams):  # (each part's answer: its frame read)
-                x = await f.next(2)
-                assert isinstance(x, Changed)
-                added += x.added
-            for i, n in enumerate(ns):
-                adds = [json.loads(b).get("add", []) for b in n.of(codec.K_SUBSCRIBE_MANY)]
-                assert adds == [[s for s in streams if c.preferred(s) == i]], i
+            x = await f.next(2)
+            assert isinstance(x, Changed) and x.added == streams
+            adds = [[json.loads(b).get("add", []) for b in n.of(codec.K_SUBSCRIBE_MANY)] for n in ns]
+            assert adds == [[], [streams], []]
+            await f.change(["g"], ["f0"])
+            assert await f.next(2) == Changed(["g"])
+            assert [json.loads(b) for b in ns[1].of(codec.K_SUBSCRIBE_MANY)][-1] == {"add": ["g"], "remove": ["f0"]}
+            await f.change()  # (nothing to change: nothing sent)
+            assert len(ns[1].of(codec.K_SUBSCRIBE_MANY)) == 2
             await f.close()
+            with pytest.raises(errors.Closed):
+                await f.change(["h"])
 
     run(go)
 

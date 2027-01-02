@@ -2,9 +2,8 @@
 // (leader0's crates/client):
 //
 //   - Producer: batches events of one writer log, each with a dedup id, and appends them durably
-//     on 2 nodes. A stream's producers all prefer the same node (xxh3(stream) % nodes), so two
-//     producer replicas' copies of an event meet one dedup index. A failed append is retried
-//     with the same bytes on the next node, which is idempotent.
+//     to the cell's leader, through the node that names it. A failed append is retried with the
+//     same bytes on the next node, which is idempotent.
 //   - Consumer: reads a stream from a cursor that is valid on every node, from the stream's
 //     nodes (an empty page is the end only when none of them has more); folds the epochs of a
 //     writer that started again; starts at a committed position, the beginning, the end or a
@@ -12,6 +11,9 @@
 //   - Client.Latest: a compacted stream's newest value of every key.
 //   - Client.Own: an owned stream's owner, who numbers its events densely and fences the one it
 //     takes over from (owned.go, a port of the Rust SDK's owner).
+//
+// Every request goes to the node that answered the client last, and to the next of the nodes it
+// was given only when that one fails: any node of a cell answers for the whole cell.
 package leader0
 
 import (
@@ -606,8 +608,9 @@ type Client struct {
 	// request.
 	RPCTimeout, AppendDeadline time.Duration
 
-	detours sync.Map // preferred node -> detour (Client.from)
-	follow  following
+	// the node that answered last, which a request goes to first (Client.first)
+	last   atomic.Int64
+	follow following
 }
 
 // link is a node's connection: c, read without a lock (an append queued under a producer's lock
@@ -665,28 +668,19 @@ func (cl *Client) Close() error {
 	return nil
 }
 
-// awayFor is how long appends that begin at a node go on at the one that took one in its place,
-// before the node is tried again.
-const awayFor = 10 * time.Second
-
-type detour struct {
-	node  int
-	until time.Time
+// first is the node a request goes to first: the one that answered this client last, of every
+// stream alike (Rust's Client::first). Any node of a cell takes any request; a node cut off from
+// its cluster, which answers only after its timeout if it does, is left for the one that answered
+// in its place.
+func (cl *Client) first() int {
+	return int(cl.last.Load()) % len(cl.addrs)
 }
 
-// from is the node an append that begins at `preferred` is sent to first: a node that did not
-// settle one lately is left for the one that did (a node cut off from its cluster answers only
-// after its timeout, if it does).
-func (cl *Client) from(preferred int) int {
-	if d, ok := cl.detours.Load(preferred); ok && time.Now().Before(d.(detour).until) {
-		return d.(detour).node
+// answeredBy is node `node` answering: the next request goes there first.
+func (cl *Client) answeredBy(node int) {
+	if node >= 0 && node < len(cl.addrs) {
+		cl.last.Store(int64(node))
 	}
-	return preferred
-}
-
-// preferred is the node a stream's clients try first.
-func (cl *Client) preferred(stream string) int {
-	return int(xxh3.HashString(stream) % uint64(len(cl.addrs)))
 }
 
 func (cl *Client) rpcTimeout() time.Duration {
@@ -1016,13 +1010,14 @@ func (cl *Client) answered(i int, c *conn, kind byte, group []waiter, heard uint
 	c.closeLeft()
 }
 
-// control sends a control request to the first node that answers, from `start` round-robin.
-func (cl *Client) control(ctx context.Context, start int, req control) (int, controlResp, error) {
+// control sends a control request to the first node that answers, from `first` round-robin: that
+// node is the next request's first.
+func (cl *Client) control(ctx context.Context, req control) (int, controlResp, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return 0, controlResp{}, err
 	}
-	n := len(cl.addrs)
+	n, start := len(cl.addrs), cl.first()
 	for i := range n {
 		node := (start + i) % n
 		f, e := cl.call(ctx, node, kindControl, body)
@@ -1034,6 +1029,7 @@ func (cl *Client) control(ctx context.Context, start int, req control) (int, con
 				if r.Op == "nodes" {
 					cl.follow.heard(r.Follows != nil)
 				}
+				cl.answeredBy(node)
 				return node, r, nil
 			}
 		}
@@ -1098,14 +1094,15 @@ var ErrOutcomeUnknown = errors.New("leader0: append outcome unknown, not sent ag
 // goes on without a gap.
 var ErrStillInFlight = errors.New("leader0: append outcome unknown so far, sent again")
 
-// append sends batch bytes, starting at `preferred` and failing over round-robin on transport
-// errors, timeouts or Unknown outcomes until AppendDeadline. Retrying the same bytes is safe.
+// append sends batch bytes, starting at the node that answered last (first) and failing over
+// round-robin on transport errors, timeouts or Unknown outcomes until AppendDeadline. Retrying
+// the same bytes is safe.
 // Refused after an attempt whose outcome was unknown, its error is ErrOutcomeUnknown: that
 // attempt may have stored it (the Pipeline model's `unsure`). At the deadline it is NotSent if no
 // node could be dialled (unsettled).
-func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copies byte) error {
+func (cl *Client) append(ctx context.Context, batch []byte, copies byte) error {
 	var t tries
-	return t.told(cl.appendQueued(ctx, time.Now(), preferred, cl.from(preferred%len(cl.addrs)), batch, copies, nil, nil, &t))
+	return t.told(cl.appendQueued(ctx, time.Now(), cl.first(), batch, copies, nil, nil, &t))
 }
 
 // tries is an append's attempts so far: how many, whether one may have stored it (answered
@@ -1187,21 +1184,22 @@ func unsettled(attempts int, last error, may bool) error {
 	return NotSent{fmt.Errorf("leader0: append reached no node after %d attempts: %w", attempts, cause(last))}
 }
 
-// after is where the retries of a batch sent to `sentTo` begin: the node that has since taken one
-// in `preferred`'s place, else the next one.
-func (cl *Client) after(preferred, sentTo int) int {
-	if node := cl.from(preferred); node != sentTo {
+// after is where the retries of a batch sent to `sentTo` begin: the node that has answered since
+// in its place (first), else the next one.
+func (cl *Client) after(sentTo int) int {
+	if node := cl.first(); node != sentTo {
 		return node
 	}
 	return (sentTo + 1) % len(cl.addrs)
 }
 
-// appendQueued is append, begun at `start`, its first attempt at node `at` (the preferred one, or
-// the one in its place), answered already (queueNow) unless first is nil. Where nodes name their
+// appendQueued is append, begun at `start`, its first attempt at node `at`, answered already
+// (queueNow) unless first is nil. Where nodes do not name their leader, the node that settles it
+// is the next request's first (answeredBy). Where nodes name their
 // leader it goes on to the next node, among those learnt too, and takes no other append there: one
 // that is `free` (nil: any), until that errs; and an old node is passed over, unless all are.
 // Its attempts are counted in t, which its error is to be told by.
-func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, at int, batch []byte, copies byte, first *answer, free func(node int) (bool, error), t *tries) error {
+func (cl *Client) appendQueued(ctx context.Context, start time.Time, at int, batch []byte, copies byte, first *answer, free func(node int) (bool, error), t *tries) error {
 	ctx, cancel := context.WithDeadline(ctx, start.Add(cl.appendDeadline()))
 	defer cancel()
 	body := encodeAppend(copies, batch)
@@ -1226,14 +1224,8 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 		if leads && old > 0 && old < n {
 			t.last = errors.New(err.Error()) // (it was sent nothing; its text alone: it settles nothing)
 		} else if done, err := t.settle(f, err); done {
-			if err == nil && t.attempt > 1 && !leads {
-				if node == preferred%n {
-					cl.detours.Delete(preferred % n)
-				} else {
-					if cl.from(preferred%n) != node { // (set for its time once, not renewed by each batch)
-						cl.detours.Store(preferred%n, detour{node, time.Now().Add(awayFor)})
-					}
-				}
+			if err == nil && !leads {
+				cl.answeredBy(node)
 			}
 			return err
 		}
@@ -1245,7 +1237,7 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 				return unsettled(t.attempt, t.last, t.unknown)
 			}
 			if turn++; turn == 1 && !leads {
-				node = cl.after(preferred%n, node)
+				node = cl.after(node)
 			} else {
 				node = (node + 1) % n
 			}
@@ -1298,19 +1290,18 @@ func (cl *Client) Producer(stream, writer string) *Producer {
 
 // Consumer returns a reader of `stream` for `group`, starting at `start`.
 func (cl *Client) Consumer(ctx context.Context, stream, group string, start Start) (*Consumer, error) {
-	cur, missed, err := cl.resolve(ctx, stream, group, start)
+	cur, err := cl.resolve(ctx, stream, group, start)
 	if err != nil {
 		return nil, err
 	}
 	c := cl.ConsumerAt(stream, cur)
-	c.group, c.missed = group, missed
+	c.group = group
 	return c, nil
 }
 
-// ConsumerAt returns a reader from a cursor the caller kept; it has no group to commit to. The
-// Missed kept beside the cursor goes with it (Consumer.SetMissed).
+// ConsumerAt returns a reader from a cursor the caller kept; it has no group to commit to.
 func (cl *Client) ConsumerAt(stream string, cursor Cursor) *Consumer {
-	c := &Consumer{cl: cl, stream: stream, cursor: Cursor{}, missed: Missed{}, node: cl.preferred(stream),
+	c := &Consumer{cl: cl, stream: stream, cursor: Cursor{}, node: cl.first(),
 		foldAt: foldAt, foldAfter: time.Now(), dedupCap: DedupMaxEntries}
 	for l, s := range cursor {
 		c.cursor[l] = s
@@ -1318,22 +1309,20 @@ func (cl *Client) ConsumerAt(stream string, cursor Cursor) *Consumer {
 	return c
 }
 
-func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (Cursor, Missed, error) {
+func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (Cursor, error) {
 	switch s.kind {
 	case startBeginning:
-		return Cursor{}, Missed{}, nil
+		return Cursor{}, nil
 	case startEnd:
-		at, err := cl.cursorAt(ctx, stream, ^uint64(0))
-		return at, Missed{}, err
+		return cl.cursorAt(ctx, stream, ^uint64(0))
 	case startTime:
-		at, err := cl.cursorAt(ctx, stream, s.timeMs)
-		return at, Missed{}, err
+		return cl.cursorAt(ctx, stream, s.timeMs)
 	}
 	switch w, err := cl.position(ctx, stream, group); {
 	case err != nil:
-		return nil, nil, err
+		return nil, err
 	case w != nil:
-		return cursorFromWire(*w.Cursor), missedFromWire(w.Missed), nil
+		return cursorFromWire(*w.Cursor), nil
 	}
 	return cl.resolve(ctx, stream, group, *s.or)
 }
@@ -1343,8 +1332,8 @@ func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (C
 // one node behind, or that holds nothing of the stream yet, answers a start before events logged
 // long before that time (crates/models/src/start_time.rs, rule quorum; Rust's Client::cursor_at).
 func (cl *Client) cursorAt(ctx context.Context, stream string, timeMs uint64) (Cursor, error) {
-	start := cl.preferred(stream)
-	its, n, err := cl.nodesOf(ctx, stream, start)
+	start := cl.first()
+	its, n, err := cl.nodesOf(ctx, stream)
 	if n == 0 { // (no node said where the stream is: an error, as Rust)
 		return nil, fmt.Errorf("leader0: where a reader of %s starts: %w", stream, cmp.Or(err, errors.New("no node says where the stream is")))
 	}
@@ -1352,7 +1341,7 @@ func (cl *Client) cursorAt(ctx context.Context, stream string, timeMs uint64) (C
 	n = max(n, len(nodes))    // (with none of its names this client's, any address may not be the stream's)
 	need := n - min(n, 2) + 1 // the producers' copies: two at most
 	if len(nodes) < need {
-		asked, r, _ := cl.control(ctx, start, control{Op: "nodes", Stream: stream})
+		asked, r, _ := cl.control(ctx, control{Op: "nodes", Stream: stream})
 		names := make([]string, len(r.Nodes))
 		for i, m := range r.Nodes {
 			names[i] = cmp.Or(m.Addr, cl.addrs[asked]) // (the one asked names itself by none)
@@ -1413,8 +1402,8 @@ func startAt(answers []startAnswer) Cursor {
 // (crates/models/src/latest.rs, rules `quorum` and `ordered`): one node's answer missed a put
 // the other two acknowledged.
 func (cl *Client) Latest(ctx context.Context, stream string) ([]Entry, error) {
-	start := cl.preferred(stream)
-	its, total, err := cl.nodesOf(ctx, stream, start)
+	start := cl.first()
+	its, total, err := cl.nodesOf(ctx, stream)
 	nodes, need, short := cl.quorum(readers(its, err, len(cl.addrs), start), total)
 	answers, err := cl.askQuorum(ctx, nodes, need, control{Op: "latest", Stream: stream}, "latest")
 	if err != nil {
@@ -1483,124 +1472,35 @@ func (cl *Client) askQuorum(ctx context.Context, nodes []int, need int, req cont
 	return answers, fmt.Errorf("leader0: %d of the %d nodes needed answered: %w", len(answers), need, last)
 }
 
-// position is group's committed position on stream, read from as many of the client's nodes
-// as meet every two copies of a commit (n - 1 of n), the newest by newestPosition (the Resume
-// model in leader0's crates/models/src/consumers.rs, `quorum_read`; Rust's Client::position):
-// one node, down while a commit was acknowledged and not yet repaired, answers an older one, or
-// none. That holds when a commit is acknowledged on two nodes (target_copies 2 or more, in two
-// failure domains), and when that many answer: with fewer up, the newest of those that answer,
-// no worse than one node's (this client logs nothing: the SDK's doc and the spec say so).
-// Limitation: the nodes the client was given, not the cluster's list; given fewer, it reads
-// n - 1 of those.
+// position is group's committed position on stream (nil: none), as one node answers it, the first
+// that does, asked in turn from `first` as any read is (askQuorum, need 1; Rust's
+// Client::position): a node of a cell answers it once it has applied all that the leader had
+// committed when it was asked (a barrier), so it holds every commit acknowledged before the
+// request, whichever node took that commit. The node that answers is the next request's first.
 func (cl *Client) position(ctx context.Context, stream, group string) (*controlResp, error) {
-	n, start := len(cl.addrs), cl.preferred(stream)
+	n, start := len(cl.addrs), cl.first()
 	nodes := make([]int, n)
 	for i := range nodes {
 		nodes[i] = (start + i) % n
 	}
-	need := n - min(n, 2) + 1 // meets every two nodes a commit is acknowledged on (Node::majority)
-	req := control{Op: "position", Group: group, Stream: stream}
-	answers, err := cl.askQuorum(ctx, nodes, need, req, "cursor")
+	answers, err := cl.askQuorum(ctx, nodes, 1, control{Op: "position", Group: group, Stream: stream}, "cursor")
 	if len(answers) == 0 {
 		return nil, err
 	}
-	return newestPosition(answers), nil
+	cl.answeredBy(nodes[answers[0].at])
+	if r := answers[0].r; r.Cursor != nil {
+		return &r, nil
+	}
+	return nil, nil
 }
 
-// newestPosition is the group's position from nodes' answers (Rust's newest_position, the
-// Resume model's `quorum_read` and rule A, ResumeLogs' LogFloor): the join of those of the
-// highest generation (joinPositions), each its node's own join, so the join of every commit
-// those nodes hold. An answer of no position says nothing of the others.
-func newestPosition(answers []placed) *controlResp {
-	var best *controlResp
-	for _, a := range answers {
-		if a.r.Cursor == nil {
-			continue
-		}
-		r := a.r
-		if best != nil {
-			// (what either's readers missed, of one generation)
-			missed := missedFromWire(r.Missed)
-			if best.Generation == r.Generation {
-				missed = missed.join(missedFromWire(best.Missed))
-			} else if best.Generation > r.Generation {
-				missed = missedFromWire(best.Missed)
-			}
-			r.Generation, r.Cursor = joinPositions(best.Generation, *best.Cursor, r.Generation, *r.Cursor)
-			r.Missed = missed.of(cursorFromWire(*r.Cursor)).wire()
-		}
-		best = &r
-	}
-	return best
-}
-
-// joinPositions is two commits of a group's position as one (Rust's join_positions): the
-// higher generation's whole; of one generation, per writer log the further of where each reads
-// it from (position: a log it does not name is read for good below a later epoch's mark, else
-// from its start), in its normal form. A pointwise max: the same whatever the order.
-func joinPositions(ga uint64, a wireCursor, gb uint64, b wireCursor) (uint64, *wireCursor) {
-	if ga != gb {
-		g, c := ga, a
-		if gb > ga {
-			g, c = gb, b
-		}
-		return g, normalPosition(cursorFromWire(c)).wire()
-	}
-	ca, cb := cursorFromWire(a), cursorFromWire(b)
-	reads := func(c Cursor, l Log) uint64 {
-		s, _ := position(c, l)
-		return s
-	}
-	out := Cursor{}
-	for _, c := range []Cursor{ca, cb} {
-		for l := range c {
-			out[l] = max(reads(ca, l), reads(cb, l))
-		}
-	}
-	return ga, normalPosition(out).wire()
-}
-
-// normalPosition is c in the fewest entries that read as it does (Rust's `normal`): per writer
-// with a mark (its highest folded epoch), none below its floor (the lowest epoch below the
-// mark it names short of its end, or else the mark), no other folded one below the mark, and
-// none at its start above the mark.
-func normalPosition(c Cursor) Cursor {
-	marks, floors := map[string]uint64{}, map[string]uint64{}
-	for l, s := range c {
-		if m, ok := marks[l.Writer]; s == folded && (!ok || l.Epoch > m) {
-			marks[l.Writer] = l.Epoch
-		}
-	}
-	for w, m := range marks {
-		floors[w] = m
-	}
-	for l, s := range c {
-		if m, ok := marks[l.Writer]; ok && s != folded && l.Epoch < m && l.Epoch < floors[l.Writer] {
-			floors[l.Writer] = l.Epoch
-		}
-	}
-	out := Cursor{}
-	for l, s := range c {
-		f, hasFloor := floors[l.Writer]
-		m, hasMark := marks[l.Writer]
-		below := hasFloor && l.Epoch < f
-		unread := s == 0 && (!hasMark || l.Epoch > m)
-		marked := s == folded && hasMark && l.Epoch < m
-		if !below && !unread && !marked {
-			out[l] = s
-		}
-	}
-	return out
-}
-
-// generation is group's generation on stream by rule A, as its nodes have it (position), and
-// what its readers missed.
-func (cl *Client) generation(ctx context.Context, stream, group string) (uint64, Missed, error) {
+// generation is group's generation on stream by rule A, as its nodes have it (position).
+func (cl *Client) generation(ctx context.Context, stream, group string) (uint64, error) {
 	r, err := cl.position(ctx, stream, group)
 	if err != nil || r == nil {
-		return 0, nil, err
+		return 0, err
 	}
-	return r.Generation, missedFromWire(r.Missed), nil
+	return r.Generation, nil
 }
 
 // Rewind takes group back on stream to cursor on purpose (the start: an empty Cursor): a
@@ -1609,19 +1509,18 @@ func (cl *Client) generation(ctx context.Context, stream, group string) (uint64,
 // back. A consumer opened before it still commits under the generation before, and is ignored
 // until it is opened again.
 func (cl *Client) Rewind(ctx context.Context, stream, group string, cursor Cursor) error {
-	// (what the group missed before cursor stays said)
-	g, missed, err := cl.generation(ctx, stream, group)
+	g, err := cl.generation(ctx, stream, group)
 	if err != nil {
 		return err
 	}
-	return cl.commit(ctx, cl.preferred(stream), stream, group, cursor, missed, g+1)
+	return cl.commit(ctx, stream, group, cursor, g+1)
 }
 
-// commit stores cursor, and what of it its reader missed, as group's position on stream at
-// generation g.
-func (cl *Client) commit(ctx context.Context, node int, stream, group string, cursor Cursor, missed Missed, g uint64) error {
-	_, resp, err := cl.control(ctx, node, control{Op: "commit", Group: group, Stream: stream, Cursor: cursor.wire(),
-		Generation: g, Missed: missed.of(cursor).wire()})
+// commit stores cursor as group's position on stream at generation g. (The wire's record of what
+// a reader missed is sent empty: a cell keeps none.)
+func (cl *Client) commit(ctx context.Context, stream, group string, cursor Cursor, g uint64) error {
+	_, resp, err := cl.control(ctx, control{Op: "commit", Group: group, Stream: stream, Cursor: cursor.wire(),
+		Generation: g})
 	if err != nil {
 		return err
 	}
@@ -1631,17 +1530,16 @@ func (cl *Client) commit(ctx context.Context, node int, stream, group string, cu
 	return nil
 }
 
-// nodesOf is the stream's nodes (Control::Nodes), as the first node that answers from `start`
-// has them: their indexes here, and how many there are. A node this client was not given is
+// nodesOf is the stream's nodes (Control::Nodes), as the first node that answers has them: their indexes here, and how many there are. A node this client was not given is
 // left out of the indexes, not of the count.
-func (cl *Client) nodesOf(ctx context.Context, stream string, start int) ([]int, int, error) {
-	its, n, _, err := cl.nodesAndDedup(ctx, stream, start)
+func (cl *Client) nodesOf(ctx context.Context, stream string) ([]int, int, error) {
+	its, n, _, err := cl.nodesAndDedup(ctx, stream)
 	return its, n, err
 }
 
 // nodesAndDedup is nodesOf, and the nodes' dedup window and cap (ms, ids), if they keep one.
-func (cl *Client) nodesAndDedup(ctx context.Context, stream string, start int) ([]int, int, *[2]uint64, error) {
-	asked, r, err := cl.control(ctx, start, control{Op: "nodes", Stream: stream})
+func (cl *Client) nodesAndDedup(ctx context.Context, stream string) ([]int, int, *[2]uint64, error) {
+	asked, r, err := cl.control(ctx, control{Op: "nodes", Stream: stream})
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -1716,7 +1614,7 @@ func (cl *Client) quorum(its []int, total int) ([]int, int, string) {
 // ends is what a fold of a cursor of `stream` goes by (Control::Ends): the answer of each of
 // the stream's nodes. An error if one does not answer, or is of a version before it.
 func (cl *Client) ends(ctx context.Context, stream string) ([]ends, error) {
-	its, _, err := cl.nodesOf(ctx, stream, cl.preferred(stream))
+	its, _, err := cl.nodesOf(ctx, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -1750,7 +1648,7 @@ func (cl *Client) ends(ctx context.Context, stream string) ([]ends, error) {
 // (Control::Ends): the epoch below which they take no batch of it. A node that does not answer
 // is passed over; 0 if none answers (Rust's Client::newest).
 func (cl *Client) newest(ctx context.Context, stream, writer string) uint64 {
-	its, _, err := cl.nodesOf(ctx, stream, cl.preferred(stream))
+	its, _, err := cl.nodesOf(ctx, stream)
 	if err != nil {
 		return 0
 	}
@@ -1902,11 +1800,9 @@ type Producer struct {
 	events  []pending
 	bytes   int
 	copies  byte
-	// the stream's first node, once asked (`home`)
-	home  int
-	asked bool
-	// no node said: asked again once an append was acknowledged since (gate.acked)
-	unsaid   bool
+	// the node it first sends to, once it asked the nodes whom they follow (`home`)
+	home     int
+	asked    bool
 	codec    BatchCodec
 	inFlight []flight // oldest first
 	// the bytes of the batches in flight (MaxInFlightBytes)
@@ -1933,10 +1829,10 @@ type gate struct {
 	// refusals so far: an answer to a send of before one counts for nothing (leaveEpoch)
 	epoch int
 	held  *held
-	acked bool // an append was, since the producer last asked where its stream is
-	// the node its batches go to first (`at`, for preferred node `home`), kept while any is
-	// unanswered on an open link to it, so that they leave in sequence
-	home, at int
+	// the node its batches go to first: where nodes do not name their leader, the one that
+	// answered the client last (Client.first), kept while any is unanswered on an open link to
+	// it, so that they leave in sequence
+	at int
 	// where nodes name their leader, `at` is the home that its appends move from (follow.go)
 	moves
 	// tests: the node's answer to an attempt of b (nil: the client's append)
@@ -1976,23 +1872,23 @@ func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) 
 		g.give(o)
 		return
 	}
-	if home := node % len(cl.addrs); g.busy == 0 || g.home != home {
-		if at := cl.from(home); at != g.at {
+	if g.busy == 0 {
+		if at := cl.first(); at != g.at {
 			// (a move, as gate.move's: what another node took at the one before is forgotten, and none
 			// of the new one's own is stored yet)
 			g.stored.moved()
 			g.own = false
 		}
-		g.home, g.at, g.since, g.conn = home, cl.from(home), o.start, nil
+		g.at, g.since, g.conn = cl.first(), o.start, nil
 	}
 	g.wait(o)
 	o.at, o.attempt = g.at, 1
 	if cl.queueNow(o.at, waiter{body: o.body, to: o}) {
 		o.flies(attempt{node: o.at})
 	} else {
-		// (no open link: each goes by its own goroutine, in no order: to the node that has taken one
-		// in the preferred one's place, if one has, so a busy producer leaves a node it cannot reach)
-		g.at = cl.from(g.home)
+		// (no open link: each goes by its own goroutine, in no order: to the node that answered
+		// last, so a busy producer leaves a node it cannot reach)
+		g.at = cl.first()
 		o.at = g.at
 		o.alone(nil)
 	}
@@ -2009,7 +1905,6 @@ func (g *gate) answered(cl *Client, epoch int, err error, ch chan error) {
 
 // over is answered, g.mu held, and the outcome not told.
 func (g *gate) over(cl *Client, epoch int, err error) {
-	g.acked = g.acked || err == nil
 	if epoch == g.epoch {
 		if g.busy--; g.busy < CoalesceAt {
 			g.launch(cl)
@@ -2144,43 +2039,28 @@ func (p *Producer) Flush(ctx context.Context) error {
 	for _, id := range ids {
 		p.flying[id] = true
 	}
-	// once (again if no node said, once one took a batch: it may say now): the stream's nodes, and
-	// as many copies as they say, two at most (not the one of a cluster of one, for a client given one node of many; nor more than a stream on one node
-	// takes). Without a dedup window, independent writer logs spread across all holders so one
-	// node does not take every origin append; with dedup, all writers stay on its[0].
-	p.gate.mu.Lock()
-	ask := !p.asked || p.unsaid && p.gate.acked
-	p.gate.acked = p.gate.acked && !ask
-	p.gate.mu.Unlock()
-	if ask {
-		p.home = p.cl.preferred(p.log.Stream)
-		asked, r, err := p.cl.whereIs(ctx, p.log.Stream, p.home)
-		var its []int
-		var n int
-		var dedup *[2]uint64
-		if err == nil {
-			its, n, dedup, err = p.cl.given(asked, r, p.log.Stream)
-		}
-		if n > 0 { // (by whatever names)
-			p.copies = byte(min(n, 2))
-		}
-		if err == nil {
-			home := its[0]
-			if dedup == nil && len(its) > 1 {
-				home = its[xxh3.HashString(p.log.Stream+"\x00"+p.log.Writer)%uint64(len(its))]
-			}
-			p.home = home
-		}
-		// (where nodes name their leader, the first they list, whatever the writer: R21, rule 1)
-		if n > 0 && p.cl.leads() {
-			if first := p.cl.members(asked, r.Nodes)[0]; first >= 0 {
-				p.home = first
-				p.gate.mu.Lock()
-				p.gate.start(p.cl, first)
-				p.gate.mu.Unlock()
+	// once, at its first append (Rust's Producer::spawn_append): whom the nodes follow, and as many
+	// copies as a cell of the nodes they list makes, one of one node, two of more (the default,
+	// with no answer: of the nodes given). Its home is the node they list first, the leader, where
+	// they name one (R21, rule 1), and moves as R21 says from there; else the node that answered.
+	// No later answer of an append moves it: R21's own moves cover the leader
+	if !p.asked {
+		p.home = p.cl.first()
+		if asked, r, err := p.cl.whereIs(ctx, p.log.Stream, p.home); err == nil {
+			p.cl.answeredBy(asked)
+			p.home = asked
+			if n := len(r.Nodes); n > 0 {
+				p.copies = byte(min(n, 2))
+				// (the first they list, whatever the writer)
+				if first := p.cl.members(asked, r.Nodes)[0]; first >= 0 && p.cl.leads() {
+					p.home = first
+					p.gate.mu.Lock()
+					p.gate.start(p.cl, first)
+					p.gate.mu.Unlock()
+				}
 			}
 		}
-		p.asked, p.unsaid = true, n == 0
+		p.asked = true
 	}
 	p.put(ctx, ids, b, p.log.Epoch)
 	p.nextSeq += uint64(len(p.events))
@@ -2203,10 +2083,9 @@ func (p *Producer) hold(ids []uint64) bool {
 		return false // (none is held below CoalesceAt: the answer that drops below sends it)
 	}
 	// (one the encoder may refuse goes as a batch alone, after the one held: its error its own,
-	// and the batch held within the limits, its launch never refused; and so one before which the
-	// producer asks again where its stream is, however steadily it flushes)
+	// and the batch held within the limits, its launch never refused)
 	tooLong := func(e pending) bool { return len(e.key) > maxKey }
-	if p.unsaid && g.acked || len(p.events) > MaxBatchEvents || p.bytes > MaxBatchBytes || slices.ContainsFunc(p.events, tooLong) {
+	if len(p.events) > MaxBatchEvents || p.bytes > MaxBatchBytes || slices.ContainsFunc(p.events, tooLong) {
 		g.launch(p.cl)
 		return false
 	}
@@ -2433,8 +2312,6 @@ type Consumer struct {
 	gapped []int
 	// dedupCap: the most ids its window holds, below its nodes' cap (SetDedupMaxEntries)
 	dedupCap uint64
-	// what it is past and did not have
-	missed Missed
 	// its group's generation by rule A, read from its nodes before its first Commit
 	generation *uint64
 }
@@ -2567,19 +2444,16 @@ func (s *seen) index(key []byte, now uint64) bool {
 	return true
 }
 
-// indexBack indexes the ids of b's events before to, a batch a rebuild reads back, but for those
-// the position says were missed (rules missed and jumped, crates/models/src/chunked_read.rs). One
-// this node had dropped is indexed too (rule indexed): the consumer is past it, and was delivered
-// it elsewhere if its position says nothing.
-func (s *seen) indexBack(b *batch, to, now uint64, missed Missed) {
-	l := Log{b.log.Writer, b.log.Epoch}
+// indexBack indexes the ids of b's events before to, a batch a rebuild reads back. One this node
+// had dropped is indexed too (rule indexed): the consumer is past it.
+func (s *seen) indexBack(b *batch, to, now uint64) {
 	for i, e := range b.events {
-		if k := b.keys[i]; len(k) > 0 && e.Seq < to && !missed.says(l, e.Seq) {
+		if k := b.keys[i]; len(k) > 0 && e.Seq < to {
 			s.index(k, now)
 		}
 	}
 	for _, g := range b.gone {
-		if len(g.key) > 0 && g.seq < to && !missed.says(l, g.seq) {
+		if len(g.key) > 0 && g.seq < to {
 			s.index(g.key, now)
 		}
 	}
@@ -2652,7 +2526,7 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	nodes, need := c.nodes, c.need
 	asked := nodes == nil || !time.Now().Before(c.nodesUntil)
 	if asked {
-		its, on, dedup, err := c.cl.nodesAndDedup(ctx, c.stream, c.node)
+		its, on, dedup, err := c.cl.nodesAndDedup(ctx, c.stream)
 		if dedup != nil && c.seen == nil {
 			c.seen = c.newWindow(dedup[0], dedup[1])
 		}
@@ -2848,21 +2722,10 @@ func (c *Consumer) take(body []byte, times []uint64) ([]Event, int, error) {
 		if c.seen != nil {
 			now = c.seen.at(times, batches-1)
 		}
-		// (retention took what is between: rule jumped, crates/models/src/chunked_read.rs)
-		if b.first > from {
-			c.miss(l, b.first)
-		}
 		for i, e := range b.events {
 			key := b.keys[i]
 			if e.Seq >= from && (c.seen == nil || len(key) == 0 || c.seen.admit(key, now)) {
 				out = append(out, e)
-			}
-		}
-		// (rule dropped: its node held it as a duplicate, and another may hold this batch whole;
-		// an event it had from another copy is not missed)
-		for _, g := range b.gone {
-			if g.seq >= from && c.seen != nil && !c.seen.holds(idDigest(g.key), now) {
-				c.miss(l, 0, g.seq)
 			}
 		}
 		c.cursor[l] = b.end
@@ -3034,7 +2897,7 @@ func (c *Consumer) readBackFrom(ctx context.Context, node int, at func(int, uint
 				past += len(b.events)
 			} else {
 				now := c.seen.at(times, nth-1)
-				c.seen.indexBack(b, to, now, c.missed)
+				c.seen.indexBack(b, to, now)
 				if b.end >= to {
 					delete(backTo, l)
 				}
@@ -3058,95 +2921,64 @@ func (c *Consumer) Cursor() Cursor {
 	return cur
 }
 
-// miss adds to what the consumer missed.
-func (c *Consumer) miss(l Log, floor uint64, seqs ...uint64) {
-	if c.missed == nil {
-		c.missed = Missed{}
-	}
-	c.missed.add(l, floor, seqs...)
-}
-
-// Missed is what the consumer's position is past and it did not have (a copy): keep it beside a
-// Cursor you keep yourself, for SetMissed.
-func (c *Consumer) Missed() Missed { return c.missed.of(c.cursor) }
-
-// SetMissed is the Missed kept beside the cursor a ConsumerAt starts from: set it before the
-// first Poll.
-func (c *Consumer) SetMissed(m Missed) { c.missed = m.of(c.cursor) }
-
 // Commit stores the position as the group's (after the caller has made what it read durable).
 func (c *Consumer) Commit(ctx context.Context) error {
 	if c.group == "" {
 		return errors.New("leader0: a ConsumerAt has no group to commit to")
 	}
 	if c.generation == nil {
-		g, _, err := c.cl.generation(ctx, c.stream, c.group)
+		g, err := c.cl.generation(ctx, c.stream, c.group)
 		if err != nil {
 			return err
 		}
 		c.generation = &g
 	}
-	return c.cl.commit(ctx, c.node, c.stream, c.group, c.cursor, c.missed, *c.generation)
+	return c.cl.commit(ctx, c.stream, c.group, c.cursor, *c.generation)
 }
 
-// Follow is a live feed of a set of streams: a feed of each stream on its preferred node, one
-// connection a node, merged here; a node carries the streams it does not hold. One
-// feed on one node for the whole set put every subscriber of the same list on one node.
+// Follow is a live feed of a set of streams: one feed on one node, the first the client asks
+// (Client.first), or the next that takes it. Any node of a cell holds every stream.
 type Follow struct {
 	cl    *Client
-	ch    chan frame    // every part's frames, each part's in its order
-	ended chan struct{} // closed when a part ends, or by Close
+	ch    chan frame    // the part's frames, in its order
+	ended chan struct{} // closed when the part ends, or by Close
 	once  sync.Once
 	err   error
 
-	mu      sync.Mutex // members, parts, routes: Next and Change write them, Members reads
+	mu      sync.Mutex // members, part: Next and Change write them, Members reads
 	members map[string]bool
-	parts   map[int]*followPart // by the preferred node of its streams
-	routes  map[string]int      // each stream added, to its part: its changes go there
+	part    *followPart
 }
 
-// followPart is one node's feed of a Follow's streams.
+// followPart is the node's feed of a Follow's streams.
 type followPart struct {
 	c  *conn
 	id uint64
 }
 
-// Follow opens a feed of streams, each on its preferred node (or the next that takes it). When
-// it ends (Next's error), open it again with Members. A feed is live and has no position: one
-// opened again starts from its new nodes' now, so it can miss what was written while none was
-// open, and can give again an event the last one gave, one that landed on its new node after it
-// opened (repair bringing a copy there late). Tell such an event by its (Stream, Writer, Epoch,
-// Seq); read with a Consumer for every event once. Events of one stream come in order; of two,
-// in no order.
+// Follow opens a feed of streams on the node that answered the client last (or the next that
+// takes it). When it ends (Next's error), open it again with Members. A feed is live and has no
+// position: one opened again starts from its new node's now, so it can miss what was written while
+// none was open, and can give again an event the last one gave. Tell such an event by its (Stream,
+// Writer, Epoch, Seq); read with a Consumer for every event once. Events of one stream come in
+// order; of two, in no order.
 func (cl *Client) Follow(ctx context.Context, streams []string) (*Follow, error) {
-	f := &Follow{cl: cl, ch: make(chan frame, 64), ended: make(chan struct{}),
-		members: map[string]bool{}, parts: map[int]*followPart{}, routes: map[string]int{}}
-	by, order := map[int][]string{}, []int{}
-	for _, s := range streams {
-		n := cl.preferred(s)
-		if _, ok := by[n]; !ok {
-			order = append(order, n)
-		}
-		by[n] = append(by[n], s)
-	}
-	if len(order) == 0 {
-		order = []int{0} // (an empty set: one feed, which a change fills)
-	}
-	for _, n := range order {
-		if err := f.open(ctx, n, by[n]); err != nil {
-			f.end(err)
-			return nil, fmt.Errorf("leader0: no node took the feed: %w", err)
-		}
+	f := &Follow{cl: cl, ch: make(chan frame, 64), ended: make(chan struct{}), members: map[string]bool{}}
+	if err := f.open(ctx, cl.first(), streams); err != nil {
+		f.end(err)
+		return nil, fmt.Errorf("leader0: no node took the feed: %w", err)
 	}
 	return f, nil
 }
 
-// open opens the part of node `node`'s streams `add` there, or on the next node that takes it.
+// open opens the feed of the streams `add` on node `node`, or on the next node that takes it: that
+// node is the client's next request's first.
 func (f *Follow) open(ctx context.Context, node int, add []string) error {
 	body, _ := json.Marshal(subscribeMany{Add: add})
 	var last error
 	for i := range f.cl.links {
-		c, err := f.cl.dial(ctx, (node+i)%len(f.cl.links))
+		at := (node + i) % len(f.cl.links)
+		c, err := f.cl.dial(ctx, at)
 		if err != nil {
 			last = err
 			continue
@@ -3162,17 +2994,15 @@ func (f *Follow) open(ctx context.Context, node int, add []string) error {
 			last = err
 			continue
 		}
-		f.parts[node] = &followPart{c, id}
-		for _, s := range add {
-			f.routes[s] = node
-		}
+		f.cl.answeredBy(at)
+		f.part = &followPart{c, id}
 		go f.forward(c, sub)
 		return nil
 	}
 	return last
 }
 
-// forward passes a part's frames on, in its order; the part's connection gone ends the Follow.
+// forward passes the part's frames on, in its order; the part's connection gone ends the Follow.
 func (f *Follow) forward(c *conn, sub chan frame) {
 	for {
 		select {
@@ -3191,72 +3021,30 @@ func (f *Follow) forward(c *conn, sub chan frame) {
 	}
 }
 
-// end ends the Follow with err (the first one), and closes every part's connection.
+// end ends the Follow with err (the first one), and closes the part's connection.
 func (f *Follow) end(err error) {
 	f.once.Do(func() {
 		f.err = err
 		close(f.ended)
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		for _, p := range f.parts {
-			p.c.fail(errors.New("closed"))
+		if f.part != nil {
+			f.part.c.fail(errors.New("closed"))
 		}
 	})
 }
 
-// Change adds and removes streams (removes first, per node); Next gives its answer's parts. A
-// stream goes to the part it was first added to, an added one new to the Follow to its
-// preferred node's (opened if there is none).
+// Change adds and removes streams (removes first); Next gives its answer's parts.
 func (f *Follow) Change(add, remove []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	select {
-	case <-f.ended: // (a part opened now would outlive it)
+	case <-f.ended:
 		return f.err
 	default:
 	}
-	by := map[int]*subscribeMany{}
-	part := func(n int) *subscribeMany {
-		if by[n] == nil {
-			by[n] = &subscribeMany{}
-		}
-		return by[n]
-	}
-	for _, s := range remove {
-		n, ok := f.routes[s]
-		if !ok { // (not a member: any part answers so)
-			for n = range f.parts {
-				break
-			}
-		}
-		part(n).Remove = append(part(n).Remove, s)
-	}
-	for _, s := range add {
-		n, ok := f.routes[s]
-		if !ok {
-			n = f.cl.preferred(s)
-		}
-		part(n).Add = append(part(n).Add, s)
-	}
-	for n, c := range by {
-		if p := f.parts[n]; p != nil {
-			body, _ := json.Marshal(c)
-			if err := p.c.send(kindSubscribeMany, p.id, body); err != nil {
-				return err
-			}
-			for _, s := range c.Add {
-				f.routes[s] = n
-			}
-			continue
-		}
-		ctx, cancel := context.WithTimeout(f.cl.ctx, f.cl.rpcTimeout())
-		err := f.open(ctx, n, c.Add)
-		cancel()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	body, _ := json.Marshal(subscribeMany{Add: add, Remove: remove})
+	return f.part.c.send(kindSubscribeMany, f.part.id, body)
 }
 
 // Next gives the feed's next batch of events of one stream, or a part of a change's answer:
@@ -3327,8 +3115,8 @@ type Tail struct {
 	cursor Cursor
 }
 
-// Tail opens a live feed of `stream` from `cursor` (an empty one: from its start), on its
-// preferred node or the next that takes it. A cursor naming many writer logs is folded first,
+// Tail opens a live feed of `stream` from `cursor` (an empty one: from its start), on the node that
+// answered the client last or the next that takes it. A cursor naming many writer logs is folded first,
 // as a Consumer's is, by what the stream's nodes say.
 func (cl *Client) Tail(ctx context.Context, stream string, cursor Cursor) (*Tail, error) {
 	at := Cursor{}
@@ -3342,11 +3130,12 @@ func (cl *Client) Tail(ctx context.Context, stream string, cursor Cursor) (*Tail
 		}
 	}
 	body, _ := json.Marshal(subscribe{Stream: stream, Cursor: at.wire()})
-	first, n := cl.preferred(stream), len(cl.links)
+	first, n := cl.first(), len(cl.links)
 	var last error
 	for i := range n {
 		t, err := cl.tailOn(ctx, (first+i)%n, stream, at, body)
 		if err == nil {
+			cl.answeredBy((first + i) % n)
 			return t, nil
 		}
 		last = err

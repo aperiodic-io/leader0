@@ -25,7 +25,7 @@ func (cl *Client) Streams(ctx context.Context, prefix string) ([]string, error) 
 			After  string `json:"after"`
 			Limit  uint32 `json:"limit"`
 		}{"streams", prefix, after, streamsPage})
-		r, err := cl.controlRaw(ctx, 0, body)
+		r, err := cl.controlRaw(ctx, cl.first(), body)
 		if err != nil {
 			return nil, err
 		}
@@ -48,18 +48,19 @@ func (cl *Client) Streams(ctx context.Context, prefix string) ([]string, error) 
 // DeletedBelow is the epoch the stream is deleted below as its nodes have it (0: never deleted):
 // above what it was before a delete whose outcome was unknown, that delete took effect.
 func (cl *Client) DeletedBelow(ctx context.Context, stream string) (uint64, error) {
-	return cl.floorAt(ctx, cl.preferred(stream), stream)
+	return cl.floorAt(ctx, cl.first(), stream)
 }
 
 // Delete deletes the stream, every writer log of it on every node, for good: the epoch it is
 // deleted below, which a writer of a new stream of the name needs (at or above it).
 //
-// Sent to one node at most, the first from the stream's that takes the dial: a delete applied
+// Sent to one node at most, the first from the one that answered the client last that takes the
+// dial: a delete applied
 // again would also delete a writer that started in between. When it does not answer, the stream's floor is asked of another:
 // risen since before the delete was sent, the delete took effect. Otherwise the outcome is
 // unknown (ErrOutcomeUnknown): the node may still apply it, and DeletedBelow tells when it has.
 func (cl *Client) Delete(ctx context.Context, stream string) (uint64, error) {
-	node := cl.preferred(stream)
+	node := cl.first()
 	// (asked of the next node: the delete's own may be the one that fails it)
 	before, berr := cl.floorAt(ctx, node+1, stream)
 	body, _ := json.Marshal(control{Op: "delete", Stream: stream})

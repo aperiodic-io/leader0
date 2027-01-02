@@ -143,11 +143,8 @@ func TestADeleteWhoseNodeCannotBeDialledGoesToTheNext(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cl.Close()
-	s := "s0"
-	for i := 0; cl.preferred(s) != 0; i++ {
-		s = "s" + string(rune('a'+i))
-	}
-	if below, err := cl.Delete(context.Background(), s); err != nil || below != 9 || deletes.Load() != 1 {
+	// (a new client's first node is the first it was given: the dead one)
+	if below, err := cl.Delete(context.Background(), "s"); err != nil || below != 9 || deletes.Load() != 1 {
 		t.Fatalf("%d %v, %d deletes", below, err, deletes.Load())
 	}
 }

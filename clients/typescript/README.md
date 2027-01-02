@@ -55,18 +55,22 @@ const client = Client.connect(["tls://10.0.0.1:7000"], token, { ca: readFileSync
 | | |
 |---|---|
 | Appends | `client.append` (a batch of an identity you choose: stream, writer, epoch, first sequence), `client.appendMany` (several, one AppendMany frame a node, an ack each), `client.producer` (numbers its log; `flush` sends without waiting, up to 128 batches (8 MiB) out at once, and `sync` waits for each, oldest first; a batch unknown at its deadline is kept, the oldest still, and sent again, its very bytes). Batches are PCB4, PCZ6 (LZ4) or PCZ7 (zstd, a producer's default where the runtime has it) |
-| Reads | `client.consumer` (from the beginning, the end, a time, a group's position; caught up only when enough of the stream's nodes say so), `client.consumerAt` (from a cursor you kept), `client.position`, `client.rewind`, `client.tail` (a live feed of one stream from a cursor), `client.follow` (a live feed of a set of streams, a part on each stream's preferred node, changed while it runs) |
+| Reads | `client.consumer` (from the beginning, the end, a time, a group's position; caught up only when enough of the stream's nodes say so), `client.consumerAt` (from a cursor you kept), `client.position`, `client.rewind`, `client.tail` (a live feed of one stream from a cursor), `client.follow` (a live feed of a set of streams on one connection, changed while it runs) |
 | Streams | `client.latest` (a compacted stream's newest value of each key, merged from enough nodes), `client.streams`, `client.delete`, `client.deletedBelow` |
 | Owned streams | `client.own`, `client.takeover`, and the `Owner`'s `append`, `checkpoint`, `handoff`, `read`, `told`, `readCheckpoint`, `lastHandoff` (a takeover fences the owner before; `own`, refused Fenced(f), claims again once at max(clock, f + 1), whoever the fence is of; a second refusal is the answer) |
 | Codecs | `encodeBatch`, `decodeBatch` (PCB4, PCZ6, PCZ7), `dedupKey`, `xxh3_64`, `xxh3_128` |
 
 ## How it behaves
 
-- **Routing.** A stream's requests go first to its preferred node, `xxh3(stream) % nodes`, as
-  every SDK picks it. Its nodes are discovered from a node (`nodes`): a producer's writer log goes
-  to one of them, and a read asks them, the one read last first. A failed append goes to the
-  next node, the same bytes (a retry the node takes as a duplicate), with backoff after each
-  round, until `appendDeadlineMs` (30 s).
+- **Routing.** Any node of a cell takes any request. Every request (a control request, a read, a
+  tail or a follow, a commit, a delete, an owner's claim, an append) goes first to the node that
+  answered the client last, of any stream, and to the next of the nodes it was given only in place
+  of one that failed. A producer asks where its stream is once, at its first append (`nodes`): as
+  many copies as the nodes listed, two at most, sent to the node that answered. A read is caught
+  up only when enough of the stream's nodes say so (two of three), and so are `latest` and a start
+  at the end or a time; a group's position is one node's answer (the cell's is read after a
+  barrier with its leader). A failed append goes to the next node, the same bytes (a retry the
+  node takes as a duplicate), with backoff after each round, until `appendDeadlineMs` (30 s).
 - **Following a leader.** Where the nodes say which leader they follow (R21), a producer starts at
   the node that a node lists first. Its unanswered batches move, in their order and with the same
   bytes, to the leader another node names once their own has been silent for about 75 ms, follows
@@ -105,7 +109,8 @@ const client = Client.connect(["tls://10.0.0.1:7000"], token, { ca: readFileSync
   answering, the clock's. A node that has promised the
   stream to an owner refuses plain writers (a bare `rejected` ack, including after a claim that
   later failed) until the stream is deleted.
-- **Deletes** go to one node at most, the first from the stream's that takes the dial (a delete
+- **Deletes** go to one node at most, the first that takes the dial from the one that answered
+  the client last (a delete
   applied again would delete a writer that started in between). Unanswered, the floor asked of
   another node says whether it took effect; else `OutcomeUnknownError`, and `deletedBelow`
   tells later.

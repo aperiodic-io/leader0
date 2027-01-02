@@ -213,10 +213,12 @@ test("edges: answers' shapes refused unless whole", () => {
   // keys sorted by bytes, a prefix first
   const keys = mergeLatest([parseJson('{"op":"latest","entries":[[[2],[0]],[[1,0],[0]],[[1],[0]]],"order":[[1,"w",1,1],[1,"w",1,1],[1,"w",1,1]],"floor":0}')]);
   assert.deepEqual(keys.map((e) => [...e.key]), [[1], [1, 0], [2]]);
-  // an unordered answer taken alone: its floor, not another's
+  // an answer without its values' order is refused, not taken alone; another's floor counts
   const unordered = parseJson('{"op":"latest","entries":[[[1],[1]]]}');
   const floored = parseJson('{"op":"latest","entries":[],"order":[],"floor":9}');
-  assert.equal(mergeLatest([unordered, floored]).length, 1);
+  assert.throws(() => mergeLatest([unordered, floored]), ProtocolError);
+  assert.throws(() => mergeLatest([parseJson('{"op":"latest","entries":[[[1],[1]]],"order":[]}')]), ProtocolError);
+  assert.equal(mergeLatest([ok("[[[1],[2]]]", "[[1,\"w\",8,1]]"), floored]).length, 0);
 });
 
 test("edges: LZ4 blocks broken at each of the reader's checks", () => {

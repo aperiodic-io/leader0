@@ -23,7 +23,6 @@ import {
   TimeoutError,
   decodeBatch,
   encodeBatch,
-  xxh3_64,
 } from "../src/index.ts";
 import { epochNow } from "../src/clock.ts";
 import { K } from "../src/wire.ts";
@@ -70,10 +69,19 @@ describe("connect", () => {
     c.close();
   });
 
-  test("routes a stream to xxh3(stream) % nodes, as every SDK", () => {
-    const c = Client.connect(["tcp://a:1", "tcp://b:1", "tcp://c:1"], "t");
-    for (const s of ["raw.trades.x", "", "a", "c.kill"]) assert.equal(c.preferred(s), Number(xxh3_64(s) % 3n));
-    c.close();
+  // Why: any node of a cell takes any request, so none is placed by a hash of its stream: a client
+  // keeps one node, the one that answered it last, and asks the next only in place of one that failed.
+  test("every request goes first to the node that answered last, of any stream; the next only for one that failed", async () => {
+    const ns = await cluster(3, () => json({ op: "cursor", cursor: null }));
+    const c = client(ns);
+    const asked = () => ns.map((n) => n.ops("position").length);
+    for (const s of ["raw.trades.x", "a", "c.kill", "s"]) await c.position(s, "g");
+    assert.deepEqual(asked(), [4, 0, 0]);
+    ns[0].handler = (r) => void r.sock.destroy();
+    await c.position("s", "g");
+    ns[0].handler = () => json({ op: "cursor", cursor: null });
+    for (const s of ["raw.trades.x", "a"]) await c.position(s, "g");
+    assert.deepEqual(asked(), [5, 3, 0]);
   });
 
   test("a node of an older peer protocol is refused, saying so, and nothing is retried as unknown", async () => {
@@ -135,16 +143,15 @@ describe("connect", () => {
 });
 
 describe("append", () => {
-  test("acked Ok or Duplicate on the preferred node: done, the batch's bytes as encoded", async () => {
+  test("acked Ok or Duplicate on the first node: done, the batch's bytes as encoded", async () => {
     const ns = await cluster(3, (r) => ({ kind: K.Ack, body: ack(r.node === ns[0] ? 1 : 0) }));
     const c = client(ns);
     await c.append("s", "w", 7n, 3n, [ev("a"), { timeUs: 2n, key: "k", payload: "b" }]);
-    const pref = ns[c.preferred("s")];
-    const [r] = pref.of(K.Append);
+    const [r] = ns[0].of(K.Append);
     assert.equal(r.body[0], 2); // copies: two of three
     assert.deepEqual(r.body.subarray(1), encodeBatch("s", "w", 7n, 3n, [ev("a"), { timeUs: 2n, key: "k", payload: "b" }], Codec.None));
     await c.append("t", "w", 7n, 3n, [ev("a")], { copies: 3, codec: Codec.Zstd });
-    const t = ns[c.preferred("t")].of(K.Append).at(-1)!;
+    const t = ns[0].of(K.Append).at(-1)!;
     assert.equal(t.body[0], 3);
     assert.equal(batchOf(t).events[0].stream, "t");
   });
@@ -158,7 +165,7 @@ describe("append", () => {
   test("Unknown (fewer copies) is retried on the next node, the same bytes, and acked there", async () => {
     const ns = await cluster(3);
     const c = client(ns);
-    const p = c.preferred("s");
+    const p = 0;
     for (const n of ns) n.handler = () => ({ kind: K.Ack, body: ack(n === ns[p] ? 3 : 0) });
     await c.append("s", "w", 1n, 0n, [ev("x")]);
     const next = ns[(p + 1) % 3].of(K.Append);
@@ -169,7 +176,7 @@ describe("append", () => {
   test("refused after an attempt whose outcome was unknown: the outcome is unknown", async () => {
     const ns = await cluster(2);
     const c = client(ns);
-    const p = c.preferred("s");
+    const p = 0;
     ns[p].handler = () => ({ kind: K.Ack, body: ack(3) });
     ns[1 - p].handler = () => ({ kind: K.Ack, body: ack(2) });
     await assert.rejects(c.append("s", "w", 1n, 0n, [ev("x")]), OutcomeUnknownError);
@@ -191,20 +198,20 @@ describe("append", () => {
   test("a bad ack is retried, and an error frame is unknown", async () => {
     const ns = await cluster(2);
     const c = client(ns);
-    const p = c.preferred("s");
+    const p = 0;
     ns[p].handler = () => ({ kind: K.Ack, body: Uint8Array.of(0) });
     ns[1 - p].handler = () => ({ kind: K.Ack, body: ack(0) });
     await c.append("s", "w", 1n, 0n, [ev("x")]);
     ns[p].handler = () => ({ kind: K.Error, body: "boom" });
     ns[1 - p].handler = () => ({ kind: K.Ack, body: ack(4) });
-    // (a client that has not yet left the preferred node for the one that took the first)
+    // (a client that has not yet left the first node for the one that took the first append)
     await assert.rejects(client(ns).append("s", "w", 1n, 1n, [ev("x")]), OutcomeUnknownError);
   });
 
   test("a connection closed mid-append: retried on the next node", async () => {
     const ns = await cluster(2);
     const c = client(ns);
-    const p = c.preferred("s");
+    const p = 0;
     ns[p].handler = (r) => {
       r.sock.destroy();
     };
@@ -226,7 +233,7 @@ describe("append", () => {
 });
 
 describe("appendMany", () => {
-  test("one preferred node's batches in one AppendMany frame, an ack each; a bad one retried alone", async () => {
+  test("the batches in one AppendMany frame to the first node, an ack each; a bad one retried alone on the next", async () => {
     const ns = await cluster(2);
     const c = client(ns);
     const streams = ["a", "b", "c", "d", "e", "f"];
@@ -244,17 +251,14 @@ describe("appendMany", () => {
       };
     }
     const res = await c.appendMany(streams.map((s) => ({ stream: s, writer: "w", epoch: 1n, firstSeq: 0n, events: [ev(s)] })));
-    const byNode = new Map<number, string[]>();
-    streams.forEach((s) => byNode.set(c.preferred(s), [...(byNode.get(c.preferred(s)) ?? []), s]));
-    for (const [node, ss] of byNode) {
-      ss.forEach((s, k) => {
-        const r = res[streams.indexOf(s)];
-        if (ss.length === 1 || k === 0 || k > 2) assert.equal(r, null, `${s}`);
-        else if (k === 1) assert.equal(r, null, `${s}: retried and acked`);
-        else assert.ok(r instanceof RefusedError && r.reason === "conflict", `${s}: ${String(r)}`);
-      });
-      if (ss.length > 1) assert.equal(ns[node].of(K.AppendMany).length, 1);
-    }
+    streams.forEach((s, k) => {
+      const r = res[k];
+      if (k === 0 || k > 2) assert.equal(r, null, `${s}`);
+      else if (k === 1) assert.equal(r, null, `${s}: retried and acked`);
+      else assert.ok(r instanceof RefusedError && r.reason === "conflict", `${s}: ${String(r)}`);
+    });
+    assert.deepEqual(ns.map((n) => n.of(K.AppendMany).length), [1, 0]);
+    assert.deepEqual(ns.map((n) => n.of(K.Append).length), [0, 1]);
   });
 
   test("an answer that is not an ack for each part fails the frame's parts, each retried alone", async () => {
@@ -371,7 +375,7 @@ describe("producer", () => {
   test("its home node killed with batches out: each sent again to the next node, its very bytes", async () => {
     const ns = await cluster(2);
     const c = client(ns, { ...opts, appendDeadlineMs: 3000 });
-    const home = c.preferred("s");
+    const home = 0;
     ns[home].handler = (r) => (r.kind === K.Control ? json({ op: "nodes", nodes: [] }) : undefined);
     ns[1 - home].handler = () => ({ kind: K.Ack, body: ack(1) });
     const p = c.producer("s", "w", { codec: Codec.None });
@@ -559,7 +563,6 @@ describe("producer", () => {
   test("a producer of a log the caller numbers, and its home from the stream's nodes", async () => {
     const ns = await cluster(3);
     const c = client(ns);
-    const pref = c.preferred("s");
     for (const n of ns) {
       n.handler = (r) =>
         r.kind === K.Control
@@ -570,8 +573,8 @@ describe("producer", () => {
     p.send(1n, "x".repeat(2000), "a");
     await p.flush();
     await p.sync();
-    // (with a dedup window: every writer's home is the first of the stream's nodes, the one asked)
-    const b = batchOf(ns[pref].of(K.Append)[0]);
+    // (its home: the node that answered where its stream is, the first the client asks)
+    const b = batchOf(ns[0].of(K.Append)[0]);
     assert.deepEqual([b.epoch, b.firstSeq, b.events[0].key.length], [9n, 40n, 16]);
   });
 });
@@ -589,8 +592,8 @@ describe("reads", () => {
         if (r.json?.op === "nodes") return json({ op: "nodes", nodes: ns.map((m, i) => ({ id: i, domain: "", addr: m.addr })) });
         const cur = r.json?.cursor as [string, number, number][];
         const at = cur.length ? cur[0][2] : 0;
-        // only the preferred node has s2
-        if (n === ns[c.preferred("s")]) return { kind: K.Batches, body: at === 0 ? batches(s1, s2) : batches() };
+        // only the node read first has s2
+        if (n === ns[0]) return { kind: K.Batches, body: at === 0 ? batches(s1, s2) : batches() };
         return { kind: K.Batches, body: at === 0 ? batches(s1) : batches() };
       };
     }
@@ -828,35 +831,40 @@ describe("reads", () => {
     await assert.rejects(open([held, { cursor: 7 }, { cursor: 7 }]), ProtocolError);
   });
 
-  test("a position merges nodes' answers: the higher generation's whole, else per log the furthest", async () => {
-    const ns = await cluster(3);
-    const answers = [
-      { op: "cursor", cursor: [["a", 1, 5], ["b", 1, 2]], generation: 1 },
-      { op: "cursor", cursor: [["a", 1, 7]], generation: 1 },
-      { op: "cursor", cursor: [["a", 1, 9]], generation: 0 },
-    ];
-    ns.forEach((n, i) => (n.handler = () => json(answers[i])));
-    const c = client(ns);
-    const p = await c.position("s", "g");
-    assert.ok(p);
-    // need: 2 of 3; which two depends on the preferred node, so check against each pair's join
-    assert.ok([7n, 9n, 5n].includes(p.get("a", 1n)!));
+  // Why: a node of a cell answers a position after a barrier with its leader, so one answer holds
+  // every acknowledged commit: a reopen reads one node, the first that answers, where the mesh read
+  // n - 1 of n and joined them. A node down is passed over.
+  test("a reopen reads the position of one node, the first that answers, past one that is down", async () => {
+    const at = { op: "cursor", cursor: [["w", 1, 18]], generation: 2 };
+    const ns = await cluster(3, () => json(at));
+    const asked = () => ns.reduce((k, n) => k + n.ops("position").length, 0);
+    for (const given of [ns, [await deadPort(), ...ns.slice(1)], [ns[0].addr, await deadPort(), ns[2].addr]]) {
+      const c = client(given);
+      const before = asked();
+      const r = await c.consumer("s", "g", Start.committed(Start.beginning()));
+      assert.equal(r.cursor.get("w", 1n), 18n);
+      assert.equal(asked() - before, 1, "one node asked for a reopen");
+      assert.equal((await c.position("s", "g"))?.get("w", 1n), 18n);
+      assert.equal(asked() - before, 2, "and one for a position");
+    }
   });
 
-  // Why: a log a fold left out stays read, and generations past 2^53 are told apart.
-  test("a position's merge keeps what a fold left out, and compares generations as u64", async () => {
-    const ns = await cluster(3);
-    const ask = async (...texts: string[]) => {
-      let i = 0;
-      for (const n of ns) n.handler = () => ({ kind: K.ControlResp, body: enc.encode(texts[i++]) });
-      return (await client(ns).position("s", "g"))?.toJSON();
-    };
-    const old = '{"op":"cursor","cursor":[["w",1,5]],"generation":9007199254740992}';
-    const folded = (g: string) => `{"op":"cursor","cursor":[["w",2,18446744073709551615]],"generation":${g}}`;
-    const want = [["w", "2", "18446744073709551615"]];
-    assert.deepEqual(await ask(old, folded("9007199254740992")), want);
-    assert.deepEqual(await ask(folded("9007199254740992"), old), want);
-    assert.deepEqual(await ask(folded("9007199254740992"), old.replace("992}", "993}")), [["w", "1", "5"]]);
+  // Why: generations past 2^53 are told apart, and a position is read as its node answers it.
+  test("a position is one node's answer, its generation a u64, and a rewind commits the one after", async () => {
+    let commit = "";
+    const [n] = await cluster(1, (r) => {
+      if (r.json?.op === "commit") {
+        commit = r.text;
+        return json({ op: "committed" });
+      }
+      return { kind: K.ControlResp, body: enc.encode('{"op":"cursor","cursor":[["w",2,18446744073709551615]],"generation":9007199254740993}') };
+    });
+    const c = client([n]);
+    assert.deepEqual((await c.position("s", "g"))?.toJSON(), [["w", "2", "18446744073709551615"]]);
+    await c.rewind("s", "g");
+    assert.match(commit, /"generation":9007199254740994\}/);
+    const [other] = await cluster(1, () => json({ op: "committed" }));
+    await assert.rejects(client([other]).position("s", "g"), (e) => e instanceof ProtocolError && /unexpected answer to the position/.test(e.message));
   });
 
   test("latest merges enough nodes' answers: each key's newest, none below the floor", async () => {
@@ -882,12 +890,12 @@ describe("reads", () => {
 });
 
 describe("delete", () => {
-  test("sent to the stream's node; its answer the floor", async () => {
+  test("sent to the first node; its answer the floor", async () => {
     const ns = await cluster(2, (r) => json({ op: "deleted", epoch: r.json?.op === "delete" ? 77 : 0 }));
     const c = client(ns);
     assert.equal(await c.delete("s"), 77n);
-    assert.equal(ns[c.preferred("s")].ops("delete").length, 1);
-    assert.equal(ns[1 - c.preferred("s")].ops("delete").length, 0);
+    assert.equal(ns[0].ops("delete").length, 1);
+    assert.equal(ns[1].ops("delete").length, 0);
   });
 
   test("its node cannot be dialled: sent to the next, which was sent nothing before", async () => {
@@ -904,7 +912,7 @@ describe("delete", () => {
   test("sent and not answered: outcome unknown, unless the floor rose meanwhile", async () => {
     const ns = await cluster(2);
     const c = client(ns);
-    const p = c.preferred("s");
+    const p = 0;
     let floor = 3;
     ns[p].handler = () => undefined;
     ns[1 - p].handler = () => json({ op: "deleted", epoch: floor });
@@ -956,7 +964,7 @@ describe("tail and follow", () => {
     await assert.rejects(t.next(1000), /moved/);
   });
 
-  test("a follow of a set: a part a node, changes answered in parts, members as answered", async () => {
+  test("a follow of a set: one connection, to the first node, changes answered, members as answered", async () => {
     const ns = await cluster(2, (r) => {
       if (r.kind !== K.SubscribeMany) return;
       const add = (r.json?.add as string[]) ?? [];
@@ -975,6 +983,7 @@ describe("tail and follow", () => {
       else for (const e of n.events) seen.add(e.stream);
     }
     assert.deepEqual(f.members(), streams);
+    assert.deepEqual(ns.map((n) => n.of(K.SubscribeMany).length), [1, 0]);
     await f.change(["bad", "y"], ["x.0"]);
     let refused: [string, string][] = [];
     let removed: string[] = [];
@@ -1011,6 +1020,11 @@ describe("tail and follow", () => {
     assert.deepEqual(f.members(), ["q"]);
     f.close();
     await assert.rejects(client([await deadPort()]).follow(["s"]), NotSentError);
+    // (its first node down: on the next, which is its client's first from then on)
+    const next = client([await deadPort(), ns[0].addr]);
+    const g = await next.follow(["q"]);
+    assert.equal(next.first(), 1);
+    g.close();
   });
 });
 
@@ -1390,14 +1404,14 @@ describe("edges (what mutation testing found the suites let live)", () => {
     assert.equal(q.codec, Codec.Zstd);
   });
 
-  test("a producer's copies and home are the stream's: two copies of three nodes, its own home without a dedup window", async () => {
+  test("a producer's copies are the nodes', two of three; its home the node that answered, whatever its writer", async () => {
     const ns = await cluster(3);
     const c = client(ns);
     for (const n of ns) {
       n.handler = (r) =>
         r.kind === K.Control ? json({ op: "nodes", nodes: ns.map((m, i) => ({ id: i, domain: "", addr: m === n ? "" : m.addr })) }) : { kind: K.Ack, body: ack(0) };
     }
-    // (writers whose xxh3(stream NUL writer) picks each node: each writer's batches all on its home)
+    // (no writer spread by a hash: each writer's batches all on the node that answered)
     const homes = new Set<number>();
     for (let k = 0; k < 12; k++) {
       const p = c.producer("s", `w${k}`, { codec: Codec.None });
@@ -1412,7 +1426,7 @@ describe("edges (what mutation testing found the suites let live)", () => {
       assert.equal(at[home][0].body[0], 2);
       homes.add(home);
     }
-    assert.ok(homes.size > 1, "every writer on one node: no spread");
+    assert.deepEqual([...homes], [0], "every writer at the node that answered");
     // three nodes, none by a name this client has: two copies, though it was given one address (a
     // batch on one node alone is one a reader caught up by the two others never gets)
     let asks = 0;
@@ -1422,7 +1436,7 @@ describe("edges (what mutation testing found the suites let live)", () => {
       return json({ op: "nodes", nodes: [0, 1, 2].map((id) => ({ id, domain: "", addr: `tcp://in:${id}` })) });
     });
     const q = client(one).producer("s", "w", { codec: Codec.None });
-    // (and what a node said stands while none says)
+    // (asked once, at its first append: what a node said stands)
     for (let b = 0; b < 2; b++) {
       q.send(1n, "", "x");
       await q.flush();

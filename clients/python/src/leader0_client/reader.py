@@ -59,7 +59,7 @@ class Consumer:
     def __init__(self, c: Mesh, stream: str, cursor: Cursor | None, group: str | None) -> None:
         self._c, self.stream, self.group = c, stream, group
         self._cursor = cursor.copy() if cursor else Cursor()
-        self._node = c.preferred(stream)
+        self._node = c._first()  # (the node read last: its reads' first)
         self._gen: int | None = None
         self._nodes: list[int] = []
         self._known = 0  # how many of them, the first, the stream's nodes name
@@ -139,7 +139,7 @@ class Consumer:
             raise InvalidArgument("leader0: a consumer at a cursor has no group to commit to")
         if self._gen is None:
             _, self._gen = await c._position(self.stream, self.group)
-        await c._commit(self._node, self.stream, self.group, self._cursor, self._gen)
+        await c._commit(self.stream, self.group, self._cursor, self._gen)
 
 
 class Tail:
@@ -162,7 +162,7 @@ class Tail:
         c = self._c
         loop = asyncio.get_running_loop()
         req = codec.ctl_subscribe(self.stream, self._cursor)
-        n, first = len(c._addrs), c.preferred(self.stream)
+        n, first = len(c._addrs), c._first()
         err: Leader0Error = NotSent("leader0: no node")
         for k in range(n):
             i = (first + k) % n
@@ -183,6 +183,7 @@ class Tail:
                 continue
             # (the node's confirmation: an empty push; anything else its refusal)
             if rid == self._id and kind == codec.K_PUSH and not body:
+                c._answered(i)
                 self._w = w
                 self._task = loop.create_task(
                     pump(r, self._q, 0, f"leader0: the tail of {self.stream} ended: its connection closed")
@@ -251,21 +252,16 @@ class Tail:
         await self.close()
 
 
-@dataclass
-class _Part:
-    node: int  # (the preferred node of its streams: where it was asked to open)
-    w: asyncio.StreamWriter
-    task: asyncio.Task[None]
-    rid: int = 2
-
-
 class Follow:
-    """A live feed of a set of streams (``Client.follow``), changed while it runs."""
+    """A live feed of a set of streams (``Client.follow``), changed while it runs: on one connection
+    of its own, to the node that answered the client last or the next that takes it."""
 
     def __init__(self, c: Mesh) -> None:
         self._c = c
-        self._parts: list[_Part] = []
-        self._routes: dict[str, int] = {}  # (each stream added, to its part: its changes go there)
+        self._node = 0  # (the node it is on)
+        self._w: asyncio.StreamWriter | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._rid = 2
         self._members: set[str] = set()
         self._ended = False
         self._q: asyncio.Queue[tuple[int, Item]] = asyncio.Queue()
@@ -275,70 +271,50 @@ class Follow:
         """The feed's set as its answers so far say, sorted."""
         return sorted(self._members)
 
-    async def _part(self, node: int, add: Sequence[str]) -> None:
-        """Opens a part for ``node``'s streams ``add`` there, or on the next node that takes it."""
+    async def _open(self, add: Sequence[str]) -> None:
+        """Opens the feed of ``add`` on the node that answered the client last, or the next that
+        takes it."""
         c = self._c
         loop = asyncio.get_running_loop()
         req = codec.ctl_subscribe_many(add, [])
-        n = len(c._addrs)
+        n, first = len(c._addrs), c._first()
         err: Leader0Error = NotSent("leader0: no node took the feed")
         for k in range(n):
-            i = (node + k) % n
+            i = (first + k) % n
             deadline = loop.time() + c.rpc_timeout
             try:
                 r, w = await c._dial(i, deadline)
-                w.write(codec.encode_frame(codec.K_SUBSCRIBE_MANY, 2, req))
+                w.write(codec.encode_frame(codec.K_SUBSCRIBE_MANY, self._rid, req))
                 await asyncio.wait_for(w.drain(), max(deadline - loop.time(), 0.001))
             except Closed:
                 raise
             except (Leader0Error, OSError, asyncio.TimeoutError) as e:
                 err = e if isinstance(e, Leader0Error) else TransportError(f"leader0: {c._addrs[i].text}: {e!r}")
                 continue
-            p = len(self._parts)
+            c._answered(i)
             why = f"leader0: the feed ended: its connection to {c._addrs[i].text} closed"
-            self._parts.append(_Part(node, w, loop.create_task(pump(r, self._q, p, why))))
-            for s in add:
-                self._routes[s] = p
+            self._node, self._w = i, w
+            self._task = loop.create_task(pump(r, self._q, 0, why))
             return
         raise err
 
     async def change(self, add: Sequence[str] = (), remove: Sequence[str] = ()) -> None:
-        """Adds and removes streams (removes first, per node); :meth:`next` gives its answer's
-        parts."""
-        if self._ended:
-            raise Closed("leader0: the feed ended")  # (a part opened now would outlive it)
+        """Adds and removes streams (removes first); :meth:`next` gives its answer."""
+        if self._ended or self._w is None:
+            raise Closed("leader0: the feed ended")
         for s in add:
             codec.check_name(s)
+        if not add and not remove:
+            return
         c = self._c
-        # per node: its streams' removes (any part answers one that is no member) and adds (a
-        # stream's part, else its preferred node's)
-        for node in range(len(c._addrs)):
-            part = next((p for p, x in enumerate(self._parts) if x.node == node), None)
-
-            def here(s: str, adding: bool, node: int = node) -> bool:
-                if s in self._routes:
-                    return self._parts[self._routes[s]].node == node
-                return (c.preferred(s) if adding else self._parts[0].node) == node
-
-            r = [s for s in remove if here(s, False)]
-            a = [s for s in add if here(s, True)]
-            if not a and not r:
-                continue
-            if part is None:
-                if a:
-                    await self._part(node, a)
-                continue
-            pt = self._parts[part]
-            try:
-                pt.w.write(codec.encode_frame(codec.K_SUBSCRIBE_MANY, pt.rid, codec.ctl_subscribe_many(a, r)))
-                await asyncio.wait_for(pt.w.drain(), c.rpc_timeout)
-            except (OSError, asyncio.TimeoutError):
-                self._end()
-                raise TransportError(
-                    f"leader0: a change of the feed: its connection to {c._addrs[pt.node].text} closed"
-                ) from None
-            for s in a:
-                self._routes[s] = part
+        try:
+            self._w.write(codec.encode_frame(codec.K_SUBSCRIBE_MANY, self._rid, codec.ctl_subscribe_many(add, remove)))
+            await asyncio.wait_for(self._w.drain(), c.rpc_timeout)
+        except (OSError, asyncio.TimeoutError):
+            self._end()
+            raise TransportError(
+                f"leader0: a change of the feed: its connection to {c._addrs[self._node].text} closed"
+            ) from None
 
     async def next(self, timeout: float | None = None) -> list[Event] | Changed | None:
         """Waits up to ``timeout`` seconds (None: for ever) for the next batch of one stream's
@@ -351,16 +327,16 @@ class Follow:
         while True:
             try:
                 if until is None:
-                    p, item = await self._q.get()
+                    _, item = await self._q.get()
                 else:
-                    p, item = await asyncio.wait_for(self._q.get(), max(until - loop.time(), 0))
+                    _, item = await asyncio.wait_for(self._q.get(), max(until - loop.time(), 0))
             except asyncio.TimeoutError:
                 return None
             if isinstance(item, Leader0Error):
                 self._end()
                 raise item
             kind, rid, body = item
-            if rid != self._parts[p].rid:
+            if rid != self._rid:
                 continue
             if kind == codec.K_PUSH:
                 try:
@@ -386,9 +362,10 @@ class Follow:
 
     def _end(self) -> None:
         self._ended = True
-        for p in self._parts:
-            p.task.cancel()
-            close_writer(p.w)
+        if self._task is not None:
+            self._task.cancel()
+        if self._w is not None:
+            close_writer(self._w)
 
     async def close(self) -> None:
         self._end()
