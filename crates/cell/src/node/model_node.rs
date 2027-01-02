@@ -10287,4 +10287,9 @@ fn a_tiered_stream_the_disk_let_go_of_reads_whole_from_the_archive() {
         got.extend(more);
     }
     assert_eq!(got, all);
+    // (and a feed from its start, as a client's tail: it is behind, and catches up through the archive)
+    let mut tail = cell.to(0);
+    let id = tail.subscribe("t/s", vec![]).unwrap();
+    let fed: Vec<Bytes> = (0..all.len()).map(|_| tail.pushed(id)).collect();
+    assert_eq!(fed, all);
 }

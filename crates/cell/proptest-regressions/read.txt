@@ -7,3 +7,4 @@
 cc 7b1a289c663e8f0b8cd85708921ca854130fdc2d6116ec41425b914a7195d682 # shrinks to held = [(2, 2, 0, false), (1, 1, 2, true)], pick = Index(0), (first, len, ident, kind) = (5, 2, 2, 2), reversed = false
 cc e94bc2e6baf6f1eed6caeea6239b3285b7481d1b6bc2665960b0fffdc4deddee # shrinks to held = [(1, 0, 0, false), (1, 0, 0, false), (1, 0, 0, true)], pick = Index(12297829382473034411), (first, len, ident, kind) = (0, 1, 1, 1), reversed = false
 cc 64e5ca241e037081ba7aaf70a9c65f2b58c18cc589ee456673c8f1c2a5ac0874 # shrinks to cuts = [[4], []], from = [None, None], low = [None, None], floor = 0, gone = [], most = Some((true, 89))
+cc f44ffefe23318be96fa70015fb24c02daf128601dcdb8967f630dfb964c142a7 # shrinks to cuts = [[3], []], from = [None, None], low = [None, None], floor = 0, gone = [0], most = None

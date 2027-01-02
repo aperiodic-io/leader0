@@ -360,12 +360,12 @@ pub fn batches(at: Place, recs: &[Rec], max: usize) -> Result<Vec<(Bytes, u64)>>
 }
 
 /// What a cursor read of a tiered stream may have of the archive (`CellTier`'s cold read): of each of
-/// its writer logs in the table's index, the first chunk past where the cursor is, of those not past the
-/// archive's floor (`start_at_remote`).
+/// its writer logs in the table's index, every chunk past where the cursor is, in order, of those not past
+/// the archive's floor (`start_at_remote`).
 #[derive(Clone)]
 pub struct Cold {
     pub stream: Box<str>,
-    /// Each chunk, and the first batch of it that is wanted.
+    /// Each chunk, and the first batch of it that is wanted: by log, and in a log by its first batch.
     pub chunks: Vec<(crate::table::Chunk, u64)>,
     /// No batch accepted before it is served (`floors_gate`).
     pub floor: u64,
@@ -383,18 +383,14 @@ impl Cold {
     ) -> Option<Cold> {
         let s = t.get(stream).filter(|s| s.tier)?;
         let floor = t.left.limits.last().map_or(0, |l| l.1.remote_of(stream));
-        let mut first: BTreeMap<(&str, u64), (&crate::table::Chunk, u64)> = BTreeMap::new();
-        // (the lowest of each log's last: its chunks from the highest down)
-        let mut of: Vec<_> = t.index.get(stream)?.iter().collect();
-        of.sort_by_key(|c| std::cmp::Reverse(c.from));
-        for c in of {
-            let from = at(&c.writer, c.epoch).unwrap_or(0);
-            if c.to <= from || c.ms < floor || c.epoch < s.floor {
-                continue;
-            }
-            first.insert((&c.writer, c.epoch), (c, from));
-        }
-        let chunks: Vec<_> = first.into_values().map(|(c, f)| (c.clone(), f)).collect();
+        let mut chunks: Vec<_> = (t.index.get(stream)?.iter())
+            .map(|c| (c, at(&c.writer, c.epoch).unwrap_or(0)))
+            .filter(|(c, from)| c.to > *from && c.ms >= floor && c.epoch >= s.floor)
+            .map(|(c, from)| (c.clone(), from))
+            .collect();
+        chunks.sort_by(|a, b| {
+            (&a.0.writer, a.0.epoch, a.0.from).cmp(&(&b.0.writer, b.0.epoch, b.0.from))
+        });
         (!chunks.is_empty()).then(|| Cold {
             stream: stream.into(),
             chunks,
@@ -404,10 +400,11 @@ impl Cold {
     }
 
     /// The batches of the archive that a read is to have before `got`, the disk's (each with when it was
-    /// accepted): of the first chunk that holds what is wanted of its log below the first that `got`
-    /// has of it, those batches, as they were taken. None: `got` is all there is to read. A chunk whose
-    /// pack is gone was of batches past the floor by now (a sweep takes a pack only once no index names
-    /// it): the read goes on past them.
+    /// accepted): of the first chunk, by log and then in the log, that holds what is wanted of its log below
+    /// the first that `got` has of it, those batches, as they were taken. None: `got` is all there is to read.
+    /// A chunk whose pack is not there refuses the read, to be asked again: the index of a node that is behind
+    /// may name a pack that a sweep took by a newer one, and it is caught up by then (`CellTier`'s `Readable`);
+    /// a store that is not the cell's says so.
     pub fn read(&self, got: &[(Bytes, u64)], most: usize) -> Result<Option<Vec<(Bytes, u64)>>> {
         let mut low: HashMap<(String, u64), u64> = HashMap::new();
         for (b, _) in got {
@@ -422,7 +419,7 @@ impl Cold {
                 continue;
             }
             let Some(b) = (self.packs)(&c.pack, c.off, c.len)? else {
-                continue;
+                anyhow::bail!("{} is not in the archive: ask again", c.pack);
             };
             let log = leader0_wire::proto::LogId {
                 stream: self.stream.to_string(),
@@ -763,31 +760,38 @@ mod model {
                 }
                 return Ok(());
             };
-            let served = cold.read(&got, most.unwrap_or(usize::MAX)).unwrap();
-            // the reference: of each writer in turn, its first chunk past the cursor and the floor, and
-            // of that the batches from the cursor to the disk's, not before the floor
-            let mut want = None;
-            for w in 0..2 {
-                let first = (t.index["x/s"].iter())
+            let served = cold.read(&got, most.unwrap_or(usize::MAX)).ok();
+            // the reference: of each writer in turn, each chunk past the cursor and the floor in order, and of
+            // the first that has any, the batches from the cursor to the disk's, not before the floor. A chunk
+            // that is to be read and whose pack is gone: an error, and nothing skipped
+            let mut want = Some(None);
+            'all: for w in 0..2 {
+                let mut of_w: Vec<_> = (t.index["x/s"].iter())
                     .filter(|c| *c.writer == *format!("w{w}") && c.to > from[w].unwrap_or(0) && c.ms >= floor)
-                    .min_by_key(|c| c.from);
-                let Some(c) = first else { continue };
-                if gone.iter().any(|n| *c.pack == *format!("p{n}")) {
-                    continue;
-                }
-                let below = low[w].filter(|&l| all[w].iter().any(|b| b.0 >= l)).unwrap_or(u64::MAX);
-                let of: Vec<(Bytes, u64)> = (all[w].iter())
-                    .filter(|b| (c.from..c.to).contains(&b.0) && b.0 >= from[w].unwrap_or(0))
-                    .filter(|b| b.0 < below && b.1 >= floor)
-                    .map(|b| (b.2.clone(), b.1))
                     .collect();
-                if !of.is_empty() {
-                    // (the first batch, and those after it while the answer is no more than `most`)
-                    let (mut bytes, most) = (0, most.unwrap_or(usize::MAX));
-                    let n = (of.iter().position(|b| { bytes += b.0.len(); bytes > most }))
-                        .map_or(of.len(), |n| n.max(1));
-                    want = Some(of[..n].to_vec());
-                    break;
+                of_w.sort_by_key(|c| c.from);
+                let below = low[w].filter(|&l| all[w].iter().any(|b| b.0 >= l)).unwrap_or(u64::MAX);
+                for c in of_w {
+                    if c.from.max(from[w].unwrap_or(0)) >= below {
+                        continue;
+                    }
+                    if gone.iter().any(|n| *c.pack == *format!("p{n}")) {
+                        want = None;
+                        break 'all;
+                    }
+                    let of: Vec<(Bytes, u64)> = (all[w].iter())
+                        .filter(|b| (c.from..c.to).contains(&b.0) && b.0 >= from[w].unwrap_or(0))
+                        .filter(|b| b.0 < below && b.1 >= floor)
+                        .map(|b| (b.2.clone(), b.1))
+                        .collect();
+                    if !of.is_empty() {
+                        // (the first batch, and those after it while the answer is no more than `most`)
+                        let (mut bytes, most) = (0, most.unwrap_or(usize::MAX));
+                        let n = (of.iter().position(|b| { bytes += b.0.len(); bytes > most }))
+                            .map_or(of.len(), |n| n.max(1));
+                        want = Some(Some(of[..n].to_vec()));
+                        break 'all;
+                    }
                 }
             }
             prop_assert_eq!(served, want);

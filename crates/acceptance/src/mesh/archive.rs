@@ -794,3 +794,80 @@ pub async fn cursor_reads_none(w: &mut Mesh, stream: String, i: usize) {
         ),
     }
 }
+
+/// A client's tail from the stream's start, as a Go or Rust `Tail` opens it: it is behind, and catches up
+/// through all that is kept, the archive's too, before what comes live.
+#[then(
+    regex = r#"^a tail of stream "([\w/-]+)" from its start on node (\d+) receives every batch, in order$"#
+)]
+pub async fn tail_from_start(w: &mut Mesh, stream: String, node: usize) {
+    let ws = w.writers.iter().find(|x| x.stream == stream).unwrap();
+    let mut sub = w.client().tail(node, &stream, vec![]).await.unwrap();
+    let (mut seqs, began) = (vec![], Instant::now());
+    while (seqs.len() as u64) < ws.acked {
+        let left = Duration::from_secs(30).saturating_sub(began.elapsed());
+        match tokio::time::timeout(left, sub.next()).await {
+            Ok(Some(Ok(b))) => seqs.push(b.id.first_seq),
+            got => panic!("after {seqs:?}: {got:?}"),
+        }
+    }
+    assert_eq!(seqs, (0..ws.acked).collect::<Vec<_>>());
+}
+
+/// The stream's writer starts again, as a client restarted does, in an epoch past its last: a log of its own.
+#[when(
+    regex = r#"^the writer of stream "([\w/-]+)" goes on in a new epoch with (\d+) more batches$"#
+)]
+pub async fn new_epoch(w: &mut Mesh, stream: String, n: u64) {
+    let was = w.writers.iter().rfind(|x| x.stream == stream).unwrap();
+    let next = WriterState {
+        stream: was.stream.clone(),
+        name: was.name.clone(),
+        epoch: was.epoch + 1,
+        acked: 0,
+        size: was.size,
+        copies: was.copies,
+        held: vec![],
+    };
+    w.writers.push(next);
+    w.append(w.writers.len() - 1, n).await;
+}
+
+/// Every batch of each of its writer's epochs, read by a cursor from the start (the logs in any order).
+#[then(
+    regex = r#"^a cursor reads every batch of each epoch of stream "([\w/-]+)" from every node$"#
+)]
+pub async fn cursor_reads_each_epoch(w: &mut Mesh, stream: String) {
+    let of = w.writers.iter().filter(|x| x.stream == stream);
+    let mut want: Vec<u64> = of.flat_map(|x| 0..x.acked).collect();
+    want.sort_unstable();
+    for i in up(w) {
+        // (a cursor of each log, as a reader keeps one: a page may be of any of them)
+        let (mut got, mut at) = (vec![], BTreeMap::<(String, u64), u64>::new());
+        loop {
+            let req = Control::ReadCursor {
+                stream: stream.clone(),
+                cursor: at.iter().map(|((w, e), n)| (w.clone(), *e, *n)).collect(),
+                max_bytes: 1 << 20,
+                times: false,
+            };
+            let body = Bytes::from(serde_json::to_vec(&req).unwrap());
+            let f = w.client().call(i, Kind::Control, body).await.unwrap();
+            assert_eq!(f.kind, Kind::Batches, "node {i}");
+            if f.body.is_empty() {
+                break;
+            }
+            let mut b = &f.body[..];
+            while b.len() >= 4 {
+                let n = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+                let x = Batch::parse(f.body.slice_ref(&b[4..4 + n])).unwrap();
+                b = &b[4 + n..];
+                got.push(x.id.first_seq);
+                at.insert((x.id.log.writer.clone(), x.id.log.epoch), x.end_seq());
+            }
+            assert!(got.len() <= want.len() * 2, "node {i}: {got:?}");
+        }
+        got.sort_unstable();
+        assert_eq!(got, want, "node {i}");
+    }
+}

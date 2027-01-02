@@ -9,12 +9,13 @@ Feature: A cell's tiered streams are kept in its archive past their age on the d
   `CellTier`. These were `object_store.feature`'s on the old engine.)
 
   @core
-  Scenario: A tiered stream read from the start after its age on the disk is served whole from the archive, and listed
+  Scenario: A tiered stream read or tailed from the start after its age on the disk is served whole from the archive, and listed
     Given a 1-node cluster with 1 MiB segments, archived every second to a directory
     And the nodes keep their streams 2 seconds, and tier those of "logs/*"
     When a writer appends 30 batches of 1000 bytes to stream "logs/app" with 1 copy
     Then within 30 seconds no node that is up holds any of the first 30 batches of stream "logs/app" on its disk
     And a cursor reads every batch of stream "logs/app" from every node
+    And a tail of stream "logs/app" from its start on node 0 receives every batch, in order
     And a list of the streams under "logs" through node 0 names "logs/app" or is refused
     And the archive holds stream "logs/app" in packs of its own
 
@@ -45,6 +46,18 @@ Feature: A cell's tiered streams are kept in its archive past their age on the d
     When the cell is lost, and restored empty from the archive
     Then a cursor reads every batch of stream "logs/app" from every node
     And a cursor reads every batch of stream "other" from every node
+
+  @core
+  Scenario: A tiered stream whose writer went on in a new epoch once its first left the disk restores whole, each epoch
+    Given a 1-node cluster with 1 MiB segments, archived every second to a directory
+    And the nodes keep their streams 2 seconds, and tier those of "logs/*"
+    When a writer appends 30 batches of 1000 bytes to stream "logs/app" with 1 copy
+    Then within 30 seconds no node that is up holds any of the first 30 batches of stream "logs/app" on its disk
+    When the writer of stream "logs/app" goes on in a new epoch with 10 more batches
+    Then within 30 seconds every node's metrics say the archive holds all it is to archive
+    And a cursor reads every batch of each epoch of stream "logs/app" from every node
+    When the cell is lost, and restored empty from the archive
+    Then a cursor reads every batch of each epoch of stream "logs/app" from every node
 
   # (the old engine let a mirrored stream go by its age while the store was away: on a cell nothing
   # leaves the log before the archive has it, a tiered stream or not, archive.feature's promise)

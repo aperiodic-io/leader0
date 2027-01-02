@@ -2753,36 +2753,58 @@ impl Node {
                 (from.max(past).unwrap_or(0), l.next)
             };
             let v = View::paged(&self.core.table, name, range, FEED_READ);
-            let Some(v) = v.filter(|v| v.logs.iter().any(|w| w.from < w.to)) else {
+            let v = v.filter(|v| v.logs.iter().any(|w| w.from < w.to));
+            // (of a tiered stream, what is below the disk's is the archive's, as for a cursor: `CellTier`)
+            let at = |w: &str, e: u64| {
+                let from = at.get(&(w.to_string(), e)).copied();
+                from.max(position(&f.past, &log_id(name, w, e)))
+            };
+            let t = &self.core.table;
+            let archived = (self.packs.as_ref()).and_then(|p| Cold::of(t, name, at, p));
+            if v.is_none() && archived.is_none() {
                 let s = &self.core.table.streams[f.row as usize];
                 let f = self.feeds.get_mut(&id).expect("just seen");
                 // (rules `rechecks` and `keeps_past`)
                 f.behind = None;
                 ahead(&mut f.past, s);
                 continue;
-            };
+            }
             if let Some(b) = self.feeds.get_mut(&id).and_then(|f| f.behind.as_mut()) {
                 b.1 = true;
             }
             *reads.entry(to).or_default() += 1;
             self.behind.push(id);
             let run = move |segs: &_, store: &_| {
-                let (recs, logs, cut) = v.clone().records_cut(segs)?;
-                let (got, all) = read::page(
-                    Place {
+                let (mut got, mut all, mut to) = (vec![], true, vec![]);
+                if let Some(v) = &v {
+                    let (recs, logs, cut) = v.clone().records_cut(segs)?;
+                    let place = Place {
                         stream: &v.stream,
                         segs,
                         store,
-                    },
-                    &recs,
-                    FEED_READ,
-                )?;
-                let to = logs.iter().map(|l| (l.writer.to_string(), l.epoch, l.to));
-                Ok(Got::Feed(
-                    got.into_iter().map(|b| b.0).collect(),
-                    all && !cut,
-                    to.collect(),
-                ))
+                    };
+                    let (page, whole) = read::page(place, &recs, FEED_READ)?;
+                    (got, all) = (page, whole && !cut);
+                    to = logs
+                        .iter()
+                        .map(|l| (l.writer.to_string(), l.epoch, l.to))
+                        .collect();
+                }
+                // (the archive's come first, and the feed is behind still)
+                let cold = archived.as_ref().map(|a| a.read(&got, FEED_READ));
+                match (cold.transpose()?.flatten(), &archived) {
+                    (Some(cold), _) => (got, all) = (cold, false),
+                    // (what the archive has past it is past its floor: the feed goes past it, or looks again)
+                    (None, Some(a)) if v.is_none() => {
+                        let ends = a
+                            .chunks
+                            .iter()
+                            .map(|c| (c.0.writer.to_string(), c.0.epoch, c.0.to));
+                        to = ends.collect();
+                    }
+                    _ => {}
+                }
+                Ok(Got::Feed(got.into_iter().map(|b| b.0).collect(), all, to))
             };
             self.job(Who::Feed(id), 0, Box::new(run));
         }

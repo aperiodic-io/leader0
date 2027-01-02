@@ -2585,7 +2585,10 @@ batch is) puts them in the table's index (`Table::index`), which snapshots keep 
 every node has it once it applies the op, a node given a snapshot too. Retention takes the
 segments off the disks as for any stream, once the archive has them (`stored_first`). A cursor read
 below what the disk holds is served from the index by a ranged GET of the pack (`read::Cold`),
-byte for byte. A pack gone under the read is skipped. A list names such a stream, and a reader
+byte for byte, a log's chunks in turn, and a feed behind catches up the same way. A pack that is not
+there refuses the read, to be asked again: a node behind may name one a newer table let go of. A writer
+log's row stays while the index names its chunks, whatever epoch the writer is at: a restore keeps
+batches by it, and a delete takes its epoch. A list names such a stream, and a reader
 group's position on it lasts as long as the archive keeps what is before it. The leader's
 `remote_retention_ms` goes in each retention op as a floor per class (`Limits::remote`). The op
 drops from the index what is older than that, and a delete drops the stream's index. The archive's

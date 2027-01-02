@@ -540,7 +540,7 @@ table says is stored. So the archive's retention of a tiered stream is a pack at
 
 | Model | Invariant | Rules (each off fails it) | Bound |
 |---|---|---|---|
-| `CellTier` | `Kept`, `Readable`, `NoResurrect`, `FromStart`, `Restores`, `OthersWhole`, `AckFree` | `stored_first` (`Kept`), `in_table` (`Restores`: a node given a snapshot sweeps the packs it does not know of), `sweep_stored` (`Restores`), `cut_by_table` (`Kept`), `floors_gate` (`NoResurrect`), `start_at_remote` (`FromStart`), `split` (`OthersWhole`), `paced_pass` (`AckFree`) | two nodes, a tiered stream of 3 batches and a delete, 2 passes, a leader change, a replacement, a cold read, sweeps by either node (0.9M states, 3 s); with a second stream of a batch and no delete (3.3M, 9 s); nightly: 3 passes (8.7M, 31 s) |
+| `CellTier` | `Kept`, `Readable`, `NoResurrect`, `FromStart`, `Restores`, `InOrder`, `OthersWhole`, `AckFree` | `stored_first` (`Kept`), `in_table` (`Restores`: a node given a snapshot sweeps the packs it does not know of), `sweep_stored` (`Restores`), `cut_by_table` (`Kept`), `floors_gate` (`NoResurrect`), `start_at_remote` (`FromStart`), `rows_kept` (`Restores`: a writer log's row, which a restore keeps batches by, went with the new epoch), `refuse_missing` (`InOrder`: a node behind finds a pack its newer table let go of, and reads on past the archive), `feeds_cold` (`InOrder`: a feed behind reads the disk alone), `split` (`OthersWhole`), `paced_pass` (`AckFree`) | two nodes, a tiered stream of 3 batches and a delete, 2 passes, a leader change, a replacement, a cold read, a cursor read or a feed's from any place, the writer going on in a new epoch, sweeps by either node (2.4M states, 11 s); with a second stream of a batch and no delete (8.5M, 43 s); nightly: 3 passes (24.9M, 155 s) |
 
 What the model says the plan's design has more of than it needs: a delete need not ask the store,
 nor be refused while it does not answer (the old engine's node replaced empty knew nothing of a log
@@ -591,7 +591,16 @@ and an `Indexed` op touched none, so the next snapshot lost the index. `node::mo
 path: a cursor from the start, once retention took the stream off the disk, reads it all; it fails with
 the cold read off); `core::model_cell::a_run_whose_index_is_past_an_op_is_not_proposed`;
 `node::model_node::a_tiered_class_needs_a_store_and_only_it_has_a_store_s_age`
-covers the config's refusals. Scenarios: `tiered.feature`. Not verified beyond the model's list: an
+covers the config's refusals. A review found four paths the first model had no part of: a writer log's row
+let go of (by a new epoch or a crowded stream) while the index still named its chunks, so a restore left
+them out, a scoped commit took the log for ended and a delete found no epoch; a cold read that kept one chunk
+a log and took a 404 for a dead batch, so a node behind read on past live chunks; and a feed's catch-up that
+read the disk alone. The model has them now (`rows_kept`, `refuse_missing`, `feeds_cold`, `InOrder`), and the
+code's tests: `table::model_table::a_tiered_writer_s_log_stays_while_the_archive_has_it` and
+`a_crowded_tiered_stream_keeps_what_the_archive_has_and_a_delete_takes_it` (each failed first), the cold
+read's property test (its reference reads every chunk of a log in turn, and a gone pack is an error: it failed
+on the old read), and `a_tiered_stream_the_disk_let_go_of_reads_whole_from_the_archive`'s feed from the start
+(it waited for ever on the old catch-up). Scenarios: `tiered.feature`. Not verified beyond the model's list: an
 index past one op's size is not logged (the run is put, its op is not proposed, and its packs are
 swept); moves do not carry the index (a moved tiered stream reads from the disk only); a restore may
 bring back batches past the remote floor that no sweep had taken yet; the sweep lists the whole
