@@ -27,6 +27,9 @@ enum Fault {
     Cut { done: bool },
     /// The head and half of the body, then closes.
     Half,
+    /// Does what was asked, answers its head with one byte more than its body, and sends no
+    /// more: the rest of the answer never comes.
+    Stall,
     /// `Half`, of an answer with no `ETag`.
     UntaggedHalf,
     /// Answers this, whatever was asked.
@@ -310,6 +313,7 @@ impl Fake {
 
 async fn serve(fake: Arc<Mutex<Fake>>, mut c: TcpStream) {
     while let Some((asked, target)) = read_request(&mut c).await {
+        let mut stall = false;
         let (said, half) = {
             let mut f = fake.lock().unwrap();
             f.seen.push((asked.method.clone(), target));
@@ -332,6 +336,10 @@ async fn serve(fake: Arc<Mutex<Fake>>, mut c: TcpStream) {
                         return;
                     }
                     Some(Fault::Half) => (f.does(&asked), true),
+                    Some(Fault::Stall) => {
+                        stall = true;
+                        (f.does(&asked), false)
+                    }
                     Some(Fault::UntaggedHalf) => {
                         let mut said = f.does(&asked);
                         said.headers.retain(|(n, _)| *n != "ETag");
@@ -353,7 +361,8 @@ async fn serve(fake: Arc<Mutex<Fake>>, mut c: TcpStream) {
             out.push_str(&format!("{n}: {v}\r\n"));
         }
         if said.status != 204 {
-            out.push_str(&format!("Content-Length: {}\r\n", said.body.len()));
+            let length = said.body.len() + usize::from(stall);
+            out.push_str(&format!("Content-Length: {length}\r\n"));
         }
         out.push_str("\r\n");
         let mut out = out.into_bytes();
@@ -364,6 +373,10 @@ async fn serve(fake: Arc<Mutex<Fake>>, mut c: TcpStream) {
         };
         out.extend_from_slice(&said.body[..body]);
         if c.write_all(&out).await.is_err() || half {
+            return;
+        }
+        if stall {
+            tokio::time::sleep(Duration::from_secs(120)).await;
             return;
         }
     }
@@ -667,16 +680,19 @@ fn fault() -> impl Strategy<Value = Fault> {
         Just((504, "")),
         Just((408, "")),
     ];
-    // only ever before
+    // before, by what S3 says of them
     let before = prop_oneof![
         Just((503, "SlowDown")),
         Just((409, "ConditionalRequestConflict")),
         Just((429, "TooManyRequests")),
     ];
+    // and after, as some stores (older MinIO releases) answered a write they had done
+    let busy = prop_oneof![Just((503, "SlowDown")), Just((429, "TooManyRequests"))];
     prop_oneof![
         either.clone().prop_map(|(s, c)| Fault::Failed(s, c)),
         either.prop_map(|(s, c)| Fault::Refuse(s, c)),
         before.prop_map(|(s, c)| Fault::Refuse(s, c)),
+        busy.prop_map(|(s, c)| Fault::Failed(s, c)),
         any::<bool>().prop_map(|done| Fault::Cut { done }),
         Just(Fault::Half),
     ]
@@ -1402,4 +1418,93 @@ proptest! {
         };
         prop_assert_eq!(content_range(&text), parser(&text), "{:?}", text);
     }
+}
+
+/// Why: a PUT answered 200 with its ETag is stored, whatever the rest of the answer does: the
+/// node's ack waits for no body that carries nothing.
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // the wall clock the ack waits by
+async fn a_put_is_answered_once_its_head_says_stored() {
+    let server = Server::start().await;
+    let store = server.store();
+    server.fail([Fault::Stall]);
+    let began = std::time::Instant::now();
+    let done = put(&store, "a", b"mine", PutMode::Create).await.unwrap();
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(done.e_tag.is_some());
+    assert_eq!(held(&store, "a").await.as_deref(), Some(&b"mine"[..]));
+}
+
+/// Why: a store that did a conditional PUT and answered that it was busy is asked again; the
+/// second answer, "taken" or "not the one named", is of our own write, which is read back: a
+/// node that took it for another's would fail a pass whose object is stored.
+#[tokio::test]
+async fn a_conditional_put_done_and_answered_busy_is_read_back() {
+    let server = Server::start().await;
+    let store = server.store();
+    for (i, busy) in [Fault::Failed(503, "SlowDown"), Fault::Failed(429, "")]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("c{i}");
+        server.fail([busy.clone()]);
+        let done = put(&store, &name, b"mine", PutMode::Create).await;
+        let done = done.unwrap_or_else(|e| panic!("{busy:?}: {e}"));
+        let got = store.get(&path(&name)).await.unwrap();
+        assert_eq!(done.e_tag, got.meta.e_tag, "{busy:?}");
+        // over the version read, done and answered busy: ours again
+        server.fail([busy.clone()]);
+        let over = UpdateVersion {
+            e_tag: done.e_tag.clone(),
+            version: None,
+        };
+        let again = put(&store, &name, b"next", PutMode::Update(over)).await;
+        again.unwrap_or_else(|e| panic!("{busy:?}: {e}"));
+        assert_eq!(held(&store, &name).await.as_deref(), Some(&b"next"[..]));
+    }
+    // another's object, there before: still taken, and by no read of it
+    put(&store, "theirs", b"theirs", PutMode::Create)
+        .await
+        .unwrap();
+    server.fail([Fault::Refuse(503, "SlowDown")]);
+    let taken = put(&store, "theirs", b"mine", PutMode::Create).await;
+    assert!(
+        matches!(taken, Err(Error::AlreadyExists { .. })),
+        "{taken:?}"
+    );
+    // with no busy answer, no read: a taken name is another's, even of the same bytes
+    put(&store, "same", b"mine", PutMode::Create).await.unwrap();
+    server.fail([]);
+    let taken = put(&store, "same", b"mine", PutMode::Create).await;
+    assert!(
+        matches!(taken, Err(Error::AlreadyExists { .. })),
+        "{taken:?}"
+    );
+    assert_eq!(server.requests(), 1, "nothing read back");
+}
+
+/// Why: the last page of a list may name an empty next token; a list is not refused for it.
+/// One that says it was cut and names none is.
+#[tokio::test]
+async fn an_empty_token_ends_a_list_only_where_it_was_not_cut() {
+    let server = Server::start().await;
+    let store = server.store();
+    let last = format!(
+        "{}<IsTruncated>false</IsTruncated><NextContinuationToken/>",
+        entry("a")
+    );
+    server.fail([listing(&last)]);
+    let all: Vec<_> = store.list(None).try_collect().await.unwrap();
+    assert_eq!(all.len(), 1);
+    let cut = format!(
+        "{}<IsTruncated>true</IsTruncated><NextContinuationToken/>",
+        entry("a")
+    );
+    server.fail([listing(&cut)]);
+    let refused: Result<Vec<_>> = store.list(None).try_collect().await;
+    assert!(refused.is_err());
 }
