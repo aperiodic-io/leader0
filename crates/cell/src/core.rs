@@ -16,7 +16,7 @@ use crate::peer::{Peer, SPEAKS, Said, Shows};
 use crate::read::Damaged;
 use crate::seg::{self, Index, Segs, SnapHead};
 use crate::share::{Count, Shares, Tail};
-use crate::table::{Done, Keep, LOGS_MAX, Limits, Rec, Table};
+use crate::table::{Chunk, Done, Keep, LOGS_MAX, Limits, Rec, Table};
 use crate::wal::{READ, Store, Wal};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -2130,9 +2130,29 @@ impl<R> Core<R> {
 
     /// The archive has every entry of `first` to `last`.
     pub fn stored(&mut self, first: u64, last: u64) {
-        self.storing = Some((self.wal.store.last(), self.ticks));
+        self.indexed(first, last, &[]);
+    }
+
+    /// `stored`, and the tiered streams' batches are where `index` says (`Table::indexed`).
+    pub fn indexed(&mut self, first: u64, last: u64, index: &[(Box<str>, Chunk)]) {
         let b = [first, last].map(u64::to_le_bytes);
-        self.alone(Kind::Stored, &[&b[0], &b[1]]);
+        if index.is_empty() {
+            self.storing = Some((self.wal.store.last(), self.ticks));
+            return self.alone(Kind::Stored, &[&b[0], &b[1]]);
+        }
+        let json = serde_json::to_vec(index).expect("an index is JSON");
+        // (the pass is put again, and stored once the index of fewer entries fits)
+        // ponytail: a run of so many tiered writers that its index is past an op is never logged; in ops
+        // of their own, each after the one before, if that ever shows
+        if json.len() + 16 > self.most() {
+            eprintln!(
+                "the archive's index of entries {first}-{last} is {} bytes, past an op",
+                json.len()
+            );
+            return;
+        }
+        self.storing = Some((self.wal.store.last(), self.ticks));
+        self.alone(Kind::Indexed, &[&b[0], &b[1], &json]);
     }
 
     /// The oldest entry of a client's that the archive has not, and since when (ms). (Each entry is

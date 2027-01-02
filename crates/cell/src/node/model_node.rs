@@ -3538,7 +3538,11 @@ fn all_that_is_written_gets_to_the_archive() {
         let of = crate::mv::chunks(&got, 0).unwrap();
         let recs = of.iter().flat_map(|c| &c.recs).map(|r| (r.ident, h.upto));
         b.lock().extend(recs);
-        Ok((h.upto, 1))
+        Ok(crate::archive::Put {
+            last: h.upto,
+            chunks: 1,
+            index: vec![],
+        })
     };
     let mut cell = Cell::archived(3, |_| {}, Some((300, Arc::new(put))));
     let l = leader(&cell, &[0, 1, 2]);
@@ -3601,7 +3605,7 @@ fn all_that_is_written_gets_to_the_archive() {
 fn a_batch_not_archived_is_behind_from_its_first_millisecond() {
     const LAG: &str = "leader0_archive_lag_seconds{destination=\"default\"}";
     const OWED: &str = "leader0_archive_owed_entries{destination=\"default\"}";
-    let put = |_: &crate::archive::Sealed| -> anyhow::Result<(u64, u64)> {
+    let put = |_: &crate::archive::Sealed| -> anyhow::Result<crate::archive::Put> {
         anyhow::bail!("the bucket is away")
     };
     let mut cell = Cell::archived(3, |_| {}, Some((300, Arc::new(put))));

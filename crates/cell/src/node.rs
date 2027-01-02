@@ -411,7 +411,7 @@ enum Back {
     /// A group is on the disk, or no more will be.
     Wrote,
     /// The first entry of what the archive was given, and the last that it has.
-    Stored(u64, Result<(u64, u64)>),
+    Stored(u64, Result<crate::archive::Put>),
     /// A scrub came upon it, or is done: who asked for it.
     Rotten(u64, Damaged),
     Scrubbed(u64, (usize, u64), Result<Found>),
@@ -2015,9 +2015,9 @@ impl Node {
             Back::Stored(first, got) => {
                 self.storing = false;
                 match got {
-                    Ok((last, chunks)) => {
-                        self.count.chunks += chunks;
-                        self.core.stored(first, last)
+                    Ok(put) => {
+                        self.count.chunks += put.chunks;
+                        self.core.indexed(first, put.last, &put.index)
                     }
                     Err(e) => {
                         say!(

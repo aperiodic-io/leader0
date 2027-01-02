@@ -30,6 +30,14 @@ impl Sealed {
     }
 }
 
-/// Puts all of it in the bucket and reads it back; the last entry that is stored then, and the chunks
-/// of batches that it put.
-pub type Archive = Arc<dyn Fn(&Sealed) -> Result<(u64, u64)> + Send + Sync>;
+/// What an archive's pass put: up to which entry, how many chunks of batches, and where the tiered
+/// streams' are (`op::Kind::Indexed`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Put {
+    pub last: u64,
+    pub chunks: u64,
+    pub index: Vec<(Box<str>, crate::table::Chunk)>,
+}
+
+/// Puts all of it in the bucket and reads it back: what it put.
+pub type Archive = Arc<dyn Fn(&Sealed) -> Result<Put> + Send + Sync>;

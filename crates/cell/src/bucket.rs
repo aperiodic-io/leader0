@@ -7,9 +7,10 @@
 //! stored to the node's newest snapshot. Its state names its packs and is put last. Two nodes may
 //! store at once, so a restore takes every run whose state is there. `archive` is what the engine
 //! calls on the leader (`crate::archive`), `read` what a restore is to be made from.
-use crate::archive::{Archive, Sealed};
+use crate::archive::{Archive, Put, Sealed};
 use crate::mv::{self, Mark, Page, Pull, Row};
 use crate::restore::{live, own};
+use crate::table::Chunk;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use leader0_export::archive::{
@@ -231,7 +232,14 @@ struct Store {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
     deadline: Duration,
+    /// When the last sweep was.
+    swept: std::sync::Mutex<Option<std::time::Instant>>,
 }
+
+/// How often a pass sweeps, at the most: a sweep lists the line's objects.
+// ponytail: a listing of every run of the line, states too, once in this; list from the oldest pack the
+// index names once a line has so many runs that it shows
+const SWEEP: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 
 impl Bucket for Store {
     fn store(&self) -> &Arc<dyn ObjectStore> {
@@ -266,6 +274,7 @@ impl Store {
             store,
             prefix,
             deadline,
+            swept: Default::default(),
         };
         Ok((store, rt))
     }
@@ -288,8 +297,11 @@ impl Store {
         Ok(())
     }
 
-    /// Stores a run: its packs, then its state (rule `confirm`; the engine logs it as stored).
-    async fn upload(&self, sealed: &Sealed) -> Result<(u64, u64)> {
+    /// Stores a run: its packs, then its state (rule `confirm`; the engine logs it as stored). A tiered
+    /// stream's batches go to packs of its own, which its state does not name: the table's index does
+    /// (`Put::index`; `CellTier`'s `split`, `in_table`). Then the packs of those that nothing names any
+    /// more go (`sweep`).
+    async fn upload(&self, sealed: &Sealed) -> Result<Put> {
         let (head, table) = sealed.table()?;
         let of = Of {
             line: sealed.line.clone(),
@@ -299,8 +311,10 @@ impl Store {
             run: rand::random(),
         };
         let (mut due, mut bytes, mut names, mut put) = (vec![], 0, vec![], 0);
+        let (mut index, mut tiered) = (vec![], vec![]);
         for stream in &table.streams {
             let mut next = Pull::since(&table, &stream.name, sealed.first - 1);
+            let mut of_stream = 0;
             while let Some(pull) = next {
                 let got = mv::pull(&[pull], &sealed.segs, &sealed.store, PACK_BYTES)?;
                 let chunks = mv::chunks(&got, 0).context("a stream's batches do not read")?;
@@ -309,14 +323,22 @@ impl Store {
                 };
                 next = Pull::of(&table, &stream.name, last.to);
                 for r in chunks.iter().flat_map(|c| &c.recs) {
-                    due.push((Bytes::copy_from_slice(r.batch), r.accept_ms));
-                    bytes += r.batch.len();
+                    let b = (Bytes::copy_from_slice(r.batch), r.accept_ms);
+                    match stream.tier {
+                        true => (tiered.push(b), of_stream += r.batch.len()),
+                        false => (due.push(b), bytes += r.batch.len()),
+                    };
                 }
                 if bytes >= PACK_BYTES {
                     put += self.put_packs(&of, &mut due, &mut names).await?;
                     bytes = 0;
                 }
+                if of_stream >= PACK_BYTES {
+                    put += self.put_tiered(&of, &mut tiered, &mut index).await?;
+                    of_stream = 0;
+                }
             }
+            put += self.put_tiered(&of, &mut tiered, &mut index).await?;
         }
         put += self.put_packs(&of, &mut due, &mut names).await?;
         let positions = table.positions(None);
@@ -342,7 +364,100 @@ impl Store {
             from: 0,
         };
         self.put(&of.name("state"), state.encode()).await?;
-        Ok((head.upto, put))
+        // (a sweep that fails is tried at a later pass: what this one stored is stored)
+        if let Err(e) = self.sweep(sealed, &table).await {
+            eprintln!("the archive's sweep of the packs nothing names: {e:#}");
+        }
+        Ok(Put {
+            last: head.upto,
+            chunks: put,
+            index,
+        })
+    }
+
+    /// Puts a tiered stream's batches in a pack of its own (`CellTier`'s `split`), and says where each
+    /// chunk of it is, for the table's index.
+    async fn put_tiered(
+        &self,
+        of: &Of,
+        due: &mut Vec<(Bytes, u64)>,
+        index: &mut Vec<(Box<str>, Chunk)>,
+    ) -> Result<u64> {
+        let mut put = 0;
+        // (a batch's log and first number, and when it was accepted: for each chunk its newest)
+        let ids = (due.iter())
+            .map(|(b, ms)| Ok((Batch::parse(b.clone())?.id, *ms)))
+            .collect::<Result<Vec<_>>>()?;
+        for (scope, pack) in packs(due)? {
+            let name = of.name(&format!("{scope}.t{}", index.len()));
+            for (log, e) in pack_index(&pack, pack.len() as u64)? {
+                let Entry::Chunk {
+                    from, to, off, len, ..
+                } = e
+                else {
+                    bail!("a mark in a pack of a run's");
+                };
+                let of_it = |(id, _): &&(leader0_export::proto::BatchId, u64)| {
+                    id.log == log && (from..to).contains(&id.first_seq)
+                };
+                let ms = ids.iter().filter(of_it).map(|x| x.1).max().unwrap_or(0);
+                let c = Chunk {
+                    writer: log.writer.as_str().into(),
+                    epoch: log.epoch,
+                    from,
+                    to,
+                    ms,
+                    pack: name.as_str().into(),
+                    off,
+                    len,
+                };
+                index.push((log.stream.as_str().into(), c));
+                put += 1;
+            }
+            self.put(&name, pack).await?;
+        }
+        due.clear();
+        Ok(put)
+    }
+
+    /// Deletes the packs of tiered streams that the table's index names nowhere, of runs whose entries it
+    /// says are stored (`CellTier`'s sweep: by then no op names them again, `sweep_stored`; and by the
+    /// table, not the node's config, `cut_by_table`). Of this line of the cell alone: another's is of
+    /// other entries under the same numbers.
+    async fn sweep(&self, sealed: &Sealed, table: &crate::table::Table) -> Result<()> {
+        {
+            let mut at = self.swept.lock().unwrap_or_else(|e| e.into_inner());
+            if at.is_some_and(|at| crate::node::now() - at < SWEEP) {
+                return Ok(());
+            }
+            *at = Some(crate::node::now());
+        }
+        let named: BTreeSet<&str> = (table.index.values().flatten()).map(|c| &*c.pack).collect();
+        let line = Of {
+            line: sealed.line.clone(),
+            first: 1,
+            last: 1,
+            node: 0,
+            run: 0,
+        };
+        let dir = line.name("state");
+        let dir = self.at(dir.split_once('/').map_or("", |d| d.0));
+        for o in self.list_objects(&dir).await? {
+            let path = o.location.as_ref();
+            let name = path.strip_prefix(self.prefix.as_ref()).unwrap_or(path);
+            let name = name.trim_start_matches('/');
+            let Some((of, what)) = Of::read(name) else {
+                continue;
+            };
+            if is_tiered(what)
+                && of.line == sealed.line
+                && of.last <= table.left.stored
+                && !named.contains(name)
+            {
+                self.delete_object(&o.location).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn put_packs(
@@ -368,13 +483,22 @@ impl Store {
         let (mut runs, mut torn) = (vec![], vec![]);
         let (mut deleted, mut revoked) = (BTreeSet::new(), BTreeSet::new());
         let mut newest: Option<((usize, u64), State)> = None;
+        // (a tiered stream's packs, which no state names: the table's index did. All of them, as every
+        // run's packs: of two that hold a batch, either)
+        let mut tiered = vec![];
         for o in self.list_objects(&self.prefix).await? {
             let path = o.location.as_ref();
             let name = path.strip_prefix(self.prefix.as_ref()).unwrap_or(path);
             let name = name.trim_start_matches('/');
-            let Some((of, "state")) = Of::read(name) else {
+            let Some((of, what)) = Of::read(name) else {
                 continue;
             };
+            if is_tiered(what) {
+                tiered.push((of.line.len(), name.to_string()));
+            }
+            if what != "state" {
+                continue;
+            }
             let b = self.get(name).await?;
             // (one that another build stored is not torn: `unseal` names its version)
             let other = b.starts_with(STATE) && b.get(4).is_some_and(|&v| v != STATE_VERSION);
@@ -425,6 +549,17 @@ impl Store {
                 .with_context(|| format!("{name} in the archive"))?;
             }
             at.push((of.line.len(), of_run));
+        }
+        for (line, name) in &tiered {
+            let mut of_pack = vec![];
+            each(&self.get(name).await?, |batches| {
+                for (b, ms) in batches {
+                    of_pack.push((spill.put(&b)?, ms));
+                }
+                Ok(())
+            })
+            .with_context(|| format!("{name} in the archive"))?;
+            at.push((*line, of_pack));
         }
         let all = spill.map()?;
         let batches = (at.into_iter())
@@ -590,6 +725,13 @@ impl Of {
         .filter(|x| x.first <= x.last && of.next().is_none())?;
         Some((of, what))
     }
+}
+
+/// Whether an object of a run's that holds `what` is a tiered stream's pack (`{scope}.t{n}`; a pack
+/// that its run's state names is `{scope}.{n}`).
+fn is_tiered(what: &str) -> bool {
+    what.rsplit_once('.')
+        .is_some_and(|(_, n)| n.starts_with('t'))
 }
 
 /// The first entry that no run of `runs` has, between the first and the last that they have: what a

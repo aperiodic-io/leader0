@@ -108,6 +108,8 @@ struct Sim {
     /// Each writer's batches sent, and the first not acknowledged.
     writers: HashMap<(String, String), u64>,
     retains: Option<u64>,
+    /// Every stream is tiered (`Op::tier`), and the archive keeps it so long (`remote_retention_ms`).
+    tiered: Option<u64>,
     /// Each node's `max_writer_logs_per_stream`.
     caps: [u64; N as usize],
     /// The batches of a segment.
@@ -270,7 +272,7 @@ impl Sim {
             retention_ms: self.age,
             shares: self.shares.clone(),
             archive: self.archive,
-            remotes: BTreeMap::new(),
+            remotes: (self.tiered.iter()).map(|&ms| ("*".into(), ms)).collect(),
             keeps: (self.keeps.iter())
                 .map(|k| (k.0.into(), Some((k.1, k.2))))
                 .collect(),
@@ -314,6 +316,7 @@ impl Sim {
             deletes: HashMap::new(),
             writers: HashMap::new(),
             retains: (seed % 2 == 1).then_some(40 << 10),
+            tiered: None,
             caps: [LOGS_MAX as u64; N as usize],
             fill: 12,
             wiped: None,
@@ -918,7 +921,8 @@ impl Sim {
             first,
             ident,
         };
-        self.core(n).submit(Kind::Append, vec![], b, req, now);
+        let tier = self.tiered.is_some();
+        (self.core(n)).submit_opening(vec![], b, req, now, (false, tier));
     }
 
     /// What node `n` counts of each stream's is what its log has, and what it keeps past that. (More by
@@ -3331,7 +3335,9 @@ fn nothing_is_dropped_that_the_archive_has_not() {
                 }
                 Some((r, 0)) => {
                     // (the one that was asked may have been stopped since, with its files wiped)
-                    let Ok((upto, _)) = put(&r) else { continue };
+                    let Ok(crate::archive::Put { last: upto, .. }) = put(&r) else {
+                        continue;
+                    };
                     runs += 1;
                     late += (upto + 1 < stored) as usize;
                     if let Some(c) = &mut s.nodes[n as usize].core {
@@ -3371,6 +3377,119 @@ fn nothing_is_dropped_that_the_archive_has_not() {
     }
     assert!(runs > 150 && gone > 12 && late > 0, "{runs} {gone} {late}");
     assert!(there > 1000, "{there}");
+}
+
+/// Why: once retention took a tiered stream's batches from the disks, the archive's are the only ones,
+/// and the table's index is what finds them (`CellTier`'s `Kept`). So every batch off the disks and not
+/// past the archive's floor is in the pack that the index names, byte for byte, whoever led and however
+/// late a pass landed; and a sweep takes what no index names of runs that are stored, never a pack that a
+/// live chunk is in (`sweep_stored`).
+#[test]
+fn a_tiered_stream_s_batches_off_the_disks_are_where_its_index_says() {
+    let (mut found, mut swept) = (0, 0);
+    for seed in 0..12 {
+        let mut s = Sim::new(seed);
+        (s.retains, s.keeps, s.archive) = (Some(20 << 10), None, Some(400));
+        // (the archive keeps them for good, or for a few seconds)
+        s.tiered = Some(if seed % 2 == 0 { u64::MAX >> 1 } else { 3_000 });
+        for n in 0..N {
+            s.stop(n);
+            s.start(n);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().display());
+        let cfg = serde_json::from_value(serde_json::json!({ "url": url })).unwrap();
+        let put = bucket::archive(&cfg).unwrap();
+        let mut on: [Option<(archive::Sealed, usize)>; N as usize] = Default::default();
+        let mut ever = BTreeSet::new();
+        for i in 0..8_000 {
+            s.step(i < 6_000);
+            let n = s.rng.random_range(0..N);
+            match on[n as usize].take() {
+                None => {
+                    let of = s.nodes[n as usize].core.as_mut().and_then(|c| c.to_store());
+                    let most = if s.rng.random_bool(0.2) { 600 } else { 60 };
+                    on[n as usize] = of.map(|r| (r, s.rng.random_range(0..most)));
+                }
+                Some((r, 0)) => {
+                    let Ok(p) = put(&r) else { continue };
+                    ever.extend(p.index.iter().map(|c| c.1.pack.to_string()));
+                    if let Some(c) = &mut s.nodes[n as usize].core {
+                        c.indexed(r.first, p.last, &p.index);
+                    }
+                }
+                Some((r, w)) => on[n as usize] = Some((r, w - 1)),
+            }
+            if i % 1000 != 999 {
+                continue;
+            }
+            // (by the table that has applied the most)
+            let of = s.nodes.iter().flat_map(|n| &n.core);
+            let t = &of.max_by_key(|c| c.applied).unwrap().table;
+            let packs = tiered_packs(dir.path());
+            for c in t.index.values().flatten() {
+                assert!(
+                    packs.contains(&*c.pack),
+                    "seed {seed}: {} is named and gone",
+                    c.pack
+                );
+            }
+            if i == 7_999 {
+                swept += ever.difference(&packs).count();
+            }
+            for (k, ident) in &s.acked {
+                let Some(&at) = s.at.get(k) else { continue };
+                let floor = t.left.limits.last().map_or(0, |l| l.1.remote_of(&k.0));
+                let live = s
+                    .stamps
+                    .get(k)
+                    .is_some_and(|&ms| ms >= floor.saturating_add(2_000));
+                if at >= t.left.oldest || at > t.left.stored || !live {
+                    continue;
+                }
+                let has =
+                    |c: &&Chunk| *c.writer == *k.1 && c.epoch == 1 && (c.from..c.to).contains(&k.2);
+                let c = t.index.get(&*k.0).and_then(|of| of.iter().find(has));
+                let c =
+                    c.unwrap_or_else(|| panic!("seed {seed}: {k:?} of entry {at} is in no chunk"));
+                let pack = std::fs::read(dir.path().join(&*c.pack)).unwrap();
+                let log = LogId {
+                    stream: k.0.clone(),
+                    writer: k.1.clone(),
+                    epoch: 1,
+                };
+                let b = &pack[c.off as usize..(c.off + c.len) as usize];
+                let chunk = leader0_export::archive::decode_chunk(b, &log, c.from, c.to).unwrap();
+                assert!(
+                    chunk.batches.iter().any(|b| op::ident(b) == *ident),
+                    "seed {seed}: {k:?}"
+                );
+                found += 1;
+            }
+        }
+    }
+    assert!(found > 500 && swept > 50, "{found} {swept}");
+}
+
+/// The tiered streams' packs in a bucket of `file://dir`, by their names under it.
+fn tiered_packs(dir: &Path) -> BTreeSet<String> {
+    let mut all = BTreeSet::new();
+    for line in std::fs::read_dir(dir).unwrap().flatten() {
+        for o in std::fs::read_dir(line.path()).unwrap().flatten() {
+            let name = format!(
+                "{}/{}",
+                line.file_name().to_string_lossy(),
+                o.file_name().to_string_lossy()
+            );
+            if name
+                .rsplit_once('.')
+                .is_some_and(|(_, n)| n.starts_with('t'))
+            {
+                all.insert(name);
+            }
+        }
+    }
+    all
 }
 
 /// Why: a node that led goes on with what it was at, and the next leader stores the same and has it

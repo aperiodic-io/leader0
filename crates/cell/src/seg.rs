@@ -8,7 +8,7 @@ use crate::old::Old;
 use crate::op::{self, GROUP_HEAD, Head, Kind, u32_at, u64_at};
 use crate::read::Damaged;
 use crate::share::Count;
-use crate::table::{Born, Done, Fill, Log, NONE, Own, Rec, Stream, Table};
+use crate::table::{Born, Chunk, Done, Fill, Log, NONE, Own, Rec, Stream, Table};
 use crate::wal::{PLACES, Store};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -641,13 +641,16 @@ impl Touched {
                     mv::touches(&m, &mut name, &mut self.under);
                 }
             }
-            Kind::Commit
-            | Kind::Drop
-            | Kind::Command
-            | Kind::Stored
-            | Kind::Indexed
-            | Kind::Again
-            | Kind::Full => {}
+            // (the streams it indexes: `Table::indexed` indexes none whose row it does not have)
+            Kind::Indexed => {
+                let chunks = body
+                    .get(16..)
+                    .map(serde_json::from_slice::<Vec<(Box<str>, Chunk)>>);
+                let of = chunks.and_then(Result::ok).into_iter().flatten();
+                self.keys.extend(of.map(|(name, _)| key(&name)));
+            }
+            Kind::Commit | Kind::Drop | Kind::Command | Kind::Stored | Kind::Again | Kind::Full => {
+            }
         }
     }
     fn has(&self, k: u128, row: &[u8]) -> Result<bool> {
