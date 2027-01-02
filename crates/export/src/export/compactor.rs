@@ -74,9 +74,7 @@ impl Compactor {
         } else {
             let table = self.x.read_log_table(&prefix).await?;
             if table.next == 0 {
-                tracing::warn!(
-                    "no table at {prefix}: no node made it yet"
-                );
+                tracing::warn!("no table at {prefix}: no node made it yet");
                 return Ok(());
             }
             self.x.cfg.fits(&table)?;
@@ -170,7 +168,12 @@ impl Compactors {
             ..self.cfg.clone()
         })?;
         let table = c.x.read_log_table(&c.st.prefix).await?;
-        Ok((table.next > 0).then_some(c))
+        // (a table is a scope's if its metaData says so: a copy of one under another name, or a
+        // table of another's, is not merged)
+        let own = table.meta.as_ref().is_some_and(|m| {
+            m.configuration.get(super::SCOPE_KEY).map(String::as_str) == Some(name)
+        });
+        Ok((table.next > 0 && own).then_some(c))
     }
 
     /// A pass of each table: the url's own if it is one, and each scope's. The first that fails is
@@ -190,7 +193,11 @@ impl Compactors {
         // (a url that is a table is merged as it was, whatever is under it; one that holds none
         // and no scope says so, as `Compactor::pass` does)
         let own = self.base.st.table.is_some()
-            || (self.base.x.read_log_table(&self.base.st.prefix).await).is_ok_and(|t| t.next > 0);
+            || keep(
+                &mut first,
+                self.base.x.read_log_table(&self.base.st.prefix).await,
+            )
+            .is_some_and(|t| t.next > 0);
         if own || self.scopes.is_empty() {
             keep(&mut first, self.base.pass(now).await);
         }

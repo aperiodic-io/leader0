@@ -119,7 +119,10 @@ loses nothing; two of them, or one beside nodes that compact too, waste work and
 
 - Delta tables of events only: no Iceberg, and not the agents' tables. Where the nodes keep a
   table a scope (`<url>/<scope>`, a tenant's id or `_`), the compactor finds each at every pass
-  and merges it; one that does not read is reported and stops no other's.
+  and merges it; one that does not read is reported and stops no other's. A node stamps a scope's
+  table's metaData (`configuration` `leader0.scope`, the scope's name) when it makes it, and only a
+  directory whose table says its own name is a scope's: a copy of one under another name, and a
+  table made before the stamp, are left alone (a node alone's table, at the url, is merged as it is).
 - It does not know a class's `remote_retention_ms`. It merges only files whose newest events were
   accepted on the same day (UTC), so an expired event may stay up to a day longer than its class
   says. The nodes still remove what expires.
