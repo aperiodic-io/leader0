@@ -299,7 +299,7 @@ pub struct NodeConfig {
     pub commit_delay_us: u64,
     #[serde(default = "commit_siblings")]
     pub commit_siblings: usize,
-    /// Frames of replicates (`Kind::ReplicateMany`) a node sends a peer before it waits for an
+    /// Frames of replicates (`Kind::ReplicateTimed`) a node sends a peer before it waits for an
     /// answer: what waits for the peer meanwhile goes in the next. A peer answers a frame after
     /// its group commit, so 1 holds every replicate that arrives meanwhile for a commit (    /// write caching 12% slower). Default 4.
     #[serde(default = "replicate_frames_in_flight")]

@@ -28,7 +28,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// compares that run with nothing (bench/perf-gate/README.md).
 const BENCHES: &[(&str, usize, u32)] = &[
     ("batch_encode", 200, 1),
-    ("batch_parse", 200, 1),
+    ("batch_parse", 200, 2),
     ("trace_encode", 256, 1),
     ("trace_decode", 256, 1),
     ("record_encode", 100, 1),
