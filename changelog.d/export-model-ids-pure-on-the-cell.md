@@ -1,0 +1,1 @@
+- test(export): the export ids' pure model and property tests now run from the cell's tests

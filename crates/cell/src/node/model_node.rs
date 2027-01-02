@@ -10,6 +10,8 @@ mod model_iceberg;
 #[cfg(test)]
 mod model_iceberg_review;
 #[cfg(test)]
+mod model_ids;
+#[cfg(test)]
 mod model_power;
 #[cfg(test)]
 mod props_bounds;
