@@ -1488,6 +1488,33 @@ async fn a_conditional_put_done_and_answered_busy_is_read_back() {
     assert_eq!(server.requests(), 1, "nothing read back");
 }
 
+/// Why: a create-only PUT stored, answered busy, and then refused as taken is read back; where
+/// that read fails, nothing says whose object it is, and the answer is that the outcome is not
+/// known, never "already there" (the node would take its own acknowledged write for another's).
+#[tokio::test]
+async fn a_read_back_that_fails_says_the_outcome_is_not_known() {
+    let server = Server::start().await;
+    let store = server.store();
+    server.fail([
+        Fault::Failed(503, "SlowDown"),
+        Fault::Refuse(412, "PreconditionFailed"),
+        Fault::Refuse(403, "AccessDenied"),
+    ]);
+    let done = put(&store, "a", b"mine", PutMode::Create).await;
+    let e = done.expect_err("the read back failed");
+    assert!(!matches!(e, Error::AlreadyExists { .. }), "{e:?}");
+    assert!(e.to_string().contains("not known"), "{e}");
+    assert_eq!(held(&store, "a").await.as_deref(), Some(&b"mine"[..]));
+    // nor where it reads as gone: whose it was is not known
+    server.fail([
+        Fault::Failed(503, "SlowDown"),
+        Fault::Refuse(412, "PreconditionFailed"),
+        Fault::Refuse(404, "NoSuchKey"),
+    ]);
+    let e = put(&store, "b", b"mine", PutMode::Create).await.unwrap_err();
+    assert!(e.to_string().contains("not known"), "{e}");
+}
+
 /// Why: the last page of a list may name an empty next token; a list is not refused for it.
 /// One that says it was cut and names none is.
 #[tokio::test]
