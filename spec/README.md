@@ -510,42 +510,49 @@ it, and then has it, is `who_makes_room_in_a_full_share_has_it_in_a_quiet_cell`,
 
 ## Tiered streams on a cell: `CellTier` (`crates/models/src/cell_tier.rs`)
 
-Step T of docs/SIMPLIFICATION.md, modelled before it is built: a tiered stream's batches stay in the
+Step T of docs/SIMPLIFICATION.md, modelled before it was built: a tiered stream's batches stay in the
 cell's archive past the disk's age limit, until `remote_retention_ms`, and a read below the disk's
 floor is a ranged GET of the pack the table's index names. The old `Tiered` model's promises, on a
-replicated log: a floor, a pass's `Stored` op and a compaction's op are decided by the leader and
-applied later, after other ops, or dropped by a leader change; a pass reads the table, puts its packs
-and state, and proposes its op in three steps, and its put may die (the next pass puts it again) or
-land after an election; a node that no longer leads finishes in the bucket what it began, beside the new leader's own pass
-and compaction; a follower is behind by any amount, and may be replaced empty and given
-the leader's snapshot; node 1's config says the tiered stream is not.
+replicated log: a floor and a pass's `Stored` op are decided by the leader and applied later, after
+other ops, or dropped by a leader change; a pass reads the table, puts its packs and state, and
+proposes its op in three steps, and its put may die (the next pass puts it again) or land after an
+election; a node that no longer leads finishes in the bucket what it began (its put, a sweep by the
+table it had), beside the new leader's own; a follower is behind by any amount, and may be replaced
+empty and given the leader's snapshot; node 1's config says the tiered stream is not.
+
+The design it checks: a tiered stream's batches are in packs of their own, one for each run, and a
+pack is never written again. The index names, of each batch, the pack that first stored it (an op
+indexes only what is past what is stored); it lets go of a chunk once none of it is live (at the floor's
+or the delete's op); a sweep deletes a tiered pack that the table's index names nowhere, of a run the
+table says is stored. So the archive's retention of a tiered stream is a pack at a time, whole.
 
 | Model | Invariant | Rules (each off fails it) | Bound |
 |---|---|---|---|
-| `CellTier` | `Kept`, `Readable`, `NoResurrect`, `FromStart`, `Restores`, `OthersWhole`, `AckFree` | `stored_first` (`Kept`), `in_table` (`Readable`), `catch_up` (`Readable`), `retry_while` (`Readable`, 3 passes), `reap_after_apply` (`Kept`), `restate` (`Restores`), `state_as_read` (`Restores`), `cut_as_stored` (`Restores`), `cut_by_table` (`Kept`), `floors_gate` (`NoResurrect`), `start_at_remote` (`FromStart`), `split` (`OthersWhole`), `paced_pass` (`AckFree`) | two nodes, a tiered stream of 3 batches and a delete, 2 passes, 2 compactions, a leader change, a replacement, a cold read (2.3M states, 10 s); with a second stream of a batch and no delete (8.0M, 35 s); nightly: 3 passes (44.0M, 173 s) |
+| `CellTier` | `Kept`, `Readable`, `NoResurrect`, `FromStart`, `Restores`, `OthersWhole`, `AckFree` | `stored_first` (`Kept`), `in_table` (`Restores`: a node given a snapshot sweeps the packs it does not know of), `sweep_stored` (`Restores`), `cut_by_table` (`Kept`), `floors_gate` (`NoResurrect`), `start_at_remote` (`FromStart`), `split` (`OthersWhole`), `paced_pass` (`AckFree`) | two nodes, a tiered stream of 3 batches and a delete, 2 passes, a leader change, a replacement, a cold read, sweeps by either node (0.9M states, 3 s); with a second stream of a batch and no delete (3.3M, 9 s); nightly: 3 passes (8.7M, 31 s) |
 
 What the model says the plan's design has more of than it needs: a delete need not ask the store,
 nor be refused while it does not answer (the old engine's node replaced empty knew nothing of a log
 the store held; a cell's table has every batch's place, and a delete is an op of its log: reads refuse
-the deleted batches from its place on, whatever the packs still hold, compaction drops them once a
-stored state names the delete, and a restore before that is of the table before it); nor need
-the index be in a run's state (a restore reads every run's packs, as `CellBucket`'s does, and a
-restored cell archives what it was given again). What it says the code needs besides: a pass due for a
-floor's op alone (compaction cuts at what a stored state says, `cut_as_stored`); a read's look again
-after it has applied the log as far as the leader has it (`catch_up`); an old pack deleted only once
-the op naming its rewrite is applied, and its run's state put again first (`reap_after_apply`,
-`restate`), over the state the compaction read or not at all (`state_as_read`: one that led may put it
-after the new leader's compaction of the same run, and name again a pack that one reaped). The floors
-are the leader's config's, by an op, as the cell's retention is today. Whether the stream is tiered is
-not any config's: it is a fact of the stream (`Stream::tier`, below), so a leader whose config leaves
-the tier out ends no stream's history; its `remote_retention_ms` still sets how long the archive keeps
-it, which node 1 of the model, raising the remote floor with the disk's, stands for. A late put of a run of a node that no longer leads holds as it is (its state's marks are an older table's, and
-its op is never proposed), and no run's op rolls the index back (ops apply in the order decided, and
-take the most of each). Not verified: a torn put (`CellBucket`'s); an emptied run's state dropped (none
-is: a restore would see a gap); the store down; the disk's room while a restore's copy is stored
-again; a read racing a delete; more than one tiered stream; the sweep of what no index names (a late
-run's packs, a rewrite whose op was dropped): without one in the code, deleted batches in them stay in
-the bucket.
+the deleted batches from its place on, whatever the packs still hold, and the sweep takes the packs
+once the index lets go of them); nor need the index be in a run's state (a restore reads every tiered
+pack the bucket lists, and every run's packs, as `CellBucket`'s does); nor a compaction. The first
+version of this model had one, a rewrite of a pack with what is above the cut, and with it the rules a
+rewrite needs: a read that catches up and looks again when its pack is gone, a reap of the old pack
+only once the op naming the rewrite is applied, the run's state put again first, over only the state
+the compaction read (a conditional put), and a cut at what a stored state says. With a pack of a
+tiered stream's own for each run there is nothing to rewrite: its packs are as old as their runs and
+go whole, one with a live batch left stays, and a read is served only the live ones (`floors_gate`).
+No pack a table names is gone while its batch is live, so a read that finds its pack gone was of a dead
+batch, and is refused. The floors are the leader's config's, by an op, as the cell's retention is
+today. Whether the stream is tiered is not any config's: it is a fact of the stream (`Stream::tier`,
+below), so a leader whose config leaves the tier out ends no stream's history; its
+`remote_retention_ms` still sets how long the archive keeps it, which node 1 of the model, raising the
+remote floor with the disk's, stands for. A late put of a run of a node that no longer leads holds as
+it is (its op is never proposed, and the sweep takes its packs once what they hold is stored), and no
+run's op rolls the index back (ops apply in the order decided, and index only what is past what is
+stored). Not verified: a torn put (`CellBucket`'s); the store down; the disk's room while a restore's
+copy is stored again; a read racing a delete; more than one tiered stream; the packs of another line
+of the cell (made again from one disk), which the sweep leaves in the bucket.
 
 ## Tiered streams on a cell: whether a stream is tiered (`Stream::tier`)
 
