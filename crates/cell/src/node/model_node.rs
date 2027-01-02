@@ -10234,3 +10234,57 @@ fn a_tiered_class_needs_a_store_and_only_it_has_a_store_s_age() {
         "{e}"
     );
 }
+
+/// Why: once the disk's age took a tiered stream, a cursor from its start reads it all from the archive,
+/// byte for byte and in order, through the node's own read path and its ranged GETs (`CellTier`'s
+/// `cold_read`). The archive's packs are the only copy then.
+#[test]
+fn a_tiered_stream_the_disk_let_go_of_reads_whole_from_the_archive() {
+    let store = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", store.path().display());
+    let os: leader0_export::config::ObjectStoreConfig =
+        serde_json::from_value(serde_json::json!({ "url": url })).unwrap();
+    let put = crate::bucket::archive(&os).unwrap();
+    let tiered: StreamConfig = serde_json::from_str(r#"{"tier": true}"#).unwrap();
+    let cell = Cell::archived(
+        1,
+        |c| {
+            c.object_store = Some(os.clone());
+            (c.retention_ms, c.segment_size) = (Some(500), 64 << 10);
+            c.streams = [("t/*".to_string(), tiered.clone())].into();
+        },
+        Some((300, put)),
+    );
+    let l = log("t/s", "w", 1);
+    let all: Vec<Bytes> = (0..40).map(|i| big(&l, i, 4000)).collect();
+    let mut to = cell.to(0);
+    for b in &all {
+        assert_eq!(to.store(1, b), AckStatus::Ok);
+    }
+    let fetch = Control::FetchLog {
+        log: l.clone(),
+        from_seq: 0,
+        max_bytes: 1 << 20,
+        times: false,
+        end: None,
+    };
+    until("the disk holds none of it", || to.read(&fetch).is_empty());
+    let mut got = vec![];
+    loop {
+        let next = got.last().map_or(0, |b: &Bytes| {
+            Batch::parse(b.clone()).unwrap().id.first_seq + 1
+        });
+        let c = Control::ReadCursor {
+            stream: "t/s".into(),
+            cursor: vec![("w".into(), 1, next)],
+            max_bytes: 64 << 10,
+            times: false,
+        };
+        let more = to.read(&c);
+        if more.is_empty() {
+            break;
+        }
+        got.extend(more);
+    }
+    assert_eq!(got, all);
+}

@@ -1473,11 +1473,9 @@ impl Table {
     /// Lets go of the chunks whose newest batch is past the archive's floor, as the last drop says it
     /// (`CellTier`'s: a pack no chunk names goes by a sweep).
     fn unindex(&mut self) {
-        let Some((_, l)) = self.left.limits.last() else {
-            return;
-        };
+        let l = self.left.limits.last().map(|l| &l.1);
         self.index.retain(|name, of| {
-            let floor = l.remote_of(name);
+            let floor = l.map_or(0, |l| l.remote_of(name));
             of.retain(|c| c.ms >= floor);
             !of.is_empty()
         });

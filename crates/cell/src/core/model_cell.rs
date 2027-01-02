@@ -3507,13 +3507,50 @@ fn a_tiered_stream_s_batches_off_the_disks_are_where_its_index_says() {
         // (a pack that is gone is none, not an error: a cold read skips it)
         let gone = ever.difference(&tiered_packs(dir.path())).next().cloned();
         assert!(gone.is_none_or(|p| get(&p, 0, 1).unwrap().is_none()));
+        // (and a GET that fails otherwise is an error, not none: the read says so)
+        let there = tiered_packs(dir.path()).into_iter().next().unwrap();
+        assert!(get(&there, 1 << 40, 1).is_err());
         assert!(stranger.is_some_and(|at| at.exists()), "seed {seed}");
     }
     assert!(
         found > 500 && swept > 50 && restored > 50,
         "{found} {swept} {restored}"
     );
-    assert!(stored_past_it > 5, "{stored_past_it} passes stored past a listing that fails");
+    assert!(
+        stored_past_it > 5,
+        "{stored_past_it} passes stored past a listing that fails"
+    );
+}
+
+/// Why: an op past the log's most is refused by every node, and the pass would be stored by none. One
+/// whose index is past it is not proposed, and what it put is swept as a pass that never was; one of
+/// fewer chunks is.
+#[test]
+fn a_run_whose_index_is_past_an_op_is_not_proposed() {
+    let mut s = Sim::new(0);
+    while !(s.whole() && (0..N).any(|n| s.core(n).leads())) {
+        s.step(false);
+    }
+    let lead = (0..N).find(|&n| s.core(n).leads()).unwrap();
+    let c = s.core(lead);
+    let chunk = |n: u64| {
+        let c = Chunk {
+            writer: "w".into(),
+            epoch: 1,
+            from: n,
+            to: n + 1,
+            ms: 0,
+            pack: "p".into(),
+            off: 0,
+            len: 1,
+        };
+        (Box::<str>::from("s"), c)
+    };
+    let many: Vec<_> = (0..(c.most() / 50) as u64).map(chunk).collect();
+    c.indexed(1, 1, &many);
+    assert!(c.storing.is_none());
+    c.indexed(1, 1, &many[..1]);
+    assert!(c.storing.is_some());
 }
 
 /// The tiered streams' packs in a bucket of `file://dir`, by their names under it.

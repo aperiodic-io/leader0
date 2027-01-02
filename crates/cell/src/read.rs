@@ -384,15 +384,15 @@ impl Cold {
         let s = t.get(stream).filter(|s| s.tier)?;
         let floor = t.left.limits.last().map_or(0, |l| l.1.remote_of(stream));
         let mut first: BTreeMap<(&str, u64), (&crate::table::Chunk, u64)> = BTreeMap::new();
-        for c in t.index.get(stream)?.iter() {
+        // (the lowest of each log's last: its chunks from the highest down)
+        let mut of: Vec<_> = t.index.get(stream)?.iter().collect();
+        of.sort_by_key(|c| std::cmp::Reverse(c.from));
+        for c in of {
             let from = at(&c.writer, c.epoch).unwrap_or(0);
             if c.to <= from || c.ms < floor || c.epoch < s.floor {
                 continue;
             }
-            let was = first.entry((&c.writer, c.epoch)).or_insert((c, from));
-            if c.from < was.0.from {
-                *was = (c, from);
-            }
+            first.insert((&c.writer, c.epoch), (c, from));
         }
         let chunks: Vec<_> = first.into_values().map(|(c, f)| (c.clone(), f)).collect();
         (!chunks.is_empty()).then(|| Cold {
@@ -740,6 +740,7 @@ mod model {
             low in [prop::option::of(0..14u64), prop::option::of(0..14u64)],
             floor in 0..150u64,
             gone in prop::collection::vec(0..8usize, 0..2),
+            most in prop::option::of(1..600usize),
         ) {
             let (mut t, packs, all) = cold_of(&cuts, &gone);
             t.left.limits.push((1, crate::table::Limits {
@@ -759,7 +760,7 @@ mod model {
                 }
                 return Ok(());
             };
-            let served = cold.read(&got, usize::MAX).unwrap();
+            let served = cold.read(&got, most.unwrap_or(usize::MAX)).unwrap();
             // the reference: of each writer in turn, its first chunk past the cursor and the floor, and
             // of that the batches from the cursor to the disk's, not before the floor
             let mut want = None;
@@ -778,7 +779,11 @@ mod model {
                     .map(|b| (b.2.clone(), b.1))
                     .collect();
                 if !of.is_empty() {
-                    want = Some(of);
+                    // (the first batch, and those after it while the answer is no more than `most`)
+                    let (mut bytes, most) = (0, most.unwrap_or(usize::MAX));
+                    let n = (of.iter().position(|b| { bytes += b.0.len(); bytes > most }))
+                        .map_or(of.len(), |n| n.max(1));
+                    want = Some(of[..n].to_vec());
                     break;
                 }
             }
