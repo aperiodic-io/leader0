@@ -785,7 +785,13 @@ async fn a_fork_is_held_to_the_door_s_room_and_time() {
         "{r}"
     );
     drop(all);
-    let (_, at) = door_to(node_at, |h| h.fork_timeout = Duration::from_micros(1)).await;
+    // (a node that takes the connection and never answers: no timeout is short enough to
+    // beat one that does)
+    let deaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_, at) = door_to(deaf.local_addr().unwrap(), |h| {
+        h.fork_timeout = Duration::from_millis(100);
+    })
+    .await;
     let (status, r) = ask(at, "POST", "/v1/streams/acme/a/fork", "acme", body).await;
     assert_eq!(
         (status, r["code"].as_str()),
