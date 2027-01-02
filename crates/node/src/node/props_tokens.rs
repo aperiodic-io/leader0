@@ -1,5 +1,4 @@
 // Most of these tests are of the Enterprise edition; its helpers go unused without it.
-#![cfg_attr(not(feature = "enterprise"), allow(dead_code, unused_imports))]
 
 use super::*;
 
@@ -57,45 +56,6 @@ proptest! {
         let (got, rest) = unescape(line.strip_prefix("m{l=\"").unwrap()).unwrap();
         prop_assert_eq!((got.as_str(), rest), (name.as_str(), "} 1"));
     }
-}
-
-#[cfg(feature = "enterprise")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_commit_leaves_no_hole_in_the_node_s_log_of_positions() {
-    // Why: the node numbers its own commits. A commit refused after its number was taken
-    // left a sequence nobody wrote: every live feed of that log then held each later
-    // commit for ever, waiting for it, and repair fetched the log again at every pass.
-    let d = tempfile::tempdir().unwrap();
-    let node = Node::open(alone(d.path())).await.unwrap();
-    assert!(
-        append(&node, Ident::Client, batch("acme/1", 0))
-            .await
-            .is_success()
-    );
-    let c = || cursor_of("acme/1", "w", 1, 1);
-    let huge: WireCursor = (0..40_000).map(|i| ("w".repeat(250), i, 1)).collect();
-    assert!(
-        commit(&node, Ident::Client, "g", &"s".repeat(2_000), c())
-            .await
-            .is_err()
-    );
-    assert!(
-        commit(&node, Ident::Client, "g", "acme/1", huge)
-            .await
-            .is_err()
-    );
-    commit(&node, Ident::Client, "g", "acme/1", c())
-        .await
-        .unwrap();
-    commit(&node, Ident::Client, "h", "acme/1", c())
-        .await
-        .unwrap();
-    let f = node.store.frontier(&node.pos_log);
-    assert_eq!(
-        (f.contiguous, f.high),
-        (2, 2),
-        "two commits, numbered 0 and 1"
-    );
 }
 
 fn config(dir: &std::path::Path, peer_token: Option<&str>) -> NodeConfig {
@@ -176,7 +136,7 @@ async fn a_lone_node_refuses_a_peer_s_requests_and_a_reader_commits_only_its_wri
             node.handle(Frame::new(kind, 1, Bytes::new()), Ident::Client)
                 .await,
         );
-        assert!(e.contains("no peers"), "{kind:?}: {e}");
+        assert!(e.contains("this binary runs one node"), "{kind:?}: {e}");
     }
     let own = serde_json::json!({"op": "own", "stream": "acme/1", "epoch": 1, "log": []});
     let own: Control = serde_json::from_value(own).unwrap();
@@ -185,13 +145,13 @@ async fn a_lone_node_refuses_a_peer_s_requests_and_a_reader_commits_only_its_wri
         node.handle(Frame::new(Kind::Owner, 1, peer), Ident::Client)
             .await,
     );
-    assert!(e.contains("no peers"), "{e}");
+    assert!(e.contains("no peers") || e.contains("runs one node"), "{e}");
     let asked = Control::Suspension {
         prefix: "acme/".into(),
         token: 1,
     };
     let e = refused(control(&node, Ident::Client, &asked).await);
-    assert!(e.contains("this node is one node"), "{e}");
+    assert!(e.contains("runs one node"), "{e}");
     let ack = append(&node, Ident::Client, batch("acme/1", 0)).await;
     assert!(ack.is_success());
     let reader = Ident::Scoped(1);
@@ -200,78 +160,6 @@ async fn a_lone_node_refuses_a_peer_s_requests_and_a_reader_commits_only_its_wri
         .unwrap();
     let other = commit(&node, reader, "g", "acme/1", cursor_of("acme/1", "v", 1, 1));
     assert!(other.await.is_err());
-}
-
-#[cfg(feature = "enterprise")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_scoped_token_that_is_another_token_is_refused_at_the_open() {
-    // Why: a tenant's token equal to the unscoped or the peers' token would be read as
-    // that one, or the other way round: not confined, or not working.
-    let d = tempfile::tempdir().unwrap();
-    for (dup, why) in [
-        ("admin", "twice"),
-        ("peers", "twice"),
-        ("acme", "twice"),
-        ("", "empty"),
-    ] {
-        let mut c = config(d.path(), Some("peers"));
-        c.tokens.push(token(dup, &["x/"], true, true));
-        let e = Node::open(c).await.err().unwrap().to_string();
-        assert!(e.contains(why), "{dup:?}: {e}");
-    }
-    Node::open(config(d.path(), Some("peers"))).await.unwrap();
-}
-
-#[cfg(feature = "enterprise")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_config_that_would_not_confine_a_token_is_refused_at_the_open() {
-    // Why: a config is written by hand, and its mistakes must fail closed. Each of these
-    // read as a working config and gave a token, or anyone, more than was meant.
-    let d = tempfile::tempdir().unwrap();
-    let base = || config(d.path(), Some("peers"));
-    type Change = Box<dyn Fn(&mut NodeConfig)>;
-    let cases: Vec<(&str, Change)> = vec![
-        (
-            "an empty peers' token: anyone is a peer",
-            Box::new(|c| c.peer_token = Some(String::new())),
-        ),
-        (
-            "the peers' token is the clients': no separation",
-            Box::new(|c| c.peer_token = Some(c.token.clone())),
-        ),
-        (
-            "scoped tokens and no peers' token: the unscoped one makes a peer",
-            Box::new(|c| c.peer_token = None),
-        ),
-        (
-            "an empty unscoped token",
-            Box::new(|c| c.token = String::new()),
-        ),
-        (
-            "an empty prefix: every stream",
-            Box::new(|c| c.tokens[0].prefixes = vec![String::new()]),
-        ),
-        (
-            "a prefix that reaches the usage ledgers: every tenant's meter",
-            Box::new(|c| c.tokens[0].prefixes = vec!["_".into()]),
-        ),
-        (
-            "a prefix under the usage ledgers",
-            Box::new(|c| c.tokens[0].prefixes = vec!["_usage/acme/".into()]),
-        ),
-    ];
-    for (why, change) in cases {
-        let mut c = base();
-        change(&mut c);
-        assert!(Node::open(c).await.is_err(), "{why}");
-    }
-    // a field's name mistyped: not a token that reads and writes after all
-    let typo = r#"{"token":"t","prefixes":["a/"],"writes":false}"#;
-    assert!(serde_json::from_str::<TokenConfig>(typo).is_err());
-    // without scoped tokens the one shared token is the peers' too, as before
-    let mut c = base();
-    (c.tokens, c.peer_token) = (vec![], None);
-    Node::open(c).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

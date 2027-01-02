@@ -143,9 +143,6 @@ jobs:
         env: { MODE: "${{ steps.scope.outputs.mode }}" }
         run: |
           cargo llvm-cov report --lcov --output-path lcov-${{ matrix.shard }}/all || { [ "$MODE" = some ] && : > lcov-${{ matrix.shard }}/all; }
-      # (the tests of a node built without `enterprise`, which is on by default)
-      - if: ${{ steps.scope.outputs.mode != 'none' && steps.scope.outputs.node == 'true' && !cancelled() && matrix.shard == 1 }}
-        run: cargo nextest run --locked -p leader0-node --no-default-features -E 'test(/a_community_node_refuses/)'
       # (what the gates read, whether each line ran: 2.3 MB, 0.4 compressed, of 25)
       - if: ${{ steps.scope.outputs.mode != 'none' }}
         run: sed -i -nE '/^(SF:|end_of_record)/p; s/^(DA:[0-9]+,)0$/\10/p; s/^(DA:[0-9]+,)[1-9][0-9]*$/\11/p' lcov-${{ matrix.shard }}/*
@@ -457,7 +454,7 @@ jobs:
   # The acceptance scenarios, a suite a job:
   # - node: crates/acceptance/features against the one-node binary (`@node`,
   #   `@community`), built with its test hooks: the scenarios' faults, `LEADER0_PANIC_AT`; a
-  #   release builds it without. `enterprise` and `export` as the release's build has them;
+  #   release builds it without. `export` as the release's build has them;
   # - cluster: the same features against the cluster's binary (`@cluster`, `@core`);
   # - agents: crates/acceptance-agents/features against theirs, `leader0-node-single-agents`, and
   #   the `@cluster` ones against `leader0-node`; then the Kafka listener's own tests against

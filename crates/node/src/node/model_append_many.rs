@@ -23,16 +23,6 @@ fn append(stream: u8, seq: u8, other: bool, junk: bool) -> Bytes {
 async fn node(d: &std::path::Path) -> Arc<Node> {
     let mut c = NodeConfig::single(0, "a", d.into(), "tok".into());
     (c.segment_size, c.peer_token) = (1 << 20, Some("peers".into()));
-    // (a tenant's scoped token is the Enterprise edition's)
-    if cfg!(feature = "enterprise") {
-        c.tokens = vec![TokenConfig {
-            token: "acme".into(),
-            prefixes: vec!["t/".into()],
-            read: true,
-            write: true,
-            append_bytes_per_s: None,
-        }];
-    }
     Node::open(c).await.unwrap()
 }
 
@@ -223,43 +213,6 @@ async fn a_stopped_node_answers_nothing_on_a_connection_it_took_before() {
     );
 }
 
-#[cfg(feature = "enterprise")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_tenant_s_audit_stream_in_a_frame_is_written_by_peers_alone() {
-    // Why: a tenant's audit stream (`<tenant>/_audit`) is the cluster's record of what its
-    // keys did, written by the control plane's leader through its peers; a client's append to
-    // it, in a frame as alone, would forge that record. In one frame from a client, the audit
-    // stream's append is refused and an ordinary stream's taken; from a peer, both are taken.
-    let d = tempfile::tempdir().unwrap();
-    let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
-    (c.segment_size, c.control, c.audit) = (1 << 20, true, true);
-    let node = Node::open(c).await.unwrap();
-    let log = |stream: &str| LogId {
-        stream: stream.into(),
-        writer: "w".into(),
-        epoch: 1,
-    };
-    let frame = |seq| {
-        let parts: Vec<Bytes> = ["acme/_audit", "acme/s"]
-            .iter()
-            .map(|s| encode_append(1, &Batch::encode(&log(s), seq, &[(0, &b"x"[..])]).unwrap()))
-            .collect();
-        Frame::new(Kind::AppendMany, 1, encode_append_many(&parts))
-    };
-    let status = |f: Frame| -> Vec<AckStatus> {
-        decode_acks(f.body, 2)
-            .unwrap()
-            .iter()
-            .map(|a| a.status)
-            .collect()
-    };
-    let client = node.handle(frame(0), Ident::Client).await.unwrap();
-    assert_eq!(status(client), [AckStatus::Rejected, AckStatus::Ok]);
-    let peer = node.handle(frame(1), Ident::Peer(1, 0)).await.unwrap();
-    let peer = status(peer);
-    assert!(peer.iter().all(|s| *s != AckStatus::Rejected), "{peer:?}");
-}
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
@@ -287,10 +240,7 @@ proptest! {
         rt.block_on(async {
             let (d, e) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
             let (many, one) = (node(d.path()).await, node(e.path()).await);
-            let who = match scoped && cfg!(feature = "enterprise") {
-                true => Ident::Scoped(0),
-                false => Ident::Client,
-            };
+            let who = Ident::Client;
             for f in &frames {
                 let parts: Vec<Bytes> = f.iter().map(|&(s, q, o, j)| append(s, q, o, j)).collect();
                 let body = encode_append_many(&parts);

@@ -257,7 +257,7 @@ def sdks(files):
 
 def ci_scope(files):
     """The lines for ci.yml's $GITHUB_OUTPUT: `mode` (all, some or none), the `cargo` arguments
-    that select the packages, `packages`, whether `node` (the one without `enterprise`) is among
+    that select the packages, `packages`, whether `leader0-node` is among
     them, and whether `fuzz` runs and which `clients` jobs do."""
     names = reach(files)
     mode = "all" if names is None else "some" if names else "none"

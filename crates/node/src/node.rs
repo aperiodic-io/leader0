@@ -1337,12 +1337,6 @@ mod model_append_many;
 #[cfg(all(test, shuttle))]
 mod model_shuttle;
 
-/// Why: a tenant's audit stream is the cluster's to write (the Audit model): a peer's write of it
-/// (a replicate) is let through, whatever incarnation its hello said, and no client's is.
-/// (The audit stream needs the control plane, which needs the Enterprise edition.)
-#[cfg(all(test, feature = "enterprise"))]
-mod props_ident;
-
 /// Why: under write caching (`flush_delay_ms > 0`) an append that takes the unsynced bytes past
 /// `2 * flush_bytes` fsyncs at once, under the log's lock, every append behind it (an earlier change):
 /// a copy group as large as `COPY_CHUNK` did so every time. A copy group stays within what the

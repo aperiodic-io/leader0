@@ -91,7 +91,7 @@ fn a_start_logs_each_phase_of_its_recovery_and_how_many_steps_it_took() {
         rt.block_on(Node::open_with(
             c.clone(),
             rec.clone(),
-            cfg!(feature = "enterprise"),
+            false,
         ))
     });
     let node = node.unwrap();
@@ -151,7 +151,7 @@ fn a_start_logs_each_phase_of_its_recovery_and_how_many_steps_it_took() {
         rt.block_on(Node::open_with(
             short,
             rec.clone(),
-            cfg!(feature = "enterprise"),
+            false,
         ))
     });
     assert_eq!(node.unwrap().store.totals().0, 80);

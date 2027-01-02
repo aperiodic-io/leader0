@@ -1,6 +1,4 @@
-# No job runs these: they are of a node built without the `enterprise` feature, so run them with
-# LEADER0_NODE_BIN naming such a `leader0-node-single` (scripts/acceptance.py leaves `@community_build` out).
-@community @community_build
+@community
 Feature: The one-node Community binary refuses what it has not, and backs up and restores
   A Community node (`cargo build -p leader0-node --bin leader0-node-single`) runs alone: a
   config that asks for more copies, peers, the control plane, write caching or what an object
