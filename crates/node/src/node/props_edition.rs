@@ -1900,12 +1900,7 @@ fn a_community_node_answers_a_request_that_needs_the_enterprise_edition_by_sayin
             "{c:?}"
         );
     }
-    for k in [
-        Kind::Replicate,
-        Kind::ReplicateMany,
-        Kind::ReplicateTimed,
-        Kind::Raft,
-    ] {
+    for k in [Kind::Replicate, Kind::ReplicateTimed, Kind::Raft] {
         let e = edition_serves(k, None, false).unwrap_err();
         assert!(
             e.to_string()
@@ -2069,7 +2064,6 @@ fn every_control_command_and_frame_kind_names_the_edition_it_needs() {
         (Kind::Push, Community),
         (Kind::Raft, Cluster("a message of the control plane")),
         (Kind::SubscribeMany, Community),
-        (Kind::ReplicateMany, Cluster("a peer's replicate")),
         (Kind::ReplicateTimed, Cluster("a peer's replicate")),
         (Kind::TimedBatches, Community),
     ];
@@ -2549,4 +2543,27 @@ async fn a_node_on_its_own_refuses_a_plain_writer_of_an_owned_class_in_its_confi
         AckStatus::Rejected
     );
     assert_eq!(node.append(1, plain("p/x")).await.status, AckStatus::Ok);
+}
+
+#[test]
+fn a_replicate_to_a_node_on_its_own_is_refused_and_counted_as_one() {
+    // Why: an operator reads a peer sent to the wrong node in `leader0_requests_total`: its
+    // refused replicates count under `replicate`, not among the control requests that failed.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(community(d.path())).await.unwrap();
+        for kind in [Kind::Replicate, Kind::ReplicateTimed] {
+            let e = node
+                .handle(Frame::new(kind, 1, Bytes::new()), Ident::Client)
+                .await;
+            assert!(e.is_err(), "{kind:?}");
+        }
+        let k = KINDS.iter().position(|k| *k == "replicate").unwrap();
+        assert_eq!(node.requests[k][1].load(Ordering::Relaxed), 2);
+    });
 }

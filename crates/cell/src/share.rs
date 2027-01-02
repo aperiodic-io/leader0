@@ -226,6 +226,7 @@ fn stream(kind: Kind, body: &[u8]) -> Option<Cow<'_, str>> {
                 at: 0,
                 len,
                 whole: false,
+                tier: false,
             };
             return stream(Kind::Delete, &body[op::recorded(body, &o)?.1.at..])
                 .map(|s| s.into_owned().into());

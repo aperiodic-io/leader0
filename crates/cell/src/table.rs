@@ -160,6 +160,10 @@ pub struct Stream {
     /// append that opens the stream (`Op::whole`, which the node that took it says by its class), on every
     /// node alike, and a snapshot and the stream's deletion are all that end it: no node's config does.
     pub whole: bool,
+    /// Tiered: the archive keeps its batches past the disk's age limit (docs/SIMPLIFICATION.md, T;
+    /// `CellTier` in crates/models). Set as `whole` is, by the append that opens the stream (`Op::tier`),
+    /// and ended only by the stream's deletion: no node's config does, the leader's neither.
+    pub tier: bool,
 }
 
 impl Stream {
@@ -747,6 +751,7 @@ impl Table {
                 bytes: 0,
                 from: (0, 0),
                 whole: false,
+                tier: false,
             })
         })
     }
@@ -1062,10 +1067,20 @@ impl Table {
                     Kind::Append => {
                         // (what the cell writes itself is owed: it would be written again for ever)
                         let most = if cell { LOGS_MAX } else { self.most_logs() };
+                        // (none of whose logs went with retention, `Stream::crowded`: such a one holds its
+                        // history still)
+                        let empty = (self.get(h.stream))
+                            .is_none_or(|s| s.logs.is_empty() && s.own.is_none() && !s.forgot);
                         let done = self.plain(h, rec, no, most, show);
-                        if opens && matches!(done, Done::Stored(_) | Done::Waits) {
+                        let taken = matches!(done, Done::Stored(_) | Done::Waits);
+                        if taken && (opens || empty) {
                             let at = self.row(h.stream);
-                            self.streams[at as usize].whole = true;
+                            let s = &mut self.streams[at as usize];
+                            s.whole |= opens;
+                            // (the append that opens it says whether it is tiered: `Stream::tier`)
+                            if empty {
+                                s.tier = op.tier;
+                            }
                         }
                         match done {
                             Done::Stored(_) | Done::Waits | Done::Duplicate if cell => {
@@ -1349,6 +1364,20 @@ impl Table {
         }
     }
 
+    /// Whether a client's delete of `name` at epoch `by` takes something here: it is not refused
+    /// (`Table::apply`'s rules) and the stream holds a log or an owner, as `delete` goes by.
+    pub fn takes_delete(&self, name: &str, by: u64) -> bool {
+        if !self.marks.writes(name) || self.edition.refuses(name, Kind::Delete, false).is_some() {
+            return false;
+        }
+        let Some(s) = self.get(name) else {
+            return false;
+        };
+        let own = s.own.as_ref().map(|o| o.epoch);
+        let newest = s.logs.iter().map(|l| l.epoch).chain(own).max();
+        !own.is_some_and(|e| by < e) && newest.is_some()
+    }
+
     fn delete(&mut self, name: &str, by: u64) -> Done {
         let Some(at) = self.find(name) else {
             return Done::Deleted(0);
@@ -1378,8 +1407,8 @@ impl Table {
         }
         (s.logs, s.own, s.tail) = (Logs::default(), None, (0, 0));
         (s.forgot, s.looked) = (false, 0);
-        // (what is written to it next opens it again, whole or not)
-        s.whole = false;
+        // (what is written to it next opens it again, whole or not, tiered or not)
+        (s.whole, s.tier) = (false, false);
     }
 
     fn claim(&mut self, name: &str, epoch: u64) -> Done {

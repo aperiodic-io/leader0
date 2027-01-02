@@ -14,7 +14,6 @@ leader0-client-agents = { path = "../../clients/rust-agents" }
 leader0-wire = { path = "../../crates/wire" }
 anyhow = "1"
 async-trait = "0.1"
-bytes = "1"
 clap = { version = "4", features = ["derive"] }
 deadpool-postgres = "0.14"
 futures = "0.3"
