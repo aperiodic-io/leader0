@@ -110,6 +110,9 @@ which may be behind for a moment what another gateway stored.
 - **Retention keeps a stream from its last checkpoint on**, however old: a stream that is written
   no more keeps its end, a MiB or a few. Delete it, or give it a `Stream-TTL`. What was before is
   answered `410`, by offset or by number, and so is the retry of a batch from then. Offset `-1`
-  reads from what is kept. A stream trimmed before it had a checkpoint is `404`.
+  reads from what is kept. A stream trimmed before it had a checkpoint, or whole,
+  is `410` to every request (not `404`, which is a stream never written: a reader that took it
+  for new would start from nothing) but a `PUT`, which is `409`; a `DELETE` lets its name begin
+  again.
 - Two gateways that write one stream take it over from each other at every append. Each answer is
   right, but slower: send a stream's requests to one gateway where you can.

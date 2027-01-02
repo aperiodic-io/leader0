@@ -121,9 +121,7 @@ enum Read {
 /// The edition each frame kind needs: only a peer sends a replicate or a control plane message.
 pub fn kind_edition(k: Kind) -> Edition {
     match k {
-        Kind::Replicate | Kind::ReplicateMany | Kind::ReplicateTimed => {
-            Edition::Cluster("a peer's replicate")
-        }
+        Kind::Replicate | Kind::ReplicateTimed => Edition::Cluster("a peer's replicate"),
         Kind::Raft => Edition::Cluster("a message of the control plane"),
         Kind::Hello
         | Kind::Append
@@ -136,7 +134,6 @@ pub fn kind_edition(k: Kind) -> Edition {
         | Kind::Subscribe
         | Kind::SubscribeMany
         | Kind::AppendMany
-        | Kind::HashOnly
         | Kind::Owner
         | Kind::Import
         | Kind::Push => Edition::Community,
@@ -207,7 +204,7 @@ pub struct StreamCounts {
 const OUTCOMES: [&str; 4] = ["ok", "duplicate", "rejected", "error"];
 
 /// Requests by kind and outcome (`leader0_requests_total`).
-const KINDS: [&str; 8] = [
+const KINDS: [&str; 7] = [
     "hello",
     "append",
     "replicate",
@@ -215,8 +212,6 @@ const KINDS: [&str; 8] = [
     "commit",
     "control",
     "subscribe",
-    // (an old A/B standby's frame, refused: its own label, not control's errors)
-    "hash_only",
 ];
 
 const RESULTS: [&str; 4] = ["ok", "error", "forbidden", "unauthenticated"];
@@ -359,7 +354,7 @@ pub struct LocalNode<A: Addon = NoAddon> {
     pub append_seconds: [Histogram; 4],
     pub per_stream: parking_lot::Mutex<HashMap<String, StreamCounts>>,
     pub requests: [[AtomicU64; RESULTS.len()]; KINDS.len()],
-    /// `Kind::ReplicateMany` frames taken from peers (`leader0_replicate_frames_total`).
+    /// `Kind::ReplicateTimed` frames taken from peers (`leader0_replicate_frames_total`).
     pub replicate_frames: AtomicU64,
     /// `Kind::AppendMany` frames taken from clients (`leader0_append_frames_total`).
     pub append_frames: AtomicU64,
@@ -1341,10 +1336,6 @@ mod model_append_many;
 /// and the log's.
 #[cfg(all(test, shuttle))]
 mod model_shuttle;
-
-/// A standby collector's hash-only append (frame kind 15), removed in peer protocol 4.
-#[cfg(test)]
-mod props_hash_only;
 
 /// Why: a tenant's audit stream is the cluster's to write (the Audit model): a peer's write of it
 /// (a replicate) is let through, whatever incarnation its hello said, and no client's is.

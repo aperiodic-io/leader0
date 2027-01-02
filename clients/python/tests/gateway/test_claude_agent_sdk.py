@@ -61,6 +61,16 @@ class Stores(unittest.TestCase):
         self.assertIsNone(run(b.load({**MAIN, "session_id": "s2"})))
         self.assertEqual(run(b.list_sessions("other")), [])
 
+    def test_a_session_whose_stream_retention_trimmed_is_an_error_not_an_empty_session(self):
+        # Why: a session that was written and is no more there is not one never written: loaded
+        # as none, or as empty, a resume would begin from nothing, in silence.
+        s, c = self.door()
+        store = Leader0SessionStore(c)
+        s.trimmed.add("acme/" + store._stream("proj", "s1"))
+        with self.assertRaises(Leader0Error) as e:
+            run(store.load(MAIN))
+        self.assertEqual(e.exception.status, 410)
+
     def test_a_batch_given_again_after_a_lost_answer_is_stored_once(self):
         # Why: the SDK gives a batch again when append raised, and the first may be stored:
         # its entries, those with no uuid too, are stored once, and the index counts it once.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -347,5 +348,46 @@ func TestStillInFlightKeepsItsCause(t *testing.T) {
 	chs[0] <- cause
 	if err := p.Reaped(<-p.Oldest()); !errors.Is(err, ErrStillInFlight) || !errors.Is(err, cause) {
 		t.Fatalf("%v", err)
+	}
+}
+
+// Why (R5, R9; conformance C22): the gate's watch tells a batch past its deadline, and may do so
+// before the attempt that goes on alone ends: it names what that one's attempts failed on too (a
+// refused token), not only that nothing answered in time.
+func TestABatchTheWatchTellsNamesWhyItsAttemptsFailed(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var hellos atomic.Int32
+	go func() {
+		for {
+			nc, err := l.Accept()
+			if err != nil {
+				return
+			}
+			nc.Read(make([]byte, 1)) // (the hello, not taken)
+			hellos.Add(1)
+			nc.Close()
+		}
+	}()
+	cl, err := Connect([]string{"tcp://" + l.Addr().String()}, "not-the-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	cl.AppendDeadline = time.Hour
+	g, ch := &gate{}, make(chan error, 1)
+	g.mu.Lock()
+	g.send(cl, 0, 1, mustBatch(t), ch)
+	g.mu.Unlock()
+	// (the second begins once the first's end is noted)
+	eventually(t, "not tried again", func() bool { return hellos.Load() >= 2 })
+	g.mu.Lock()
+	g.late(cl, time.Now().Add(2*time.Hour)) // (the watch, before the attempt's own deadline)
+	g.mu.Unlock()
+	if err := <-ch; !errors.As(err, new(NotSent)) || !strings.Contains(err.Error(), "a token the node does not take") {
+		t.Fatalf("%v; want not sent, naming the refused token", err)
 	}
 }
