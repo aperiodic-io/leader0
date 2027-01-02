@@ -387,17 +387,18 @@ const PURGE_DELAY: std::ffi::c_int = 15;
 /// How long (ms) the allocator keeps what was freed before it goes back to the system. By mimalloc's own second a
 /// node holds, over its bounds, all the batches it freed in the last second: as much as it is fast. With
 /// less than this each batch faults its pages in again: at 10 ms that was 14% of an append's CPU.
+/// An operator's `MIMALLOC_PURGE_DELAY` stands: this is only the default.
 const PURGE_MS: std::ffi::c_long = 250;
 
 #[allow(unsafe_code)]
 unsafe extern "C" {
-    fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+    fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
 }
 
 #[allow(unsafe_code)]
 fn purge_soon() {
     // SAFETY: sets a number of the allocator that this process links: no pointer.
-    unsafe { mi_option_set(PURGE_DELAY, PURGE_MS) };
+    unsafe { mi_option_set_default(PURGE_DELAY, PURGE_MS) };
 }
 
 /// The node's main: what `leader0-node` runs, for another binary to run after it set its edition
