@@ -6,7 +6,7 @@
 #   scripts/shipped-features.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo check --locked --bin leader0-node --bin leader0-node-single --message-format=json |
+cargo check --locked --bin leader0-node --message-format=json |
   python3 -c '
 import json, sys
 bad = set()

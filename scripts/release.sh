@@ -72,7 +72,7 @@ binaries() {
   local v=$1 target=$2 out=$3 name="leader0-$1-$2"
   local dir; dir=$(mktemp -d)
   mkdir -p "$dir/$name" "$out"
-  for b in leader0-node leader0-node-single; do
+  for b in leader0-node; do
     install -m 755 "$root/target/$target/release/$b" "$dir/$name/$b"
   done
   cp "$root/LICENSE" "$root/NOTICE" "$dir/$name/"
@@ -82,7 +82,6 @@ binaries() {
 # Leader0 $v ($target)
 
 - \`leader0-node\`: Core, a node of a cell of one or three, and its admin CLI
-- \`leader0-node-single\`: one node and its admin CLI
 
 Linux only, linked against glibc. Getting started: https://github.com/aperiodic-io/leader0#quickstart-a-three-node-docker-cluster
 EOF
@@ -357,12 +356,15 @@ self_test() {
   # a binaries tarball holds the licences of the crates built into them, or is not made
   mkdir -p "$t/target/fake/release"
   cp "$root/LICENSE" "$root/NOTICE" "$t/"
+  # (a leader0-node-single left in the target dir is not shipped)
   for b in leader0-node leader0-node-single; do echo binary > "$t/target/fake/release/$b"; done
   ! "$t/scripts/release.sh" binaries "$new" fake "$t/dist" > /dev/null 2>&1 \
     || die "self-test: a binaries tarball was made with no target/THIRD-PARTY.txt"
   echo "the notices" > "$t/target/THIRD-PARTY.txt"
   "$t/scripts/release.sh" binaries "$new" fake "$t/dist" > /dev/null
   expect "the tarball's THIRD-PARTY.txt" "$(tar -xzOf "$t/dist/leader0-$new-fake.tar.gz" "leader0-$new-fake/THIRD-PARTY.txt")" "the notices"
+  # the release ships the cell's node alone: leader0-node-single is the old engine's, not shipped
+  expect "the tarball's binaries" "$(tar -tzvf "$t/dist/leader0-$new-fake.tar.gz" | awk '$1 ~ /^-..x/ {n = $NF; sub(".*/", "", n); print n}')" "leader0-node"
   "$root/scripts/third-party.py" test
   echo "release.sh: self-test passed ($old -> $new)"
 }
