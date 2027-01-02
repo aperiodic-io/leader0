@@ -554,6 +554,30 @@ stored). Not verified: a torn put (`CellBucket`'s); the store down; the disk's r
 copy is stored again; a read racing a delete; more than one tiered stream; the packs of another line
 of the cell (made again from one disk), which the sweep leaves in the bucket.
 
+The code, and what runs it. The model's `pass` is `bucket::upload`, which puts a tiered stream's
+batches in packs of its own (`{run}.t{n}`, `put_tiered`). Its op is `Core::indexed`: `op::Kind::Indexed`
+is `Stored` plus the chunks, and `Table::indexed` is the model's "indexes only what is past what is
+stored" (`last > stored`, the floors' gate, no chunk covering it). `Table::unindex` at a `Drop` is
+the floor's let-go. `sweep` is `bucket::sweep` (rules `sweep_stored`, `cut_by_table`). `cold_read`
+is `read::Cold` (rule `floors_gate`). `restore` is `bucket::read`, which lists the tiered packs.
+Model and property tests: `table::model_table::a_tiered_stream_s_index_is_what_its_ops_say_and_no_more`
+(random `Indexed`, `Drop` and delete ops against a reference; it failed first with the `last > stored`
+guard out); `table::model_table::a_tiered_stream_the_archive_holds_is_listed_and_its_positions_last_as_long`
+(failed first: a list left out a stream that the archive alone held);
+`seg::model::a_snapshot_s_head_keeps_the_index_and_one_of_before_has_none` (snapshot format 29; 28 is
+read with no index); `read::model::a_cold_read_gives_what_the_packs_hold_below_the_disk_from_the_cursor_on`
+(against a reference, with the floor gate removed it fails);
+`core::model_cell::a_tiered_stream_s_batches_off_the_disks_are_where_its_index_says` (12 seeds of the
+cell's simulation with a real `file://` bucket, a tiered stream, drops, deletes and leader changes:
+every stored live batch is in a present pack, and a sweep took packs). That last test found a bug
+the model cannot see: a sealed snapshot is built from the rows its entries touched (`seg::Touched`),
+and an `Indexed` op touched none, so the next snapshot lost the index. `node::model_node::a_tiered_class_needs_a_store_and_only_it_has_a_store_s_age`
+covers the config's refusals. Scenarios: `tiered.feature`. Not verified beyond the model's list: an
+index past one op's size is not logged (the run is put, its op is not proposed, and its packs are
+swept); moves do not carry the index (a moved tiered stream reads from the disk only); a restore may
+bring back batches past the remote floor that no sweep had taken yet; the sweep lists the whole
+run's line each time (at most every 5 s).
+
 ## Tiered streams on a cell: whether a stream is tiered (`Stream::tier`)
 
 Step T of docs/SIMPLIFICATION.md (its model is `CellTier`, `crates/models/src/cell_tier.rs`). Whether a
@@ -570,8 +594,7 @@ not tiered); `dedup::model::a_group_that_is_rewritten_keeps_what_each_append_say
 node restarted with the class gone, and another set);
 `table::model_table::a_stream_whose_logs_went_keeps_whether_it_is_tiered` (retention's `Stream::crowded`
 lets every log go and opens nothing: its failing first was the review's find). Not verified: the fuzz targets' ops say no tier
-(they say whole); and no scenario sets it, for a cell refuses `tier` by name until its cold read and
-retention are built.
+(they say whole). Scenarios: `tiered.feature` (the table's row is snapshot format 29 now, above).
 
 
 ## A node whose disk lost what it synced: `CellRewind`'s `keeps_match` (`crates/models/src/cell_rewind.rs`)
