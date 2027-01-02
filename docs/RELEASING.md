@@ -10,7 +10,7 @@ checked before anything is published.
 | Artifact | Registry | Name |
 |---|---|---|
 | Core node image | ghcr.io | `ghcr.io/aperiodic-io/leader0:<version>`, `:<major.minor>`, `:latest` (linux/amd64, linux/arm64) |
-| Binaries (`leader0-node`, `leader0-node-single`) | GitHub release | `leader0-<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` (with `LICENSE`, `NOTICE`, `THIRD-PARTY.txt`) |
+| Binary (`leader0-node`, the cell's node of one or three) | GitHub release | `leader0-<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` (with `LICENSE`, `NOTICE`, `THIRD-PARTY.txt`) |
 | Checksums | GitHub release | `SHA256SUMS` of every tarball |
 | Rust SDK | crates.io | `leader0-client`, and `leader0-wire` (its dependency) |
 | Go SDK | Go module proxy | `github.com/aperiodic-io/leader0/clients/go`, tag `clients/go/v<version>` |

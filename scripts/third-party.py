@@ -19,7 +19,7 @@ import sys
 import tempfile
 
 # the binaries a release ships (scripts/release.sh binaries), and the architectures
-SHIPPED = {"leader0-node", "leader0-node-single"}
+SHIPPED = {"leader0-node"}
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 LICENCE = ("LICENSE", "LICENCE", "COPYING", "UNLICENSE")
 
