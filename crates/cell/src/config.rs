@@ -112,6 +112,12 @@ pub struct CellClass {
     /// Each event is stored as what it adds to those before it: the class is kept whole, till it is deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extents: Option<bool>,
+    /// Kept in the archive past its age on the disk, and read from there (`CellTier`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<bool>,
+    /// How long the archive keeps a tiered class's batches: none, for good.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_retention_ms: Option<u64>,
 }
 
 /// Dropped for good (docs/ARCHITECTURE.md, "Not built yet"), and what holds instead.
@@ -184,17 +190,13 @@ const CLASS_DROPPED: [(&str, &str); 2] = [
     ("compacted", "dropped: compacted streams are not before 1.0"),
     (
         "pack",
-        "dropped: the packs store is gone; its place is a class's tier, which a cell has not built yet",
+        "dropped: the packs store is gone; its place is a class's tier",
     ),
 ];
-const CLASS_NOT_BUILT: [(&str, &str); 3] = [
-    (
-        "copies",
-        "a number of copies of its own: every stream has the cell's",
-    ),
-    ("tier", "tiered streams"),
-    ("remote_retention_ms", "tiered streams"),
-];
+const CLASS_NOT_BUILT: [(&str, &str); 1] = [(
+    "copies",
+    "a number of copies of its own: every stream has the cell's",
+)];
 
 /// Each setting of `v` that a cell refuses by name, with why.
 fn refused(v: &Value) -> Vec<String> {
@@ -392,14 +394,6 @@ mod props {
                 "streams.a/*.copies",
                 json!({ "streams": { "a/*": { "copies": 1 } } }),
             ),
-            (
-                "streams.a/*.tier",
-                json!({ "streams": { "a/*": { "tier": true } } }),
-            ),
-            (
-                "streams.a/*.remote_retention_ms",
-                json!({ "streams": { "a/*": { "remote_retention_ms": 1 } } }),
-            ),
         ] {
             let said = refused(more);
             assert!(
@@ -562,9 +556,9 @@ mod props {
     #[test]
     fn every_setting_refused_is_named_not_the_first_alone() {
         let said = refused(json!({
-            "replace_after_ms": 1, "copy_ratio": 0.5, "streams": { "a": { "tier": true } },
+            "replace_after_ms": 1, "copy_ratio": 0.5, "streams": { "a": { "copies": 1 } },
         }));
-        for name in ["replace_after_ms", "copy_ratio", "streams.a.tier"] {
+        for name in ["replace_after_ms", "copy_ratio", "streams.a.copies"] {
             assert!(said.contains(name), "{name}: {said:?}");
         }
     }
@@ -592,6 +586,7 @@ mod props {
             rpc in 1u64..1 << 20,
             copies in 1u8..=3,
             class in proptest::option::of((1u64..1 << 30, any::<bool>(), any::<bool>())),
+            tier in proptest::option::of(proptest::option::of(1u64..1 << 40)),
         ) {
             let mut more = json!({
                 "segment_size": segment, "retention_bytes": bytes, "dedup_window_ms": dedup,
@@ -599,6 +594,9 @@ mod props {
             });
             if let Some((ms, export, owned)) = class {
                 more["streams"] = json!({ "a/*": { "retention_ms": ms, "export": export, "owned": owned } });
+            }
+            if let Some(remote) = tier {
+                more["streams"]["t/*"] = json!({ "tier": true, "remote_retention_ms": remote });
             }
             let b = with(more);
             let (got, _) = read(&b).unwrap();

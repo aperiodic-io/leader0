@@ -7,9 +7,10 @@
 //! stored to the node's newest snapshot. Its state names its packs and is put last. Two nodes may
 //! store at once, so a restore takes every run whose state is there. `archive` is what the engine
 //! calls on the leader (`crate::archive`), `read` what a restore is to be made from.
-use crate::archive::{Archive, Sealed};
+use crate::archive::{Archive, Put, Sealed};
 use crate::mv::{self, Mark, Page, Pull, Row};
 use crate::restore::{live, own};
+use crate::table::Chunk;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use leader0_export::archive::{
@@ -126,15 +127,24 @@ pub fn unpack(pack: &Bytes) -> Result<Vec<(Bytes, u64)>> {
     Ok(out)
 }
 
+/// A cell's pack's chunks: each one's log, sequences `from..to`, and place `off..off + len` in the pack.
+/// A mark is another's: a cell's archive has none.
+fn chunks_of(pack: &[u8]) -> Result<Vec<(LogId, [u64; 4])>> {
+    let of = |(log, e)| match e {
+        Entry::Chunk {
+            from, to, off, len, ..
+        } => Ok((log, [from, to, off, len])),
+        _ => anyhow::bail!("a mark in a cell's pack"),
+    };
+    pack_index(pack, pack.len() as u64)?
+        .into_iter()
+        .map(of)
+        .collect()
+}
+
 /// `unpack`, a chunk's batches at a time: a restore holds no pack's batches beside the pack.
 fn each(pack: &Bytes, mut keep: impl FnMut(Vec<(Bytes, u64)>) -> Result<()>) -> Result<()> {
-    for (log, e) in pack_index(pack, pack.len() as u64)? {
-        let Entry::Chunk {
-            from, to, off, len, ..
-        } = e
-        else {
-            anyhow::bail!("a mark in a cell's pack");
-        };
+    for (log, [from, to, off, len]) in chunks_of(pack)? {
         // (`pack_index` saw that the chunk lies within the pack)
         let chunk = decode_chunk(&pack[off as usize..(off + len) as usize], &log, from, to)?;
         keep(chunk.batches.into_iter().zip(chunk.accept_ms).collect())?;
@@ -288,8 +298,11 @@ impl Store {
         Ok(())
     }
 
-    /// Stores a run: its packs, then its state (rule `confirm`; the engine logs it as stored).
-    async fn upload(&self, sealed: &Sealed) -> Result<(u64, u64)> {
+    /// Stores a run: its packs, then its state (rule `confirm`; the engine logs it as stored). A tiered
+    /// stream's batches go to packs of its own, which its state does not name: the table's index does
+    /// (`Put::index`; `CellTier`'s `split`, `in_table`). Then the packs of those that nothing names any
+    /// more go (`sweep`).
+    async fn upload(&self, sealed: &Sealed) -> Result<Put> {
         let (head, table) = sealed.table()?;
         let of = Of {
             line: sealed.line.clone(),
@@ -299,8 +312,10 @@ impl Store {
             run: rand::random(),
         };
         let (mut due, mut bytes, mut names, mut put) = (vec![], 0, vec![], 0);
+        let (mut index, mut tiered) = (vec![], vec![]);
         for stream in &table.streams {
             let mut next = Pull::since(&table, &stream.name, sealed.first - 1);
+            let mut of_stream = 0;
             while let Some(pull) = next {
                 let got = mv::pull(&[pull], &sealed.segs, &sealed.store, PACK_BYTES)?;
                 let chunks = mv::chunks(&got, 0).context("a stream's batches do not read")?;
@@ -309,14 +324,22 @@ impl Store {
                 };
                 next = Pull::of(&table, &stream.name, last.to);
                 for r in chunks.iter().flat_map(|c| &c.recs) {
-                    due.push((Bytes::copy_from_slice(r.batch), r.accept_ms));
-                    bytes += r.batch.len();
+                    let b = (Bytes::copy_from_slice(r.batch), r.accept_ms);
+                    match stream.tier {
+                        true => (tiered.push(b), of_stream += r.batch.len()),
+                        false => (due.push(b), bytes += r.batch.len()),
+                    };
                 }
                 if bytes >= PACK_BYTES {
                     put += self.put_packs(&of, &mut due, &mut names).await?;
                     bytes = 0;
                 }
+                if of_stream >= PACK_BYTES {
+                    put += self.put_tiered(&of, &mut tiered, &mut index).await?;
+                    of_stream = 0;
+                }
             }
+            put += self.put_tiered(&of, &mut tiered, &mut index).await?;
         }
         put += self.put_packs(&of, &mut due, &mut names).await?;
         let positions = table.positions(None);
@@ -342,7 +365,90 @@ impl Store {
             from: 0,
         };
         self.put(&of.name("state"), state.encode()).await?;
-        Ok((head.upto, put))
+        // (a sweep that fails is tried at a later pass: what this one stored is stored)
+        if let Err(e) = self.sweep(sealed, &table).await {
+            eprintln!("the archive's sweep of the packs nothing names: {e:#}");
+        }
+        Ok(Put {
+            last: head.upto,
+            chunks: put,
+            index,
+        })
+    }
+
+    /// Puts a tiered stream's batches in a pack of its own (`CellTier`'s `split`), and says where each
+    /// chunk of it is, for the table's index.
+    async fn put_tiered(
+        &self,
+        of: &Of,
+        due: &mut Vec<(Bytes, u64)>,
+        index: &mut Vec<(Box<str>, Chunk)>,
+    ) -> Result<u64> {
+        let mut put = 0;
+        // (a batch's log and first number, and when it was accepted: for each chunk its newest)
+        let ids = (due.iter())
+            .map(|(b, ms)| Ok((Batch::parse(b.clone())?.id, *ms)))
+            .collect::<Result<Vec<_>>>()?;
+        for (scope, pack) in packs(due)? {
+            let name = of.name(&format!("{scope}.t{}", index.len()));
+            for (log, [from, to, off, len]) in chunks_of(&pack)? {
+                let of_it = |(id, _): &&(leader0_export::proto::BatchId, u64)| {
+                    id.log == log && (from..to).contains(&id.first_seq)
+                };
+                let ms = ids.iter().filter(of_it).map(|x| x.1).max().unwrap_or(0);
+                let c = Chunk {
+                    writer: log.writer.as_str().into(),
+                    epoch: log.epoch,
+                    from,
+                    to,
+                    ms,
+                    pack: name.as_str().into(),
+                    off,
+                    len,
+                };
+                index.push((log.stream.as_str().into(), c));
+                put += 1;
+            }
+            self.put(&name, pack).await?;
+        }
+        due.clear();
+        Ok(put)
+    }
+
+    /// Deletes the packs of tiered streams that the table's index names nowhere, of runs whose entries it
+    /// says are stored (`CellTier`'s sweep: by then no op names them again, `sweep_stored`; and by the
+    /// table, not the node's config, `cut_by_table`). Of this line of the cell alone: another's is of
+    /// other entries under the same numbers.
+    // ponytail: a listing of every run of the line, states too, at each pass (one an `interval_ms` at
+    // most, or a sealed segment's); list from the oldest pack the index names once a line has so many
+    // runs that it shows
+    async fn sweep(&self, sealed: &Sealed, table: &crate::table::Table) -> Result<()> {
+        let named: BTreeSet<&str> = (table.index.values().flatten()).map(|c| &*c.pack).collect();
+        let line = Of {
+            line: sealed.line.clone(),
+            first: 1,
+            last: 1,
+            node: 0,
+            run: 0,
+        };
+        let dir = line.name("state");
+        let dir = self.at(dir.split_once('/').map_or("", |d| d.0));
+        for o in self.list_objects(&dir).await? {
+            let path = o.location.as_ref();
+            let name = path.strip_prefix(self.prefix.as_ref()).unwrap_or(path);
+            let name = name.trim_start_matches('/');
+            let Some((of, what)) = Of::read(name) else {
+                continue;
+            };
+            if is_tiered(what)
+                && of.line == sealed.line
+                && of.last <= table.left.stored
+                && !named.contains(name)
+            {
+                self.delete_object(&o.location).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn put_packs(
@@ -368,13 +474,22 @@ impl Store {
         let (mut runs, mut torn) = (vec![], vec![]);
         let (mut deleted, mut revoked) = (BTreeSet::new(), BTreeSet::new());
         let mut newest: Option<((usize, u64), State)> = None;
+        // (a tiered stream's packs, which no state names: the table's index did. All of them, as every
+        // run's packs: of two that hold a batch, either)
+        let mut tiered = vec![];
         for o in self.list_objects(&self.prefix).await? {
             let path = o.location.as_ref();
             let name = path.strip_prefix(self.prefix.as_ref()).unwrap_or(path);
             let name = name.trim_start_matches('/');
-            let Some((of, "state")) = Of::read(name) else {
+            let Some((of, what)) = Of::read(name) else {
                 continue;
             };
+            if is_tiered(what) {
+                tiered.push((of.line.len(), name.to_string()));
+            }
+            if what != "state" {
+                continue;
+            }
             let b = self.get(name).await?;
             // (one that another build stored is not torn: `unseal` names its version)
             let other = b.starts_with(STATE) && b.get(4).is_some_and(|&v| v != STATE_VERSION);
@@ -425,6 +540,17 @@ impl Store {
                 .with_context(|| format!("{name} in the archive"))?;
             }
             at.push((of.line.len(), of_run));
+        }
+        for (line, name) in &tiered {
+            let mut of_pack = vec![];
+            each(&self.get(name).await?, |batches| {
+                for (b, ms) in batches {
+                    of_pack.push((spill.put(&b)?, ms));
+                }
+                Ok(())
+            })
+            .with_context(|| format!("{name} in the archive"))?;
+            at.push((*line, of_pack));
         }
         let all = spill.map()?;
         let batches = (at.into_iter())
@@ -478,6 +604,29 @@ pub fn archive(cfg: &ObjectStoreConfig) -> Result<Archive> {
     ensure!(cfg.takeover_ms.is_none(), "{none}.takeover_ms");
     let (store, rt) = Store::open(cfg)?;
     Ok(Arc::new(move |sealed| rt.block_on(store.upload(sealed))))
+}
+
+/// The bytes `off..off + len` of a tiered stream's pack (a chunk, `table::Chunk`): what a cold read is
+/// served from (`read::Cold`). None: the pack is gone (a sweep took it, once nothing named it).
+pub type Packs = Arc<dyn Fn(&str, u64, u64) -> Result<Option<Bytes>> + Send + Sync>;
+
+/// `Packs` of the bucket `cfg` names, for every node: whichever of them is read.
+pub fn packs_of(cfg: &ObjectStoreConfig) -> Result<Packs> {
+    let (store, _) = Store::open(cfg)?;
+    // (read on any of the node's jobs' threads at once)
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    Ok(Arc::new(move |name: &str, off: u64, len: u64| {
+        let path = store.at(name);
+        let got = rt.block_on(store.call("GET", store.store().get_range(&path, off..off + len)));
+        match got {
+            Ok(b) => Ok(Some(b)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(anyhow::Error::from(e).context(format!("{name} in the archive"))),
+        }
+    }))
 }
 
 /// All that a bucket holds of a cell: what the newest run's state says, and every batch, each once.
@@ -590,6 +739,13 @@ impl Of {
         .filter(|x| x.first <= x.last && of.next().is_none())?;
         Some((of, what))
     }
+}
+
+/// Whether an object of a run's that holds `what` is a tiered stream's pack (`{scope}.t{n}`; a pack
+/// that its run's state names is `{scope}.{n}`).
+fn is_tiered(what: &str) -> bool {
+    what.rsplit_once('.')
+        .is_some_and(|(_, n)| n.starts_with('t'))
 }
 
 /// The first entry that no run of `runs` has, between the first and the last that they have: what a

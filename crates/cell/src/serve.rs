@@ -6,7 +6,7 @@ use crate::moves::Said;
 use crate::node::{By, CONN_OUT, Conn, End, Node, Payer, Run, say};
 use crate::op::{Head, Kind as Op};
 use crate::peer::{Peer, Rate};
-use crate::read::{self, Place, View, batches};
+use crate::read::{self, Cold, Place, View, batches};
 use crate::scrub::Found;
 use crate::seg::Segs;
 use crate::table::{Done, Log, MOST_HELD, Rec, Refusal, Stream};
@@ -1724,12 +1724,22 @@ impl Node {
                 let v = View::paged(t, stream, range, most);
                 let held = v.as_ref().map_or(0, View::held);
                 let more = |v: &View| v.logs.iter().any(|w| w.from < w.to);
-                if let Some(v) = v.filter(more) {
-                    let cold = v.on_disk();
+                // (of a tiered stream, what is below the disk's is the archive's: `CellTier`)
+                let at = |w: &str, e: u64| position(&from, &log_id(stream, w, e));
+                let archived = (self.packs.as_ref()).and_then(|p| Cold::of(t, stream, at, p));
+                let v = v.filter(more);
+                if v.is_some() || archived.is_some() {
+                    let cold = v.as_ref().is_none_or(View::on_disk) || archived.is_some();
                     let again = c.clone();
                     let run: Run = Box::new(move |segs, store| {
-                        let (recs, _) = v.clone().records(segs)?;
-                        let got = batches(place(&v, segs, store), &recs, most)?;
+                        // (none of the disk's: a tiered stream whose logs all went, its index left)
+                        let hot = |v: &View| {
+                            let (recs, _) = v.clone().records(segs)?;
+                            batches(place(v, segs, store), &recs, most)
+                        };
+                        let got = v.as_ref().map(hot).transpose()?.unwrap_or_default();
+                        let had = archived.as_ref().map(|a| a.read(&got, most)).transpose()?;
+                        let got = had.flatten().unwrap_or(got);
                         if got.is_empty() && !waited {
                             // (retention took it all: that is the end, and it is waited for)
                             return Ok(Got::Again(again.clone()));
@@ -2743,36 +2753,49 @@ impl Node {
                 (from.max(past).unwrap_or(0), l.next)
             };
             let v = View::paged(&self.core.table, name, range, FEED_READ);
-            let Some(v) = v.filter(|v| v.logs.iter().any(|w| w.from < w.to)) else {
+            let v = v.filter(|v| v.logs.iter().any(|w| w.from < w.to));
+            // (of a tiered stream, what is below the disk's is the archive's, as for a cursor: `CellTier`)
+            let at = |w: &str, e: u64| {
+                let from = at.get(&(w.to_string(), e)).copied();
+                from.max(position(&f.past, &log_id(name, w, e)))
+            };
+            let t = &self.core.table;
+            let archived = (self.packs.as_ref()).and_then(|p| Cold::of(t, name, at, p));
+            if v.is_none() && archived.is_none() {
                 let s = &self.core.table.streams[f.row as usize];
                 let f = self.feeds.get_mut(&id).expect("just seen");
                 // (rules `rechecks` and `keeps_past`)
                 f.behind = None;
                 ahead(&mut f.past, s);
                 continue;
-            };
+            }
             if let Some(b) = self.feeds.get_mut(&id).and_then(|f| f.behind.as_mut()) {
                 b.1 = true;
             }
             *reads.entry(to).or_default() += 1;
             self.behind.push(id);
             let run = move |segs: &_, store: &_| {
-                let (recs, logs, cut) = v.clone().records_cut(segs)?;
-                let (got, all) = read::page(
-                    Place {
+                let (mut got, mut all, mut to) = (vec![], true, vec![]);
+                if let Some(v) = &v {
+                    let (recs, logs, cut) = v.clone().records_cut(segs)?;
+                    let place = Place {
                         stream: &v.stream,
                         segs,
                         store,
-                    },
-                    &recs,
-                    FEED_READ,
-                )?;
-                let to = logs.iter().map(|l| (l.writer.to_string(), l.epoch, l.to));
-                Ok(Got::Feed(
-                    got.into_iter().map(|b| b.0).collect(),
-                    all && !cut,
-                    to.collect(),
-                ))
+                    };
+                    let (page, whole) = read::page(place, &recs, FEED_READ)?;
+                    (got, all) = (page, whole && !cut);
+                    to = logs
+                        .iter()
+                        .map(|l| (l.writer.to_string(), l.epoch, l.to))
+                        .collect();
+                }
+                // (the archive's come first, and the feed is behind still)
+                let cold = archived.as_ref().map(|a| a.read(&got, FEED_READ));
+                if let Some(cold) = cold.transpose()?.flatten() {
+                    (got, all) = (cold, false);
+                }
+                Ok(Got::Feed(got.into_iter().map(|b| b.0).collect(), all, to))
             };
             self.job(Who::Feed(id), 0, Box::new(run));
         }

@@ -16,7 +16,7 @@ use crate::peer::{Peer, SPEAKS, Said, Shows};
 use crate::read::Damaged;
 use crate::seg::{self, Index, Segs, SnapHead};
 use crate::share::{Count, Shares, Tail};
-use crate::table::{Done, Keep, LOGS_MAX, Limits, Rec, Table};
+use crate::table::{Chunk, Done, Keep, LOGS_MAX, Limits, Rec, Table};
 use crate::wal::{READ, Store, Wal};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -151,6 +151,9 @@ pub struct Config {
     /// Streams, and classes of them, that keep this many bytes of their newest batches, and none
     /// for longer than so many ms (`Limits`): the leader's says it for the cell.
     pub keeps: BTreeMap<String, Option<(u64, Option<u64>)>>,
+    /// Tiered classes, and streams, that the archive keeps for so many ms (`remote_retention_ms`,
+    /// `Limits::remote`): the leader's says it for the cell.
+    pub remotes: BTreeMap<String, u64>,
     /// How often what is past its age goes.
     pub retention_interval_ms: u64,
     /// There is an archive: nothing is dropped that it has not, and a segment ends too once what is
@@ -648,7 +651,11 @@ pub struct Core<R> {
 /// nobody waits for it.
 fn frees(g: &[u8]) -> bool {
     // (it is `alone`: the first op's kind says it)
-    let own = |&k: &u8| k == Kind::Drop as u8 || k == Kind::Stored as u8;
+    let own = |&k: &u8| {
+        [Kind::Drop, Kind::Stored, Kind::Indexed]
+            .map(|k| k as u8)
+            .contains(&k)
+    };
     g.get(op::GROUP_HEAD).is_some_and(own)
 }
 
@@ -2004,6 +2011,14 @@ impl<R> Core<R> {
             (k.clone(), c.map(|(most, _)| Keep { most, from_ms }))
         };
         let most = self.cfg.keeps.iter().map(keep).collect();
+        // (the archive's floor of a tiered class, raised as a disk's age is: `CellTier`'s `rem`)
+        let remote = |(k, &ms): (&String, &u64)| {
+            let had = was.remote.get(k).copied().unwrap_or(0);
+            let from = now_ms.saturating_sub(ms);
+            let due = from >= had.saturating_add(self.cfg.retention_interval_ms) || to.is_some();
+            (k.clone(), if due { from.max(had) } else { had })
+        };
+        let remote = self.cfg.remotes.iter().map(remote).collect();
         // (all that is kept is to be half the cap at most, or the log would have no room)
         let least = self.wal.after(self.may_drop());
         let to = to.map(|to| to.min(least.unwrap_or(u64::MAX)));
@@ -2025,6 +2040,7 @@ impl<R> Core<R> {
             // `always_said` of `CellOwed`)
             taken: self.cfg.archive.map(|_| was.taken.unwrap_or(0)),
             logs: self.logs(),
+            remote,
         };
         if to.is_none() && limits == was {
             // (and by now the table knows of the archive, if there is one: rule `stored_first`)
@@ -2114,9 +2130,29 @@ impl<R> Core<R> {
 
     /// The archive has every entry of `first` to `last`.
     pub fn stored(&mut self, first: u64, last: u64) {
-        self.storing = Some((self.wal.store.last(), self.ticks));
+        self.indexed(first, last, &[]);
+    }
+
+    /// `stored`, and the tiered streams' batches are where `index` says (`Table::indexed`).
+    pub fn indexed(&mut self, first: u64, last: u64, index: &[(Box<str>, Chunk)]) {
         let b = [first, last].map(u64::to_le_bytes);
-        self.alone(Kind::Stored, &[&b[0], &b[1]]);
+        if index.is_empty() {
+            self.storing = Some((self.wal.store.last(), self.ticks));
+            return self.alone(Kind::Stored, &[&b[0], &b[1]]);
+        }
+        let json = serde_json::to_vec(index).expect("an index is JSON");
+        // (the pass is put again, and stored once the index of fewer entries fits)
+        // ponytail: a run of so many tiered writers that its index is past an op is never logged; in ops
+        // of their own, each after the one before, if that ever shows
+        if json.len() + 16 > self.most() {
+            eprintln!(
+                "the archive's index of entries {first}-{last} is {} bytes, past an op",
+                json.len()
+            );
+            return;
+        }
+        self.storing = Some((self.wal.store.last(), self.ticks));
+        self.alone(Kind::Indexed, &[&b[0], &b[1], &json]);
     }
 
     /// The oldest entry of a client's that the archive has not, and since when (ms). (Each entry is
@@ -3122,7 +3158,10 @@ fn indexes(cfg: &Config) -> Result<u64> {
 pub(crate) fn clients(b: &[u8]) -> bool {
     let own = |o: &op::Op| match o.kind {
         Kind::Command => (o.origin, o.tag) == (0, 0),
-        k => matches!(k, Kind::Drop | Kind::Stored | Kind::Again | Kind::Full),
+        k => matches!(
+            k,
+            Kind::Drop | Kind::Stored | Kind::Indexed | Kind::Again | Kind::Full
+        ),
     };
     op::ops(b, op::GROUP_HEAD).is_some_and(|ops| !ops.iter().all(own))
 }
@@ -3131,7 +3170,7 @@ pub(crate) fn clients(b: &[u8]) -> bool {
 /// segment later than the leader lets go of nothing by the leader's drop, and is to have another after
 /// it. So a quiet cell drops once in its age)
 fn lasts(b: &[u8]) -> bool {
-    let not = |o: &op::Op| matches!(o.kind, Kind::Stored | Kind::Again);
+    let not = |o: &op::Op| matches!(o.kind, Kind::Stored | Kind::Indexed | Kind::Again);
     op::ops(b, op::GROUP_HEAD).is_some_and(|ops| !ops.iter().all(not))
 }
 

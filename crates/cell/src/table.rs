@@ -186,18 +186,19 @@ impl Stream {
     }
     fn takes(
         &mut self,
-        writer: &str,
-        epoch: u64,
-        start: u64,
+        (writer, epoch, start): (&str, u64, u64),
         sees: impl Fn(&Stream) -> Sees,
+        archived: impl Fn(&Log) -> bool,
     ) -> usize {
         if let Some(i) = self.logs.at(writer, epoch) {
             return i;
         }
-        // (a writer that starts again opens a log a time: those of its that retention emptied go)
+        // (a writer that starts again opens a log a time: those of its that retention emptied go, but for
+        // what the archive has of a tiered one: `CellTier`)
         let sees = sees(self);
-        self.logs
-            .retain_of(writer, |l| sees.has(l.newest) || !l.held.is_empty());
+        self.logs.retain_of(writer, |l| {
+            sees.has(l.newest) || !l.held.is_empty() || archived(l)
+        });
         let l = self.fresh(writer, epoch, start);
         self.logs.push(l)
     }
@@ -209,7 +210,12 @@ impl Stream {
     /// is a new log's. `crowded` is a tenth of the cap: past it the emptied logs are looked for.
     ///
     /// (Here, and not at a drop: a snapshot is made of the rows that entries name, `seg::seal`.)
-    fn crowded(&mut self, ms: u64, cap: usize, sees: impl Fn(&Stream) -> Sees) {
+    fn crowded(
+        &mut self,
+        (ms, cap): (u64, usize),
+        sees: impl Fn(&Stream) -> Sees,
+        archived: impl Fn(&Log) -> bool,
+    ) {
         if self.logs.len() <= cap / 10 || ms.abs_diff(self.looked) < LOOK_MS {
             return;
         }
@@ -218,8 +224,9 @@ impl Stream {
         // (not one that waits at a gap: what it holds is forgotten once it is due, `Table::forget`, and then it goes
         // as others do. A stream full of such has room again by then)
         let quiet = |m: Born| ms.saturating_sub(sees.counted(m.idx, m.accept_ms)) >= QUIET_MS;
-        self.logs
-            .retain(|l| sees.has(l.newest) || !l.held.is_empty() || !quiet(l.newest));
+        self.logs.retain(|l| {
+            sees.has(l.newest) || !l.held.is_empty() || !quiet(l.newest) || archived(l)
+        });
         self.forgot |= self.logs.len() < had;
     }
 
@@ -306,6 +313,21 @@ pub struct Fill {
     pub recs: Vec<Rec>,
 }
 
+/// A chunk of a tiered stream's writer log in a pack of the archive (`bucket::Store::upload`): its batches
+/// from `from` to `to` (their first numbers), the newest accepted at `ms`, `len` bytes at `off` in `pack`
+/// (an object's name under the store's prefix).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chunk {
+    pub writer: Box<str>,
+    pub epoch: u64,
+    pub from: u64,
+    pub to: u64,
+    pub ms: u64,
+    pub pack: Box<str>,
+    pub off: u64,
+    pub len: u64,
+}
+
 /// What each stream keeps, as a drop says it: by the stream's name, else by its longest class
 /// (`a/*`). None: what the log has, and no more.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,6 +345,11 @@ pub struct Limits {
     /// each node to go by its own, two that differ would take different batches of the same log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<u64>,
+    /// Of each tiered stream, by its name or its longest class: no batch accepted before this time is in the
+    /// archive any more (its `remote_retention_ms`; `CellTier`'s remote floor, which the leader's config
+    /// says, as it does the rest). One it does not name is kept there for good.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remote: BTreeMap<String, u64>,
 }
 
 /// The newest batches of a stream: this many bytes of them, in the log and past it, and none
@@ -333,12 +360,21 @@ pub struct Keep {
     pub from_ms: u64,
 }
 
+/// What `of` says of `name`: by its name, else its longest class (`a/*`).
+fn by_class<'a, T>(of: &'a BTreeMap<String, T>, name: &str) -> Option<&'a T> {
+    let class = |(k, _): &(&String, _)| k.strip_suffix('*').is_some_and(|k| name.starts_with(k));
+    let class = || of.iter().filter(class).max_by_key(|(k, _)| k.len());
+    of.get(name).or_else(|| Some(class()?.1))
+}
+
 impl Limits {
     fn of(&self, name: &str) -> Option<Keep> {
-        let class =
-            |(k, _): &(&String, _)| k.strip_suffix('*').is_some_and(|k| name.starts_with(k));
-        let class = || self.most.iter().filter(class).max_by_key(|(k, _)| k.len());
-        *self.most.get(name).or_else(|| Some(class()?.1))?
+        *by_class(&self.most, name)?
+    }
+
+    /// The archive's floor of tiered stream `name`: the time before which none of its batches is kept.
+    pub fn remote_of(&self, name: &str) -> u64 {
+        by_class(&self.remote, name).copied().unwrap_or(0)
     }
     /// Whether no stream keeps more by these than by `was`.
     fn within(&self, was: &Limits) -> bool {
@@ -412,6 +448,9 @@ impl Left {
     fn drop(&mut self, mut idx: u64, to: u64, mut l: Limits) {
         for k in l.most.values_mut().flatten() {
             k.from_ms = k.from_ms.min(self.ms);
+        }
+        for ms in l.remote.values_mut() {
+            *ms = (*ms).min(self.ms);
         }
         // (what they took before there was an archive does not come back: rules `once`, `if_limited` of
         // `CellOwed`, cell_owed.rs)
@@ -487,6 +526,12 @@ impl Left {
         let all = self.limits.iter().filter_map(|l| l.1.of(name));
         all.map(|k| k.from_ms).max().unwrap_or(0)
     }
+}
+
+/// Whether the index names a chunk of the log: its batches are the archive's, and its row stays (`CellTier`).
+fn archived(index: &BTreeMap<Box<str>, Vec<Chunk>>, stream: &str, l: &Log) -> bool {
+    let of = |c: &Chunk| *c.writer == *l.writer && c.epoch == l.epoch;
+    index.get(stream).is_some_and(|c| c.iter().any(of))
 }
 
 /// What a stream keeps of the batches from an entry on.
@@ -608,6 +653,13 @@ fn tenants(stream: &str) -> bool {
 
 #[derive(Default)]
 pub struct Table {
+    /// Where the archive holds each tiered stream's batches (`Stream::tier`), by its name: what a cold
+    /// read goes by, and what a sweep of the bucket keeps (`CellTier`'s `in_table`). Its ops say it
+    /// (`indexed`), and it is in a snapshot.
+    ///
+    /// ponytail: a chunk for each of a stream's writers in each run, some hundred bytes, all in memory and
+    /// in each snapshot; by pack, or on disk, if tiered streams are ever kept for long at a pass a second
+    pub index: BTreeMap<Box<str>, Vec<Chunk>>,
     /// ponytail: one array, which is copied as it doubles: 28 ms at a million streams, on the thread
     /// that says the node is alive. In pages, once a cell is to have several millions.
     pub streams: Vec<Stream>,
@@ -816,7 +868,9 @@ impl Table {
         let sees = self.sees(s);
         // (what waits at a gap has no age till it shows: rule `by_shown`)
         let any = |l: &Log| !l.held.is_empty() || sees.has(l.newest);
-        s.logs.iter().any(any) || s.logs.is_empty() && s.own.is_some()
+        // (and a tiered one whose batches the archive has: `CellTier`)
+        let archived = s.tier && self.index.get(&s.name).is_some_and(|c| !c.is_empty());
+        s.logs.iter().any(any) || s.logs.is_empty() && s.own.is_some() || archived
     }
 
     /// The time that entry `idx` counts as of, of which `ms` was said then.
@@ -829,9 +883,16 @@ impl Table {
     fn expired(&self, (_, stream): &(String, String), p: &At) -> bool {
         let ms = self.counted(p.1, p.2);
         // (nor is one held that no commit can move any more: a deleted tenant's would stay for good)
+        // (a tiered stream's goes by what the archive keeps, not the disk's age: `Limits::remote`)
+        let remote = (self.get(stream).filter(|s| s.tier))
+            .map(|_| self.left.limits.last().map_or(0, |l| l.1.remote_of(stream)));
+        let aged = match remote {
+            Some(floor) => ms < floor,
+            None => p.1 <= self.left.limited_to() && ms < self.left.age_floor(stream),
+        };
         self.edition.gone(stream)
             || ms < past(self.edition.floor(stream), p.1, self.left.aged_to())
-            || p.1 <= self.left.limited_to() && ms < self.left.age_floor(stream)
+            || aged
     }
 
     pub fn position(&self, key: &(String, String)) -> Option<&At> {
@@ -1013,7 +1074,10 @@ impl Table {
         let bad = Done::Refused(Refusal::Malformed);
         let accept_ms = self.stamp(idx, accept_ms);
         // (what a client sends makes no position older: rule `over_floor` of `CellAges`)
-        self.ages += matches!(op.kind, Kind::Drop | Kind::Move | Kind::Stored) as u64;
+        self.ages += matches!(
+            op.kind,
+            Kind::Drop | Kind::Move | Kind::Stored | Kind::Indexed
+        ) as u64;
         let (skip, name) = match op.kind {
             Kind::Own => (9, None),
             _ => (0, body.get(8..).and_then(|n| std::str::from_utf8(n).ok())),
@@ -1136,6 +1200,7 @@ impl Table {
                     if self.left.oldest > was {
                         self.forget();
                     }
+                    self.unindex();
                     Done::Committed
                 }
                 Err(_) => bad,
@@ -1153,6 +1218,23 @@ impl Table {
                 }
                 _ => bad,
             },
+            Kind::Indexed => {
+                let chunks = body
+                    .get(16..)
+                    .map(serde_json::from_slice::<Vec<(Box<str>, Chunk)>>);
+                match (u64_at(body, 0), u64_at(body, 8), chunks) {
+                    (Some(first), Some(last), Some(Ok(chunks)))
+                        if first <= self.left.stored + 1 && last < idx =>
+                    {
+                        if last > self.left.stored {
+                            self.indexed(chunks);
+                        }
+                        self.left.stored = self.left.stored.max(last);
+                        Done::Committed
+                    }
+                    _ => bad,
+                }
+            }
             Kind::Full => Done::Refused(Refusal::Share(u64_at(body, 0).unwrap_or(0))),
             Kind::Again => match u64_at(body, 0) {
                 Some(epoch) => {
@@ -1210,9 +1292,11 @@ impl Table {
         match s.logs.newest(h.writer) {
             Some(e) if h.epoch < e => return refused(Refusal::Fenced(e)),
             Some(e) if h.epoch == e => {}
-            _ => s.crowded(self.left.ms, most, |s| {
-                self.left.sees(s, self.edition.floor(&s.name))
-            }),
+            _ => s.crowded(
+                (self.left.ms, most),
+                |s| self.left.sees(s, self.edition.floor(&s.name)),
+                |l| archived(&self.index, h.stream, l),
+            ),
         }
         let next = s.log_of(h.writer, h.epoch).map_or(0, |l| l.next);
         if h.epoch <= self.left.again && h.first > next {
@@ -1238,7 +1322,9 @@ impl Table {
             return refused(Refusal::Edition(no));
         }
         let sees = |s: &Stream| self.left.sees(s, self.edition.floor(&s.name));
-        let l = s.takes(h.writer, h.epoch, 0, sees);
+        let l = s.takes((h.writer, h.epoch, 0), sees, |l| {
+            archived(&self.index, h.stream, l)
+        });
         self.take(at, l, rec, show);
         match h.first < self.streams[at as usize].logs[l].next {
             true => Done::Stored(h.first),
@@ -1301,7 +1387,8 @@ impl Table {
             own.ckpt = Some(h.first);
         }
         let sees = |s: &Stream| self.left.sees(s, self.edition.floor(&s.name));
-        let l = s.takes(OWNER, h.epoch, h.first, sees);
+        // (an owned stream is never tiered: `streams.{k}.owned`)
+        let l = s.takes((OWNER, h.epoch, h.first), sees, |_| false);
         self.take(at, l, rec, show);
         Done::Stored(h.first)
     }
@@ -1378,6 +1465,40 @@ impl Table {
         !own.is_some_and(|e| by < e) && newest.is_some()
     }
 
+    /// A run's chunks of the tiered streams, in the index: of a run that stores what was not stored, or
+    /// a sweep may have taken its packs (`CellTier`'s `sweep_stored`). Of a stream that is tiered, of its
+    /// writers since its delete, past the archive's floor; one that a chunk there covers adds nothing (two
+    /// runs may put the same batches).
+    fn indexed(&mut self, chunks: Vec<(Box<str>, Chunk)>) {
+        for (name, c) in chunks {
+            let floor = self.left.limits.last().map_or(0, |l| l.1.remote_of(&name));
+            let tiered = self
+                .get(&name)
+                .is_some_and(|s| s.tier && c.epoch >= s.floor);
+            if !tiered || c.ms < floor {
+                continue;
+            }
+            let of = self.index.entry(name).or_default();
+            let covers = |e: &Chunk| {
+                (&e.writer, e.epoch) == (&c.writer, c.epoch) && e.from <= c.from && c.to <= e.to
+            };
+            if !of.iter().any(covers) {
+                of.push(c);
+            }
+        }
+    }
+
+    /// Lets go of the chunks whose newest batch is past the archive's floor, as the last drop says it
+    /// (`CellTier`'s: a pack no chunk names goes by a sweep).
+    fn unindex(&mut self) {
+        let l = self.left.limits.last().map(|l| &l.1);
+        self.index.retain(|name, of| {
+            let floor = l.map_or(0, |l| l.remote_of(name));
+            of.retain(|c| c.ms >= floor);
+            !of.is_empty()
+        });
+    }
+
     fn delete(&mut self, name: &str, by: u64) -> Done {
         let Some(at) = self.find(name) else {
             return Done::Deleted(0);
@@ -1402,6 +1523,7 @@ impl Table {
     pub(crate) fn clear(&mut self, at: u32) {
         self.gone += 1;
         let s = &mut self.streams[at as usize];
+        self.index.remove(&s.name);
         for l in &s.logs {
             self.gapped.remove(&(at, l.lid));
         }

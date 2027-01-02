@@ -193,6 +193,7 @@ pub fn encode_at(
             let b = serde_json::to_vec(&(
                 *oldest,
                 Limits {
+                    remote: Default::default(),
                     halved,
                     most,
                     taken: archive.then_some(0),
@@ -589,6 +590,7 @@ fn a_position_goes_back_only_once_it_is_past_its_age() {
         9,
         0,
         Limits {
+            remote: Default::default(),
             halved: 0,
             most,
             taken: None,
@@ -605,6 +607,7 @@ fn a_position_goes_back_only_once_it_is_past_its_age() {
 #[test]
 fn limits_are_within_others_only_if_no_stream_keeps_more() {
     let of = |name: &str, halved, most, from_ms| Limits {
+        remote: Default::default(),
         taken: None,
         logs: None,
         halved,
@@ -960,7 +963,7 @@ proptest! {
                 }
                 Age::Drop(limited, archive) => {
                     let keep = limited.then_some(Keep { most: u64::MAX, from_ms: 0 });
-                    let l = Limits {
+                    let l = Limits { remote: Default::default(),
                         halved: 0,
                         most: STREAMS.map(|s| (s.to_string(), keep)).into(),
                         taken: archive.then_some(0),
@@ -1125,7 +1128,7 @@ proptest! {
                     clock = clock.max(now);
                     let from_ms = if old { now } else { 0 };
                     let keep = |s: usize| of[s].then_some(Keep { most: u64::MAX, from_ms });
-                    let l = Limits {
+                    let l = Limits { remote: Default::default(),
                         halved: 0,
                         most: (0..3).map(|s| (OF[s].to_string(), keep(s))).collect(),
                         taken: archive.then_some(0),
@@ -1431,6 +1434,7 @@ fn an_owner_s_newest_checkpoint_is_kept_under_a_class_with_no_limit_too() {
     }
     // the log's cap took all three entries, and "o" has no limit of its own in the drop
     let l = Limits {
+        remote: Default::default(),
         halved: 0,
         most: [("o".to_string(), None)].into(),
         taken: None,
@@ -1455,6 +1459,7 @@ fn a_log_that_has_shown_nothing_has_nothing_under_a_limit() {
         from_ms: 0,
     };
     let l = Limits {
+        remote: Default::default(),
         halved: 0,
         most: [("a".to_string(), Some(room))].into(),
         taken: None,
@@ -1486,6 +1491,7 @@ fn a_tenant_s_floor_costs_the_archive_nothing_of_another_stream() {
     put(&mut t, Kind::Append, &batch("b/c", "w", 1, 0, 1, 0));
     put(&mut t, Kind::Command, b"aged:a:400");
     let l = Limits {
+        remote: Default::default(),
         halved: 0,
         most: [(
             "b/*".to_string(),
@@ -1850,7 +1856,7 @@ proptest! {
                 }
                 Whole::Drop { most, age, archive } => {
                     let from_ms = (ms + 5).saturating_sub(age * 10);
-                    let l = Limits {
+                    let l = Limits { remote: Default::default(),
                         halved: 0,
                         logs: Default::default(),
                         most: [("*".to_string(), Some(Keep { most, from_ms }))].into(),
@@ -2123,4 +2129,368 @@ fn a_stream_whose_logs_went_keeps_whether_it_is_tiered() {
         assert!(matches!(got, Done::Stored(_)), "{got:?}");
         assert_eq!(t.get("x/s").unwrap().tier, tier);
     }
+}
+
+/// Why: the archive's index of a tiered stream is what a cold read goes by, and what a sweep of the
+/// bucket keeps (`CellTier`'s `in_table`, `sweep_stored`): it must be the same on every node, from the
+/// ops alone. A run's op indexes its chunks only if it stores what was not stored (else a sweep may have
+/// taken its packs already), of a stream that is tiered, of the stream's writers since its last delete,
+/// and not past the archive's floor; a chunk that one there covers adds nothing. A drop's remote floor
+/// lets go of the chunks whose newest batch is past it, and a delete of them all. A snapshot keeps it.
+#[derive(Clone, Debug)]
+enum Ix {
+    Append {
+        s: usize,
+        tier: bool,
+    },
+    /// A run's op: `first` is `d` before what the table has stored (2: one past it, a hole); its last
+    /// entry `back` before this one; each chunk's stream, writer, whether of the epoch before, from,
+    /// length and newest time.
+    Indexed {
+        d: u64,
+        back: u64,
+        chunks: Vec<(usize, usize, bool, u64, u64, u64)>,
+    },
+    Remote(u64),
+    Delete(usize),
+    Snapshot,
+}
+
+fn ix_step() -> impl Strategy<Value = Ix> {
+    let chunk = (
+        0..2usize,
+        0..2usize,
+        any::<bool>(),
+        0..6u64,
+        1..4u64,
+        0..6u64,
+    );
+    prop_oneof![
+        3 => (0..2usize, any::<bool>()).prop_map(|(s, tier)| Ix::Append { s, tier }),
+        4 => (0..3u64, 0..3u64, prop::collection::vec(chunk, 0..4))
+            .prop_map(|(d, back, chunks)| Ix::Indexed { d, back, chunks }),
+        1 => (0..6u64).prop_map(Ix::Remote),
+        1 => (0..2usize).prop_map(Ix::Delete),
+        1 => Just(Ix::Snapshot),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn a_tiered_stream_s_index_is_what_its_ops_say_and_no_more(
+        steps in prop::collection::vec(ix_step(), 1..40),
+    ) {
+        const NAMES: [&str; 2] = ["x/0", "x/1"];
+        let mut t = Table::new(1);
+        // (the reference: each stream's tiering, epoch and chunks, what is stored, the floor)
+        // (and each stream's epoch floor, which its delete raises: `Stream::floor`)
+        let (mut tier, mut epoch, mut fl) = ([None::<bool>; 2], [1u64; 2], [0u64; 2]);
+        let mut want: [Vec<Chunk>; 2] = Default::default();
+        let (mut stored, mut floor, mut first) = (0u64, 0u64, [0u64; 2]);
+        for (i, step) in steps.into_iter().enumerate() {
+            let idx = i as u64 + 1;
+            let mut b = (100_000 + idx * 10).to_le_bytes().to_vec();
+            match step {
+                Ix::Append { s, tier: says } => {
+                    let a = batch(NAMES[s], "w0", epoch[s], first[s], 1, 0);
+                    op::put_opening(&mut b, Kind::Append, (false, says), 0, idx, &[&a]);
+                    first[s] += 1;
+                    tier[s].get_or_insert(says);
+                }
+                Ix::Indexed { d, back, chunks } => {
+                    let from = (stored + 1).saturating_sub(d.min(1)) + (d == 2) as u64;
+                    let last = idx.saturating_sub(back);
+                    let chunks: Vec<(Box<str>, Chunk)> = (chunks.iter().enumerate())
+                        .map(|(k, &(s, w, before, from, len, ms))| {
+                            let c = Chunk {
+                                writer: format!("w{w}").into(),
+                                epoch: epoch[s].saturating_sub(before as u64),
+                                from,
+                                to: from + len,
+                                ms,
+                                pack: format!("p{idx}-{k}").into(),
+                                off: k as u64,
+                                len,
+                            };
+                            (NAMES[s].into(), c)
+                        })
+                        .collect();
+                    let json = serde_json::to_vec(&chunks).unwrap();
+                    let body = [&from.to_le_bytes()[..], &last.to_le_bytes(), &json];
+                    op::put(&mut b, Kind::Indexed, 0, 0, &body);
+                    if from <= stored + 1 && last < idx {
+                        if last > stored {
+                            for (name, c) in chunks {
+                                let s = NAMES.iter().position(|n| **n == *name).unwrap();
+                                let covered = want[s].iter().any(|e| {
+                                    (&e.writer, e.epoch) == (&c.writer, c.epoch)
+                                        && e.from <= c.from
+                                        && c.to <= e.to
+                                });
+                                let live = c.epoch >= fl[s] && c.ms >= floor;
+                                if tier[s] == Some(true) && live && !covered {
+                                    want[s].push(c);
+                                }
+                            }
+                        }
+                        stored = stored.max(last);
+                    }
+                }
+                Ix::Remote(ms) => {
+                    let limits = Limits {
+                        remote: [("x/*".to_string(), ms)].into(),
+                        ..Limits::default()
+                    };
+                    let body = serde_json::to_vec(&(0u64, limits)).unwrap();
+                    op::put(&mut b, Kind::Drop, 0, 0, &[&body]);
+                    floor = ms;
+                    for w in &mut want {
+                        w.retain(|c| c.ms >= floor);
+                    }
+                }
+                Ix::Delete(s) => {
+                    let body = [&u64::MAX.to_le_bytes()[..], NAMES[s].as_bytes()].concat();
+                    op::put(&mut b, Kind::Delete, 0, idx, &[&body]);
+                    if tier[s].is_some() {
+                        (tier[s], fl[s], first[s]) = (None, epoch[s] + 1, 0);
+                        epoch[s] += 1;
+                    }
+                    want[s].clear();
+                }
+                Ix::Snapshot => {
+                    let h = crate::seg::SnapHead {
+                        seg: 1,
+                        upto: idx - 1,
+                        term: 1,
+                        conf: raft::prelude::ConfState::default(),
+                        old: 0,
+                        again: false,
+                        count: Default::default(),
+                    };
+                    let mut o = vec![];
+                    crate::seg::put_head(&mut o, &h, &t);
+                    let (_, back) = crate::seg::get_head(&o).unwrap();
+                    prop_assert_eq!(&back.index, &t.index);
+                    continue;
+                }
+            }
+            crate::seg::apply(&mut t, idx, &b.into(), &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+            prop_assert_eq!(t.left.stored, stored, "after entry {}", idx);
+            for (s, name) in NAMES.iter().enumerate() {
+                let got = t.index.get(*name).cloned().unwrap_or_default();
+                prop_assert_eq!(&got, &want[s], "{} after entry {}", name, idx);
+            }
+        }
+    }
+}
+
+/// Why: a tiered stream whose batches have all left the disk is read from the archive still: a list of
+/// the streams names it, and a reader group's position on it lasts as long as the archive keeps what is
+/// before it (`Limits::remote`), not the disk's age. One that is not tiered goes by the disk's.
+#[test]
+fn a_tiered_stream_the_archive_holds_is_listed_and_its_positions_last_as_long() {
+    for tier in [true, false] {
+        let mut t = Table::new(1);
+        let idx = std::cell::Cell::new(0);
+        let put = |t: &mut Table, ms: u64, kind: Kind, body: &[&[u8]], opens: bool| {
+            idx.set(idx.get() + 1);
+            let mut b = ms.to_le_bytes().to_vec();
+            op::put_opening(&mut b, kind, (false, opens), 0, idx.get(), body);
+            crate::seg::apply(t, idx.get(), &b.into(), &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+        };
+        let a = batch("x/s", "w", 1, 0, 1, 0);
+        put(&mut t, 1000, Kind::Append, &[&a], tier);
+        let p = ("g", "x/s", 1000u64, vec![("w".to_string(), 1u64, 1u64)]);
+        let p = serde_json::to_vec(&p).unwrap();
+        put(&mut t, 1100, Kind::Commit, &[&p], false);
+        let key = ("g".to_string(), "x/s".to_string());
+        assert!(t.position(&key).is_some(), "a position");
+        let at = t.position(&key).map(|p| t.counted(p.1, p.2)).unwrap();
+        let c = Chunk {
+            writer: "w".into(),
+            epoch: 1,
+            from: 0,
+            to: 1,
+            ms: 1000,
+            pack: "p".into(),
+            off: 0,
+            len: 1,
+        };
+        let json = serde_json::to_vec(&vec![(Box::<str>::from("x/s"), c)]).unwrap();
+        let last = idx.get();
+        put(
+            &mut t,
+            1200,
+            Kind::Indexed,
+            &[&1u64.to_le_bytes(), &last.to_le_bytes(), &json],
+            false,
+        );
+        // (the disk's age takes it, and the archive's floor is before it, at it, then past it: the
+        // batch is held while its time is not before the floor, and the position while its own is not)
+        for remote in [500, 1000, 1001, at, at + 1, 5000] {
+            let (holds, kept) = (tier && remote <= 1000, tier && remote <= at);
+            let limits = Limits {
+                most: [(
+                    "x/*".to_string(),
+                    Some(Keep {
+                        most: 1 << 20,
+                        from_ms: 5000,
+                    }),
+                )]
+                .into(),
+                remote: [("x/*".to_string(), remote)].into(),
+                ..Limits::default()
+            };
+            let body = serde_json::to_vec(&(idx.get() + 1, limits)).unwrap();
+            put(&mut t, 9000, Kind::Drop, &[&body], false);
+            let s = t.get("x/s").unwrap();
+            assert_eq!(t.holds(s), holds, "tier {tier}, floor {remote}");
+            let key = ("g".to_string(), "x/s".to_string());
+            assert_eq!(
+                t.position(&key).is_some(),
+                kept,
+                "tier {tier}, floor {remote}"
+            );
+        }
+    }
+}
+
+/// Why: a writer log of a tiered stream that its batches left the disk of is the archive's still. Its row is
+/// what a restore keeps the archive's batches by, a group's position on it counts, and a delete takes its
+/// epoch: so no new epoch of the writer, and no crowded stream, lets it go while the index names it. One not
+/// named goes as before.
+#[test]
+fn a_tiered_writer_s_log_stays_while_the_archive_has_it() {
+    for indexed in [true, false] {
+        let mut t = Table::new(1);
+        let idx = std::cell::Cell::new(0);
+        let put = |t: &mut Table, ms: u64, kind: Kind, body: &[&[u8]], opens: bool| {
+            idx.set(idx.get() + 1);
+            let mut b = ms.to_le_bytes().to_vec();
+            op::put_opening(&mut b, kind, (false, opens), 0, idx.get(), body);
+            crate::seg::apply(t, idx.get(), &b.into(), &mut |_, _| {}, |_, _, _, _| {}).unwrap();
+        };
+        put(
+            &mut t,
+            1000,
+            Kind::Append,
+            &[&batch("x/s", "w", 1, 0, 1, 0)],
+            true,
+        );
+        if indexed {
+            let c = Chunk {
+                writer: "w".into(),
+                epoch: 1,
+                from: 0,
+                to: 1,
+                ms: 1000,
+                pack: "p".into(),
+                off: 0,
+                len: 1,
+            };
+            let json = serde_json::to_vec(&vec![(Box::<str>::from("x/s"), c)]).unwrap();
+            let body = [&1u64.to_le_bytes()[..], &idx.get().to_le_bytes(), &json];
+            put(&mut t, 1100, Kind::Indexed, &body, false);
+        }
+        // (the disk's age takes it)
+        let limits = Limits {
+            most: [(
+                "x/*".to_string(),
+                Some(Keep {
+                    most: 1 << 20,
+                    from_ms: 5000,
+                }),
+            )]
+            .into(),
+            ..Limits::default()
+        };
+        let body = serde_json::to_vec(&(idx.get() + 1, limits)).unwrap();
+        put(&mut t, 9000, Kind::Drop, &[&body], false);
+        put(
+            &mut t,
+            9100,
+            Kind::Append,
+            &[&batch("x/s", "w", 2, 0, 1, 0)],
+            false,
+        );
+        let s = t.get("x/s").unwrap();
+        assert_eq!(s.log_of("w", 1).is_some(), indexed, "indexed {indexed}");
+        assert!(s.log_of("w", 2).is_some());
+    }
+}
+
+/// Why: a crowded stream lets its emptied logs go, but not those the archive has of a tiered one: else its
+/// delete would find no log to take the epoch of, and leave the index, and the stream readable.
+#[test]
+fn a_crowded_tiered_stream_keeps_what_the_archive_has_and_a_delete_takes_it() {
+    let mut t = Table::new(1);
+    let idx = std::cell::Cell::new(0);
+    let put = |t: &mut Table, ms: u64, kind: Kind, body: &[&[u8]], opens: bool| {
+        idx.set(idx.get() + 1);
+        let mut b = ms.to_le_bytes().to_vec();
+        op::put_opening(&mut b, kind, (false, opens), 0, idx.get(), body);
+        crate::seg::apply(t, idx.get(), &b.into(), &mut |_, _| {}, |_, _, _, _| {}).unwrap()
+    };
+    for (i, w) in ["a", "b", "c"].into_iter().enumerate() {
+        put(
+            &mut t,
+            1000,
+            Kind::Append,
+            &[&batch("x/s", w, 1, 0, 1, 0)],
+            i == 0,
+        );
+    }
+    let c = Chunk {
+        writer: "a".into(),
+        epoch: 1,
+        from: 0,
+        to: 1,
+        ms: 1000,
+        pack: "p".into(),
+        off: 0,
+        len: 1,
+    };
+    let json = serde_json::to_vec(&vec![(Box::<str>::from("x/s"), c)]).unwrap();
+    put(
+        &mut t,
+        1100,
+        Kind::Indexed,
+        &[&1u64.to_le_bytes(), &idx.get().to_le_bytes(), &json],
+        false,
+    );
+    // (the disk's age takes them all, and a stream has room for 20 logs: past 2 it is crowded)
+    let limits = Limits {
+        most: [(
+            "x/*".to_string(),
+            Some(Keep {
+                most: 1 << 20,
+                from_ms: 5000,
+            }),
+        )]
+        .into(),
+        logs: Some(20),
+        ..Limits::default()
+    };
+    let body = serde_json::to_vec(&(idx.get() + 1, limits)).unwrap();
+    put(&mut t, 9000, Kind::Drop, &[&body], false);
+    put(
+        &mut t,
+        9100,
+        Kind::Append,
+        &[&batch("x/s", "d", 1, 0, 1, 0)],
+        false,
+    );
+    let s = t.get("x/s").unwrap();
+    let has = |w| s.log_of(w, 1).is_some();
+    assert_eq!(["a", "b", "c", "d"].map(has), [true, false, false, true]);
+    // (the delete takes the stream's epochs, and the archive's with it)
+    put(
+        &mut t,
+        9200,
+        Kind::Delete,
+        &[&u64::MAX.to_le_bytes(), b"x/s"],
+        false,
+    );
+    assert!(!t.index.contains_key("x/s"));
+    assert!(t.get("x/s").is_none_or(|s| !t.holds(s)));
 }

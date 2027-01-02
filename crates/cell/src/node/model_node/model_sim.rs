@@ -966,7 +966,11 @@ fn archive(age: u64, fails: f64, seed: u64, healed: Arc<AtomicBool>) -> (Archive
         let all: Vec<_> = of.iter().flat_map(|c| &c.recs).map(|r| r.ident).collect();
         b.lock().unwrap().extend(all);
         ensure!(how.is_none(), "it has all, and its answer was lost");
-        Ok((h.upto, 1))
+        Ok(crate::archive::Put {
+            last: h.upto,
+            chunks: 1,
+            index: vec![],
+        })
     };
     (Some((age, Arc::new(puts))), bucket)
 }

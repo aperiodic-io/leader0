@@ -8,7 +8,7 @@ use crate::old::Old;
 use crate::op::{self, GROUP_HEAD, Head, Kind, u32_at, u64_at};
 use crate::read::Damaged;
 use crate::share::Count;
-use crate::table::{Born, Done, Fill, Log, NONE, Own, Rec, Stream, Table};
+use crate::table::{Born, Chunk, Done, Fill, Log, NONE, Own, Rec, Stream, Table};
 use crate::wal::{PLACES, Store};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -23,13 +23,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const IDX: &[u8; 8] = b"L0CIDX03";
-pub const SNAP: &[u8; 8] = b"L0CSNP28";
+pub const SNAP: &[u8; 8] = b"L0CSNP29";
 /// As `SNAP`, of a build whose limits have no cap on writer logs (`Limits::logs`): read as none.
 const UNCAPPED: &[u8; 8] = b"L0CSNP25";
 /// As `SNAP`, of a build whose rows say nothing of whether a stream is kept whole (`Stream::whole`): read as not.
 const UNWHOLE: &[u8; 8] = b"L0CSNP26";
 /// As `SNAP`, of a build whose rows say nothing of whether a stream is tiered (`Stream::tier`): read as not.
 const UNTIERED: &[u8; 8] = b"L0CSNP27";
+/// As `SNAP`, of a build whose head has no index of the archive's (`Table::index`): read as empty.
+const UNINDEXED: &[u8; 8] = b"L0CSNP28";
 const IDX_HEAD: u64 = 72;
 pub const REC: usize = 64;
 pub const DIR: usize = 32;
@@ -369,7 +371,7 @@ pub struct SnapHead {
     pub count: Count,
 }
 
-fn put_head(o: &mut Vec<u8>, h: &SnapHead, t: &Table) {
+pub(crate) fn put_head(o: &mut Vec<u8>, h: &SnapHead, t: &Table) {
     [h.seg, h.old]
         .iter()
         .for_each(|x| o.extend(x.to_le_bytes()));
@@ -391,6 +393,7 @@ fn put_head(o: &mut Vec<u8>, h: &SnapHead, t: &Table) {
             t.left.again,
             t.left.written,
             &t.left.back,
+            &t.index,
         ))
         .expect("positions are JSON"),
     );
@@ -398,7 +401,7 @@ fn put_head(o: &mut Vec<u8>, h: &SnapHead, t: &Table) {
     put_bytes(o, &serde_json::to_vec(&h.count).expect("counts are JSON"));
 }
 
-fn get_head(b: &[u8]) -> Result<(SnapHead, Table)> {
+pub(crate) fn get_head(b: &[u8]) -> Result<(SnapHead, Table)> {
     let mut g = Get(b);
     let mut h = SnapHead {
         seg: g.u32()?,
@@ -426,9 +429,18 @@ fn get_head(b: &[u8]) -> Result<(SnapHead, Table)> {
     (c.voters, c.learners) = (ids()?, ids()?);
     (c.voters_outgoing, c.learners_next) = (ids()?, ids()?);
     c.auto_leave = g.u8()? != 0;
-    let p: (Vec<_>, _, _, u64, u64, u64, _) =
-        serde_json::from_slice(g.bytes()?).context("corrupt: positions")?;
-    let (p, limits, marks, stored, again, written, back) = p;
+    // (one of before has no index: `UNINDEXED`)
+    let b = g.bytes()?;
+    let p: (Vec<_>, _, _, u64, u64, u64, _, _) = match serde_json::from_slice(b) {
+        Ok(p) => p,
+        Err(_) => {
+            let p: (Vec<_>, _, _, u64, u64, u64, _) =
+                serde_json::from_slice(b).context("corrupt: positions")?;
+            (p.0, p.1, p.2, p.3, p.4, p.5, p.6, BTreeMap::new())
+        }
+    };
+    let (p, limits, marks, stored, again, written, back, index) = p;
+    t.index = index;
     ensure!(stored <= h.upto, "corrupt: what is stored is to come");
     (t.left.stored, t.left.again, t.left.written) = (stored, again, written);
     t.marks = Marks::from(marks);
@@ -460,7 +472,7 @@ impl Rows {
         let mut m = [0; 8];
         r.exact(&mut m)?;
         ensure!(
-            [SNAP, UNTIERED, UNWHOLE, UNCAPPED].contains(&&m),
+            [SNAP, UNINDEXED, UNTIERED, UNWHOLE, UNCAPPED].contains(&&m),
             "corrupt: no snapshot this version reads"
         );
         r.head = r.part()?.context("corrupt: a snapshot with no head")?;
@@ -628,6 +640,14 @@ impl Touched {
                     let mut name = |n: &str| _ = self.keys.insert(key(n));
                     mv::touches(&m, &mut name, &mut self.under);
                 }
+            }
+            // (the streams it indexes: `Table::indexed` indexes none whose row it does not have)
+            Kind::Indexed => {
+                let chunks = body
+                    .get(16..)
+                    .map(serde_json::from_slice::<Vec<(Box<str>, Chunk)>>);
+                let of = chunks.and_then(Result::ok).into_iter().flatten();
+                self.keys.extend(of.map(|(name, _)| key(&name)));
             }
             Kind::Commit | Kind::Drop | Kind::Command | Kind::Stored | Kind::Again | Kind::Full => {
             }
@@ -1484,7 +1504,8 @@ mod model {
             prop_assert_eq!(put(UNCAPPED, None).unwrap(), says(None));
             prop_assert_eq!(put(UNWHOLE, cap).unwrap(), says(cap));
             prop_assert_eq!(put(UNTIERED, cap).unwrap(), says(cap));
-            for magic in [b"L0CSNP24", b"L0CSNP29"] {
+            prop_assert_eq!(put(UNINDEXED, cap).unwrap(), says(cap));
+            for magic in [b"L0CSNP24", b"L0CSNP30"] {
                 let e = format!("{:#}", put(magic, cap).unwrap_err());
                 prop_assert!(e.contains("no snapshot this version reads"), "{}", e);
             }
@@ -2084,6 +2105,49 @@ mod model {
         };
         let no = seal(dir.path(), (&wal.store, &Segs::default()), &h, &|_| true).unwrap_err();
         assert!(format!("{no:#}").contains("segment to come"), "{no:#}");
+    }
+
+    /// Why: the archive's index of the tiered streams is in a snapshot's head, so a node given one reads
+    /// what came before (`CellTier`'s `in_table`); a head of a build before it (`UNINDEXED`) reads with
+    /// none, as its table had none, and one that is damaged there is refused.
+    #[test]
+    fn a_snapshot_s_head_keeps_the_index_and_one_of_before_has_none() {
+        let mut t = Table::new(2);
+        t.left.stored = 1;
+        let c = crate::table::Chunk {
+            writer: "w".into(),
+            epoch: 1,
+            from: 0,
+            to: 3,
+            ms: 5,
+            pack: "run/p".into(),
+            off: 7,
+            len: 9,
+        };
+        t.index.insert("s".into(), vec![c]);
+        let h = SnapHead {
+            seg: 1,
+            upto: 2,
+            term: 1,
+            ..Default::default()
+        };
+        let mut o = vec![];
+        put_head(&mut o, &h, &t);
+        let (_, back) = get_head(&o).unwrap();
+        assert_eq!((back.index, back.left.stored), (t.index.clone(), 1));
+        // (its positions' JSON, as a build of before wrote it: with no index last)
+        let at = o.iter().position(|&b| b == b'[').unwrap();
+        let len = u32::from_le_bytes(o[at - 4..at].try_into().unwrap()) as usize;
+        let mut json: Vec<serde_json::Value> = serde_json::from_slice(&o[at..at + len]).unwrap();
+        json.pop();
+        let old = |json: &[u8]| {
+            let n = (json.len() as u32).to_le_bytes();
+            [&o[..at - 4], &n, json, &o[at + len..]].concat()
+        };
+        let (_, back) = get_head(&old(&serde_json::to_vec(&json).unwrap())).unwrap();
+        assert_eq!((back.index.len(), back.left.stored), (0, 1));
+        json.pop();
+        assert!(get_head(&old(&serde_json::to_vec(&json).unwrap())).is_err());
     }
 
     /// Why: a stream that is kept whole, or tiered, is so after a snapshot and a restart, whatever the

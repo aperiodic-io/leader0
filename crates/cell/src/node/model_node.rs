@@ -3554,7 +3554,11 @@ fn all_that_is_written_gets_to_the_archive() {
         let of = crate::mv::chunks(&got, 0).unwrap();
         let recs = of.iter().flat_map(|c| &c.recs).map(|r| (r.ident, h.upto));
         b.lock().extend(recs);
-        Ok((h.upto, 1))
+        Ok(crate::archive::Put {
+            last: h.upto,
+            chunks: 1,
+            index: vec![],
+        })
     };
     let mut cell = Cell::archived(3, |_| {}, Some((300, Arc::new(put))));
     let l = leader(&cell, &[0, 1, 2]);
@@ -3617,7 +3621,7 @@ fn all_that_is_written_gets_to_the_archive() {
 fn a_batch_not_archived_is_behind_from_its_first_millisecond() {
     const LAG: &str = "leader0_archive_lag_seconds{destination=\"default\"}";
     const OWED: &str = "leader0_archive_owed_entries{destination=\"default\"}";
-    let put = |_: &crate::archive::Sealed| -> anyhow::Result<(u64, u64)> {
+    let put = |_: &crate::archive::Sealed| -> anyhow::Result<crate::archive::Put> {
         anyhow::bail!("the bucket is away")
     };
     let mut cell = Cell::archived(3, |_| {}, Some((300, Arc::new(put))));
@@ -10189,4 +10193,107 @@ fn a_tiered_class_says_so_of_the_streams_it_opens_and_no_config_after_takes_it_b
     let got = ["x/s", "y/old", "y/new"].map(|s| tier(&n, s));
     assert_eq!(got, [Some(true), Some(false), Some(true)]);
     drop(dir);
+}
+
+/// Why: a tiered class is kept in the object store past its age on the disk, and read from there
+/// (issue #497, T): one with no store to keep it in, or a store's age for a class that is not
+/// tiered, would be a setting that does nothing, so each is refused by name. The archive's age of each
+/// tiered class is the leader's to say (`Limits::remote`), and a class with none keeps it for good.
+#[test]
+fn a_tiered_class_needs_a_store_and_only_it_has_a_store_s_age() {
+    let of = |json: &str| serde_json::from_str::<StreamConfig>(json).unwrap();
+    let mut c = NodeConfig::single(0, "d", "/nowhere".into(), "own".into());
+    (c.target_copies, c.retention_ms) = (1, Some(50));
+    c.streams.insert(
+        "x/*".into(),
+        of(r#"{"tier": true, "remote_retention_ms": 9}"#),
+    );
+    c.streams.insert("y/*".into(), of(r#"{"tier": true}"#));
+    let e = check(&c).unwrap_err().to_string();
+    assert!(
+        (e.contains("streams.x/*.tier") || e.contains("streams.y/*.tier"))
+            && e.contains("object_store"),
+        "{e}"
+    );
+    c.object_store =
+        Some(serde_json::from_value(serde_json::json!({ "url": "file:///s" })).unwrap());
+    check(&c).unwrap();
+    assert_eq!(remotes(&c), [("x/*".to_string(), 9)].into());
+    c.streams
+        .insert("z/*".into(), of(r#"{"remote_retention_ms": 9}"#));
+    let e = check(&c).unwrap_err().to_string();
+    assert!(
+        e.contains("streams.z/*.remote_retention_ms") && e.contains("tier"),
+        "{e}"
+    );
+    c.streams
+        .insert("z/*".into(), of(r#"{"extents": true, "tier": true}"#));
+    let e = check(&c).unwrap_err().to_string();
+    assert!(e.contains("streams.z/*") && e.contains("tiered"), "{e}");
+    c.streams
+        .insert("z/*".into(), of(r#"{"owned": true, "tier": true}"#));
+    let e = check(&c).unwrap_err().to_string();
+    assert!(
+        e.contains("streams.z/*.owned") && e.contains("tiered"),
+        "{e}"
+    );
+}
+
+/// Why: once the disk's age took a tiered stream, a cursor from its start reads it all from the archive,
+/// byte for byte and in order, through the node's own read path and its ranged GETs (`CellTier`'s
+/// `cold_read`). The archive's packs are the only copy then.
+#[test]
+fn a_tiered_stream_the_disk_let_go_of_reads_whole_from_the_archive() {
+    let store = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", store.path().display());
+    let os: leader0_export::config::ObjectStoreConfig =
+        serde_json::from_value(serde_json::json!({ "url": url })).unwrap();
+    let put = crate::bucket::archive(&os).unwrap();
+    let tiered: StreamConfig = serde_json::from_str(r#"{"tier": true}"#).unwrap();
+    let cell = Cell::archived(
+        1,
+        |c| {
+            c.object_store = Some(os.clone());
+            (c.retention_ms, c.segment_size) = (Some(500), 64 << 10);
+            c.streams = [("t/*".to_string(), tiered.clone())].into();
+        },
+        Some((300, put)),
+    );
+    let l = log("t/s", "w", 1);
+    let all: Vec<Bytes> = (0..40).map(|i| big(&l, i, 4000)).collect();
+    let mut to = cell.to(0);
+    for b in &all {
+        assert_eq!(to.store(1, b), AckStatus::Ok);
+    }
+    let fetch = Control::FetchLog {
+        log: l.clone(),
+        from_seq: 0,
+        max_bytes: 1 << 20,
+        times: false,
+        end: None,
+    };
+    until("the disk holds none of it", || to.read(&fetch).is_empty());
+    let mut got = vec![];
+    loop {
+        let next = got.last().map_or(0, |b: &Bytes| {
+            Batch::parse(b.clone()).unwrap().id.first_seq + 1
+        });
+        let c = Control::ReadCursor {
+            stream: "t/s".into(),
+            cursor: vec![("w".into(), 1, next)],
+            max_bytes: 64 << 10,
+            times: false,
+        };
+        let more = to.read(&c);
+        if more.is_empty() {
+            break;
+        }
+        got.extend(more);
+    }
+    assert_eq!(got, all);
+    // (and a feed from its start, as a client's tail: it is behind, and catches up through the archive)
+    let mut tail = cell.to(0);
+    let id = tail.subscribe("t/s", vec![]).unwrap();
+    let fed: Vec<Bytes> = (0..all.len()).map(|_| tail.pushed(id)).collect();
+    assert_eq!(fed, all);
 }
