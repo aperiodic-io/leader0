@@ -2753,6 +2753,7 @@ impl Node {
             self.reserved += want;
             *held.entry(payer).or_default() += want;
             (c.waiting, c.reserved, c.due) = (false, want, Some(due_at(self.now, want)));
+            c.wire.room(4 + want);
             c.wire.came(false);
             self.ready.push(t);
         }

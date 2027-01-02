@@ -1,0 +1,1 @@
+- A cell makes room for a large frame once, when it lets it in, where its buffer grew by doubling; and gives freed memory back to the system after 250 ms, not a second. Before, a node under large appends held all that it had freed in the last second over its bounds: 8 connections of 8 MB batches took it to between 288 and 338 MiB, now 239 to 267.

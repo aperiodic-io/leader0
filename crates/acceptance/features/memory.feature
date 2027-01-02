@@ -25,9 +25,8 @@ Feature: A node stays within its memory, whatever is asked of it
     Expected: the read keeps only the events it answers with, so it costs its answer, not the
     stream. (Before: it decoded the whole stream, and one read killed the node.) The bound is over
     the appends' peak: a cell frees a batch on another thread than allocated it, and its allocator
-    holds what was freed for a second (mimalloc's default; giving it back after 10 ms cost ~14% of
-    the CPU of an append). Measured at 95 to 115 MiB in 12 runs of a debug build, about 70 with the
-    10 ms.
+    holds what was freed for 250 ms (giving it back after 10 ms cost ~14% of the CPU of an append).
+    Measured at 83 to 103 MiB in a debug build.
     Given a 1-node cluster of nodes limited to 128 MiB of memory each, with 8 MiB segments and:
       | tail_cache_bytes | 4194304 |
     When 1 connection each append 200 batches of 1024 KiB to stream "big", 4 in flight
@@ -35,7 +34,10 @@ Feature: A node stays within its memory, whatever is asked of it
     And no node was killed or exited, every node answers, and no node's memory passed 120 MiB
 
   # A cell stops reading its clients once it has 64 MiB of appends in hand (`IN_HAND`, not `inflight_bytes`,
-  # which it refuses as the mesh's): its peak here is 277 to 293 MiB, so the bound is 320.
+  # which it refuses as the mesh's). Without a cgroup to read a limit from, what it may hold is the 8 frames
+  # its connections have begun (63 MiB), 64 MiB in hand and the batch that passes it (72), and those
+  # as the log's entries (72): 207 MiB. The rest to 320 is for what was freed in the last 250 ms, which
+  # the allocator has still. Measured at 239 to 267; under the cgroup, where it lets fewer frames begin, 209 to 256.
   @core
   Scenario: More bytes of appends in flight than the node's memory
     Expected: the node reads its connections only while the requests it holds are within
