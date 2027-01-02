@@ -1,6 +1,6 @@
-// Live feeds, each on connections of its own: a Tail of one stream from a cursor (Go's Tail), and
-// a Follow of a set of streams, a part on each stream's preferred node
-// (Go's Follow, Rust's subscribe_many).
+// Live feeds, each on a connection of its own: a Tail of one stream from a cursor (Go's Tail), and
+// a Follow of a set of streams (Go's Follow, Rust's subscribe_many). Each opens on the node that
+// answered its client last, or the next that takes it.
 
 import type { Client } from "./client.ts";
 import type { Conn, Frame } from "./conn.ts";
@@ -78,10 +78,10 @@ export class Tail {
     );
   }
 
-  /** @internal Opens it on the stream's preferred node or the next that takes it. */
+  /** @internal Opens it on the node that answered the client last, or the next that takes it. */
   static async open(c: Client, stream: string, from: Cursor): Promise<Tail> {
     checkName(stream);
-    const first = c.preferred(stream);
+    const first = c.first();
     let last: unknown;
     for (let k = 0; k < c.size; k++) {
       const i = (first + k) % c.size;
@@ -99,7 +99,10 @@ export class Tail {
         last = new TimeoutError(`leader0: ${c.addr(i)}: no answer in time to the tail of ${stream}`);
       } else {
         const f = t.#in.q.shift();
-        if (f && f.kind === K.Push && f.body.length === 0) return t;
+        if (f && f.kind === K.Push && f.body.length === 0) {
+          c.answered(i);
+          return t;
+        }
         last = f ? new RemoteError(`leader0: ${c.addr(i)} refused the tail of ${stream}: ${dec.decode(f.body)}`) : t.#in.ended;
       }
       conn.close();
@@ -160,114 +163,73 @@ export class Tail {
   }
 }
 
-/** A change's answer, in parts (one a node): the streams added, removed, and refused with why. */
+/** A change's answer: the streams added, removed, and refused with why. */
 export interface Changed {
   added: string[];
   removed: string[];
   refused: [string, string][];
 }
 
-/** What Follow.next gives: a batch of one stream's events, or a part of a change's answer. */
+/** What Follow.next gives: a batch of one stream's events, or a change's answer. */
 export type FollowItem = { events: Event[] } | { changed: Changed };
 
-interface Part {
-  node: number;
-  conn: Conn;
-  id: number;
-}
-
 /**
- * A live feed of a set of streams: a feed of each stream on its preferred node (or the next that
- * takes it), one connection a node, merged here. A feed is live and has no position: one opened
- * again starts from now. Events of one stream come in order; of two, in no order.
+ * A live feed of a set of streams, on one connection of its own to the node that answered the
+ * client last (or the next that takes it): any node of a cell holds every stream. A feed is live
+ * and has no position: one opened again starts from now. Events of one stream come in order; of
+ * two, in no order.
  */
 export class Follow {
-  readonly #c: Client;
-  readonly #parts: Part[] = [];
-  readonly #routes = new Map<string, number>();
+  readonly #conn: Conn;
+  readonly #id: number;
   readonly #members = new Set<string>();
   readonly #in = new Inbox<Frame>();
 
-  private constructor(c: Client) {
-    this.#c = c;
+  private constructor(conn: Conn, streams: readonly string[]) {
+    this.#conn = conn;
+    this.#id = conn.feed(
+      K.SubscribeMany,
+      ctlSubscribeMany(streams, []),
+      (fr) => this.#in.push(fr),
+      (e) => this.#end(e),
+    );
   }
 
   /** @internal */
   static async open(c: Client, streams: readonly string[]): Promise<Follow> {
     streams.forEach(checkName);
-    const f = new Follow(c);
-    try {
-      for (let node = 0; node < c.size; node++) {
-        const mine = streams.filter((s) => c.preferred(s) === node);
-        if (mine.length) await f.#part(node, mine);
-      }
-      if (f.#parts.length === 0) await f.#part(0, []); // (an empty set: one, a change fills it)
-    } catch (e) {
-      f.close();
-      throw e;
-    }
-    return f;
-  }
-
-  /** Opens a part for node `node`'s streams `add` there, or on the next node that takes it. */
-  async #part(node: number, add: readonly string[]): Promise<void> {
-    const c = this.#c;
+    const first = c.first();
     let last: unknown;
     for (let k = 0; k < c.size; k++) {
       let conn: Conn;
       try {
-        conn = await c.dial((node + k) % c.size);
+        conn = await c.dial((first + k) % c.size);
       } catch (e) {
         if (e instanceof ClosedError) throw e;
         last = e;
         continue;
       }
-      const id = conn.feed(
-        K.SubscribeMany,
-        ctlSubscribeMany(add, []),
-        (fr) => this.#in.push(fr),
-        (e) => this.#end(e),
-      );
-      this.#parts.push({ node, conn, id });
-      for (const s of add) this.#routes.set(s, this.#parts.length - 1);
-      return;
+      c.answered((first + k) % c.size);
+      return new Follow(conn, streams);
     }
     throw last;
   }
 
-  /** Adds and removes streams (removes first, per node); next gives its answer's parts. */
+  /** Adds and removes streams (removes first); next gives its answer. */
   async change(add: readonly string[], remove: readonly string[]): Promise<void> {
-    if (this.#in.ended) throw new ClosedError("leader0: the feed has ended"); // (a part opened now would outlive it)
+    if (this.#in.ended) throw new ClosedError("leader0: the feed has ended");
     add.forEach(checkName);
-    const c = this.#c;
-    // per node: its streams' removes (any part answers one that is no member) and adds (a
-    // stream's part, else its preferred node's)
-    for (let node = 0; node < c.size; node++) {
-      const at = (s: string, fallback: number): boolean => {
-        const p = this.#routes.get(s);
-        return p !== undefined ? this.#parts[p].node === node : fallback === node;
-      };
-      const r = remove.filter((s) => at(s, this.#parts[0].node));
-      const a = add.filter((s) => at(s, c.preferred(s)));
-      if (!a.length && !r.length) continue;
-      const part = this.#parts.findIndex((p) => p.node === node);
-      if (part < 0) {
-        if (a.length) await this.#part(node, a);
-        continue;
-      }
-      try {
-        this.#parts[part].conn.send(K.SubscribeMany, this.#parts[part].id, ctlSubscribeMany(a, r));
-      } catch (e) {
-        this.#end(e as Error);
-        throw e;
-      }
-      for (const s of a) this.#routes.set(s, part);
+    try {
+      this.#conn.send(K.SubscribeMany, this.#id, ctlSubscribeMany(add, remove));
+    } catch (e) {
+      this.#end(e as Error);
+      throw e;
     }
   }
 
   /**
-   * Waits up to timeoutMs (< 0: for ever) for the next batch of one stream's events or a part of
-   * a change's answer. TimeoutError: neither yet. Any other error ends the feed: open another
+   * Waits up to timeoutMs (< 0: for ever) for the next batch of one stream's events or a
+   * change's answer. TimeoutError: neither yet. Any other error ends the feed: open another
    * with its members.
    */
   async next(timeoutMs = -1): Promise<FollowItem> {
@@ -281,7 +243,7 @@ export class Follow {
       }
       if (this.#in.ended) throw this.#in.failure();
       const left = until - Date.now();
-      if (left <= 0 || !(await this.#in.wait(left === Infinity ? -1 : left, this.#parts.map((p) => p.conn)))) {
+      if (left <= 0 || !(await this.#in.wait(left === Infinity ? -1 : left, [this.#conn]))) {
         throw new TimeoutError("leader0: nothing of the feed yet");
       }
     }
@@ -332,7 +294,7 @@ export class Follow {
   #end(e: Error): void {
     this.#in.end(e);
     this.#in.q.length = 0;
-    for (const p of this.#parts) p.conn.close(e);
+    this.#conn.close(e);
   }
 
   close(): void {

@@ -326,6 +326,7 @@ on(3, "model: a node that is down does not have a slow home left", async (k, ns)
 // after another, the last waited a timeout for each before it.
 on(3, "model: what waits for one dial is told together that it failed", async (k, ns) => {
   const c = await k.client({ to: [1, 2], rpcTimeoutMs: 300 });
+  c.answered(1); // (its requests go first to a node it is connected to: node 0 is dialled by the appends)
   ns[0].frozen = true; // (and the others go on naming it)
   const ps = range(6).map((w) => c.producer("s0", `w${w}`));
   const ones: string[] = [];
@@ -512,22 +513,6 @@ on(3, "model: a batch that is only flushed moves once a leader is named", async 
   await sleep(200);
   within(k.took(one), 50, 130);
   assert.deepEqual(ns[others[1]].sent, seqs("w0", 1, 2));
-});
-
-// Why: a node of an older protocol was sent nothing: it is one that refuses the dial, also for a
-// batch sent there before any node named a leader.
-on(3, "model: a batch out at an older node before a leader is named goes on", async (k, ns) => {
-  const c = await k.client({ to: [] });
-  const at = c.preferred("s0");
-  ns[at].protocol = 1;
-  const others = ns.filter((x) => x.i !== at);
-  await Promise.all(others.map((x) => x.kill()));
-  const p = c.producer("s0", "w0");
-  await k.put(p);
-  await Promise.all(others.map((x) => x.listen()));
-  await k.put(p);
-  await p.sync();
-  assert.equal(p.inFlight, 0);
 });
 
 // Why: a caller that waits in short steps has each of them try a node: begun again after the first
@@ -885,7 +870,7 @@ on(3, "model: a refusal beside an answer that does not read is an outcome unknow
   for (const x of ns) [x.follows, x.says, x.slow] = [undefined, 4, 0];
   c = await k.client();
   p = c.producer("s0", "w1");
-  ns[c.preferred("s0")].says = "short";
+  ns[c.first()].says = "short";
   await assert.rejects(c.append("s0", "w2", 1n, 0n, EV), (e) => e instanceof OutcomeUnknownError && e.refused === "rejected");
   const many = await c.appendMany([{ stream: "s0", writer: "w3", epoch: 1n, firstSeq: 0n, events: EV }]);
   assert.ok(many[0] instanceof OutcomeUnknownError);
@@ -1109,7 +1094,7 @@ on(3, "model: a producer starts at the node listed first", async (k, ns) => {
   const c = await k.client();
   for (let w = 0; w < 8; w++) await started(k, c, "s2", `w${w}`);
   assert.equal(ns[2].sent.length, 8);
-  ns[c.preferred("s2")].frozen = true;
+  ns[c.first()].frozen = true;
   const p = c.producer("s2", "w8");
   const began = performance.now();
   await k.put(p);
@@ -1117,12 +1102,12 @@ on(3, "model: a producer starts at the node listed first", async (k, ns) => {
   assert.equal(p.home.at, 2);
 });
 
-// Why: a producer that no node told where its stream is asks again with its next batch: the answer
-// is where it starts, not a reason to leave the leader its appends moved to.
+// Why: a producer that no node told where its stream is starts at the node its client asks first,
+// and asks no more: R21's own moves take its appends to the leader the nodes name later.
 on(3, "model: where a stream is, learnt late, moves no home", async (k, ns) => {
   const c = await k.client();
   await nodesOf(c, 0);
-  const at = c.preferred("s2");
+  const at = c.first();
   const others = range(3).filter((i) => i !== at);
   const leader = others.find((i) => i !== 2)!;
   for (const x of ns) x.refuses = true;
@@ -1263,12 +1248,12 @@ on(2, "model: a node that does not answer says nothing, and a refusal takes noth
 });
 
 // Why: only a producer's appends have a home: an append of an identity the caller chose begins at the
-// stream's preferred node, whoever leads and wherever the producers went.
+// node that answered the client last, whoever leads and wherever the producers went.
 on(3, "model: an append that is no producer's goes as before", async (k, ns) => {
   const c = await k.client();
   await started(k, c);
   for (const x of ns) x.sent.length = 0;
-  const at = c.preferred("s0");
+  const at = c.first();
   ns[at].slow = 400;
   k.elect((at + 1) % 3, 2, 0, 1, 2);
   await c.append("s0", "w1", 1n, 0n, EV);

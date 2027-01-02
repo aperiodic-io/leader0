@@ -100,7 +100,8 @@ export class Owner {
   static async takeover(c: Client, stream: string, epoch: bigint): Promise<Owner> {
     const n = utf8(stream).length;
     if (n === 0 || n > MAX_NAME) throw new InvalidArgumentError("leader0: a stream name must be 1..255 bytes");
-    const { node, head } = await ownerCall(c, c.preferred(stream), ownerHead("claim", stream, epoch));
+    const { node, head } = await ownerCall(c, c.first(), ownerHead("claim", stream, epoch));
+    c.answered(node);
     const len = asU64(head.len);
     const ck = head.ckpt === null || head.ckpt === undefined ? undefined : asU64(head.ckpt);
     if (head.is !== "claimed" || len === undefined || (head.ckpt !== null && head.ckpt !== undefined && ck === undefined)) {

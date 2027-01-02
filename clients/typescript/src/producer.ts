@@ -9,11 +9,10 @@ import type { Client, Settled, Tries } from "./client.ts";
 import { appendBody, newTries, settle } from "./client.ts";
 import { epochNow, nextEpoch } from "./clock.ts";
 import type { Frame } from "./conn.ts";
-import { InvalidArgumentError, type Leader0Error, OutcomeUnknownError, RefusedError, StillInFlightError } from "./errors.ts";
-import type { JsonValue } from "./json.ts";
+import { ClosedError, InvalidArgumentError, type Leader0Error, OutcomeUnknownError, RefusedError, StillInFlightError } from "./errors.ts";
 import { Codec, type EventIn, K, MAX_EVENTS, encodeBatch } from "./wire.ts";
 import { hasZstd } from "./zstd.ts";
-import { MAX_KEY, dedupKey, xxh3_64 } from "./xxh3.ts";
+import { MAX_KEY, dedupKey } from "./xxh3.ts";
 import { asBytes, utf8 } from "./bytes.ts";
 
 /** The events per batch before isFull asks for a flush. */
@@ -57,9 +56,8 @@ export class Producer {
   readonly #fl: Flight[] = [];
   #flBytes = 0;
   #asked = false;
+  /** the node its first attempts go to, where no node names a leader */
   #home = 0;
-  /** the node the first attempts go to, one while any waits for its answer */
-  #at = 0;
   #copies: number;
   /** @internal where its appends go, where nodes name their leader (R21) */
   readonly home: Home;
@@ -166,8 +164,6 @@ export class Producer {
     const homed = this.#c.following.leads() || this.home.out.size > 0;
     // (behind a batch waiting for a send, none goes ahead of it)
     const behind = homed || this.#fl.some((x) => x.first === null);
-    // (with batches unanswered at #at, leaving would let this one overtake them: it moves once none is)
-    const waiting = homed || this.#fl.some((x) => x.first !== null);
     this.#fl.push(f);
     this.#flBytes += f.body.length;
     // (only the events in this batch: one sent while it waited stays for the next flush)
@@ -176,46 +172,42 @@ export class Producer {
     for (const e of sent) this.#bytes -= e.key.length + e.payload.length;
     if (homed) this.#toHome();
     else if (!behind) {
-      if (!waiting) this.#at = this.#c.from(this.#home);
-      f.first = this.#c.call(this.#at, K.Append, f.body).then(
+      f.first = this.#c.call(this.#home, K.Append, f.body).then(
         (fr) => ({ f: fr }),
         (err: unknown) => ({ err }),
       );
       // (nobody may be waiting for it: late, it has the nodes asked all the same)
       const { following } = this.#c;
-      void following.learn(this.stream, this.#at, f.since, f.first).then(() => {
+      void following.learn(this.stream, this.#home, f.since, f.first).then(() => {
         if (f.first && following.leads()) void this.#serial(async () => this.#toHome());
       });
     }
   }
 
   /**
-   * Once: the stream's nodes, and as many copies as they say, two at most. Without a dedup window
-   * a writer's log goes to a node of its own among them (xxh3 of stream NUL writer); with one,
-   * every writer's to the first, whose index meets each copy of an event (`Producer.Flush`). Where
-   * nodes name their leader, its home is the first they list, whatever the writer (R21, rule 1).
+   * Once, at its first append, it asks the nodes whom they follow (`Control::Nodes`, from the node
+   * that answered its client last): as many copies as they list, two at most (none answering: two
+   * of the nodes it was given, at most). Its home is the node listed first where they name a
+   * leader (R21, rule 1), else the node that answered; none answering, the node its client asks
+   * first. It never asks again: R21's own moves take its appends to the leader.
    */
   async #homeOf(): Promise<void> {
     if (this.#asked) return;
     const c = this.#c;
-    this.#home = c.preferred(this.stream);
-    const answer = c.following.where(this.stream, this.#home);
-    const r = await c.readersOf(this.#home, answer);
-    if (r.total > 0) this.#copies = Math.min(r.total, 2); // (by whatever names; what a node said stands while none says)
+    let home = c.first();
     let first: number | undefined;
-    if (r.total > 0 && c.following.leads()) {
-      const { node, doc } = await answer;
-      first = c.following.member(node, (doc.nodes as JsonValue[])[0]);
+    try {
+      const { node, doc } = await c.following.where(this.stream, home);
+      const nodes = doc.op === "nodes" && Array.isArray(doc.nodes) ? doc.nodes : [];
+      home = node;
+      if (nodes.length > 0) this.#copies = Math.min(nodes.length, 2);
+      if (nodes.length > 0 && c.following.leads()) first = c.following.member(node, nodes[0]);
+    } catch (e) {
+      if (e instanceof ClosedError) throw e;
     }
-    if (!r.answered && first === undefined) return; // (asked again by the next flush)
-    const s = utf8(this.stream);
-    const w = utf8(this.writer);
-    const key = new Uint8Array(s.length + 1 + w.length);
-    key.set(s);
-    key.set(w, s.length + 1);
-    this.#home = r.dedup || r.its.length < 2 ? r.its[0] : r.its[Number(xxh3_64(key) % BigInt(r.its.length))];
+    this.#home = home;
     // (else its appends had one already; the first the node lists, unless the home stored one of its own: rules 1 and 6)
-    if (!this.home.count) this.home.begin(first === undefined ? this.#home : this.home.listed(first));
+    if (!this.home.count) this.home.begin(first === undefined ? home : this.home.listed(first));
     this.#asked = true;
   }
 
@@ -225,7 +217,7 @@ export class Producer {
     while (i > 0 && !this.#fl[i - 1].out) i--;
     const mine = this.#fl.slice(i);
     const out = mine.some((f) => f.first);
-    if (out || !this.home.count) this.home.begin(out ? this.#at : this.#home);
+    if (out || !this.home.count) this.home.begin(this.#home);
     for (const f of mine) {
       f.out = this.home.give(f.body, f.t, f.since, f.first);
       f.first = null;
@@ -239,7 +231,7 @@ export class Producer {
   async #settleOldest(): Promise<void> {
     const f = this.#fl[0];
     const { following } = this.#c;
-    if (f.first && !following.leads()) await following.learn(this.stream, this.#at, f.since, f.first);
+    if (f.first && !following.leads()) await following.learn(this.stream, this.#home, f.since, f.first);
     if (!f.out && following.leads()) this.#toHome();
     if (f.out) {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -263,8 +255,8 @@ export class Producer {
       throw new StillInFlightError(`leader0: append outcome unknown so far, sent again: ${f.t.last?.message}`, f.t.unknown, { cause: f.t.last });
     }
     // (tried before: on from where that ended, or a few nodes would take all of the short waits)
-    const from = f.t.node === undefined ? this.#c.after(this.#home, this.#at) : f.t.node + 1;
-    const out = await this.#c.appendFrom(from, f.body, f.t, f.deadline, this.#home);
+    const from = (f.t.node ?? this.#home) + 1;
+    const out = await this.#c.appendFrom(from, f.body, f.t, f.deadline);
     if (f.t.expired) {
       f.t.expired = false;
       f.deadline = Date.now() + this.#c.appendDeadlineMs; // (its next try's)
