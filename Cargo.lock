@@ -1616,14 +1616,11 @@ dependencies = [
  "proptest",
  "rand 0.9.5",
  "rcgen",
- "redb",
- "ring",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "xxhash-rust",
- "zstd 0.14.4",
 ]
 
 [[package]]
@@ -1666,7 +1663,6 @@ dependencies = [
  "leader0-client",
  "leader0-gateway",
  "leader0-wire",
- "parking_lot",
  "proptest",
  "rand 0.9.5",
  "reqwest",
@@ -1706,6 +1702,7 @@ dependencies = [
  "bytes",
  "clap",
  "crc32c",
+ "futures",
  "hashbrown",
  "leader0-client",
  "leader0-export",
@@ -1853,7 +1850,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "bytes",
- "futures",
  "leader0-export",
  "leader0-object",
  "leader0-wire",
@@ -1887,7 +1883,6 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -1994,7 +1989,6 @@ dependencies = [
  "shuttle",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "xxhash-rust",
@@ -2030,6 +2024,7 @@ name = "leader0-object"
 version = "0.9.0"
 dependencies = [
  "bytes",
+ "chrono",
  "futures",
  "nix",
  "object_store",

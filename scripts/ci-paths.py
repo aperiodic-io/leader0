@@ -174,6 +174,15 @@ def starts_a_node(names):
 # The files a crate compiles from outside its directory (`include!`), which its manifest does not say.
 INCLUDED = {"leader0-codec": ["crates/wire/src/codec.rs"]}
 
+# The crates that one gate of scripts/coverage-gate.sh counts together (its regexes' directories).
+GATES = (
+    ("crates/gateway/", "crates/otlp/", "crates/proxy/", "crates/durable/", "crates/agents/", "crates/router/"),
+    ("crates/node/", "crates/export/"),
+    ("crates/wire-agents/", "crates/node-agents/", "crates/export-agents/", "clients/rust-agents/"),
+    ("crates/gateway-community/", "crates/cli/"),
+)
+
+
 def packages(files):
     """The packages to test for a change: those whose build, their tests' too, compiles a changed
     crate's directory; every one for what decides them all. (Not the models: models.yml's.)"""
@@ -187,7 +196,13 @@ def packages(files):
         return sorted(names)
     node = closure([ITS_NODE])
     built = {n: [*closure([n], dev=[n]), *(node if starts_a_node([n]) else []), *INCLUDED.get(n, [])] for n in names}
-    return sorted(n for n in names if any(f.startswith(d) for d in built[n] for f in files))
+    hit = {n for n in names if any(f.startswith(d) for d in built[n] for f in files)}
+    # (a coverage gate over several crates is judged on all their lines: a change of one runs the
+    # tests of the others, or their lines would count as not run)
+    for group in GATES:
+        if any(f.startswith(group) for f in files):
+            hit |= {n for n, d in names.items() if d.startswith(group)}
+    return sorted(hit)
 
 
 # What no crate's unit tests run, and no change to it can break one: the other jobs' and
@@ -267,6 +282,13 @@ def undrafted(text, light=()):
     return left
 
 
+def cached_reports(text):
+    """The steps of a workflow that hand a shard's coverage report to the gates job through the
+    cache, where another push's entries can evict it before `gates` runs (a report is an artifact,
+    kept a day, which no cache's size limit evicts)."""
+    return re.findall(r"actions/cache/(?:save|restore)@[^\n]*\n\s*(?:with: )?[^\n]*lcov-", text)
+
+
 def locked(package, lock):
     """The entries of Cargo.lock that a package resolves to, its own among them."""
     entries = {}
@@ -337,6 +359,7 @@ def main():
     text = {w: open(f".github/workflows/{w}.yml").read() for w in ("ci", "models", "perf-gate", "release", *present())}
     drafts = [(w, j) for w, t in text.items() for j in undrafted(t, {"ci": ["lint"], "apps": ["lint"]}.get(w, ()))]
     idle = [f for f in files if is_docs(f) and runs(ci, f)]
+    cached = cached_reports(text["ci"])
     if sys.argv[1:] == ["test"]:
         # a filter that leaves the storage crate out, and one with no exception for the pages the
         # config suite runs, are each found; both kinds of file are in the repository
@@ -363,6 +386,10 @@ def main():
         # its dependents for its source, all for what decides them all or what is not known
         assert reach(["docs/x.md", "README.md", "changelog.d/a.md"]) == [] and ci_scope(["docs/x.md"])[0] == "mode=none"
         assert {"leader0-storage", "leader0-node", "leader0-cell"} <= set(reach(["crates/storage/src/log.rs"])) and "leader0-client" not in reach(["crates/otlp/src/lib.rs"]) and "leader0-storage" not in reach(["crates/otlp/src/lib.rs"])
+        # a gate over several crates (coverage-gate.sh) runs the tests of all of them
+        assert {"leader0-gateway", "leader0-otlp", "leader0-router", "leader0-durable"} <= set(reach(["crates/durable/src/lib.rs"]))
+        assert {"leader0-node", "leader0-export"} <= set(reach(["crates/export/src/lib.rs"]))
+        assert "leader0-kafka" not in reach(["crates/durable/src/lib.rs"])
         assert reach(["Cargo.lock"]) is None and reach(["Cargo.toml"]) is None and reach([".github/workflows/ci.yml"]) is None and reach(["scripts/x.sh"]) is None
         assert ci_scope(["Cargo.lock"])[:2] == ["mode=all", "cargo=--workspace --exclude leader0-models"]
         assert reach(["crates/models/src/wal.rs", "fuzz/Cargo.lock"]) == []
@@ -408,6 +435,8 @@ def main():
         assert undrafted(text["ci"]) == ["lint"] and "gates" in text["ci"]
         assert undrafted(text["models"].replace("if: ${{ !github.event.pull_request.draft }}", "", 1)) == ["tests"]
         assert undrafted(text["perf-gate"].replace(", ready_for_review", "")) == ["types: ready_for_review"]
+        # a shard's coverage report is not a cache entry
+        assert cached_reports("uses: actions/cache/save@x # v4\n        with: { path: lcov-1, key: lcov-x }\n") and not cached_reports("uses: actions/upload-artifact@x\n  with: { name: lcov-1 }")
         # release.yml's dry run builds for what a release ships, not for the gateway's products
         assert all(map(released, ("crates/node/src/lib.rs", "crates/wire/src/lib.rs", "clients/python/ci.sh", "Cargo.lock", "Dockerfile", "scripts/release.sh", ".github/workflows/release.yml", "crates/gateway/Cargo.toml")))
         assert not any(map(released, ("crates/otlp/src/lib.rs", "crates/gateway/src/http.rs", "spec/README.md", "jepsen/run.sh", "scripts/train-check.sh", ".github/workflows/ci.yml", "changelog.d/a-change.md", "AGENTS.md", "CONTRIBUTING.md")))
@@ -425,7 +454,9 @@ def main():
     ended = [w for w in ("ci", "models", *present()) if "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" not in text[w]]
     for w in ended:
         print(f"::error::{w}.yml: a push to main ends the run of the one before it")
-    if left or idle or slow or slow_apps or drafts or ended:
+    for _ in cached:
+        print("::error::ci.yml: a coverage report goes through the cache, where other pushes' entries evict it: use upload-artifact and download-artifact (retention-days: 1)")
+    if left or idle or slow or slow_apps or drafts or ended or cached:
         sys.exit(1)
     print(f"scripts/ci-paths.py: ok ({len(files)} files)")
 

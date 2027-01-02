@@ -1504,3 +1504,53 @@ mod model_durable {
         assert_eq!(std::fs::read(d.path().join("store/x")).unwrap(), b"durable");
     }
 }
+
+/// Create-only PUTs that race, against the model `ArchivePack` and `CellTier`'s use of them: a
+/// compaction writes a run state's next generation under a new name, and the loser gives up.
+#[cfg(test)]
+mod model_create {
+    use super::*;
+
+    /// Why: of create-only PUTs of one name at once, one is stored and answered so, and every
+    /// other is told the name is taken: none overwrites it, and none is told it stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn of_create_only_puts_of_one_name_at_once_one_wins() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalFileSystem::new().with_fsync(true));
+        let root = Path::from_url_path(d.path().to_str().unwrap()).unwrap();
+        for round in 0..20 {
+            let name = root.clone().join(format!("run-{round}.state"));
+            let racers: Vec<_> = (0..8u8)
+                .map(|i| {
+                    let (store, name) = (store.clone(), name.clone());
+                    tokio::spawn(async move {
+                        let opts = PutOptions {
+                            mode: PutMode::Create,
+                        };
+                        (i, store.put_opts(&name, vec![i; 64].into(), opts).await)
+                    })
+                })
+                .collect();
+            let mut won = vec![];
+            for r in racers {
+                match r.await.unwrap() {
+                    (i, Ok(_)) => won.push(i),
+                    (_, Err(Error::AlreadyExists { .. })) => {}
+                    (_, Err(e)) => panic!("{e}"),
+                }
+            }
+            assert_eq!(won.len(), 1, "round {round}: {won:?}");
+            let got = store.get(&name).await.unwrap().bytes().await.unwrap();
+            assert_eq!(&got[..], &[won[0]; 64][..], "round {round}");
+        }
+        // (no staging file is left of the losers)
+        let names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.to_string_lossy().contains('#')),
+            "{names:?}"
+        );
+    }
+}

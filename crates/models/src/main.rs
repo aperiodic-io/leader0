@@ -80,6 +80,7 @@ mod owned_replica;
 mod restore;
 mod router;
 mod router_lease;
+mod s3_put;
 mod seed;
 mod session;
 mod session_store;
@@ -112,6 +113,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(kafka::cases());
     out.extend(seed::cases());
     out.extend(file_store::cases());
+    out.extend(s3_put::cases());
     out.extend(chunked_dedup::cases());
     out.extend(start_time::cases());
     out.extend(chunked_read::cases());
@@ -246,6 +248,7 @@ mod tests {
                 ("restore", restore::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("file_store", file_store::cases().len(), 9),
+                ("s3_put", s3_put::cases().len(), 5),
                 ("start_time", start_time::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),
                 ("cell_again", cell_again::cases().len(), 11),

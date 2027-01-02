@@ -1249,7 +1249,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "bytes",
- "futures",
  "leader0-export",
  "leader0-object",
  "leader0-wire",

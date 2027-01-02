@@ -118,14 +118,13 @@ impl<A: Addon> LocalNode<A> {
     ) -> Result<(Frame, Option<OwnedSemaphorePermit>)> {
         let control = f.kind == Kind::Control;
         let many = match f.kind {
-            Kind::ReplicateMany | Kind::ReplicateTimed => Some(&self.replicate_frames),
+            Kind::ReplicateTimed => Some(&self.replicate_frames),
             Kind::AppendMany => Some(&self.append_frames),
             _ => None,
         };
         let mut kind = match f.kind {
             Kind::Append | Kind::AppendMany => 1,
-            Kind::Replicate | Kind::ReplicateMany | Kind::ReplicateTimed => 2,
-            Kind::HashOnly => 7,
+            Kind::Replicate | Kind::ReplicateTimed => 2,
             _ => 5,
         };
         let r = self.serve(f, ident, body, out, &mut kind).await;
@@ -348,11 +347,9 @@ impl<A: Addon> LocalNode<A> {
                 let acks = self.wal.held(futures::future::join_all(acks)).await;
                 Ok(Frame::new(Kind::Ack, id, encode_acks(&acks)))
             }
-            Kind::ReplicateMany => bail!(REPLICATE_MANY_REMOVED),
             Kind::Replicate | Kind::ReplicateTimed | Kind::Raft => {
                 bail!("this node has no peers")
             }
-            Kind::HashOnly => bail!(HASH_ONLY_REMOVED),
             Kind::Owner => {
                 let (req, tail): (OwnerReq, Bytes) = decode_owner(&f.body)?;
                 if let OwnerReq::Peer { .. } = req {

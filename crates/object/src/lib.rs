@@ -13,7 +13,10 @@ pub mod memory;
 #[cfg(test)]
 mod model;
 pub mod path;
+pub mod s3;
+mod sigv4;
 pub mod time;
+mod xml;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
