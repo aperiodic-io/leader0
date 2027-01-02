@@ -44,7 +44,9 @@ leaving memory, and some metrics. A panicking request does not fail alone: one b
 the node down. **Dropped:** compacted streams (not before 1.0), `copy` into a cluster of this
 release, `copy_ratio`, and the one-node file backup (the archive to an object store or a
 `file:///dir` covers it). A config that sets one of these is refused by name. Releases up to 0.10
-had them; they refuse this release's data directory, and this release refuses theirs.
+had them; they refuse this release's data directory, and this release refuses theirs. The release ships
+`leader0-node` alone: the old engine's one-node binary, `leader0-node-single`, is not shipped, and
+a cell of one (`leader0-node init --nodes 1`) is the one node.
 The agents' features (context extents, forks, the traces export) run on one node alone, the
 `leader0-node-single-agents` build: on it writes and reads stop while the node is down.
 

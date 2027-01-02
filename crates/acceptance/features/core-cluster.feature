@@ -26,6 +26,17 @@ Feature: A cluster is Core: two nodes keep two copies, with no tenant in it
     Then the operator's demo of 3 events is acknowledged at 1 copy
 
   @cluster
+  Scenario: A two-node cluster whose configs do not say how many copies starts, and acknowledges at two
+    Given a 2-node cluster with 1 MiB segments
+    When node 0 is stopped
+    And node 1 is stopped
+    And the operator removes "target_copies" from node 0's config
+    And the operator removes "target_copies" from node 1's config
+    And node 0 is started
+    And node 1 is started
+    Then the operator's demo of 3 events is acknowledged at 2 copies
+
+  @cluster
   Scenario: A two-node cluster acknowledges at two copies, and either node alone serves every acknowledged batch
     Given a 2-node cluster with 1 MiB segments
     When a writer appends 40 batches of 1000 bytes with 2 copies
