@@ -30,7 +30,7 @@ func TestAppendsGoOnAtTheNodeThatTookTheLastOne(t *testing.T) {
 		cl.RPCTimeout = 300 * time.Millisecond
 		for i := range 4 {
 			from := time.Now()
-			if err := cl.append(context.Background(), 0, []byte("batch"), 1); err != nil {
+			if err := cl.append(context.Background(), []byte("batch"), 1); err != nil {
 				t.Fatal(err)
 			}
 			if took := time.Since(from); i > 0 && took > 100*time.Millisecond {
@@ -73,7 +73,7 @@ func TestBatchesInFlightAreNotSentBackToTheCutNode(t *testing.T) {
 	}
 	defer cl.Close()
 	cl.RPCTimeout = time.Second
-	if err := cl.append(context.Background(), 0, []byte("warm"), 1); err != nil {
+	if err := cl.append(context.Background(), []byte("warm"), 1); err != nil {
 		t.Fatal(err)
 	}
 	cut.Store(true)
@@ -115,7 +115,7 @@ func TestAProducerChangesNodesOnlyWithNothingInFlight(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cl.Close()
-	if err := cl.append(context.Background(), 0, []byte("warm"), 1); err != nil {
+	if err := cl.append(context.Background(), []byte("warm"), 1); err != nil {
 		t.Fatal(err)
 	}
 	held.Store(true)
@@ -127,7 +127,7 @@ func TestAProducerChangesNodesOnlyWithNothingInFlight(t *testing.T) {
 		g.send(cl, 0, 1, []byte(b), ch)
 	}
 	send("one")
-	cl.detours.Store(0, detour{1, time.Now().Add(time.Minute)})
+	cl.answeredBy(1) // (another node answered meanwhile)
 	send("two")
 	held.Store(false)
 	close(release)

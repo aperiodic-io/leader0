@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -252,7 +251,7 @@ func TestATLSNodeIsReachedAtItsTLSAddressAndChecked(t *testing.T) {
 				return
 			}
 			go serveFrames(c, func(byte, []byte) (byte, []byte, bool) {
-				return kindControlResp, []byte(`{"op":"latest","entries":[[[1],[2]]]}`), true
+				return kindControlResp, []byte(`{"op":"latest","entries":[[[1],[2]]],"order":[[1,"w",1,0]]}`), true
 			})
 		}
 	}()
@@ -397,19 +396,6 @@ func TestTheNewestValuesHoldAPutOneNodeMissed(t *testing.T) {
 	}
 }
 
-// Why: a node from before the order was answered gives keys and values only: its answer is
-// taken alone, as before, never mixed with another's by a guess.
-func TestALatestAnswerWithoutItsOrderIsTakenAlone(t *testing.T) {
-	old := latestAnswer{entries: []Entry{{Key: []byte("k"), Value: []byte("old")}}}
-	new := latestAnswer{entries: []Entry{{Key: []byte("k"), Value: []byte("new")}}, order: []latestOrder{{9, "w", 1, 0}}}
-	if got := mergeLatest([]latestAnswer{old, new}).entries; len(got) != 1 || string(got[0].Value) != "old" {
-		t.Fatalf("%v", got)
-	}
-	if got := mergeLatest([]latestAnswer{new, old}).entries; len(got) != 1 || string(got[0].Value) != "new" {
-		t.Fatalf("%v", got)
-	}
-}
-
 // Why: a node that has not heard of a delete yet gives what it took; the merge drops what is
 // below the highest floor among the answers (crates/models/src/latest.rs, `NotResurrected`), and
 // of two values of one order (a conflicting retry) keeps the smaller, whichever node answered
@@ -464,125 +450,22 @@ func TestTheNodesAReadOfTheNewestValuesNeedsAreAskedAtOnce(t *testing.T) {
 	}
 }
 
-// Why: without a dedup window, independent writer logs of the same stream need no shared
-// origin; spreading them across the stream's holders avoids saturating one node while the
-// others only replicate. With a dedup window, all writers stay on its[0] for origin dedup.
-func TestWritersSpreadAcrossHoldersWithoutDedupAndPinWithDedup(t *testing.T) {
-	run := func(withDedup bool) [3]int32 {
-		var mu sync.Mutex // the servers read addrs while the loop still appends to it
-		var addrs []string
-		var hits [3]atomic.Int32
-		for i := range 3 {
-			idx := i
-			addr, _ := frameServer(t, func(kind byte, body []byte) (byte, []byte, bool) {
-				if kind == kindControl && strings.Contains(string(body), `"nodes"`) {
-					type m struct {
-						ID   uint32 `json:"id"`
-						Addr string `json:"addr"`
-					}
-					mu.Lock()
-					defer mu.Unlock()
-					resp := map[string]any{
-						"op": "nodes",
-						"nodes": []m{
-							{0, addrs[0]},
-							{1, addrs[1]},
-							{2, addrs[2]},
-						},
-					}
-					if withDedup {
-						resp["dedup"] = [2]uint64{120000, 1000000}
-					}
-					b, _ := json.Marshal(resp)
-					return kindControlResp, b, true
-				}
-				if kind == kindAppend || kind == kindAppendMany {
-					hits[idx].Add(1)
-					ack := make([]byte, 8)
-					ack[0] = ackByID // ok
-					ack[1] = 2       // copies
-					return kindAck, ack, true
-				}
-				return 0, nil, false
-			})
-			mu.Lock()
-			addrs = append(addrs, addr)
-			mu.Unlock()
-		}
-		cl, err := Connect(addrs, "tok")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer cl.Close()
-		for w := range 12 {
-			p := cl.Producer("md.quotes", "shard-"+string(rune('a'+w)))
-			p.Send(1, nil, []byte("x"))
-			if err := p.Sync(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return [3]int32{hits[0].Load(), hits[1].Load(), hits[2].Load()}
-	}
-
-	spread := run(false)
-	if spread[0] == 0 || spread[1] == 0 || spread[2] == 0 {
-		t.Fatalf("without dedup, expected writers spread across all 3 holders, got %v", spread)
-	}
-	pinned := run(true)
-	if pinned[0] != 12 || pinned[1] != 0 || pinned[2] != 0 {
-		t.Fatalf("with dedup, expected all writers pinned to its[0], got %v", pinned)
-	}
-}
-
-// Why: a commit is acknowledged on two of three nodes, and the third, just restarted and not
-// repaired, answers the position before it, or none (the one-node read Jepsen's cursor workload
-// caught, a group resumed at 15 after 18; a late commit stamped after an acknowledged one is
-// the ordering rule's, MC_resume_node_time, not this read's). A group reopens from as many
-// nodes as meet every two, the newest by the order each node keeps its record by (Rust's
-// newest_position, the Resume model's `quorum_read`), wherever the node behind is, the
-// stream's preferred node too, joining the nodes' answers (rule A), whatever their order or
-// protocol says: a node of 8 behind among nodes of 7 too. With fewer nodes up than it needs (5 nodes, 2 down) it reads on from those that
-// answer; with none, it fails, saying so.
-func TestAGroupReopensAtACommitItsPreferredNodeMissed(t *testing.T) {
+// Why: a node of a cell answers a position once it has applied all that the leader had committed
+// when it was asked (a barrier), so one answer holds every commit acknowledged before it, whichever
+// node took it. A reopen (Committed) reads one node, the first that answers, where the mesh's read
+// n - 1 of n and joined them. A node down is passed over; with none answering a position, the
+// reopen fails.
+func TestAReopenReadsThePositionOfOneNodeTheFirstThatAnswers(t *testing.T) {
+	var asked atomic.Int32
 	node := func(answer string) string {
 		addr, _ := frameServer(t, func(_ byte, body []byte) (byte, []byte, bool) {
 			if !strings.Contains(string(body), `"position"`) {
 				return kindError, []byte("no"), true
 			}
+			asked.Add(1)
 			return kindControlResp, []byte(answer), true
 		})
 		return addr
-	}
-	at := func(seq int, order string) string {
-		return fmt.Sprintf(`{"op":"cursor","cursor":[["w",1,%d]]%s}`, seq, order)
-	}
-	resumed := func(addrs []string) (uint64, error) {
-		cl, err := Connect(addrs, "tok")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer cl.Close()
-		c, err := cl.Consumer(context.Background(), "s", "g", Committed(Beginning()))
-		if err != nil {
-			return 0, err
-		}
-		return c.cursor[Log{"w", 1}], nil
-	}
-	held := []string{node(at(18, `,"order":[[2,"w",1,0]]`)), node(at(18, `,"order":[[2,"w",1,0]]`))}
-	for _, stale := range []string{node(at(15, `,"order":[[1,"w",1,0]]`)), node(`{"op":"cursor","cursor":null}`)} {
-		for _, addrs := range [][]string{{stale, held[0], held[1]}, {held[0], stale, held[1]}, {held[0], held[1], stale}} {
-			if got, err := resumed(addrs); err != nil || got != 18 {
-				t.Fatalf("the node behind at %d: %d %v", slices.Index(addrs, stale), got, err)
-			}
-		}
-	}
-	behind := node(at(15, `,"order":[[9,"w",1,0]]`))
-	mixed := []string{behind, node(at(18, "")), node(at(18, ""))}
-	for range 3 {
-		if got, err := resumed(mixed); err != nil || got != 18 {
-			t.Fatalf("a node of 8 behind, the others of 7: %d %v", got, err)
-		}
-		mixed = append(mixed[1:], mixed[0])
 	}
 	down := func() string {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -592,44 +475,40 @@ func TestAGroupReopensAtACommitItsPreferredNodeMissed(t *testing.T) {
 		l.Close()
 		return "tcp://" + l.Addr().String()
 	}
-	five := []string{down(), down(), held[0], held[1], node(at(15, `,"order":[[1,"w",1,0]]`))}
-	for range 5 {
-		if got, err := resumed(five); err != nil || got != 18 {
-			t.Fatalf("2 of 5 down: %d %v", got, err)
+	at18 := `{"op":"cursor","cursor":[["w",1,18]],"order":[[2,"w",1,0]]}`
+	nodes := []string{down(), node(at18), node(at18)}
+	for range 3 {
+		asked.Store(0)
+		cl, err := Connect(nodes, "tok")
+		if err != nil {
+			t.Fatal(err)
 		}
-		five = append(five[1:], five[0])
+		c, err := cl.Consumer(context.Background(), "s", "g", Committed(Beginning()))
+		cl.Close()
+		if err != nil || c.cursor[Log{"w", 1}] != 18 {
+			t.Fatalf("%v: %v %v", nodes, c, err)
+		}
+		if n := asked.Load(); n != 1 {
+			t.Fatalf("%v: %d nodes asked the position, want one", nodes, n)
+		}
+		nodes = append(nodes[1:], nodes[0])
 	}
 	other := node(`{"op":"committed"}`)
-	if _, err := resumed([]string{other, other, down()}); err == nil || !strings.Contains(err.Error(), "0 of the 2 nodes needed answered") {
-		t.Fatalf("none: %v", err)
+	cl, err := Connect([]string{other, down()}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	if _, err := cl.Consumer(context.Background(), "s", "g", Committed(Beginning())); err == nil || !strings.Contains(err.Error(), "0 of the 1 nodes needed answered") {
+		t.Fatalf("none answers a position: %v", err)
 	}
 }
 
-// Why (the Resume model's rule A, leader0's crates/models/src/consumers.rs MC_resume_max_merge,
-// ResumeLogs' LogFloor): a group reopens at the join of its nodes' positions of the highest
-// generation, whatever their order says (a late commit stamped after an acknowledged one is
-// behind it, and the join keeps the acknowledged); a commit says its group's generation; a
-// rewind is the next generation, which a commit of the generation before, from a consumer
-// opened before it, does not undo. A scripted node of one copy that keeps the join of its
-// commits, as leader0's apply_compacted does.
+// Why (the Resume model's rule A, leader0's crates/models/src/consumers.rs MC_resume_max_merge):
+// a commit says its group's generation; a rewind is the next generation, which a commit of the
+// generation before, from a consumer opened before it, does not undo. A scripted node of one copy
+// that keeps the join of its commits, as leader0's apply_compacted does.
 func TestARewindIsTheNextGenerationAndALateCommitDoesNotUndoIt(t *testing.T) {
-	answer := func(seq, g, time int) string {
-		return fmt.Sprintf(`{"op":"cursor","cursor":[["w",1,%d]],"order":[[%d,"w",1,0]],"generation":%d}`, seq, time, g)
-	}
-	answers := []placed{}
-	for i, a := range []string{answer(18, 0, 1), answer(15, 0, 9), answer(3, 1, 0)} {
-		var r controlResp
-		if err := json.Unmarshal([]byte(a), &r); err != nil {
-			t.Fatal(err)
-		}
-		answers = append(answers, placed{at: i, r: r})
-	}
-	if got := newestPosition(answers[:2]); (*got.Cursor)[0].Seq != 18 {
-		t.Fatalf("a late commit stamped later: %v", got.Cursor)
-	}
-	if got := newestPosition(answers); (*got.Cursor)[0].Seq != 3 || got.Generation != 1 {
-		t.Fatalf("a rewind's generation: %v %d", got.Cursor, got.Generation)
-	}
 	var mu sync.Mutex
 	var kept *controlResp
 	var sent []uint64
@@ -645,7 +524,7 @@ func TestARewindIsTheNextGenerationAndALateCommitDoesNotUndoIt(t *testing.T) {
 			sent = append(sent, c.Generation)
 			r := controlResp{Op: "cursor", Cursor: c.Cursor, Generation: c.Generation}
 			if kept != nil {
-				r.Generation, r.Cursor = joinPositions(kept.Generation, *kept.Cursor, c.Generation, *c.Cursor)
+				r.Generation, r.Cursor = joinOf(kept.Generation, *kept.Cursor, c.Generation, *c.Cursor)
 			}
 			kept = &r
 			return kindControlResp, []byte(`{"op":"committed"}`), true
@@ -688,18 +567,20 @@ func TestARewindIsTheNextGenerationAndALateCommitDoesNotUndoIt(t *testing.T) {
 	}
 }
 
-// Why (ResumeLogs' NoResurrect, NameUnread): a fold read epoch 1 for good and dropped it while
-// epoch 0 is still unread below its mark; a commit from before the fold that names epoch 1 does
-// not bring it back, in either order, and epoch 0 stays where the newer one reads it.
-func TestAJoinKeepsAFoldedLogReadAndAnUnreadOneNamed(t *testing.T) {
-	older := wireCursor{{"w", 0, 100}, {"w", 1, 300}}
-	newer := wireCursor{{"w", 0, 500}, {"w", 2, folded}}
-	for _, ab := range [][2]wireCursor{{older, newer}, {newer, older}} {
-		_, got := joinPositions(0, ab[0], 0, ab[1])
-		if want := (wireCursor{{"w", 0, 500}, {"w", 2, folded}}); !slices.Equal(*got, want) {
-			t.Fatalf("joined %v, want %v", *got, want)
+// joinOf is a scripted node's join of two commits of a group's position: the higher generation's
+// whole; of one generation, per writer log the further.
+func joinOf(ga uint64, a wireCursor, gb uint64, b wireCursor) (uint64, *wireCursor) {
+	if ga != gb {
+		if gb > ga {
+			return gb, &b
 		}
+		return ga, &a
 	}
+	out := cursorFromWire(a)
+	for l, s := range cursorFromWire(b) {
+		out[l] = max(out[l], s)
+	}
+	return ga, out.wire()
 }
 
 // Why (R5): NotSent says that no node has the request, so that its caller may send it again. A commit,
@@ -708,7 +589,7 @@ func TestAJoinKeepsAFoldedLogReadAndAnUnreadOneNamed(t *testing.T) {
 func TestARequestIsNotSentOnlyIfNoNodeTookIt(t *testing.T) {
 	ctx, dead := context.Background(), "tcp://127.0.0.1:1"
 	for what, ask := range map[string]func(*Client) error{
-		"commit":  func(cl *Client) error { return cl.commit(ctx, 0, "s", "g", Cursor{}, nil, 1) },
+		"commit":  func(cl *Client) error { return cl.commit(ctx, "s", "g", Cursor{}, 1) },
 		"claim":   func(cl *Client) error { _, err := cl.Own(ctx, "s"); return err },
 		"streams": func(cl *Client) error { _, err := cl.Streams(ctx, ""); return err },
 	} {

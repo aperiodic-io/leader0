@@ -1274,14 +1274,14 @@ func TestModelAProducerStartsAtTheNodeListedFirstAndGoesOnWhereItsAppendsMoved(t
 		t.Fatalf("node 0 got %v", k.nodes[0].got())
 	}
 	p := cl.Producer("s", "w8")
-	k.freeze(cl.preferred("s"))
+	k.freeze(cl.first())
 	from := time.Now()
-	node, _, err := cl.whereIs(ctx, "s", cl.preferred("s"))
+	node, _, err := cl.whereIs(ctx, "s", cl.first())
 	st.within(t, told{err, time.Since(from)}, 60*time.Millisecond)
-	if node == cl.preferred("s") || time.Since(from) < 25*time.Millisecond {
+	if node == cl.first() || time.Since(from) < 25*time.Millisecond {
 		t.Fatalf("node %d after %v", node, time.Since(from))
 	}
-	k.unfreeze(cl.preferred("s"))
+	k.unfreeze(cl.first())
 	for i := range 3 {
 		if i == 1 {
 			k.freeze(0)
@@ -1341,7 +1341,7 @@ func TestModelALeaderIsKnownByItsIdAndOneNeverHeardOfIsLearnt(t *testing.T) {
 	if at, _ := g.homeNow(); at != 2 || len(k.nodes[2].got()) != 1 {
 		t.Fatalf("home %d", at)
 	}
-	if len(cl.addrs) != 2 || cl.preferred("s") > 1 {
+	if len(cl.addrs) != 2 || cl.first() > 1 {
 		t.Fatal("the nodes that reads go to changed")
 	}
 	id, gone := uint32(10), uint32(99)
@@ -1734,7 +1734,7 @@ func TestModelADeadlineAfterAnOldNodeIsNotTheOldNodesError(t *testing.T) {
 	cl.AppendDeadline = 300 * time.Millisecond
 	// (it is out at node 0, which leaves it no other)
 	free := func(node int) (bool, error) { return node == 1, nil }
-	err := cl.appendQueued(context.Background(), time.Now(), 0, 0, mustBatch(t), 1, nil, free, &tries{})
+	err := cl.appendQueued(context.Background(), time.Now(), 0, mustBatch(t), 1, nil, free, &tries{})
 	if err == nil || errors.Is(err, ErrOldProtocol) {
 		t.Fatal(err)
 	}
@@ -2034,51 +2034,13 @@ func TestModelAnUnledMoveForgetsWhatAnotherNodeTook(t *testing.T) {
 	now := time.Now()
 	g.stored.store(false, now, now)
 	g.mu.Unlock()
-	k.freeze(1) // (what it is told when it answers says nothing of this)
+	k.freeze(1)      // (what it is told when it answers says nothing of this)
+	cl.answeredBy(1) // (node 1 answered the client last: the next batch goes there)
 	_ = sends(t, cl, g, 1, 0, 1)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.stored.elsewhere.IsZero() || !g.stored.took.IsZero() {
 		t.Fatalf("%+v", g.stored)
-	}
-}
-
-// Why (rule 6): a producer that no node told where its stream is asks again once an append was
-// stored. Its home, which works, stays, whatever the list says then.
-func TestModelALaterNodeListDoesNotMoveAHomeThatStored(t *testing.T) {
-	k := newFollowers(t, 3)
-	cl := k.connect()
-	k.elect(1, 2, 1, 2)
-	k.freeze(0)
-	given, stop := context.WithCancel(context.Background())
-	stop()
-	p, ctx := (*Producer)(nil), context.Background()
-	for i := 0; p == nil || !p.unsaid; i++ {
-		p = cl.Producer("s", fmt.Sprint("w", i))
-		p.Send(0, nil, []byte("x"))
-		if err := p.Flush(given); err != nil { // (it waits for no answer: one may be there at once)
-			t.Fatal(err)
-		}
-	}
-	if err := p.Sync(ctx); err != nil {
-		t.Fatal(err)
-	}
-	was, homes := p.gate.homeNow()
-	p.gate.mu.Lock()
-	if was == 0 || !p.unsaid {
-		t.Fatalf("home %d, told %v", was, !p.unsaid)
-	}
-	p.gate.mu.Unlock()
-	p.Send(0, nil, []byte("y"))
-	if err := p.Flush(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Sync(ctx); err != nil {
-		t.Fatal(err)
-	}
-	// (nor there and back)
-	if at, n := p.gate.homeNow(); at != was || n != homes || p.unsaid {
-		t.Fatalf("home %d, then %d, %d later (told %v)", was, at, n-homes, !p.unsaid)
 	}
 }
 
