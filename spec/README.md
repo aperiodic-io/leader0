@@ -3080,13 +3080,11 @@ node's could), and when `n - 1` nodes answer: with fewer up the reopen reads on 
 that answer, the newest of them, no worse than one node's read (the Rust SDK warns; the Go
 SDK logs nothing), rather than fail every reopen. The gateway's frames
 door answers a tenant's `Position` by the same read (it is one node to its tenants, as for
-`Latest`); its HTTP door reopens through the SDK. Tests: `props_latest::a_reopen_keeps_*`
-(against a reference), `props_latest::a_group_reopens_at_a_commit_its_preferred_node_missed`,
-the Go SDK's `TestAGroupReopensAtACommitItsPreferredNodeMissed`, `node::props_metrics::
+`Latest`); its HTTP door reopens through the SDK. The SDKs' tests of this join went with it
+(a reopen now reads one node: "The SDKs on a cell"); `node::props_metrics::
 a_position_is_answered_with_the_order_its_node_keeps_it_by`, the wire's
-`a_position_says_its_order_*`, `props_latest::a_reopen_joins_the_answers_of_nodes_before_rule_a_*`
-(was `a_reopen_takes_the_preferred_node_s_answer_*` before an earlier change), `props_latest::a_reopen_reads_on_*` (5 nodes, 2 down),
-and `features/cursor.feature`'s reopen through a node that missed the commit.
+`a_position_says_its_order_*` and `features/cursor.feature`'s reopen through a node that missed
+the commit stay.
 
 What `MC_resume_node_time` shows: with the node-time rule the quorum read removes the one-node
 failure (a node behind answering alone) but not `NoRewind`: a late or retried commit stamped
@@ -3122,10 +3120,9 @@ is ignored until it reopens (`RewindKept`). Tests: `cursor::props::the_join_is_c
 (a reader's commits under the SDK's fold, NameUnread among them, joined in any order and any
 subset with the newest: NoRewind, NoSkip, NoResurrect); `node::model_positions::a_node_keeps_the_join_*`
 (any arrival order, against the join; fails with the node-time rule) and
-`a_position_of_format_2_reads_and_another_is_refused_naming_it`; the Rust SDK's `props_latest::a_reopen_keeps_the_join_*`,
-`a_reopen_joins_the_answers_of_nodes_before_rule_a_*` and `props::a_rewind_is_the_next_generation_*`;
-the Go SDK's `TestARewindIsTheNextGenerationAndALateCommitDoesNotUndoIt` and
-`TestAJoinKeepsAFoldedLogReadAndAnUnreadOneNamed`; the door's
+`a_position_of_format_2_reads_and_another_is_refused_naming_it`; the Rust SDK's
+`props::a_rewind_is_the_next_generation_*`; the Go SDK's
+`TestARewindIsTheNextGenerationAndALateCommitDoesNotUndoIt`; the door's
 `http::model::a_late_commit_through_the_door_*`; `features/cursor.feature`'s late commit and
 rewind with a reader from before it, each across a node restarted, on one node (a late commit
 through another node has no scenario here: Rule A across nodes is the model's alone).
@@ -5684,9 +5681,8 @@ read in any order, by a reader started again anywhere, against what is whole in 
 and two acceptance scenarios (`dedup.feature`). What a position says is missed (`Missed`,
 `crates/wire/src/cursor.rs`) goes through the nodes' and the clients' joins:
 `cursor::props_missed` (against the set of all of them, joined in any order) and
-`cursor::props::the_join_is_commutative_*`. The Go SDK's (`clients/go/missed.go`):
-`TestAnEventRetentionTookUnreadIsDeliveredFromItsOtherCopyAfterARestart`,
-`TestAJoinOfMissedKeepsWhatWasMissedInAnyOrder` (the same reference),
+`cursor::props::the_join_is_commutative_*`. The SDKs keep no such record now ("The SDKs on a
+cell", Not verified): `model_chunked_read` reads with one reader, and the Go SDK's
 `TestADroppedEventIsDeliveredFromTheCopyKept` (real nodes, as the cluster test
 `props_placement::an_event_dropped_where_a_group_read_it_is_delivered_from_the_copy_kept`), and a commit read back
 from real nodes (`TestACommittedPositionResumesOnAnotherNode`).
